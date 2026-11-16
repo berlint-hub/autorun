@@ -17,6 +17,7 @@
 #include <strings.h>
 #include "console_language.h"
 #include "dxvk_releases.h"
+#include "touch_loupe.h"
 
 #define LAUNCHER_KV_MAX 8192
 
@@ -218,6 +219,9 @@ struct launcher_settings
     int fex_carafe;
     char fex_version[32];
     int four_cores;
+    int touch_magnifier;  /* a finger held on the touchscreen shows the screen around it enlarged */
+    int touch_magnifier_delay;  /* milliseconds the finger stays still before it does */
+    int touch_magnifier_zoom;   /* how many times it is enlarged */
     int lazy_file_views;  /* views of files read from the card on demand */
     /* A 32-bit program gets addresses up to 4 GB, as if its file had been
      * patched large address aware (dlls/ntdll/unix/virtual.c). */
@@ -346,6 +350,11 @@ static const char *const launcher_lsfg_flow_labels[] = { "12.5%", "25%", "50%" }
 static const char *const launcher_lsfg_flow_values[] = { "0.125", "0.25", "0.5" };
 static const char *const launcher_upscaling_labels[] = { "Off (Bilinear)", "FSR 1.0", "Integer" };
 static const char *const launcher_upscaling_values[] = { "off", "fsr", "integer" };
+static const int launcher_touch_magnifier_delays[] = { 200, 250, TOUCH_LOUPE_DELAY_DEFAULT_MS, 500, 750, 1000 };
+static const char *const launcher_touch_magnifier_delay_labels[] =
+    { "0.2 s", "0.25 s", "0.35 s", "0.5 s", "0.75 s", "1 s" };
+enum { LAUNCHER_TOUCH_MAGNIFIER_DELAY_COUNT = 6, LAUNCHER_TOUCH_MAGNIFIER_ZOOM_COUNT = 3 };
+static const char *const launcher_touch_magnifier_zoom_labels[] = { "2x", "3x", "4x" };  /* from TOUCH_LOUPE_ZOOM_MIN */
 static const char *const launcher_sharpness_labels[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
 static const char *const launcher_anti_aliasing_labels[] = { "Off", "FXAA", "CMAA2" };
 /* CMAA2's edge threshold: Intel's four quality presets, high (0.07) first as
@@ -602,6 +611,14 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         launcher_dxvk_version_valid( value ))
         memcpy( settings->fex_version, value, strlen( value ) + 1 );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
+    settings->touch_magnifier = launcher_setting_state( kv, "touch-magnifier" ) == 1;
+    settings->touch_magnifier_delay = launcher_kv_get_int( kv, "touch-magnifier-delay", TOUCH_LOUPE_DELAY_DEFAULT_MS );
+    if (settings->touch_magnifier_delay < TOUCH_LOUPE_DELAY_MIN_MS ||
+        settings->touch_magnifier_delay > TOUCH_LOUPE_DELAY_MAX_MS)
+        settings->touch_magnifier_delay = TOUCH_LOUPE_DELAY_DEFAULT_MS;
+    settings->touch_magnifier_zoom = launcher_kv_get_int( kv, "touch-magnifier-zoom", TOUCH_LOUPE_ZOOM_DEFAULT );
+    if (settings->touch_magnifier_zoom < TOUCH_LOUPE_ZOOM_MIN || settings->touch_magnifier_zoom > TOUCH_LOUPE_ZOOM_MAX)
+        settings->touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
     settings->lazy_file_views = launcher_setting_state( kv, "lazy-file-views" ) == 1;
     settings->large_address_aware = launcher_setting_state( kv, "large-address-aware" ) == 1;
     settings->gl_old_extensions = launcher_setting_state( kv, "gl-old-extensions" ) == 1;
@@ -744,7 +761,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
 static inline int launcher_settings_write( struct launcher_kv *kv, const struct launcher_settings *settings )
 {
     static const char *states[] = { NULL, "0", "1" };
-    char video_memory[16], memory[16];
+    char video_memory[16], memory[16], delay[16], zoom[16];
 
     if (launcher_memory_index( launcher_video_memory_values, LAUNCHER_VIDEO_MEMORY_COUNT,
                                settings->video_memory_mb ) < 0 ||
@@ -759,6 +776,9 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->frame_limit < 0 || settings->frame_limit >= LAUNCHER_FRAME_LIMIT_COUNT ||
         settings->lsfg_flow < 0 || settings->lsfg_flow >= 3 ||
         settings->language < 0 || settings->language >= CONSOLE_LANGUAGE_COUNT ||
+        settings->touch_magnifier_delay < TOUCH_LOUPE_DELAY_MIN_MS ||
+        settings->touch_magnifier_delay > TOUCH_LOUPE_DELAY_MAX_MS ||
+        settings->touch_magnifier_zoom < TOUCH_LOUPE_ZOOM_MIN || settings->touch_magnifier_zoom > TOUCH_LOUPE_ZOOM_MAX ||
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
         settings->anti_aliasing < 0 || settings->anti_aliasing >= LAUNCHER_ANTI_ALIASING_COUNT ||
@@ -773,6 +793,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->openal < 0 || settings->openal >= LAUNCHER_OPENAL_COUNT ||
         settings->picture_mode < -1 || settings->picture_mode > 3 ||
         settings->mode_emulation < -1 || settings->mode_emulation > 1) return 0;
+    snprintf( delay, sizeof(delay), "%d", settings->touch_magnifier_delay );
+    snprintf( zoom, sizeof(zoom), "%d", settings->touch_magnifier_zoom );
     return launcher_kv_set( kv, "title", settings->title[0] ? settings->title : NULL ) &&
            launcher_kv_set( kv, "hidden", settings->hidden ? "1" : NULL ) &&
            launcher_kv_set( kv, "verbose", states[settings->verbose + 1] ) &&
@@ -784,6 +806,11 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "fex-version", settings->fex_carafe && settings->fex_version[0] ?
                             settings->fex_version : NULL ) &&
            launcher_kv_set( kv, "four-cores", settings->four_cores ? NULL : "0" ) &&
+           launcher_kv_set( kv, "touch-magnifier", settings->touch_magnifier ? "1" : NULL ) &&
+           launcher_kv_set( kv, "touch-magnifier-delay",
+                            settings->touch_magnifier_delay == TOUCH_LOUPE_DELAY_DEFAULT_MS ? NULL : delay ) &&
+           launcher_kv_set( kv, "touch-magnifier-zoom",
+                            settings->touch_magnifier_zoom == TOUCH_LOUPE_ZOOM_DEFAULT ? NULL : zoom ) &&
            launcher_kv_set( kv, "lazy-file-views", settings->lazy_file_views ? "1" : NULL ) &&
            launcher_kv_set( kv, "large-address-aware", settings->large_address_aware ? "1" : NULL ) &&
            launcher_kv_set( kv, "gl-old-extensions", settings->gl_old_extensions ? "1" : NULL ) &&
