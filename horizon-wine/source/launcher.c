@@ -3511,6 +3511,7 @@ static int program_menu( struct launcher *l, struct program *p, char *target, si
 enum settings_row
 {
     SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS, SET_PICTURE, SET_MODE_EMULATION,
+    SET_AUTO_AUDIO_PROFILE, SET_HEADPHONE_CROSSFEED, SET_HANDHELD_SPEAKER,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
     SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
 #ifdef WINE_NX_SWAP_POC
@@ -3714,7 +3715,9 @@ static void settings_menu( struct launcher *l )
             [SET_DXVK_ON_ADD] = SET_SECTION_LIBRARY,
             [SET_VERBOSE] = SET_SECTION_DEFAULTS, [SET_PROFILE] = SET_SECTION_DEFAULTS,
             [SET_WINDOWS] = SET_SECTION_DEFAULTS, [SET_PICTURE] = SET_SECTION_DEFAULTS,
-            [SET_MODE_EMULATION] = SET_SECTION_DEFAULTS,
+            [SET_MODE_EMULATION] = SET_SECTION_DEFAULTS, [SET_AUTO_AUDIO_PROFILE] = SET_SECTION_DEFAULTS,
+            [SET_HEADPHONE_CROSSFEED] = SET_SECTION_DEFAULTS,
+            [SET_HANDHELD_SPEAKER] = SET_SECTION_DEFAULTS,
             [SET_STEAMGRIDDB] = SET_SECTION_ARTWORK,
             [SET_DOWNLOAD_COVERS] = SET_SECTION_ARTWORK,
             [SET_REOPEN] = SET_SECTION_SYSTEM,
@@ -3783,6 +3786,31 @@ static void settings_menu( struct launcher *l )
                  "upstream Autorun does: turn it off for an OpenGL or old Direct3D game that freezes soon "
                  "after it starts (Vampire: The Masquerade - Redemption)."
                  " For every program without its own setting.";
+        snprintf( rows[SET_AUTO_AUDIO_PROFILE].label, sizeof(rows[0].label), "Automatic audio profiles" );
+        snprintf( rows[SET_AUTO_AUDIO_PROFILE].value, sizeof(rows[0].value), "%s",
+                  on_off[!!l->options->audio_auto_profile] );
+        rows[SET_AUTO_AUDIO_PROFILE].kind = UI_ROW_SWITCH;
+        rows[SET_AUTO_AUDIO_PROFILE].on = !!l->options->audio_auto_profile;
+        rows[SET_AUTO_AUDIO_PROFILE].help = "Choose speaker clarity for the built-in speaker target and headphone crossfeed "
+                                            "for wired-headphone or Bluetooth output targets. Bluetooth is generic, so Bluetooth "
+                                            "speakers also get crossfeed. TV, USB and unavailable detection stay neutral. Requires "
+                                            "Switch OS 13.0 or newer; does not change system routing. Turning a manual audio "
+                                            "profile on disables this mode.";
+        snprintf( rows[SET_HEADPHONE_CROSSFEED].label, sizeof(rows[0].label), "Headphones (crossfeed)" );
+        snprintf( rows[SET_HEADPHONE_CROSSFEED].value, sizeof(rows[0].value), "%s",
+                  on_off[!!l->options->headphone_crossfeed] );
+        rows[SET_HEADPHONE_CROSSFEED].kind = UI_ROW_SWITCH;
+        rows[SET_HEADPHONE_CROSSFEED].on = !!l->options->headphone_crossfeed;
+        rows[SET_HEADPHONE_CROSSFEED].help = "Optional gentle crossfeed for headphone listening: a little softened sound "
+                                             "from each channel reaches the opposite ear. Manual mode; off by default.";
+        snprintf( rows[SET_HANDHELD_SPEAKER].label, sizeof(rows[0].label), "Handheld speaker clarity" );
+        snprintf( rows[SET_HANDHELD_SPEAKER].value, sizeof(rows[0].value), "%s",
+                  on_off[!!l->options->handheld_speaker_clarity] );
+        rows[SET_HANDHELD_SPEAKER].kind = UI_ROW_SWITCH;
+        rows[SET_HANDHELD_SPEAKER].on = !!l->options->handheld_speaker_clarity;
+        rows[SET_HANDHELD_SPEAKER].help = "For the Switch's built-in speakers: gently reduces very low bass and lifts detail "
+                                          "for clearer dialogue, with a soft peak limiter. Enable only for handheld-speaker "
+                                          "listening. Manual mode; this disables headphone crossfeed and automatic profiles.";
         launcher_input_rows( rows + SET_INPUT, l->options->runtime_dir, NULL, l->options->swkbd_auto );
         for (i = SET_INPUT; i <= SET_INPUT_END; i++) rows[i].group = SET_SECTION_CONTROLS;
 
@@ -3876,6 +3904,24 @@ static void settings_menu( struct launcher *l )
         case SET_PROFILE: l->options->profile = !l->options->profile; break;
         case SET_WINDOWS: l->options->framebuffer = !l->options->framebuffer; break;
         case SET_MODE_EMULATION: l->options->mode_emulation = !l->options->mode_emulation; break;
+        case SET_AUTO_AUDIO_PROFILE:
+            l->options->audio_auto_profile = !l->options->audio_auto_profile;
+            if (l->options->audio_auto_profile)
+            {
+                l->options->headphone_crossfeed = 0;
+                l->options->handheld_speaker_clarity = 0;
+            }
+            break;
+        case SET_HEADPHONE_CROSSFEED:
+            l->options->audio_auto_profile = 0;
+            l->options->headphone_crossfeed = !l->options->headphone_crossfeed;
+            if (l->options->headphone_crossfeed) l->options->handheld_speaker_clarity = 0;
+            break;
+        case SET_HANDHELD_SPEAKER:
+            l->options->audio_auto_profile = 0;
+            l->options->handheld_speaker_clarity = !l->options->handheld_speaker_clarity;
+            if (l->options->handheld_speaker_clarity) l->options->headphone_crossfeed = 0;
+            break;
         case SET_PICTURE:
             l->options->picture_mode = (l->options->picture_mode + (action == UI_ACTION_LEFT ? 3 : 1)) % 4;
             break;

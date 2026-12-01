@@ -20,6 +20,13 @@
 #define INPUT_MOUSE_SPEED_COUNT 7
 static const int input_mouse_speed_values[INPUT_MOUSE_SPEED_COUNT] = { 25, 50, 75, 100, 150, 200, 400 };
 
+enum input_vibration_type
+{
+    INPUT_VIBRATION_PULSE, INPUT_VIBRATION_LOW, INPUT_VIBRATION_HIGH, INPUT_VIBRATION_TYPE_COUNT
+};
+#define INPUT_VIBRATION_BUTTON_NONE (-1)
+#define INPUT_VIBRATION_BUTTON_COUNT 16
+
 enum input_mode { INPUT_CONTROLLER = 1, INPUT_KEYBOARD_MOUSE };
 enum input_mouse_code
 {
@@ -32,24 +39,29 @@ enum input_mouse_code
 struct input_binding { uint16_t code[INPUT_CHORD_MAX]; unsigned int count; };
 struct input_source { const char *name, *label; uint64_t button; };
 
-/* A game's shortcuts: two or three of the controller's buttons together type
- * keys (or click), in either input mode, F5 to save and F9 to load, say.
+/* A game's shortcuts: two or three controller buttons together, or a D-pad
+ * direction double-tapped, type keys (or click) in either input mode.
  * buttons is the HID mask (input_sources' button); keys a binding of keys and
  * mouse buttons, as a key.* one. A combination the runtime itself answers
  * (- with A, B or Y; + and -; - + L R) cannot be one, nor can one made only
  * of those buttons, which pressing the runtime's menu chord would type. */
 #define INPUT_SHORTCUT_MAX 8
 #define INPUT_SHORTCUT_CHOICES 18
+#define INPUT_SHORTCUT_DOUBLE_CHOICES 4
 /* A - or + of a shortcut waits this long for the rest of it before the game
  * sees it, and one tapped alone reaches the game for this long. */
 #define INPUT_SHORTCUT_WAIT_NS  250000000ull
 #define INPUT_SHORTCUT_PULSE_NS 80000000ull
-struct input_shortcut { uint64_t buttons; struct input_binding keys; };
+#define INPUT_SHORTCUT_DOUBLE_TAP_NS 250000000ull
+struct input_shortcut { uint64_t buttons; struct input_binding keys; int double_tap; };
 extern const uint64_t input_shortcut_choices[INPUT_SHORTCUT_CHOICES];
-/* Across polls: the - or + held back, and what was pressed meanwhile. */
+/* Across polls: chord buttons held back, single taps awaiting a second press,
+ * and short output pulses for recognized double taps. */
 struct input_shortcut_state
 {
     uint64_t last_held, waiting, waiting_since, others, spent, pulse, pulse_until;
+    uint64_t double_pending, double_active, double_released, double_replay;
+    uint64_t double_since[INPUT_SHORTCUT_MAX], double_output_until[INPUT_SHORTCUT_MAX];
     int fired;
 };
 struct input_profile
@@ -58,8 +70,11 @@ struct input_profile
     int mode, face_layout, deadzone[2], keyboard_auto;
     unsigned int left_inherit, pad_custom;
     int mouse_speed;   /* percent of the built-in cursor speed; 100 is the default */
+    int vibration_button; /* input_sources index, or INPUT_VIBRATION_BUTTON_NONE */
+    int vibration_type;   /* enum input_vibration_type */
     struct input_shortcut shortcuts[INPUT_SHORTCUT_MAX];
 };
+struct input_vibration_state { uint64_t last_buttons; };
 struct input_pad { uint64_t buttons; int axis[4]; };
 struct input_output
 {
@@ -94,6 +109,8 @@ int input_shortcut_parse( struct input_shortcut *shortcut, const char *text );
 int input_shortcut_save( struct launcher_kv *kv, unsigned int slot, const struct input_shortcut *shortcut );
 void input_shortcut_buttons_label( uint64_t buttons, char *out, size_t size );
 void input_shortcut_label( const struct input_shortcut *shortcut, char *out, size_t size );
+int input_vibration_step( const struct input_profile *profile, struct input_vibration_state *state,
+                          uint64_t held, int active );
 /* One poll of the controller: the keys and mouse buttons the shortcuts held
  * type (added to keys and *mouse), the buttons the game must not see now
  * (*hidden: a - or + waiting for the rest of a shortcut, and the buttons of

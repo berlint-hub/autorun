@@ -6,6 +6,23 @@
 typedef uint64_t u64;
 typedef struct PadState { unsigned int unused; } PadState;
 typedef struct HidAnalogStickState { int x, y; } HidAnalogStickState;
+typedef uint32_t u32;
+typedef uint32_t Result;
+typedef enum { HidNpadIdType_No1 = 0, HidNpadIdType_Handheld = 0x20 } HidNpadIdType;
+typedef enum
+{
+    HidNpadStyleTag_NpadFullKey = 1u << 0,
+    HidNpadStyleTag_NpadHandheld = 1u << 1,
+    HidNpadStyleTag_NpadJoyDual = 1u << 2,
+    HidNpadStyleTag_NpadJoyLeft = 1u << 3,
+    HidNpadStyleTag_NpadJoyRight = 1u << 4,
+    HidNpadStyleTag_NpadSystem = 1u << 30,
+    HidNpadStyleTag_NpadSystemExt = 1u << 29
+} HidNpadStyleTag;
+typedef struct { uint8_t npad_style_index, player_number, device_idx, pad; } HidVibrationDeviceHandle;
+typedef struct { float amp_low, freq_low, amp_high, freq_high; } HidVibrationValue;
+#define R_FAILED(rc) ((rc) != 0)
+#define R_SUCCEEDED(rc) ((rc) == 0)
 
 enum
 {
@@ -32,8 +49,13 @@ void padConfigureInput(int count, int style);
 void padInitializeDefault(PadState *pad);
 void padUpdate(PadState *pad);
 int padIsConnected(PadState *pad);
+int padIsHandheld(PadState *pad);
 HidAnalogStickState padGetStickPos(PadState *pad, int index);
 u64 padGetButtons(PadState *pad);
 u64 armGetSystemTick(void);
+u64 armGetSystemTickFreq(void);
+u32 hidGetNpadStyleSet(HidNpadIdType id);
+Result hidInitializeVibrationDevices(HidVibrationDeviceHandle *handles, int count, HidNpadIdType id, HidNpadStyleTag style);
+Result hidSendVibrationValues(const HidVibrationDeviceHandle *handles, const HidVibrationValue *values, int count);
 
 #endif

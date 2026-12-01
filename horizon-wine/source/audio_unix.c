@@ -22,6 +22,22 @@
  * them (20 ms) broke up when a frame of the game overran its slice. */
 #define NX_BUFFERS 4
 #define NX_MAX_CHANNELS 8
+/* A 12% opposite-ear blend below roughly 650 Hz; both gains sum to one, so
+ * centered material keeps its level and the effect does not add headroom. */
+#define NX_CROSSFEED_GAIN 0.12f
+#define NX_CROSSFEED_DIRECT (1.0f - NX_CROSSFEED_GAIN)
+#define NX_CROSSFEED_ALPHA 0.08f
+/* Gentle handheld-speaker voicing: attenuate deep bass and lift upper detail
+ * slightly. Filter histories persist across the 10 ms output chunks. */
+#define NX_SPEAKER_BASS_ALPHA 0.013f
+#define NX_SPEAKER_PRESENCE_ALPHA 0.22f
+#define NX_SPEAKER_BASS_CUT 0.18f
+#define NX_SPEAKER_PRESENCE_GAIN 0.10f
+#define NX_SPEAKER_LIMIT 30000.0f
+#define NX_SPEAKER_LIMIT_RANGE (32767.0f - NX_SPEAKER_LIMIT)
+/* nx_pump runs about every 5 ms; checking 20 times keeps route changes quick
+ * without making an IPC request for every audio buffer. */
+#define NX_TARGET_POLL_PUMPS 20
 struct nx_audio_stream
 {
     struct nx_audio_stream *next;
@@ -44,6 +60,12 @@ static unsigned int output_frames[NX_BUFFERS];
 static HANDLE audio_thread;
 static BOOL audio_quit, audio_closing, output_running;
 static BOOL initialized;
+static BOOL headphone_crossfeed, handheld_speaker_clarity, automatic_audio_profile, processing_configured;
+static BOOL audctl_initialized;
+static AudioTarget active_audio_target = AudioTarget_Invalid;
+static unsigned int target_poll_pumps;
+static float crossfeed_lowpass[2];
+static float speaker_bass_lowpass[2], speaker_presence_lowpass[2];
 static struct nx_audio_stream *nx_stream(stream_handle handle) { return (void *)(UINT_PTR)handle; }
 
 static NTSTATUS nx_not_implemented(void *args) { (void)args; return STATUS_NOT_IMPLEMENTED; }
@@ -52,6 +74,24 @@ static NTSTATUS nx_test_connect(void *args)
 {
     struct test_connect_params *p = args;
     pthread_mutex_lock(&audio_lock);
+    if (!processing_configured)
+    {
+        const char *headphones = getenv("WINE_NX_HEADPHONE_CROSSFEED");
+        const char *speakers = getenv("WINE_NX_HANDHELD_SPEAKER_CLARITY");
+        const char *automatic = getenv("WINE_NX_AUDIO_AUTO_PROFILE");
+        headphone_crossfeed = headphones && !strcmp(headphones, "1");
+        handheld_speaker_clarity = speakers && !strcmp(speakers, "1");
+        automatic_audio_profile = automatic && !strcmp(automatic, "1");
+        if (automatic_audio_profile || handheld_speaker_clarity) headphone_crossfeed = FALSE;
+        if (automatic_audio_profile)
+        {
+            handheld_speaker_clarity = FALSE;
+            if (!audctl_initialized && R_SUCCEEDED(audctlInitialize())) audctl_initialized = TRUE;
+            active_audio_target = AudioTarget_Invalid;
+            target_poll_pumps = 0;
+        }
+        processing_configured = TRUE;
+    }
     if (!initialized && R_SUCCEEDED(audoutInitialize())) initialized = TRUE;
     p->priority = initialized ? Priority_Preferred : Priority_Unavailable;
     pthread_mutex_unlock(&audio_lock);
@@ -256,6 +296,11 @@ static void nx_reopen_output(void)
     initialized = R_SUCCEEDED(audoutInitialize());
     output_running = FALSE;
     memset(output_frames, 0, sizeof(output_frames));
+    memset(crossfeed_lowpass, 0, sizeof(crossfeed_lowpass));
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    active_audio_target = AudioTarget_Invalid;
+    target_poll_pumps = 0;
     for (s = active; s; s = s->next)
     {
         memset(s->frames, 0, sizeof(s->frames));
@@ -271,6 +316,117 @@ static short nx_sample(int value)
     return value;
 }
 
+/* The low-pass history is deliberately outside the chunk loop: audio callbacks
+ * hand us 10 ms at a time, but a headphone crossfeed must not restart at each
+ * callback. The gains sum to one, so steady centered material keeps its level. */
+static void nx_crossfeed_process(int *mix, unsigned int frames, float state[2])
+{
+    unsigned int i;
+
+    for (i = 0; i < frames; i++)
+    {
+        float left = mix[i * 2], right = mix[i * 2 + 1];
+
+        state[0] += NX_CROSSFEED_ALPHA * (left - state[0]);
+        state[1] += NX_CROSSFEED_ALPHA * (right - state[1]);
+        mix[i * 2] = (int)(NX_CROSSFEED_DIRECT * left + NX_CROSSFEED_GAIN * state[1]);
+        mix[i * 2 + 1] = (int)(NX_CROSSFEED_DIRECT * right + NX_CROSSFEED_GAIN * state[0]);
+    }
+}
+
+static void nx_headphone_process(int *mix, unsigned int frames)
+{
+    if (headphone_crossfeed) nx_crossfeed_process(mix, frames, crossfeed_lowpass);
+}
+
+/* Small handheld speakers cannot reproduce deep bass cleanly. A gentle low
+ * cut frees headroom while the high-pass side of a low shelf adds a little
+ * upper detail for dialogue. A soft knee keeps that small lift from making
+ * overloaded peaks harsher; ordinary levels are left untouched by the knee. */
+static int nx_speaker_limit(float sample)
+{
+    float magnitude = sample < 0 ? -sample : sample;
+
+    if (magnitude > NX_SPEAKER_LIMIT)
+    {
+        float over = magnitude - NX_SPEAKER_LIMIT;
+        magnitude = NX_SPEAKER_LIMIT + over * NX_SPEAKER_LIMIT_RANGE /
+                    (over + NX_SPEAKER_LIMIT_RANGE);
+    }
+    if (magnitude > 32767.0f) magnitude = 32767.0f;
+    return sample < 0 ? -(int)magnitude : (int)magnitude;
+}
+
+static void nx_speaker_process(int *mix, unsigned int frames)
+{
+    unsigned int i, channel;
+
+    for (i = 0; i < frames; i++) for (channel = 0; channel < 2; channel++)
+    {
+        float sample = mix[i * 2 + channel];
+
+        speaker_bass_lowpass[channel] += NX_SPEAKER_BASS_ALPHA *
+                                         (sample - speaker_bass_lowpass[channel]);
+        speaker_presence_lowpass[channel] += NX_SPEAKER_PRESENCE_ALPHA *
+                                             (sample - speaker_presence_lowpass[channel]);
+        sample -= NX_SPEAKER_BASS_CUT * speaker_bass_lowpass[channel];
+        sample += NX_SPEAKER_PRESENCE_GAIN *
+                  ((float)mix[i * 2 + channel] - speaker_presence_lowpass[channel]);
+        mix[i * 2 + channel] = nx_speaker_limit(sample);
+    }
+}
+
+static void nx_poll_audio_target(void)
+{
+    AudioTarget target = AudioTarget_Invalid;
+
+    if (!automatic_audio_profile) return;
+    if (!audctl_initialized)
+    {
+        if (target_poll_pumps)
+        {
+            target_poll_pumps--;
+            return;
+        }
+        target_poll_pumps = NX_TARGET_POLL_PUMPS;
+        if (R_SUCCEEDED(audctlInitialize()))
+        {
+            audctl_initialized = TRUE;
+            target_poll_pumps = 0;
+        }
+    }
+    if (audctl_initialized)
+    {
+        if (target_poll_pumps)
+        {
+            target_poll_pumps--;
+            return;
+        }
+        target_poll_pumps = NX_TARGET_POLL_PUMPS;
+        if (R_FAILED(audctlGetActiveOutputTarget(&target))) target = AudioTarget_Invalid;
+    }
+    if (target == active_audio_target) return;
+    active_audio_target = target;
+    memset(crossfeed_lowpass, 0, sizeof(crossfeed_lowpass));
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+}
+
+static void nx_audio_process(int *mix, unsigned int frames)
+{
+    if (automatic_audio_profile)
+    {
+        if (active_audio_target == AudioTarget_Speaker) nx_speaker_process(mix, frames);
+        else if (active_audio_target == AudioTarget_Headphone || active_audio_target == AudioTarget_Bluetooth)
+            nx_crossfeed_process(mix, frames, crossfeed_lowpass);
+        return;
+    }
+    /* The profiles are mutually exclusive. Prefer speakers if both settings
+     * are present in an older or manually edited settings file. */
+    if (handheld_speaker_clarity) nx_speaker_process(mix, frames);
+    else nx_headphone_process(mix, frames);
+}
+
 static void nx_pump(void)
 {
     AudioOutBuffer *released;
@@ -278,6 +434,7 @@ static void nx_pump(void)
     u32 count;
     unsigned int i, j, frames, pending;
     int mix[NX_CHUNK * 2];
+    nx_poll_audio_target();
     if (R_FAILED(audoutGetReleasedAudioOutBuffer(&released, &count))) goto failed;
     while (count && released)
     {
@@ -346,6 +503,7 @@ static void nx_pump(void)
                 }
             }
         }
+        nx_audio_process(mix, frames);
         for (j = 0; j < frames * 2; j++) ((short *)output[i].buffer)[j] = nx_sample(mix[j]);
         output[i].data_size = frames * 4;
         armDCacheFlush(output[i].buffer, output[i].data_size);
@@ -410,6 +568,7 @@ static NTSTATUS nx_release_stream(void *args)
     if (thread) { NtWaitForSingleObject(thread, FALSE, NULL); NtClose(thread); }
     pthread_mutex_lock(&audio_lock);
     nx_reopen_output();
+    /* Keep audctl open: a game can close and later reopen its audio stream. */
     for (i = 0; i < NX_BUFFERS; i++) { free(output[i].buffer); memset(&output[i], 0, sizeof(output[i])); }
     nx_free(s);
     audio_thread = NULL;

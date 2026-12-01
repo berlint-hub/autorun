@@ -6,8 +6,12 @@
 static AudioOutBuffer *queued[NX_BUFFERS];
 static unsigned int queued_count, ready;
 static BOOL host_started;
+static AudioTarget simulated_audio_target = AudioTarget_Invalid;
 Result audoutInitialize(void) { return 0; }
 void audoutExit(void) { queued_count = ready = 0; host_started = FALSE; }
+Result audctlInitialize(void) { return 0; }
+void audctlExit(void) {}
+Result audctlGetActiveOutputTarget(AudioTarget *target) { *target = simulated_audio_target; return 0; }
 Result audoutStartAudioOut(void) { host_started = TRUE; return 0; }
 Result audoutStopAudioOut(void) { host_started = FALSE; return 0; }
 Result audoutAppendAudioOutBuffer(AudioOutBuffer *b)
@@ -215,6 +219,143 @@ static void test_pcm_channels(void)
     }
 }
 
+static void test_headphone_crossfeed(void)
+{
+    int original[] = {16000, 0, 0, 0, 0, 0, 0, 0};
+    int disabled[sizeof(original) / sizeof(original[0])];
+    int first[4], second[4], together[8], gated[8];
+    float split_state[2], together_state[2] = {0};
+
+    memcpy(disabled, original, sizeof(original));
+    crossfeed_lowpass[0] = 1234;
+    crossfeed_lowpass[1] = -5678;
+    headphone_crossfeed = FALSE;
+    nx_headphone_process(disabled, 4);
+    assert(!memcmp(disabled, original, sizeof(original)));
+    assert(crossfeed_lowpass[0] == 1234 && crossfeed_lowpass[1] == -5678);
+
+    headphone_crossfeed = TRUE;
+    memset(crossfeed_lowpass, 0, sizeof(crossfeed_lowpass));
+    memcpy(first, original, sizeof(first));
+    memcpy(second, original + 4, sizeof(second));
+    memcpy(together, original, sizeof(original));
+    memcpy(gated, original, sizeof(original));
+    nx_crossfeed_process(first, 2, crossfeed_lowpass);
+    nx_crossfeed_process(second, 2, crossfeed_lowpass);  /* history carries into the next chunk */
+    memcpy(split_state, crossfeed_lowpass, sizeof(split_state));
+    nx_crossfeed_process(together, 4, together_state);
+    memset(crossfeed_lowpass, 0, sizeof(crossfeed_lowpass));
+    nx_headphone_process(gated, 4);
+    assert(!memcmp(gated, together, sizeof(gated)));
+    assert(!memcmp(first, together, sizeof(first)));
+    assert(!memcmp(second, together + 4, sizeof(second)));
+    assert(first[1] > 0 && first[1] > first[3] && first[3] > second[1] && second[1] > second[3]);
+    assert(!memcmp(split_state, together_state, sizeof(split_state)));
+    memcpy(crossfeed_lowpass, split_state, sizeof(crossfeed_lowpass));
+    headphone_crossfeed = FALSE;
+}
+
+static void test_handheld_speaker_clarity(void)
+{
+    int original[] = {16000, 0, 0, 0, 0, 0, 0, 0};
+    int first[4], second[4], together[8], tone[1024 * 2], peaks[] = {50000, -50000};
+    float together_bass[2], together_presence[2];
+    float crossfeed_before[2] = {1234, -5678};
+    unsigned int i;
+
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    memcpy(crossfeed_lowpass, crossfeed_before, sizeof(crossfeed_before));
+    headphone_crossfeed = FALSE;
+    handheld_speaker_clarity = FALSE;
+    memcpy(first, original, sizeof(first));
+    nx_audio_process(first, 2);
+    assert(!memcmp(first, original, sizeof(first)));
+
+    /* Split calls must keep filter history, and the speaker profile wins if
+     * both environment settings were enabled in an older config file. */
+    headphone_crossfeed = TRUE;
+    handheld_speaker_clarity = TRUE;
+    memcpy(first, original, sizeof(first));
+    memcpy(second, original + 4, sizeof(second));
+    memcpy(together, original, sizeof(original));
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    nx_audio_process(first, 2);
+    nx_audio_process(second, 2);
+    memcpy(together_bass, speaker_bass_lowpass, sizeof(together_bass));
+    memcpy(together_presence, speaker_presence_lowpass, sizeof(together_presence));
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    nx_audio_process(together, 4);
+    assert(!memcmp(first, together, sizeof(first)));
+    assert(!memcmp(second, together + 4, sizeof(second)));
+    assert(!memcmp(together_bass, speaker_bass_lowpass, sizeof(together_bass)));
+    assert(!memcmp(together_presence, speaker_presence_lowpass, sizeof(together_presence)));
+    assert(!memcmp(crossfeed_lowpass, crossfeed_before, sizeof(crossfeed_before)));
+
+    /* A steady low tone is reduced; alternating upper detail is gently lifted. */
+    for (i = 0; i < 1024; i++) tone[i * 2] = tone[i * 2 + 1] = 10000;
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    nx_speaker_process(tone, 1024);
+    assert(tone[1023 * 2] > 8100 && tone[1023 * 2] < 8300);
+    for (i = 0; i < 1024; i++) tone[i * 2] = tone[i * 2 + 1] = i & 1 ? -10000 : 10000;
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    nx_speaker_process(tone, 1024);
+    assert(abs(tone[1023 * 2]) > 10000);
+
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    nx_speaker_process(peaks, 1);
+    assert(peaks[0] > 30000 && peaks[0] <= 32767);
+    assert(peaks[1] < -30000 && peaks[1] >= -32767);
+    headphone_crossfeed = FALSE;
+    handheld_speaker_clarity = FALSE;
+}
+
+static void test_automatic_audio_profile(void)
+{
+    int mix[] = {16000, 0};
+
+    automatic_audio_profile = TRUE;
+    headphone_crossfeed = handheld_speaker_clarity = FALSE;
+    audctl_initialized = TRUE;
+    active_audio_target = AudioTarget_Invalid;
+    target_poll_pumps = 0;
+    simulated_audio_target = AudioTarget_Speaker;
+    nx_poll_audio_target();
+    assert(active_audio_target == AudioTarget_Speaker);
+    nx_audio_process(mix, 1);
+    assert(mix[0] > 16000 && mix[1] == 0);
+
+    simulated_audio_target = AudioTarget_Headphone;
+    target_poll_pumps = 0;
+    nx_poll_audio_target();
+    assert(active_audio_target == AudioTarget_Headphone);
+    mix[0] = 16000; mix[1] = 0;
+    nx_audio_process(mix, 1);
+    assert(mix[1] > 0);
+
+    simulated_audio_target = AudioTarget_Bluetooth;
+    target_poll_pumps = 0;
+    nx_poll_audio_target();
+    assert(active_audio_target == AudioTarget_Bluetooth);
+    mix[0] = 16000; mix[1] = 0;
+    nx_audio_process(mix, 1);
+    assert(mix[1] > 0);
+
+    simulated_audio_target = AudioTarget_Tv;
+    target_poll_pumps = 0;
+    nx_poll_audio_target();
+    assert(active_audio_target == AudioTarget_Tv);
+    mix[0] = 16000; mix[1] = 0;
+    nx_audio_process(mix, 1);
+    assert(mix[0] == 16000 && mix[1] == 0);
+    automatic_audio_profile = FALSE;
+}
+
 int main(void)
 {
     struct test_connect_params connect = {0};
@@ -234,7 +375,11 @@ int main(void)
     struct nx_audio_stream *s;
     unsigned int i, cycles, before;
     BOOL wrapped = FALSE;
+    assert(!setenv("WINE_NX_HEADPHONE_CROSSFEED", "0", 1));
+    assert(!setenv("WINE_NX_HANDHELD_SPEAKER_CLARITY", "0", 1));
+    assert(!setenv("WINE_NX_AUDIO_AUTO_PROFILE", "0", 1));
     wine_nx_audio_unix_funcs[test_connect](&connect); assert(connect.priority == Priority_Preferred);
+    assert(!headphone_crossfeed && !handheld_speaker_clarity);
     wine_nx_audio_unix_funcs[create_stream](&create); assert(create.result == S_OK && channels == 2 && handle);
     s = nx_stream(handle);
     get.stream = put.stream = handle;
@@ -410,6 +555,16 @@ int main(void)
     }
     test_multichannel();
     test_pcm_channels();
-    puts("Audio backend: playback, multichannel mixing, channel volumes and formats passed");
+    test_headphone_crossfeed();
+    test_handheld_speaker_clarity();
+    test_automatic_audio_profile();
+    assert(!setenv("WINE_NX_HEADPHONE_CROSSFEED", "1", 1));
+    assert(!setenv("WINE_NX_HANDHELD_SPEAKER_CLARITY", "1", 1));
+    assert(!setenv("WINE_NX_AUDIO_AUTO_PROFILE", "1", 1));
+    processing_configured = FALSE;
+    wine_nx_audio_unix_funcs[test_connect](&connect);
+    assert(connect.priority == Priority_Preferred && !headphone_crossfeed && !handheld_speaker_clarity && automatic_audio_profile);
+    test_automatic_audio_profile();
+    puts("Audio backend: playback, automatic speaker/wired/Bluetooth headphone profiles, manual voicing, channel volumes and formats passed");
     return 0;
 }

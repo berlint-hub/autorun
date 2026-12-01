@@ -7,9 +7,14 @@ typedef uint32_t u32;
 typedef uint32_t Result;
 #define R_SUCCEEDED(r) ((r) == 0)
 #define R_FAILED(r) ((r) != 0)
+typedef enum { AudioTarget_Invalid = 0, AudioTarget_Speaker = 1, AudioTarget_Headphone = 2,
+               AudioTarget_Tv = 3, AudioTarget_UsbOutputDevice = 4, AudioTarget_Bluetooth = 5 } AudioTarget;
 typedef struct AudioOutBuffer { struct AudioOutBuffer *next; void *buffer; uint64_t buffer_size, data_size, data_offset; } AudioOutBuffer;
 Result audoutInitialize(void);
 void audoutExit(void);
+Result audctlInitialize(void);
+void audctlExit(void);
+Result audctlGetActiveOutputTarget(AudioTarget *);
 Result audoutStartAudioOut(void);
 Result audoutStopAudioOut(void);
 Result audoutAppendAudioOutBuffer(AudioOutBuffer *);

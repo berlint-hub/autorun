@@ -832,6 +832,7 @@ uint64_t wine_nx_input_swallowed;
  * now, and those it must see though let go (a - tapped alone), for the pad
  * xinput_unix.c reports as well. */
 uint64_t wine_nx_input_shortcut_hidden, wine_nx_input_shortcut_extra;
+extern void wine_nx_xinput_vibration_stop( void ) __attribute__((weak));
 
 void wine_nx_input_profile_get( struct input_profile *out )
 {
@@ -859,6 +860,9 @@ void wine_nx_input_profile_set( const struct input_profile *in )
     told_deadzone[0] = in->deadzone[0];
     told_deadzone[1] = in->deadzone[1];
     pthread_mutex_unlock( &wine_nx_input_profile_mutex );
+    /* A held trigger belongs to the old game. Stop output at the transition,
+     * but preserve the pad edge state so that hold cannot retrigger it. */
+    if (wine_nx_xinput_vibration_stop) wine_nx_xinput_vibration_stop();
     if (tell)
         log_line( "[POINTER] input mode %d, mouse speed %d, deadzone %d/%d",
                   in->mode, in->mouse_speed, in->deadzone[0], in->deadzone[1] );
@@ -1545,6 +1549,7 @@ extern int wine_nx_watch_window_pictures( void ) __attribute__((weak));
 extern void carafeHidPoll( void ) __attribute__((weak));
 extern void wine_nx_menu_poll( u64 held ) __attribute__((weak));
 extern void carafeSettingsTick( void ) __attribute__((weak));
+extern void wine_nx_xinput_vibration_step( u64 held, int active, HidNpadIdType id ) __attribute__((weak));
 
 
 int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
@@ -1724,6 +1729,14 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
      * [POINTER] line is said where it is set (wine_nx_input_profile_set). */
     wine_nx_input_profile_get( &profile );
     emulate = !keyboard && !controls_open && !tasks_open && profile.mode == INPUT_KEYBOARD_MOUSE;
+    if (wine_nx_xinput_vibration_step)
+    {
+        const u64 menu = HidNpadButton_Minus | HidNpadButton_Plus | HidNpadButton_L | HidNpadButton_R;
+        int vibration_active = padIsConnected( &wine_nx_pad ) && !keyboard && !controls_open && !tasks_open &&
+                               !wine_nx_osk_visible() && (all_held & menu) != menu;
+        HidNpadIdType id = padIsHandheld( &wine_nx_pad ) ? HidNpadIdType_Handheld : HidNpadIdType_No1;
+        wine_nx_xinput_vibration_step( all_held, vibration_active, id );
+    }
     /* The game's shortcuts, in either mode: the keys they type, and their
      * buttons kept from its pad and its other keys. Not while the keyboard
      * or a panel has the controller. */
@@ -2519,6 +2532,9 @@ static struct wine_nx_config runtime_config;
 static int runtime_config_moved;  /* a setting was found in the file it used to be */
 /* Read at the start, wanted on the way out, when the card may be busy. */
 static int runtime_loader_anyway, runtime_reopen_launcher, runtime_dxvk_on_add;
+static int runtime_headphone_crossfeed;
+static int runtime_handheld_speaker_clarity;
+static int runtime_audio_auto_profile;
 
 /* A setting, with the file it used to be for a card written by an earlier
  * build. The file is read only when the settings file has nothing to say, and
@@ -4515,6 +4531,7 @@ void wine_nx_request_quit( const char *why )
 void wine_nx_leave_process( const char *why )
 {
     log_line( "[EXIT] %s; returning to the launcher", why );
+    if (wine_nx_xinput_vibration_stop) wine_nx_xinput_vibration_stop();
     /* The same road as the chord: the threads stop, this one parks with them if
      * it is not the one that started the program, and that one takes over. */
     wine_nx_request_quit( why );
@@ -5315,6 +5332,17 @@ int main( int argc, char **argv )
 #endif
     mkdir( CONFIG_DIR, 0777 );
     wine_nx_config_load( &runtime_config, CONFIG_FILE );
+    runtime_headphone_crossfeed = config_bool( "headphone-crossfeed", 0, "headphone-crossfeed.txt", 0 );
+    runtime_handheld_speaker_clarity = config_bool( "handheld-speaker-clarity", 0, "handheld-speaker-clarity.txt", 0 );
+    runtime_audio_auto_profile = config_bool( "audio-auto-profile", 0, "audio-auto-profile.txt", 0 );
+    if (runtime_audio_auto_profile || runtime_handheld_speaker_clarity) runtime_headphone_crossfeed = 0;
+    if (runtime_audio_auto_profile) runtime_handheld_speaker_clarity = 0;
+    setenv( "WINE_NX_HEADPHONE_CROSSFEED", runtime_headphone_crossfeed ? "1" : "0", 1 );
+    setenv( "WINE_NX_HANDHELD_SPEAKER_CLARITY", runtime_handheld_speaker_clarity ? "1" : "0", 1 );
+    setenv( "WINE_NX_AUDIO_AUTO_PROFILE", runtime_audio_auto_profile ? "1" : "0", 1 );
+    log_line( "[AUDIO] profile %s", runtime_audio_auto_profile ? "automatic output" :
+              runtime_handheld_speaker_clarity ? "handheld speakers" :
+              runtime_headphone_crossfeed ? "headphones (crossfeed)" : "neutral" );
     autorun = config_bool( "run-the-chosen-program", 0, "run-entry.txt", 0 );
     wine_nx_runtime_verbose = config_bool( "verbose-log", 0, "verbose.txt", 0 );
     /* Pinned GPU buffers are CPU-cacheable unless asked for the old mapping,
@@ -5520,6 +5548,9 @@ int main( int argc, char **argv )
             .swkbd_auto = wine_nx_swkbd_auto_enabled,
             .picture_mode = wine_nx_picture_mode,
             .mode_emulation = wine_nx_emulate_modeset,
+            .headphone_crossfeed = runtime_headphone_crossfeed,
+            .handheld_speaker_clarity = runtime_handheld_speaker_clarity,
+            .audio_auto_profile = runtime_audio_auto_profile,
         };
         int chosen;
 
@@ -5600,6 +5631,16 @@ int main( int argc, char **argv )
         runtime_dxvk_on_add = options.dxvk_on_add;
         wine_nx_config_set_bool( &runtime_config, "keyboard-on-text-focus", options.swkbd_auto );
         wine_nx_swkbd_auto_enabled = options.swkbd_auto;
+        runtime_audio_auto_profile = !!options.audio_auto_profile;
+        runtime_handheld_speaker_clarity = runtime_audio_auto_profile ? 0 : !!options.handheld_speaker_clarity;
+        runtime_headphone_crossfeed = runtime_audio_auto_profile || runtime_handheld_speaker_clarity ?
+                                      0 : !!options.headphone_crossfeed;
+        wine_nx_config_set_bool( &runtime_config, "handheld-speaker-clarity", runtime_handheld_speaker_clarity );
+        wine_nx_config_set_bool( &runtime_config, "headphone-crossfeed", runtime_headphone_crossfeed );
+        wine_nx_config_set_bool( &runtime_config, "audio-auto-profile", runtime_audio_auto_profile );
+        setenv( "WINE_NX_HEADPHONE_CROSSFEED", runtime_headphone_crossfeed ? "1" : "0", 1 );
+        setenv( "WINE_NX_HANDHELD_SPEAKER_CLARITY", runtime_handheld_speaker_clarity ? "1" : "0", 1 );
+        setenv( "WINE_NX_AUDIO_AUTO_PROFILE", runtime_audio_auto_profile ? "1" : "0", 1 );
         wine_nx_picture_mode = options.picture_mode < 0 || options.picture_mode > 3 ? 0 : options.picture_mode;
         log_line( "[INIT] the picture of another mode: %s", picture_mode_text( wine_nx_picture_mode ) );
         wine_nx_config_set( &runtime_config, "picture-mode",

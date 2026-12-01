@@ -29,6 +29,7 @@ static void mapping( void )
     assert(p.keys[2].code[0] == 0x20 && p.keys[3].code[0] == 0x46);
     assert(p.mode == INPUT_CONTROLLER && !p.face_layout && p.deadzone[0] == 5 && p.deadzone[1] == 5);
     assert(p.mouse_speed == INPUT_MOUSE_SPEED_DEFAULT);
+    assert(p.vibration_button == INPUT_VIBRATION_BUTTON_NONE && p.vibration_type == INPUT_VIBRATION_PULSE);
     assert(p.keys[16].code[0] == 'W' && p.keys[17].code[0] == 'S' && p.keys[18].code[0] == 'A' && p.keys[19].code[0] == 'D');
     /* The d-pad is the arrow keys, as the README promises; the left stick has
      * W A S D and the right stick moves the pointer. */
@@ -76,6 +77,29 @@ static void mapping( void )
     input_profile_apply(&p, &kv);
     assert(p.mouse_speed == 200);
     assert(p.keys[12].code[0] == 0x57 && p.keys[16].code[0] == 0x57 && !p.keys[0].count);
+    launcher_kv_set(&kv, "vibration-button", "1");
+    launcher_kv_set(&kv, "vibration-type", "2");
+    input_profile_apply(&p, &kv);
+    assert(p.vibration_button == 1 && p.vibration_type == INPUT_VIBRATION_HIGH);
+    launcher_kv_set(&kv, "vibration-button", "16"); /* Invalid button leaves previous selection. */
+    input_profile_apply(&p, &kv);
+    assert(p.vibration_button == 1);
+    {
+        struct input_vibration_state vibration = {0};
+        p.vibration_type = INPUT_VIBRATION_LOW;
+        assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 0) == -1);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+        p.vibration_type = INPUT_VIBRATION_HIGH;
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_HIGH);
+        p.vibration_button = INPUT_VIBRATION_BUTTON_NONE;
+        assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+    }
     launcher_kv_set(&kv, "key.LUP", "none");
     input_profile_apply(&p, &kv);
     assert(!p.keys[16].count);
@@ -182,11 +206,14 @@ static void persistence( void )
     assert(p.keyboard_auto && p.mode==INPUT_CONTROLLER);
     launcher_kv_set(&kv,"input-mode","2");
     launcher_kv_set(&kv,"left-deadzone","15");
+    launcher_kv_set(&kv,"vibration-button","8");
+    launcher_kv_set(&kv,"vibration-type","1");
     assert(input_profile_save(&kv,path));
     strcpy(saved,path);
     snprintf(game,sizeof(game),"%s/Game.exe",root);
     assert(input_profile_program(root,game,1,&p,&kv,path,sizeof(path)));
-    assert(p.mode==2 && p.deadzone[0]==15);
+    assert(p.mode==2 && p.deadzone[0]==15 && p.vibration_button==8 && p.vibration_type==INPUT_VIBRATION_LOW);
+    launcher_kv_set(&kv,"vibration-type","2");
     launcher_kv_set(&kv,"d3d","dxvk");
     launcher_kv_set(&kv,"left-deadzone","25");
     launcher_kv_set(&kv,"keyboard-auto","0");
@@ -194,7 +221,8 @@ static void persistence( void )
     assert(input_binding_save(&kv,0,0,&p.keys[0]));
     assert(input_profile_save(&kv,path));
     assert(input_profile_program(root,game,1,&p,&kv,path,sizeof(path)));
-    assert(p.deadzone[0]==25 && !p.keyboard_auto && p.keys[0].count==2);
+    assert(p.deadzone[0]==25 && !p.keyboard_auto && p.keys[0].count==2 &&
+           p.vibration_button==8 && p.vibration_type==INPUT_VIBRATION_HIGH);
     assert(launcher_kv_get(&kv,"d3d",text,sizeof(text)) && !strcmp(text,"dxvk"));
     assert(launcher_kv_set(&kv,"left-deadzone",NULL));
     assert(launcher_kv_set(&kv,"keyboard-auto",NULL));
@@ -264,6 +292,7 @@ static void presets(void)
 #define B_R (1ull << 7)
 #define B_PLUS (1ull << 10)
 #define B_MINUS (1ull << 11)
+#define B_UP (1ull << 13)
 
 struct step_result { uint64_t keys[INPUT_KEY_WORDS], hidden, extra; unsigned int mouse; };
 
@@ -296,10 +325,13 @@ static void shortcuts(void)
     assert(input_shortcut_parse(&sc, "MINUS+X:0x74") && sc.buttons == (B_MINUS | B_X) &&
            sc.keys.count == 1 && sc.keys.code[0] == 0x74);
     assert(input_shortcut_parse(&sc, "plus+zr:0xa2+0x53") && sc.keys.count == 2);
+    assert(input_shortcut_parse(&sc, "DOUBLE:UP:0x31") && sc.double_tap && sc.buttons == B_UP &&
+           sc.keys.count == 1 && sc.keys.code[0] == 0x31);
     assert(!input_shortcut_parse(&sc, "MINUS+B:0x74") && !input_shortcut_parse(&sc, "MINUS+X:") &&
            !input_shortcut_parse(&sc, "MINUS+X") && !input_shortcut_parse(&sc, "MINUS+Q:0x74") &&
            !input_shortcut_parse(&sc, "MINUS+MINUS:0x74") && !input_shortcut_parse(&sc, "X:0x74") &&
-           !input_shortcut_parse(&sc, "LUP+MINUS:0x74"));
+           !input_shortcut_parse(&sc, "LUP+MINUS:0x74") && !input_shortcut_parse(&sc, "DOUBLE:LUP:0x31") &&
+           !input_shortcut_parse(&sc, "DOUBLE:UP+DOWN:0x31"));
 
     /* Into the file and back, by slot; "none" empties one a wider file set. */
     input_profile_defaults(&p, 1);
@@ -307,13 +339,19 @@ static void shortcuts(void)
     assert(input_shortcut_save(&kv, 0, &sc));
     assert(input_shortcut_parse(&sc, "PLUS+RIGHT:0x78"));
     assert(input_shortcut_save(&kv, 7, &sc));
+    assert(input_shortcut_parse(&sc, "DOUBLE:UP:0x31"));
+    assert(input_shortcut_save(&kv, 6, &sc));
     assert(launcher_kv_get(&kv, "shortcut.1", value, sizeof(value)) && !strcmp(value, "X+MINUS:0x74"));
+    assert(launcher_kv_get(&kv, "shortcut.7", value, sizeof(value)) && !strcmp(value, "DOUBLE:UP:0x31"));
     input_profile_apply(&p, &kv);
     assert(p.shortcuts[0].buttons == (B_MINUS | B_X) && p.shortcuts[7].buttons == (B_PLUS | (1ull << 14)));
+    assert(p.shortcuts[6].double_tap && p.shortcuts[6].buttons == B_UP && p.shortcuts[6].keys.code[0] == 0x31);
     input_shortcut_label(&p.shortcuts[0], label, sizeof(label));
     assert(!strcmp(label, "- + X: F5"));
     input_shortcut_label(&p.shortcuts[1], label, sizeof(label));
     assert(!strcmp(label, "Not set"));
+    input_shortcut_label(&p.shortcuts[6], label, sizeof(label));
+    assert(!strcmp(label, "D-pad up twice: 1"));
     assert(launcher_kv_set(&kv, "shortcut.8", "none"));
     input_profile_apply(&p, &kv);
     assert(!p.shortcuts[7].buttons);
@@ -380,11 +418,53 @@ static void shortcuts(void)
     memset(&st, 0, sizeof(st));
     r = step(&p, &st, B_MINUS, 6000);
     assert(!r.hidden);
+
+    /* A D-pad up double tap types 1, and neither direction press leaks through. */
+    input_profile_defaults(&p, 1);
+    memset(&st, 0, sizeof(st));
+    assert(input_shortcut_parse(&p.shortcuts[0], "DOUBLE:UP:0x31"));
+    r = step(&p, &st, B_UP, 7000);
+    assert(r.hidden == B_UP && !held(r.keys, 0x31));
+    r = step(&p, &st, 0, 7050);
+    assert(!r.hidden && !r.extra && !held(r.keys, 0x31));
+    r = step(&p, &st, B_UP, 7150);
+    assert(r.hidden == B_UP && held(r.keys, 0x31));
+    r = step(&p, &st, 0, 7170);
+    assert(!r.hidden && held(r.keys, 0x31));
+    r = step(&p, &st, 0, 7230);
+    assert(!held(r.keys, 0x31));
+
+    /* A single quick tap is replayed after the double-tap window; a held
+     * direction is released to the game as soon as that window expires. */
+    memset(&st, 0, sizeof(st));
+    r = step(&p, &st, B_UP, 8000);
+    assert(r.hidden == B_UP);
+    r = step(&p, &st, 0, 8050);
+    assert(!r.extra);
+    r = step(&p, &st, 0, 8250);
+    assert(r.extra == B_UP && !held(r.keys, 0x31));
+    r = step(&p, &st, 0, 8330);
+    assert(!r.extra);
+    memset(&st, 0, sizeof(st));
+    r = step(&p, &st, B_UP, 9000);
+    assert(r.hidden == B_UP);
+    r = step(&p, &st, B_UP, 9250);
+    assert(!r.hidden);
+
+    /* A second press after the deadline is not a shortcut and the first tap
+     * is replayed once the later physical press is released. */
+    memset(&st, 0, sizeof(st));
+    r = step(&p, &st, B_UP, 10000);
+    r = step(&p, &st, 0, 10010);
+    r = step(&p, &st, B_UP, 10260);
+    assert(r.hidden == B_UP && !r.extra && !held(r.keys, 0x31));
+    r = step(&p, &st, 0, 10270);
+    assert(r.extra == B_UP && !held(r.keys, 0x31));
 }
 
 int main(void)
 {
     mapping(); transitions(); persistence(); presets(); shortcuts();
-    puts("Input profiles: mapping, deadzones, chords, transitions, inheritance, presets and shortcuts passed");
+    puts("Input profiles: mapping, transitions, inheritance, double-press shortcuts, and vibration settings passed");
     return 0;
 }

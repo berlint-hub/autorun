@@ -67,6 +67,8 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     p->mode = INPUT_CONTROLLER;
     p->deadzone[0] = p->deadzone[1] = 5;
     p->mouse_speed = INPUT_MOUSE_SPEED_DEFAULT;
+    p->vibration_button = INPUT_VIBRATION_BUTTON_NONE;
+    p->vibration_type = INPUT_VIBRATION_PULSE;
     p->keyboard_auto = !!keyboard_auto;
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
     {
@@ -160,27 +162,59 @@ int input_shortcut_allowed( uint64_t buttons )
     return (buttons & ~SHORTCUT_MENU) != 0;
 }
 
-/* "MINUS+X:0x74+0xa2": the buttons by name, then the keys as key.* has them. */
+static int input_shortcut_single_allowed( uint64_t buttons )
+{
+    const uint64_t directions = SHORTCUT_UP | SHORTCUT_DOWN | SHORTCUT_LEFT | SHORTCUT_RIGHT;
+    uint64_t digital = 0;
+
+    for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++) digital |= input_sources[i].button;
+    return !(buttons & ~digital) && shortcut_size( buttons ) == 1 && (buttons & directions) != 0;
+}
+
+/* "MINUS+X:0x74": the buttons by name, then the keys as key.* has them. */
 int input_shortcut_parse( struct input_shortcut *shortcut, const char *text )
 {
     struct input_shortcut parsed = {0};
-    const char *colon = text ? strchr( text, ':' ) : NULL, *p = text;
+    const char *colon, *p, *keys;
 
-    if (!colon) return 0;
-    while (p < colon)
+    if (!text) return 0;
+    if (!strncasecmp( text, "DOUBLE:", 7 ))
     {
-        const char *end = p;
         unsigned int i;
 
-        while (end < colon && *end != '+') end++;
+        p = text + 7;
+        colon = strchr( p, ':' );
+        if (!colon) return 0;
         for (i = 0; i < INPUT_SOURCE_COUNT; i++)
-            if (input_sources[i].button && strlen( input_sources[i].name ) == (size_t)(end - p) &&
-                !strncasecmp( input_sources[i].name, p, end - p )) break;
-        if (i == INPUT_SOURCE_COUNT || (parsed.buttons & input_sources[i].button)) return 0;
-        parsed.buttons |= input_sources[i].button;
-        p = end < colon ? end + 1 : end;
+            if (input_sources[i].button && strlen( input_sources[i].name ) == (size_t)(colon - p) &&
+                !strncasecmp( input_sources[i].name, p, colon - p )) break;
+        if (i == INPUT_SOURCE_COUNT) return 0;
+        parsed.buttons = input_sources[i].button;
+        parsed.double_tap = 1;
+        keys = colon + 1;
     }
-    if (!input_shortcut_allowed( parsed.buttons ) || !input_binding_parse( &parsed.keys, colon + 1, 0 ) ||
+    else
+    {
+        colon = strchr( text, ':' );
+        if (!colon) return 0;
+        p = text;
+        while (p < colon)
+        {
+            const char *end = p;
+            unsigned int i;
+
+            while (end < colon && *end != '+') end++;
+            for (i = 0; i < INPUT_SOURCE_COUNT; i++)
+                if (input_sources[i].button && strlen( input_sources[i].name ) == (size_t)(end - p) &&
+                    !strncasecmp( input_sources[i].name, p, end - p )) break;
+            if (i == INPUT_SOURCE_COUNT || (parsed.buttons & input_sources[i].button)) return 0;
+            parsed.buttons |= input_sources[i].button;
+            p = end < colon ? end + 1 : end;
+        }
+        keys = colon + 1;
+    }
+    if ((parsed.double_tap ? !input_shortcut_single_allowed( parsed.buttons ) :
+         !input_shortcut_allowed( parsed.buttons )) || !input_binding_parse( &parsed.keys, keys, 0 ) ||
         !parsed.keys.count) return 0;
     *shortcut = parsed;
     return 1;
@@ -194,11 +228,16 @@ int input_shortcut_save( struct launcher_kv *kv, unsigned int slot, const struct
     if (slot >= INPUT_SHORTCUT_MAX) return 0;
     snprintf( key, sizeof(key), "shortcut.%u", slot + 1 );
     if (!shortcut || !shortcut->buttons) return launcher_kv_set( kv, key, NULL );
-    if (!input_shortcut_allowed( shortcut->buttons ) || !shortcut->keys.count ||
+    if ((shortcut->double_tap ? !input_shortcut_single_allowed( shortcut->buttons ) :
+         !input_shortcut_allowed( shortcut->buttons )) || !shortcut->keys.count ||
         shortcut->keys.count > INPUT_CHORD_MAX) return 0;
+    if (shortcut->double_tap) len = snprintf( value, sizeof(value), "DOUBLE:" );
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
         if (input_sources[i].button & shortcut->buttons)
-            len += snprintf( value + len, sizeof(value) - len, "%s%s", len ? "+" : "", input_sources[i].name );
+        {
+            const char *separator = shortcut->double_tap ? "" : (len ? "+" : "");
+            len += snprintf( value + len, sizeof(value) - len, "%s%s", separator, input_sources[i].name );
+        }
     len += snprintf( value + len, sizeof(value) - len, ":" );
     for (unsigned int i = 0; i < shortcut->keys.count; i++)
         len += snprintf( value + len, sizeof(value) - len, "%s0x%x", i ? "+" : "", shortcut->keys.code[i] );
@@ -233,14 +272,41 @@ void input_shortcut_label( const struct input_shortcut *shortcut, char *out, siz
     }
     input_shortcut_buttons_label( shortcut->buttons, buttons, sizeof(buttons) );
     input_binding_label( &shortcut->keys, 0, keys, sizeof(keys) );
-    snprintf( out, size, "%s: %s", buttons, keys );
+    snprintf( out, size, shortcut->double_tap ? "%s twice: %s" : "%s: %s", buttons, keys );
+}
+
+static void input_shortcut_emit_binding( const struct input_binding *binding, uint64_t keys[INPUT_KEY_WORDS],
+                                         unsigned int *mouse )
+{
+    for (unsigned int k = 0; k < binding->count; k++)
+    {
+        unsigned int code = binding->code[k];
+
+        if (code && code < 256) keys[code / 64] |= 1ull << (code % 64);
+        else if (code >= INPUT_MOUSE_LEFT && code < INPUT_WHEEL_UP) *mouse |= 1u << (code - INPUT_MOUSE_LEFT);
+    }
+}
+
+int input_vibration_step( const struct input_profile *p, struct input_vibration_state *s,
+                          uint64_t held, int active )
+{
+    uint64_t button = 0;
+    int pressed;
+
+    if (p->vibration_button >= 0 && p->vibration_button < INPUT_VIBRATION_BUTTON_COUNT)
+        button = input_sources[p->vibration_button].button;
+    pressed = active && button && (held & button) && !(s->last_buttons & button);
+    s->last_buttons = held;
+    if (!pressed || p->vibration_type < 0 || p->vibration_type >= INPUT_VIBRATION_TYPE_COUNT) return -1;
+    return p->vibration_type;
 }
 
 void input_shortcuts_step( const struct input_profile *p, struct input_shortcut_state *s, uint64_t held,
                            uint64_t now, uint64_t keys[INPUT_KEY_WORDS], unsigned int *mouse,
                            uint64_t *hidden, uint64_t *extra )
 {
-    uint64_t modifiers = 0, pressed = held & ~s->last_held, released = s->last_held & ~held, active = 0;
+    uint64_t modifiers = 0, pressed = held & ~s->last_held, released = s->last_held & ~held;
+    uint64_t active = 0, double_hidden = 0;
     /* While the runtime's menu chord is held, none of its buttons is a shortcut's. */
     uint64_t match = (held & SHORTCUT_MENU) == SHORTCUT_MENU ? held & ~SHORTCUT_MENU : held;
 
@@ -255,14 +321,69 @@ void input_shortcuts_step( const struct input_profile *p, struct input_shortcut_
             if (!shortcut->buttons || shortcut_size( shortcut->buttons ) != size ||
                 (match & shortcut->buttons) != shortcut->buttons || (active & shortcut->buttons)) continue;
             active |= shortcut->buttons;
-            for (unsigned int k = 0; k < shortcut->keys.count; k++)
-            {
-                unsigned int code = shortcut->keys.code[k];
+            input_shortcut_emit_binding( &shortcut->keys, keys, mouse );
+        }
+    /* A double tap withholds the first press for a short window. If there is
+     * no second press, replay the original direction; on a match, pulse the
+     * assigned key/mouse action and keep the second direction hidden until up. */
+    for (unsigned int i = 0; i < INPUT_SHORTCUT_MAX; i++)
+    {
+        const struct input_shortcut *shortcut = &p->shortcuts[i];
+        uint64_t slot = 1ull << i, button = shortcut->buttons;
 
-                if (code && code < 256) keys[code / 64] |= 1ull << (code % 64);
-                else if (code >= INPUT_MOUSE_LEFT && code < INPUT_WHEEL_UP) *mouse |= 1u << (code - INPUT_MOUSE_LEFT);
+        if (!shortcut->double_tap || !button)
+        {
+            s->double_pending &= ~slot;
+            s->double_active &= ~slot;
+            s->double_released &= ~slot;
+            s->double_replay &= ~slot;
+            s->double_output_until[i] = 0;
+            continue;
+        }
+        if (match != held)
+        {
+            s->double_pending &= ~slot;
+            s->double_active &= ~slot;
+            s->double_released &= ~slot;
+            s->double_replay &= ~slot;
+            s->double_output_until[i] = 0;
+            continue;
+        }
+        if ((s->double_pending & slot) && now - s->double_since[i] >= INPUT_SHORTCUT_DOUBLE_TAP_NS)
+        {
+            s->double_pending &= ~slot;
+            if (s->double_released & slot)
+            {
+                if (held & button) s->double_replay |= slot;
+                else s->pulse |= button, s->pulse_until = now + INPUT_SHORTCUT_PULSE_NS;
+            }
+            s->double_released &= ~slot;
+        }
+        if (pressed & button)
+        {
+            if (s->double_pending & slot)
+            {
+                s->double_pending &= ~slot;
+                s->double_released &= ~slot;
+                s->double_active |= slot;
+                s->double_output_until[i] = now + INPUT_SHORTCUT_PULSE_NS;
+            }
+            else s->double_pending |= slot, s->double_since[i] = now, s->double_released &= ~slot;
+        }
+        if (released & button)
+        {
+            if (s->double_pending & slot) s->double_released |= slot;
+            s->double_active &= ~slot;
+            if (s->double_replay & slot)
+            {
+                s->double_replay &= ~slot;
+                s->pulse |= button;
+                s->pulse_until = now + INPUT_SHORTCUT_PULSE_NS;
             }
         }
+        if ((held & button) && ((s->double_pending | s->double_active) & slot)) double_hidden |= button;
+        if (now < s->double_output_until[i]) input_shortcut_emit_binding( &shortcut->keys, keys, mouse );
+    }
     /* A - or + that a shortcut starts with waits for the rest of it; what
      * else is pressed meanwhile, with it or after, makes it no tap. */
     if (pressed & modifiers & ~s->waiting)
@@ -283,7 +404,7 @@ void input_shortcuts_step( const struct input_profile *p, struct input_shortcut_
     if (!s->waiting) s->waiting_since = 0, s->others = 0, s->fired = 0;
     s->spent = (s->spent | active) & held;
     if (s->pulse && now >= s->pulse_until) s->pulse = 0;
-    *hidden = s->waiting | s->spent;
+    *hidden = s->waiting | s->spent | double_hidden;
     *extra = s->pulse & ~held;
     s->last_held = held;
 }
@@ -339,6 +460,10 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
     p->keyboard_auto = setting( kv, "keyboard-auto", p->keyboard_auto, 0, 1 );
     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );
+    p->vibration_button = setting( kv, "vibration-button", p->vibration_button,
+                                   INPUT_VIBRATION_BUTTON_NONE, INPUT_VIBRATION_BUTTON_COUNT - 1 );
+    p->vibration_type = setting( kv, "vibration-type", p->vibration_type,
+                                 0, INPUT_VIBRATION_TYPE_COUNT - 1 );
     /* A slot the file has replaces the one before it; "none" empties it. */
     for (unsigned int i = 0; i < INPUT_SHORTCUT_MAX; i++)
     {

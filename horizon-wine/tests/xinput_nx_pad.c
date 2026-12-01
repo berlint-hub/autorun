@@ -12,14 +12,35 @@ uint64_t wine_nx_input_shortcut_hidden, wine_nx_input_shortcut_extra;
 static int mock_connected;
 static u64 mock_buttons, mock_tick;
 static HidAnalogStickState mock_sticks[2];
+static u32 mock_style_set = HidNpadStyleTag_NpadFullKey;
+static HidVibrationValue mock_vibration;
+static int mock_vibration_init_count, mock_vibration_send_count;
 
 void padConfigureInput(int count, int style) { assert(count == 1 && style == HidNpadStyleSet_NpadStandard); }
 void padInitializeDefault(PadState *pad) { (void)pad; }
 void padUpdate(PadState *pad) { (void)pad; }
 int padIsConnected(PadState *pad) { (void)pad; return mock_connected; }
+int padIsHandheld(PadState *pad) { (void)pad; return 0; }
 HidAnalogStickState padGetStickPos(PadState *pad, int index) { (void)pad; return mock_sticks[index]; }
 u64 padGetButtons(PadState *pad) { (void)pad; return mock_buttons; }
 u64 armGetSystemTick(void) { return mock_tick; }
+u64 armGetSystemTickFreq(void) { return 1000000; }
+u32 hidGetNpadStyleSet(HidNpadIdType id) { assert(id == HidNpadIdType_No1); return mock_style_set; }
+Result hidInitializeVibrationDevices(HidVibrationDeviceHandle *handles, int count, HidNpadIdType id, HidNpadStyleTag style)
+{
+    assert(id == HidNpadIdType_No1 && style == HidNpadStyleTag_NpadFullKey && count == 2);
+    for (int i = 0; i < count; i++) handles[i] = (HidVibrationDeviceHandle){3, 0, i, 0};
+    mock_vibration_init_count++;
+    return 0;
+}
+Result hidSendVibrationValues(const HidVibrationDeviceHandle *handles, const HidVibrationValue *values, int count)
+{
+    assert(handles && (count == 1 || count == 2));
+    mock_vibration = values[0];
+    if (count == 2) assert(!memcmp(&values[0], &values[1], sizeof(values[0])));
+    mock_vibration_send_count++;
+    return 0;
+}
 static int mock_keyboard, mock_panel;
 int wine_nx_osk_visible( void ) { return mock_keyboard; }
 int wine_nx_osk_map_visible( void ) { return mock_panel; }
@@ -163,8 +184,77 @@ int main(void)
         state.connected = 1;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!state.connected);
+
+        input_profile_defaults( &wine_nx_input_profile, 1 );
+        wine_nx_input_profile.vibration_button = 1; /* The physical B button. */
+        wine_nx_input_profile.vibration_type = INPUT_VIBRATION_LOW;
+        mock_style_set = HidNpadStyleTag_NpadFullKey;
+        mock_buttons = 0;
+        state.index = 0;
+        int init_before = mock_vibration_init_count;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(state.connected && mock_vibration_init_count == init_before);
+        mock_buttons = NX_PAD_B;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(state.connected && mock_vibration_init_count == init_before + 1);
+        assert(mock_vibration.amp_low == 0.55f && mock_vibration.freq_low == 160.0f && !mock_vibration.amp_high);
+        int send_count = mock_vibration_send_count;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state); /* Holding is not a second press. */
+        assert(mock_vibration_send_count == send_count);
+        mock_tick += 190000;
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Bounded one-shot. */
+
+        wine_nx_input_profile.vibration_type = INPUT_VIBRATION_PULSE;
+        mock_buttons = NX_PAD_B;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low == 0.18f && mock_vibration.amp_high == 0.48f);
+        mock_tick += 35000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
+        mock_tick += 35000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low == 0.18f && mock_vibration.amp_high == 0.48f);
+        mock_tick += 140000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
+
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        mock_buttons = NX_PAD_B;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_high == 0.48f);
+        mock_panel = 1;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
+        mock_panel = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Still-held B is not a new press. */
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+
+        wine_nx_input_profile.mode = INPUT_KEYBOARD_MOUSE;
+        wine_nx_xinput_vibration_step( 0, 1, HidNpadIdType_No1 );
+        wine_nx_xinput_vibration_step( NX_PAD_B, 1, HidNpadIdType_No1 );
+        assert(mock_vibration.amp_high == 0.48f);
+        wine_nx_xinput_vibration_step( NX_PAD_B, 0, HidNpadIdType_No1 );
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
+        wine_nx_xinput_vibration_step( NX_PAD_B, 1, HidNpadIdType_No1 );
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Same held button stays edge-triggered. */
+
+        struct nx_xinput_vibration_params rumble = { .index = 0 };
+        wine_nx_input_profile.mode = INPUT_CONTROLLER;
+        rumble.vibration.wLeftMotorSpeed = 32768;
+        rumble.vibration.wRightMotorSpeed = 16384;
+        wine_nx_xinput_unix_funcs[nx_xinput_set_state](&rumble);
+        assert(rumble.connected && mock_vibration.amp_low > 0.49f && mock_vibration.amp_low < 0.51f &&
+               mock_vibration.amp_high > 0.24f && mock_vibration.amp_high < 0.26f);
+        memset(&rumble.vibration, 0, sizeof(rumble.vibration));
+        wine_nx_xinput_unix_funcs[nx_xinput_set_state](&rumble);
+        assert(rumble.connected && !mock_vibration.amp_low && !mock_vibration.amp_high);
     }
 
-    puts( "XInput Switch pad: mapping, native and WoW64 tables, 64-bit call pointer, layout, the floating keyboard and the tasks passed" );
+    puts( "XInput Switch pad: mapping, layouts, overlays, one-shot vibration presets, and game rumble passed" );
     return 0;
 }

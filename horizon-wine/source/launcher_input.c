@@ -515,13 +515,17 @@ static const struct
     { "right-deadzone", "Right stick deadzone", "Ignore small movements near the stick centre." },
     { "mouse-speed", "Mouse speed", "How fast the analog stick moves the mouse pointer." },
     { NULL, "Shortcuts",
-      "Two buttons together type keys, F5 to save and F9 to load, say, in either input mode. The game does not see "
-      "a shortcut's buttons; - or + alone still reaches it, a moment later." },
+      "Two buttons together type keys, or double-press a D-pad direction within 250 ms. The first direction is "
+      "delayed briefly and passed through if there is no second press." },
+    { "vibration-button", "Vibration button", "Play a short controller vibration on each fresh press of this physical button." },
+    { "vibration-type", "Vibration type", "Choose a pulse, a low-frequency rumble, or a higher-frequency rumble for the selected button." },
 };
 
 static int option_count( int row )
 {
     if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS || row == INPUT_ROW_PRESET || row == INPUT_ROW_SHORTCUTS) return 0;
+    if (row == INPUT_ROW_VIBRATION_BUTTON) return INPUT_VIBRATION_BUTTON_COUNT + 1;
+    if (row == INPUT_ROW_VIBRATION_TYPE) return INPUT_VIBRATION_TYPE_COUNT;
     if (row == INPUT_ROW_MODE || row == INPUT_ROW_BUTTON_LAYOUT || row == INPUT_ROW_KEYBOARD) return 2;
     if (row == INPUT_ROW_MOUSE_SPEED) return INPUT_MOUSE_SPEED_COUNT;
     return 6;
@@ -537,6 +541,8 @@ static int option_value( int row, const struct input_profile *p )
     case INPUT_ROW_LEFT_ZONE: return p->deadzone[0];
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
+    case INPUT_ROW_VIBRATION_BUTTON: return p->vibration_button;
+    case INPUT_ROW_VIBRATION_TYPE: return p->vibration_type;
     case INPUT_ROW_SHORTCUTS:
     {
         int set = 0;
@@ -553,6 +559,7 @@ static int option_choice_value( int row, int item )
 {
     if (row == INPUT_ROW_MODE) return item + INPUT_CONTROLLER;
     if (row == INPUT_ROW_MOUSE_SPEED) return input_mouse_speed_values[item];
+    if (row == INPUT_ROW_VIBRATION_BUTTON) return item - 1;
     if (row == INPUT_ROW_LEFT_ZONE || row == INPUT_ROW_RIGHT_ZONE) return item * 5;
     return item;
 }
@@ -565,6 +572,13 @@ static void option_label( int row, int value, char *out, size_t size )
     else if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) snprintf(out, size, "Configure");
     else if (row == INPUT_ROW_PRESET) snprintf(out, size, "Choose");
     else if (row == INPUT_ROW_SHORTCUTS) snprintf(out, size, value ? "%d set" : "None", value);
+    else if (row == INPUT_ROW_VIBRATION_BUTTON)
+        snprintf(out, size, "%s", value < 0 ? "None" : input_sources[value].label);
+    else if (row == INPUT_ROW_VIBRATION_TYPE)
+    {
+        static const char *const labels[INPUT_VIBRATION_TYPE_COUNT] = { "Pulse", "Low", "High" };
+        snprintf(out, size, "%s", value >= 0 && value < INPUT_VIBRATION_TYPE_COUNT ? labels[value] : labels[0]);
+    }
     else snprintf(out, size, "%d%%", value);
 }
 
@@ -576,7 +590,8 @@ static void edit_shortcuts( struct ui *ui, struct ui_list *list, const char *roo
 {
     for (;;)
     {
-        struct ui_row slots[INPUT_SHORTCUT_MAX], combos[INPUT_SHORTCUT_CHOICES + 1];
+        static const unsigned int double_sources[INPUT_SHORTCUT_DOUBLE_CHOICES] = { 12, 13, 14, 15 };
+        struct ui_row slots[INPUT_SHORTCUT_MAX], combos[INPUT_SHORTCUT_CHOICES + INPUT_SHORTCUT_DOUBLE_CHOICES + 1];
         struct input_profile p, global;
         struct input_shortcut shortcut;
         struct launcher_kv kv, global_kv;
@@ -598,9 +613,20 @@ static void edit_shortcuts( struct ui *ui, struct ui_list *list, const char *roo
         for (unsigned int i = 0; i < INPUT_SHORTCUT_CHOICES; i++)
         {
             input_shortcut_buttons_label(input_shortcut_choices[i], combos[i + 1].label, sizeof(combos[i + 1].label));
-            if (input_shortcut_choices[i] == p.shortcuts[slot].buttons) current = i + 1;
+            if (!p.shortcuts[slot].double_tap && input_shortcut_choices[i] == p.shortcuts[slot].buttons)
+                current = i + 1;
         }
-        if ((combo = ui_settings_dropdown(ui, list, combos, INPUT_SHORTCUT_CHOICES + 1, current)) < 0) continue;
+        for (unsigned int i = 0; i < INPUT_SHORTCUT_DOUBLE_CHOICES; i++)
+        {
+            unsigned int choice = INPUT_SHORTCUT_CHOICES + 1 + i;
+            snprintf(combos[choice].label, sizeof(combos[choice].label), "Double press %s",
+                     input_sources[double_sources[i]].label);
+            if (p.shortcuts[slot].double_tap &&
+                p.shortcuts[slot].buttons == input_sources[double_sources[i]].button) current = choice;
+        }
+        if ((combo = ui_settings_dropdown(ui, list, combos,
+                                          INPUT_SHORTCUT_CHOICES + INPUT_SHORTCUT_DOUBLE_CHOICES + 1, current)) < 0)
+            continue;
         if (!combo)
         {
             char key[32];
@@ -612,19 +638,31 @@ static void edit_shortcuts( struct ui *ui, struct ui_list *list, const char *roo
         else
         {
             int taken = 0;
-            shortcut.buttons = input_shortcut_choices[combo - 1];
+            if (combo <= INPUT_SHORTCUT_CHOICES)
+            {
+                shortcut.buttons = input_shortcut_choices[combo - 1];
+                shortcut.double_tap = 0;
+            }
+            else
+            {
+                unsigned int source = double_sources[combo - INPUT_SHORTCUT_CHOICES - 1];
+                shortcut.buttons = input_sources[source].button;
+                shortcut.double_tap = 1;
+            }
             for (unsigned int i = 0; i < INPUT_SHORTCUT_MAX; i++)
-                taken |= (int)i != slot && p.shortcuts[i].buttons == shortcut.buttons;
+                taken |= (int)i != slot && p.shortcuts[i].buttons == shortcut.buttons &&
+                         p.shortcuts[i].double_tap == shortcut.double_tap;
             input_shortcut_buttons_label(shortcut.buttons, label, sizeof(label));
             if (taken)
             {
                 char text[256];
-                snprintf(text, sizeof(text), "Another shortcut already uses %s.", label);
+                snprintf(text, sizeof(text), "Another shortcut already uses %s%s.",
+                         shortcut.double_tap ? "Double press " : "", label);
                 ui_message(ui, "Shortcuts", text);
                 continue;
             }
             shortcut.keys = p.shortcuts[slot].keys;
-            snprintf(heading, sizeof(heading), "Keys for %s", label);
+            snprintf(heading, sizeof(heading), "Keys for %s%s", shortcut.double_tap ? "Double press " : "", label);
             load_art(ui, &art, 0);
             changed = binding_dialog(ui, &art, heading, 0, 0, &shortcut.keys);
             free_art(&art);
@@ -691,8 +729,8 @@ void launcher_input_edit( struct ui *ui, struct ui_list *list, int row, enum ui_
 {
     struct input_profile p;
     struct launcher_kv kv;
-    struct ui_row choices[16] = {0};
-    int values[16], count, offset = program ? 1 : 0, selected = 0;
+    struct ui_row choices[INPUT_VIBRATION_BUTTON_COUNT + 2] = {0};
+    int values[INPUT_VIBRATION_BUTTON_COUNT + 2], count, offset = program ? 1 : 0, selected = 0;
     char path[768], value[64];
     if (row < 0 || row >= INPUT_ROW_COUNT) return;
     if (row == INPUT_ROW_PRESET)
@@ -733,8 +771,10 @@ void launcher_input_edit( struct ui *ui, struct ui_list *list, int row, enum ui_
         {
             int item = i - offset;
             values[i] = option_choice_value( row, item );
+            if (row == INPUT_ROW_VIBRATION_BUTTON && item > 0)
+                snprintf(choices[i].label, sizeof(choices[i].label), "%s", input_sources[item - 1].label);
+            else option_label( row, values[i], choices[i].label, sizeof(choices[i].label) );
             if ((!program || custom) && values[i] <= current) selected = i;
-            option_label( row, values[i], choices[i].label, sizeof(choices[i].label) );
         }
         selected = ui_settings_dropdown(ui, list, choices, count, selected);
         if (selected < 0) return;
