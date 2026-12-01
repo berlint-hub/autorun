@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as temp:
     shown = lambda found: {key for key, visible, _ in found['row'] if visible == '1'}
     lit = lambda found: {key for key, _, on in found['row'] if on == '1'}
     rows = [key for key, _, _ in plain['row']]
-    assert len(rows) == len(set(rows)) == 141, len(rows)
+    assert len(rows) == len(set(rows)) == 143, len(rows)
 
     # DXVK. An option is one row; it shows while the menu's "DXVK build" is on
     # a build of which some version reads it (two builds read some options

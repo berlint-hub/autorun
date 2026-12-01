@@ -199,12 +199,25 @@ int main(void)
         assert(state.connected && mock_vibration_init_count == init_before + 1);
         assert(mock_vibration.amp_low == 0.55f && mock_vibration.freq_low == 160.0f && !mock_vibration.amp_high);
         int send_count = mock_vibration_send_count;
-        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state); /* Holding is not a second press. */
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state); /* Held LOW stays active without resending. */
         assert(mock_vibration_send_count == send_count);
         mock_tick += 190000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low == 0.55f && !mock_vibration.amp_high); /* Longer than the old timeout. */
         mock_buttons = 0;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
-        assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Bounded one-shot. */
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Release stops the configured pattern. */
+
+        wine_nx_input_profile.vibration_type = INPUT_VIBRATION_HIGH;
+        mock_buttons = NX_PAD_B;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && mock_vibration.amp_high == 0.55f);
+        mock_tick += 250000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && mock_vibration.amp_high == 0.55f); /* HIGH also holds past timeout. */
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
 
         wine_nx_input_profile.vibration_type = INPUT_VIBRATION_PULSE;
         mock_buttons = NX_PAD_B;
@@ -217,6 +230,15 @@ int main(void)
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(mock_vibration.amp_low == 0.18f && mock_vibration.amp_high == 0.48f);
         mock_tick += 140000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low == 0.18f && mock_vibration.amp_high == 0.48f); /* PULSE repeats while held. */
+        mock_tick += 35000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
+        mock_tick += 35000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low == 0.18f && mock_vibration.amp_high == 0.48f);
+        mock_buttons = 0;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
 
@@ -241,7 +263,7 @@ int main(void)
         wine_nx_xinput_vibration_step( NX_PAD_B, 0, HidNpadIdType_No1 );
         assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
         wine_nx_xinput_vibration_step( NX_PAD_B, 1, HidNpadIdType_No1 );
-        assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Same held button stays edge-triggered. */
+        assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Held through inactive input: no restart. */
 
         struct nx_xinput_vibration_params rumble = { .index = 0 };
         wine_nx_input_profile.mode = INPUT_CONTROLLER;
@@ -250,11 +272,24 @@ int main(void)
         wine_nx_xinput_unix_funcs[nx_xinput_set_state](&rumble);
         assert(rumble.connected && mock_vibration.amp_low > 0.49f && mock_vibration.amp_low < 0.51f &&
                mock_vibration.amp_high > 0.24f && mock_vibration.amp_high < 0.26f);
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        mock_buttons = NX_PAD_B;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low == 0.18f && mock_vibration.amp_high == 0.48f);
+        mock_tick += 35000;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low > 0.49f && mock_vibration.amp_low < 0.51f &&
+               mock_vibration.amp_high > 0.24f && mock_vibration.amp_high < 0.26f); /* PULSE off uses game rumble. */
+        mock_buttons = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(mock_vibration.amp_low > 0.49f && mock_vibration.amp_low < 0.51f &&
+               mock_vibration.amp_high > 0.24f && mock_vibration.amp_high < 0.26f); /* Release restores game rumble. */
         memset(&rumble.vibration, 0, sizeof(rumble.vibration));
         wine_nx_xinput_unix_funcs[nx_xinput_set_state](&rumble);
         assert(rumble.connected && !mock_vibration.amp_low && !mock_vibration.amp_high);
     }
 
-    puts( "XInput Switch pad: mapping, layouts, overlays, one-shot vibration presets, and game rumble passed" );
+    puts( "XInput Switch pad: mapping, layouts, overlays, held vibration presets, and game rumble passed" );
     return 0;
 }

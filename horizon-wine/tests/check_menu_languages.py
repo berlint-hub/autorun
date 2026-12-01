@@ -65,6 +65,7 @@ with tempfile.TemporaryDirectory() as temp:
 
     # The catalog as rows of (kind, identity, [texts by language]).
     rows, setting = [], None
+    setting_modes = {}
     for fields in lines[2:]:
         kind = fields[0]
         if kind in ('end', 'set'):
@@ -76,6 +77,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert all(block[EN] for block in texts), fields[:3]
         if kind == 'setting':
             setting = fields[3]
+            setting_modes[(fields[2], fields[3])] = fields[4]
             rows.append((kind, (fields[2], fields[3], fields[1]), texts))
         elif kind == 'value':
             rows.append((kind, (setting, fields[1]), texts))
@@ -128,7 +130,15 @@ with tempfile.TemporaryDirectory() as temp:
     settings = {(file, key): texts for (file, key, _), texts in by_kind['setting'].items()}
     ids = {(file, key): sid for (file, key, sid) in by_kind['setting']}
     values = by_kind['value']
-    assert len(settings) == 141, len(settings)
+    assert len(settings) == 143, len(settings)
+    assert setting_modes[('keys', 'vibration-button')] == 'now'
+    assert setting_modes[('keys', 'vibration-type')] == 'now'
+    assert values[('vibration-button', '-1')][0][EN] == 'None'
+    assert values[('vibration-button', '8')][0][EN] == 'Plus (+)'
+    assert values[('vibration-button', '15')][0][EN] == 'D-pad right'
+    assert values[('vibration-type', '0')][0][EN] == 'Pulse'
+    assert values[('vibration-type', '1')][0][EN] == 'Low'
+    assert values[('vibration-type', '2')][0][EN] == 'High'
 
     # English is Autorun's own: an option of DXVK is called what dxvk.conf calls it.
     dxvk = [key for (_, key) in settings if re.match(r'(dxvk|dxgi|d3d9|d3d11)\.', key)]
@@ -294,5 +304,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 141 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 143 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))

@@ -253,6 +253,16 @@ def parse_input_data(input_c: Path, key_names_h: Path):
     pad_labels = re.findall(r'"([^"]+)"', m.group(1))
     assert len(pad_labels) == 24, f"Expected 24 pad labels, got {len(pad_labels)}"
 
+    sources_match = re.search(r"input_sources\s*\[\s*INPUT_SOURCE_COUNT\s*\]\s*=\s*\{(.*?)\};", ic, re.S)
+    assert sources_match, "Could not find input_sources"
+    vibration_buttons = []
+    source_re = re.compile(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*([^}]+)\}')
+    for index, source in enumerate(source_re.finditer(sources_match.group(1))):
+        name, label, button = source.groups()
+        if button.strip() != "0":
+            vibration_buttons.append((index, name, label))
+    assert len(vibration_buttons) == 16, f"Expected 16 vibration buttons, got {len(vibration_buttons)}"
+
     kh = key_names_h.read_text(encoding="utf-8")
     keys = []
     for km in re.finditer(r'\{\s*(0x[0-9a-fA-F]+)\s*,\s*"([^"]+)"\s*\}', kh):
@@ -295,7 +305,7 @@ def parse_input_data(input_c: Path, key_names_h: Path):
             keys.append((code, name))
             seen_codes.add(code)
 
-    return pad_labels, keys
+    return pad_labels, keys, vibration_buttons
 
 
 def dxvk_category(key: str) -> str:
@@ -364,7 +374,7 @@ def build_menu(horizon_wine: Path) -> str:
     source = horizon_wine / "source"
     dxvk_opts = parse_dxvk_options(source / "dxvk_options.c")
     fex_opts = parse_fex_options(source / "fex_options.h")
-    pad_labels, key_items = parse_input_data(source / "input_profile.c", source / "key_names.h")
+    pad_labels, key_items, vibration_buttons = parse_input_data(source / "input_profile.c", source / "key_names.h")
 
     global CARAFE
     CARAFE = CarafeTexts(Path(__file__).resolve().parent / "carafe-menu-texts.json")
@@ -412,6 +422,23 @@ def build_menu(horizon_wine: Path) -> str:
         "On-screen keyboard",
         "Open the floating keyboard automatically when a Windows text box takes focus.",
         [("0", "Manual (- + B)"), ("1", "Automatic")],
+    )
+    vibration_values = [("-1", "None")]
+    vibration_values.extend(
+        (str(index), {"PLUS": "Plus (+)", "MINUS": "Minus (-)"}.get(name, label))
+        for index, name, label in vibration_buttons
+    )
+    emit_setting(
+        lines, "vibration-button", "keys", "vibration-button", "now", 0, "show:input-mode=0", "-",
+        "Vibration button",
+        "Holding this controller button starts vibration. Select None to disable button-triggered vibration.",
+        vibration_values,
+    )
+    emit_setting(
+        lines, "vibration-type", "keys", "vibration-type", "now", 0, "show:input-mode=0", "-",
+        "Vibration style",
+        "Select the pulse, low, or high vibration used while the chosen button is held.",
+        [("0", "Pulse"), ("1", "Low"), ("2", "High")],
     )
 
     # --- Section: Graphics ---------------------------------------------------

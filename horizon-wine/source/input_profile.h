@@ -74,7 +74,10 @@ struct input_profile
     int vibration_type;   /* enum input_vibration_type */
     struct input_shortcut shortcuts[INPUT_SHORTCUT_MAX];
 };
-struct input_vibration_state { uint64_t last_buttons; };
+/* Vibration latches on a fresh press and stays active until release or an
+ * inactive poll; last_buttons prevents a held button returning from a menu
+ * from starting a new pattern. */
+struct input_vibration_state { uint64_t last_buttons, active_button; };
 struct input_pad { uint64_t buttons; int axis[4]; };
 struct input_output
 {

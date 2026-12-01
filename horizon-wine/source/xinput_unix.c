@@ -51,7 +51,7 @@ static HidNpadStyleTag vibration_style;
 static HidVibrationValue vibration_last_value;
 static WORD game_vibration_low, game_vibration_high;
 static int vibration_pattern_active, vibration_pattern_type;
-static u64 vibration_pattern_start, vibration_pattern_end;
+static u64 vibration_pattern_start;
 
 static u64 nx_ns_to_ticks( u64 ns )
 {
@@ -143,7 +143,6 @@ static void nx_vibration_update( u64 now )
     HidVibrationValue value;
 
     if (!vibration_initialized) return;
-    if (vibration_pattern_active && now >= vibration_pattern_end) vibration_pattern_active = 0;
     if (vibration_pattern_active)
     {
         int on = 1;
@@ -163,7 +162,6 @@ static void nx_vibration_start_pattern( int type, u64 now )
 {
     vibration_pattern_type = type;
     vibration_pattern_start = now;
-    vibration_pattern_end = now + nx_ns_to_ticks( type == INPUT_VIBRATION_PULSE ? 210000000ull : 180000000ull );
     vibration_pattern_active = 1;
     nx_vibration_update( now );
 }
@@ -171,6 +169,7 @@ static void nx_vibration_start_pattern( int type, u64 now )
 static void nx_vibration_stop_all( void )
 {
     vibration_pattern_active = 0;
+    vibration_input_state.active_button = 0;
     game_vibration_low = game_vibration_high = 0;
     nx_vibration_update( armGetSystemTick() );
 }
@@ -181,8 +180,16 @@ static void nx_vibration_button_step_locked( const struct input_profile *profile
     int type = input_vibration_step( profile, &vibration_input_state, held, active );
     u64 now = armGetSystemTick();
 
-    if (type >= 0 && nx_vibration_ensure_devices( id )) nx_vibration_start_pattern( type, now );
-    else nx_vibration_update( now );
+    if (type >= 0 && nx_vibration_ensure_devices( id ))
+    {
+        if (!vibration_pattern_active || vibration_pattern_type != type) nx_vibration_start_pattern( type, now );
+        else nx_vibration_update( now );
+    }
+    else
+    {
+        vibration_pattern_active = 0;
+        nx_vibration_update( now );
+    }
     if (!active) nx_vibration_stop_all();
 }
 

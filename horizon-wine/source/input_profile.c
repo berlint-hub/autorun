@@ -291,14 +291,15 @@ int input_vibration_step( const struct input_profile *p, struct input_vibration_
                           uint64_t held, int active )
 {
     uint64_t button = 0;
-    int pressed;
+    int valid_type = p->vibration_type >= 0 && p->vibration_type < INPUT_VIBRATION_TYPE_COUNT;
 
     if (p->vibration_button >= 0 && p->vibration_button < INPUT_VIBRATION_BUTTON_COUNT)
         button = input_sources[p->vibration_button].button;
-    pressed = active && button && (held & button) && !(s->last_buttons & button);
+    if (s->active_button != button) s->active_button = 0;
+    if (!active || !button || !valid_type || !(held & button)) s->active_button = 0;
+    else if (!(s->last_buttons & button)) s->active_button = button;
     s->last_buttons = held;
-    if (!pressed || p->vibration_type < 0 || p->vibration_type >= INPUT_VIBRATION_TYPE_COUNT) return -1;
-    return p->vibration_type;
+    return s->active_button ? p->vibration_type : -1;
 }
 
 void input_shortcuts_step( const struct input_profile *p, struct input_shortcut_state *s, uint64_t held,

@@ -89,16 +89,17 @@ static void mapping( void )
         p.vibration_type = INPUT_VIBRATION_LOW;
         assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
-        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
         assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 0) == -1);
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == -1);
         assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
         p.vibration_type = INPUT_VIBRATION_HIGH;
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_HIGH);
         p.vibration_button = INPUT_VIBRATION_BUTTON_NONE;
-        assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == -1);
     }
     launcher_kv_set(&kv, "key.LUP", "none");
     input_profile_apply(&p, &kv);
