@@ -169,7 +169,7 @@ static void nx_vibration_start_pattern( int type, u64 now )
 static void nx_vibration_stop_all( void )
 {
     vibration_pattern_active = 0;
-    vibration_input_state.active_button = 0;
+    vibration_input_state.latched = 0;
     game_vibration_low = game_vibration_high = 0;
     nx_vibration_update( armGetSystemTick() );
 }

@@ -517,15 +517,36 @@ static const struct
     { NULL, "Shortcuts",
       "Two buttons together type keys, or double-press a D-pad direction within 250 ms. The first direction is "
       "delayed briefly and passed through if there is no second press." },
-    { "vibration-button", "Vibration button", "The controller vibrates while this button is held. None turns it off." },
-    { "vibration-type", "Vibration type", "A pulse, a low-frequency rumble, or a higher-frequency rumble while the button is held." },
+#define VIBRATION_HELP "The controller vibrates while this button is held: a pulse, a low-frequency rumble or a " \
+    "higher-frequency one. Up to four buttons, each with its own; of several held, the last pressed plays."
+    { NULL, "Vibration 1", VIBRATION_HELP },
+    { NULL, "Vibration 2", VIBRATION_HELP },
+    { NULL, "Vibration 3", VIBRATION_HELP },
+    { NULL, "Vibration 4", VIBRATION_HELP },
+#undef VIBRATION_HELP
 };
+
+static int vibration_row( int row )
+{
+    return row >= INPUT_ROW_VIBRATION && row <= INPUT_ROW_VIBRATION_LAST;
+}
+
+static const char *const vibration_type_labels[INPUT_VIBRATION_TYPE_COUNT] = { "Pulse", "Low", "High" };
+
+/* A vibration slot as "B: Low", or "None". */
+static void vibration_label( const struct input_profile *p, unsigned int slot, char *out, size_t size )
+{
+    int button = p->vibration_button[slot], type = p->vibration_type[slot];
+
+    if (button < 0 || button >= INPUT_VIBRATION_BUTTON_COUNT) snprintf( out, size, "None" );
+    else snprintf( out, size, "%s: %s", input_sources[button].label,
+                   vibration_type_labels[type >= 0 && type < INPUT_VIBRATION_TYPE_COUNT ? type : 0] );
+}
 
 static int option_count( int row )
 {
     if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS || row == INPUT_ROW_PRESET || row == INPUT_ROW_SHORTCUTS) return 0;
-    if (row == INPUT_ROW_VIBRATION_BUTTON) return INPUT_VIBRATION_BUTTON_COUNT + 1;
-    if (row == INPUT_ROW_VIBRATION_TYPE) return INPUT_VIBRATION_TYPE_COUNT;
+    if (vibration_row( row )) return 0;
     if (row == INPUT_ROW_MODE || row == INPUT_ROW_BUTTON_LAYOUT || row == INPUT_ROW_KEYBOARD) return 2;
     if (row == INPUT_ROW_MOUSE_SPEED) return INPUT_MOUSE_SPEED_COUNT;
     return 6;
@@ -541,8 +562,6 @@ static int option_value( int row, const struct input_profile *p )
     case INPUT_ROW_LEFT_ZONE: return p->deadzone[0];
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
-    case INPUT_ROW_VIBRATION_BUTTON: return p->vibration_button;
-    case INPUT_ROW_VIBRATION_TYPE: return p->vibration_type;
     case INPUT_ROW_SHORTCUTS:
     {
         int set = 0;
@@ -559,7 +578,6 @@ static int option_choice_value( int row, int item )
 {
     if (row == INPUT_ROW_MODE) return item + INPUT_CONTROLLER;
     if (row == INPUT_ROW_MOUSE_SPEED) return input_mouse_speed_values[item];
-    if (row == INPUT_ROW_VIBRATION_BUTTON) return item - 1;
     if (row == INPUT_ROW_LEFT_ZONE || row == INPUT_ROW_RIGHT_ZONE) return item * 5;
     return item;
 }
@@ -572,13 +590,6 @@ static void option_label( int row, int value, char *out, size_t size )
     else if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) snprintf(out, size, "Configure");
     else if (row == INPUT_ROW_PRESET) snprintf(out, size, "Choose");
     else if (row == INPUT_ROW_SHORTCUTS) snprintf(out, size, value ? "%d set" : "None", value);
-    else if (row == INPUT_ROW_VIBRATION_BUTTON)
-        snprintf(out, size, "%s", value < 0 ? "None" : input_sources[value].label);
-    else if (row == INPUT_ROW_VIBRATION_TYPE)
-    {
-        static const char *const labels[INPUT_VIBRATION_TYPE_COUNT] = { "Pulse", "Low", "High" };
-        snprintf(out, size, "%s", value >= 0 && value < INPUT_VIBRATION_TYPE_COUNT ? labels[value] : labels[0]);
-    }
     else snprintf(out, size, "%d%%", value);
 }
 
@@ -704,6 +715,80 @@ static void choose_preset( struct ui *ui, struct ui_list *list, const char *root
     if (!input_profile_save(&kv, path)) ui_message(ui, "Controls", "The control settings could not be saved.");
 }
 
+/* A vibration slot: its button, then its type. A game's own file keeps the
+ * slot it sets, "None" (-1) too, over the global controls'; Global drops it. */
+static void edit_vibration( struct ui *ui, struct ui_list *list, const char *root, const char *program,
+                            int keyboard_auto, unsigned int slot )
+{
+    struct ui_row buttons[INPUT_VIBRATION_BUTTON_COUNT + 2] = {0}, types[INPUT_VIBRATION_TYPE_COUNT] = {0};
+    struct input_profile p;
+    struct launcher_kv kv;
+    char path[768], button_key[32], type_key[32], value[32];
+    int offset = program ? 1 : 0, count = INPUT_VIBRATION_BUTTON_COUNT + 1 + offset, selected, type;
+
+    if (!load_profile( root, program, keyboard_auto, &p, &kv, path, sizeof(path) ))
+    {
+        ui_message( ui, "Controls", "The control settings could not be read." );
+        return;
+    }
+    input_vibration_key( slot, 0, button_key, sizeof(button_key) );
+    input_vibration_key( slot, 1, type_key, sizeof(type_key) );
+    if (program)
+    {
+        struct input_profile global;
+        struct launcher_kv global_kv;
+        char global_path[768], label[64];
+
+        if (!input_profile_global( root, keyboard_auto, &global, &global_kv, global_path, sizeof(global_path) ))
+        {
+            ui_message( ui, "Controls", "The global controls could not be read." );
+            return;
+        }
+        vibration_label( &global, slot, label, sizeof(label) );
+        snprintf( buttons[0].label, sizeof(buttons[0].label), "Global (%s)", label );
+    }
+    snprintf( buttons[offset].label, sizeof(buttons[offset].label), "None" );
+    for (int i = 0; i < INPUT_VIBRATION_BUTTON_COUNT; i++)
+        snprintf( buttons[offset + 1 + i].label, sizeof(buttons[offset + 1 + i].label), "%s", input_sources[i].label );
+    selected = program && !launcher_kv_get( &kv, button_key, value, sizeof(value) ) ? 0 :
+               offset + 1 + p.vibration_button[slot];
+    if ((selected = ui_settings_dropdown( ui, list, buttons, count, selected )) < 0) return;
+    if (program && !selected)
+    {
+        launcher_kv_set( &kv, button_key, NULL );
+        launcher_kv_set( &kv, type_key, NULL );
+    }
+    else if (selected == offset)
+    {
+        if (!launcher_kv_set( &kv, button_key, "-1" ))
+        {
+            ui_message( ui, "Controls", "The settings file is full." );
+            return;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < INPUT_VIBRATION_TYPE_COUNT; i++)
+            snprintf( types[i].label, sizeof(types[i].label), "%s", vibration_type_labels[i] );
+        type = p.vibration_type[slot] >= 0 && p.vibration_type[slot] < INPUT_VIBRATION_TYPE_COUNT ?
+               p.vibration_type[slot] : 0;
+        if ((type = ui_settings_dropdown( ui, list, types, INPUT_VIBRATION_TYPE_COUNT, type )) < 0) return;
+        snprintf( value, sizeof(value), "%d", selected - offset - 1 );
+        if (!launcher_kv_set( &kv, button_key, value ))
+        {
+            ui_message( ui, "Controls", "The settings file is full." );
+            return;
+        }
+        snprintf( value, sizeof(value), "%d", type );
+        if (!launcher_kv_set( &kv, type_key, value ))
+        {
+            ui_message( ui, "Controls", "The settings file is full." );
+            return;
+        }
+    }
+    if (!input_profile_save( &kv, path )) ui_message( ui, "Controls", "The control settings could not be saved." );
+}
+
 int launcher_input_rows( struct ui_row *rows, const char *root, const char *program, int keyboard_auto )
 {
     struct input_profile p;
@@ -719,7 +804,9 @@ int launcher_input_rows( struct ui_row *rows, const char *root, const char *prog
         rows[i].kind = options[i].key ? UI_ROW_DROPDOWN : UI_ROW_ACTION;
         rows[i].disabled = !ok;
         rows[i].choices = option_count(i) + (program && options[i].key ? 1 : 0);
-        option_label(i, option_value(i, &p), rows[i].value, sizeof(rows[i].value));
+        if (vibration_row( i ))
+            vibration_label( &p, (unsigned int)(i - INPUT_ROW_VIBRATION), rows[i].value, sizeof(rows[i].value) );
+        else option_label(i, option_value(i, &p), rows[i].value, sizeof(rows[i].value));
     }
     return ok;
 }
@@ -729,8 +816,8 @@ void launcher_input_edit( struct ui *ui, struct ui_list *list, int row, enum ui_
 {
     struct input_profile p;
     struct launcher_kv kv;
-    struct ui_row choices[INPUT_VIBRATION_BUTTON_COUNT + 2] = {0};
-    int values[INPUT_VIBRATION_BUTTON_COUNT + 2], count, offset = program ? 1 : 0, selected = 0;
+    struct ui_row choices[16] = {0};
+    int values[16], count, offset = program ? 1 : 0, selected = 0;
     char path[768], value[64];
     if (row < 0 || row >= INPUT_ROW_COUNT) return;
     if (row == INPUT_ROW_PRESET)
@@ -741,6 +828,26 @@ void launcher_input_edit( struct ui *ui, struct ui_list *list, int row, enum ui_
     if (row == INPUT_ROW_SHORTCUTS)
     {
         if (action == UI_ACTION_CHOOSE) edit_shortcuts(ui, list, root, program, keyboard_auto);
+        return;
+    }
+    if (vibration_row( row ))
+    {
+        unsigned int slot = (unsigned int)(row - INPUT_ROW_VIBRATION);
+
+        if (action == UI_ACTION_CHOOSE) edit_vibration( ui, list, root, program, keyboard_auto, slot );
+        else if (action == UI_ACTION_RESET)
+        {
+            struct input_profile p;
+            struct launcher_kv kv;
+            char path[768], key[32];
+
+            if (!load_profile( root, program, keyboard_auto, &p, &kv, path, sizeof(path) )) return;
+            input_vibration_key( slot, 0, key, sizeof(key) );
+            launcher_kv_set( &kv, key, NULL );
+            input_vibration_key( slot, 1, key, sizeof(key) );
+            launcher_kv_set( &kv, key, NULL );
+            if (!input_profile_save( &kv, path )) ui_message( ui, "Controls", "The control settings could not be saved." );
+        }
         return;
     }
     if (!options[row].key)
@@ -771,9 +878,7 @@ void launcher_input_edit( struct ui *ui, struct ui_list *list, int row, enum ui_
         {
             int item = i - offset;
             values[i] = option_choice_value( row, item );
-            if (row == INPUT_ROW_VIBRATION_BUTTON && item > 0)
-                snprintf(choices[i].label, sizeof(choices[i].label), "%s", input_sources[item - 1].label);
-            else option_label( row, values[i], choices[i].label, sizeof(choices[i].label) );
+            option_label( row, values[i], choices[i].label, sizeof(choices[i].label) );
             if ((!program || custom) && values[i] <= current) selected = i;
         }
         selected = ui_settings_dropdown(ui, list, choices, count, selected);
