@@ -143,3 +143,14 @@ call = server[server.index("unsigned int server_call_unlocked( void *req_ptr )")
 call = call[:call.index("\n}\n")]
 assert call.index("select_request.timeout") < call.index("horizon_sync_call( req, &declined )")
 assert "HORIZON_SLOW_CALL_MS * 1000000ull" in call
+report = server[server.index("static void horizon_report_slow_call("):]
+report = report[:report.index("\n}\n")]
+assert "TEB *teb = NtCurrentTeb();" in report
+assert "teb ? HandleToULong( teb->ClientId.UniqueThread ) : data->tid" in report
+assert "wine_nx_prof_slow_server_call( tid, name, how, teb, start, end )" in report
+assert "NtCurrentTeb()->ClientId.UniqueThread" not in report
+profile = (root / "horizon-wine/source/thread_profile.c").read_text()
+registers = profile[profile.index("static int x86_registers("):]
+registers = registers[:registers.index("\n}")]
+assert "if (!teb ||" in registers
+print("Slow server calls: native threads without a TEB use their Wine thread ID")

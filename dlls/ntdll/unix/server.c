@@ -424,10 +424,14 @@ static int horizon_sync_call( struct __server_request_info *req, const char **de
 
 /* A slow call for the runtime's report: "in its thread" or "by the server's
  * thread" (and why, for a sync request), and for a select what it waited for. */
-static void horizon_report_slow_call( const char *name, int fast, const char *declined, unsigned int code,
+static void horizon_report_slow_call( const struct thread_data *data, const char *name, int fast,
+                                      const char *declined, unsigned int code,
                                       const void *select_op, unsigned int select_size, long long select_timeout,
                                       u64 start, u64 end )
 {
+    /* Native helpers such as the audio feeder have no Windows TEB. */
+    TEB *teb = NtCurrentTeb();
+    unsigned int tid = teb ? HandleToULong( teb->ClientId.UniqueThread ) : data->tid;
     char how[224];
     int used;
 
@@ -441,8 +445,7 @@ static void horizon_report_slow_call( const char *name, int fast, const char *de
                                         (long long)(armTicksToNs( end - start ) / 100),
                                         how + used, sizeof(how) - (size_t)used );
     }
-    wine_nx_prof_slow_server_call( HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), name, how,
-                                   NtCurrentTeb(), start, end );
+    wine_nx_prof_slow_server_call( tid, name, how, teb, start, end );
 }
 #endif
 
@@ -479,7 +482,7 @@ unsigned int server_call_unlocked( void *req_ptr )
         __atomic_add_fetch( &wine_nx_server_ticks[code], end - start, __ATOMIC_RELAXED );
         if (wine_nx_prof_server_request) wine_nx_prof_server_request( code, NtCurrentTeb() );
         if (wine_nx_prof_slow_server_call && armTicksToNs( end - start ) >= HORIZON_SLOW_CALL_MS * 1000000ull)
-            horizon_report_slow_call( req->name, fast, declined, code, select_op, select_size, select_timeout,
+            horizon_report_slow_call( data, req->name, fast, declined, code, select_op, select_size, select_timeout,
                                       start, end );
     }
 #endif
