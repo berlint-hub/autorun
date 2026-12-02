@@ -2544,6 +2544,50 @@ static const char *audio_profile_text( void )
            runtime_headphone_crossfeed ? "headphones (crossfeed)" : "neutral";
 }
 
+/* A program's own audio profile (launcher_audio_profile_values' index; 0 is
+ * the launcher's for every program) as audio_unix.c counts them: 0 neutral,
+ * 1 automatic by the output, 2 headphones with crossfeed, 3 the handheld's
+ * speakers. */
+extern void wine_nx_audio_profile_set( int profile ) __attribute__((weak));
+static const char *const audio_driver_texts[] =
+    { "neutral", "automatic output", "headphones (crossfeed)", "handheld speakers" };
+
+static int audio_profile_driver( int profile )
+{
+    switch (profile)
+    {
+    case 1: return 0;
+    case 2: return 1;
+    case 3: return 2;
+    case 4: return 3;
+    }
+    return runtime_audio_auto_profile ? 1 : runtime_handheld_speaker_clarity ? 3 : runtime_headphone_crossfeed ? 2 : 0;
+}
+
+/* What the audio driver reads when the program first opens its sound. */
+static void audio_profile_environment( int driver )
+{
+    setenv( "WINE_NX_HEADPHONE_CROSSFEED", driver == 2 ? "1" : "0", 1 );
+    setenv( "WINE_NX_HANDHELD_SPEAKER_CLARITY", driver == 3 ? "1" : "0", 1 );
+    setenv( "WINE_NX_AUDIO_AUTO_PROFILE", driver == 1 ? "1" : "0", 1 );
+}
+
+/* The settings menu over the game changed its audio profile (carafe_settings.c):
+ * value as the program's file has it, "-" for the launcher's. It is heard at
+ * once, and a stream the program opens later gets it too. */
+void wine_nx_audio_profile_choose( const char *value )
+{
+    int profile = 0, driver;
+
+    for (int i = 1; i < LAUNCHER_AUDIO_PROFILE_COUNT; i++)
+        if (value && !strcasecmp( value, launcher_audio_profile_values[i] )) profile = i;
+    driver = audio_profile_driver( profile );
+    audio_profile_environment( driver );
+    if (wine_nx_audio_profile_set) wine_nx_audio_profile_set( driver );
+    log_line( "[AUDIO] profile %s, chosen in the settings menu%s", audio_driver_texts[driver],
+              profile ? "" : " (the launcher's)" );
+}
+
 /* A setting, with the file it used to be for a card written by an earlier
  * build. The file is read only when the settings file has nothing to say, and
  * what it said is written into the settings file and the file itself taken
@@ -5821,6 +5865,14 @@ int main( int argc, char **argv )
             wine_nx_upscaling_configure( settings.upscaling, launcher_sharpness_values[settings.upscaling_sharpness] );
             wine_nx_gl_postfx_configure( settings.anti_aliasing, settings.upscaling,
                                          launcher_sharpness_values[settings.upscaling_sharpness] );
+            /* The program's own audio profile over the launcher's. */
+            if (settings.audio_profile)
+            {
+                int driver = audio_profile_driver( settings.audio_profile );
+
+                audio_profile_environment( driver );
+                log_line( "[AUDIO] profile %s, from the program's settings", audio_driver_texts[driver] );
+            }
 #ifdef WINE_NX_LSFG
             wine_nx_lsfg_configure( settings.lsfg_enabled, settings.lsfg_performance, settings.lsfg_flow );
 #endif

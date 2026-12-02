@@ -564,6 +564,16 @@ def build_menu(horizon_wine: Path) -> str:
     # --- Section: System -----------------------------------------------------
     lines.append(f"section\tsystem\t{t15('System', CARAFE.same('System', carafe['sections']['system']))}")
     emit_setting(
+        lines, "audio-profile", "program", "audio-profile", "now", 0, "-", "-",
+        "Audio profile",
+        "How the game's sound is voiced, heard at once. Headphones mix a little softened sound into the other ear "
+        "(crossfeed); Handheld speakers trim deep bass and lift detail for the built-in speakers; Automatic picks "
+        "one of the two by the output in use (Switch OS 13.0 or newer). Global setting follows the launcher's.",
+        [("-", "Global setting"), ("neutral", "Neutral"), ("auto", "Automatic (by output)"),
+         ("headphones", "Headphones (crossfeed)"), ("speakers", "Handheld speakers")],
+        unset=ABSENT,
+    )
+    emit_setting(
         lines, "cpu", "program", "cpu", "restart", 0, "-", "-",
         "CPU translator",
         "Uses FEX for x86/x86-64 emulation or Box64 as fallback.",

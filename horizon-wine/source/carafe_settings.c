@@ -61,6 +61,7 @@ extern struct input_profile wine_nx_input_profile;
 extern int wine_nx_swkbd_auto_enabled;
 extern void wine_nx_input_profile_set(const struct input_profile* profile) __attribute__((weak));
 extern void wine_nx_graphics_configure(int frame_limit, int vsync) __attribute__((weak));
+extern void wine_nx_audio_profile_choose(const char* value) __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
 
 static pthread_mutex_t g_tick_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1838,6 +1839,16 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
             wine_nx_graphics_configure(limit, vsync);
             note("[CARAFE] settings menu: frame limit %d while the game runs", limit);
         }
+    } else if (strcasecmp(setting->key, "audio-profile") == 0) {
+        /* Heard at once (runtime.c, audio_unix.c); "-" is the launcher's. */
+        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
+        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
+        removeChange(CarafeFileProgram, setting->key);
+        carafeSaveChanges();
+        if (wine_nx_audio_profile_choose != NULL) {
+            wine_nx_audio_profile_choose(val);
+        }
+        note("[CARAFE] settings menu: audio profile %s while the game runs", val);
     }
 }
 

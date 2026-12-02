@@ -407,6 +407,27 @@ static void nx_speaker_process(int *mix, unsigned int frames)
     }
 }
 
+/* The program's audio profile chosen while it runs (runtime.c, from the
+ * settings menu over the game): 0 neutral, 1 automatic by the output, 2
+ * headphones with crossfeed, 3 the handheld's speakers. It replaces what the
+ * environment said, from the next 10 ms of sound on; the filters start
+ * again from silence so the change makes no click. */
+void wine_nx_audio_profile_set(int profile)
+{
+    pthread_mutex_lock(&audio_lock);
+    processing_configured = TRUE;
+    automatic_audio_profile = profile == 1;
+    headphone_crossfeed = profile == 2;
+    handheld_speaker_clarity = profile == 3;
+    if (automatic_audio_profile) nx_audctl_open();
+    active_audio_target = AudioTarget_Invalid;
+    target_poll_pumps = 0;
+    memset(crossfeed_lowpass, 0, sizeof(crossfeed_lowpass));
+    memset(speaker_bass_lowpass, 0, sizeof(speaker_bass_lowpass));
+    memset(speaker_presence_lowpass, 0, sizeof(speaker_presence_lowpass));
+    pthread_mutex_unlock(&audio_lock);
+}
+
 static void nx_poll_audio_target(void)
 {
     AudioTarget target = AudioTarget_Invalid;
