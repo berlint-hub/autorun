@@ -349,6 +349,31 @@ static void test_audctl_session(void)
     simulated_audio_target = AudioTarget_Invalid;
 }
 
+/* Chosen while the game runs (the settings menu): each profile, and back. */
+static void test_profile_set(void)
+{
+    int mix[] = {16000, 0};
+
+    audctl_initialized = FALSE;
+    wine_nx_audio_profile_set(3);
+    assert(processing_configured && handheld_speaker_clarity && !headphone_crossfeed && !automatic_audio_profile);
+    nx_audio_process(mix, 1);
+    assert(mix[0] > 16000 && mix[1] == 0);
+    wine_nx_audio_profile_set(2);
+    assert(headphone_crossfeed && !handheld_speaker_clarity && !automatic_audio_profile);
+    mix[0] = 16000; mix[1] = 0;
+    nx_audio_process(mix, 1);
+    assert(mix[1] > 0 && mix[0] < 16000);
+    wine_nx_audio_profile_set(1);
+    assert(automatic_audio_profile && !headphone_crossfeed && audctl_initialized &&
+           active_audio_target == AudioTarget_Invalid && !target_poll_pumps);
+    wine_nx_audio_profile_set(0);
+    assert(!automatic_audio_profile && !headphone_crossfeed && !handheld_speaker_clarity);
+    mix[0] = 16000; mix[1] = 0;
+    nx_audio_process(mix, 1);
+    assert(mix[0] == 16000 && mix[1] == 0);
+}
+
 static void test_automatic_audio_profile(void)
 {
     int mix[] = {16000, 0};
@@ -592,6 +617,7 @@ int main(void)
     test_headphone_crossfeed();
     test_handheld_speaker_clarity();
     test_audctl_session();
+    test_profile_set();
     test_automatic_audio_profile();
     assert(!setenv("WINE_NX_HEADPHONE_CROSSFEED", "1", 1));
     assert(!setenv("WINE_NX_HANDHELD_SPEAKER_CLARITY", "1", 1));

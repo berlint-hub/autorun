@@ -174,6 +174,9 @@ The touchscreen works everywhere too.
 - mark it as a favorite or hide it, change its title, give it command-line
   arguments, and download its artwork;
 - make a HOME menu shortcut that starts it directly;
+- pick its audio profile (headphones with crossfeed, the handheld's speakers,
+  automatic by the output, or neutral), also from the settings menu while it
+  runs, heard at once;
 - pick how its graphics are drawn (Wine's Direct3D or DXVK), how a picture
   smaller than the screen is enlarged (FSR 1.0, also for an OpenGL game set to
   a lower resolution, or whole-pixel steps for pixel art), anti-aliasing
@@ -267,7 +270,7 @@ settings, values and pages used to be English only; they now carry Carafe's
 texts in Russian, Simplified and Traditional Chinese, Japanese, Korean,
 French, Canadian French, German, Italian, Spanish, Latin American Spanish,
 Dutch, Portuguese and Brazilian Portuguese, for the settings both menus have:
-91 of the 143, with their values. What only Autorun has stays English there
+91 of the 144, with their values. What only Autorun has stays English there
 (among it 26 DXVK and 10 FEX options), and English itself reads as before. A
 console set to any other language gets English. The launcher is English only.
 

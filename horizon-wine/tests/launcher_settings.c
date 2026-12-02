@@ -354,6 +354,25 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.anti_aliasing = 0;
 
+    /* The program's audio profile: the launcher's setting unless the file
+     * names one (the in-game menu writes these words too). */
+    load_text( &kv, "audio-profile=Headphones\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.audio_profile == 3 );
+    load_text( &kv, "audio-profile=-\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.audio_profile == 0 );
+    load_text( &kv, "audio-profile=loud\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.audio_profile == 0 );
+    settings.audio_profile = 4;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "audio-profile=speakers" ) );
+    settings.audio_profile = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "audio-profile=" ) );
+    settings.audio_profile = LAUNCHER_AUDIO_PROFILE_COUNT;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.audio_profile = 0;
+
     snprintf( path, sizeof(path), "%s/game.wine-nx.txt", dir );
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
