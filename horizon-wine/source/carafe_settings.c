@@ -1244,6 +1244,19 @@ static void applyTextToProfile(struct input_profile* p, const char* text) {
             p->keys[16 + i] = p->keys[12 + i];
         }
     }
+    /* The shortcuts, as input_profile_apply reads them: a slot the layer has
+     * replaces the one before it, "none" empties it. */
+    for (unsigned int i = 0; i < INPUT_SHORTCUT_MAX; i++) {
+        snprintf(name, sizeof(name), "shortcut.%u", i + 1);
+        if (!textValue(text, name, value, sizeof(value))) {
+            continue;
+        }
+        if (!strcasecmp(value, "none")) {
+            memset(&p->shortcuts[i], 0, sizeof(p->shortcuts[i]));
+        } else {
+            input_shortcut_parse(&p->shortcuts[i], value);
+        }
+    }
     if (textValue(text, "button-layout", value, sizeof(value))) {
         if (!strcasecmp(value, "switch") || !strcasecmp(value, "nintendo") || !strcasecmp(value, "bayx")) {
             p->face_layout = 1;
@@ -1372,6 +1385,11 @@ static void loadBindings(CarafeCatalog* catalog, const char* keys) {
         copyBindingToChord(&current->pad[i], &catalog->pad_current[i]);
         copyBindingToChord(&base->keys[i], &catalog->key_start[i]);
         copyBindingToChord(&current->keys[i], &catalog->key_current[i]);
+    }
+    for (int i = 0; i < CARAFE_SHORTCUTS; i++) {
+        catalog->shortcuts[i].buttons = current->shortcuts[i].buttons;
+        catalog->shortcuts[i].double_tap = current->shortcuts[i].double_tap != 0;
+        copyBindingToChord(&current->shortcuts[i].keys, &catalog->shortcuts[i].keys);
     }
     free(base);
     free(current);
@@ -1947,6 +1965,82 @@ bool carafeBindingSet(CarafeCatalog* catalog, bool pad, int source, const Carafe
     }
     carafeSaveChanges();
     applyKeysLive(catalog);
+    return true;
+}
+
+_Static_assert(CARAFE_SHORTCUTS == INPUT_SHORTCUT_MAX, "a slot of the menu for every shortcut");
+_Static_assert(CARAFE_CHORD_MAX == INPUT_CHORD_MAX, "a shortcut's keys fit a chord");
+
+int carafeShortcutChoices(CarafeShortcut* out, int max) {
+    /* D-pad up, down, left and right (input_sources). */
+    static const int DOUBLES[INPUT_SHORTCUT_DOUBLE_CHOICES] = { 12, 13, 14, 15 };
+    int count = 0;
+    for (int i = 0; i < INPUT_SHORTCUT_CHOICES && count < max; i++) {
+        out[count++] = (CarafeShortcut){ input_shortcut_choices[i], false, { { 0 }, 0 } };
+    }
+    for (int i = 0; i < INPUT_SHORTCUT_DOUBLE_CHOICES && count < max; i++) {
+        out[count++] = (CarafeShortcut){ input_sources[DOUBLES[i]].button, true, { { 0 }, 0 } };
+    }
+    return count;
+}
+
+void carafeShortcutButtonsLabel(const CarafeShortcut* shortcut, char* out, size_t size) {
+    /* - and + first, as a shortcut starts with them. */
+    static const struct {
+        uint64_t button;
+        const char* glyph;
+    } GLYPHS[] = {
+        { 1ull << 11, "−" }, { 1ull << 10, "+" }, { 1ull << 0, "A" }, { 1ull << 1, "B" }, { 1ull << 2, "X" },
+        { 1ull << 3, "Y" }, { 1ull << 6, "L" }, { 1ull << 7, "R" }, { 1ull << 8, "ZL" }, { 1ull << 9, "ZR" },
+        { 1ull << 4, "LS" }, { 1ull << 5, "RS" }, { 1ull << 13, "↑" }, { 1ull << 15, "↓" }, { 1ull << 12, "←" },
+        { 1ull << 14, "→" },
+    };
+    size_t used = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(GLYPHS) / sizeof(GLYPHS[0]) && used < size; i++) {
+        if (!(shortcut->buttons & GLYPHS[i].button)) {
+            continue;
+        }
+        if (shortcut->double_tap) {
+            used += (size_t)snprintf(out + used, size - used, "%s %s", GLYPHS[i].glyph, GLYPHS[i].glyph);
+        } else {
+            used += (size_t)snprintf(out + used, size - used, "%s%s", used ? " · " : "", GLYPHS[i].glyph);
+        }
+    }
+}
+
+bool carafeShortcutSet(CarafeCatalog* catalog, int slot, const CarafeShortcut* shortcut) {
+    if (catalog == NULL || slot < 0 || slot >= CARAFE_SHORTCUTS) {
+        return false;
+    }
+    char key[KEY_SIZE];
+    char value[CARAFE_VALUE_SIZE];
+    snprintf(key, sizeof(key), "shortcut.%d", slot + 1);
+    /* "none" empties the slot here even where the controls every game uses
+     * have one in it (input_profile_apply). */
+    snprintf(value, sizeof(value), "none");
+    if (shortcut != NULL && shortcut->buttons && shortcut->keys.count > 0) {
+        struct input_shortcut in = { .buttons = shortcut->buttons, .double_tap = shortcut->double_tap };
+        struct launcher_kv* kv = calloc(1, sizeof(*kv));
+        int count = shortcut->keys.count > INPUT_CHORD_MAX ? INPUT_CHORD_MAX : shortcut->keys.count;
+        bool saved;
+        for (int i = 0; i < count; i++) {
+            in.keys.code[i] = shortcut->keys.code[i];
+        }
+        in.keys.count = (unsigned int)count;
+        saved = kv != NULL && input_shortcut_save(kv, (unsigned int)slot, &in) &&
+            launcher_kv_get(kv, key, value, sizeof(value)) != NULL;
+        free(kv);
+        if (!saved) {
+            return false;
+        }
+    }
+    if (!recordChange(CarafeFileKeys, key, value)) {
+        return false;
+    }
+    carafeSaveChanges();
+    applyKeysLive(catalog);
+    note("[CARAFE] settings menu: shortcut %d is %s", slot + 1, value);
     return true;
 }
 

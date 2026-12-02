@@ -143,6 +143,15 @@ typedef struct {
     int count;
 } CarafeChord;
 
+/* A controller shortcut (input_profile.h): buttons together, or a D-pad
+ * direction pressed twice, that type keys. No buttons is an empty slot. */
+#define CARAFE_SHORTCUTS 8
+typedef struct {
+    uint64_t buttons;
+    bool double_tap;
+    CarafeChord keys;
+} CarafeShortcut;
+
 typedef struct {
     char* text;
     uint32_t api;
@@ -162,6 +171,7 @@ typedef struct {
     CarafeChord key_current[CARAFE_SOURCES];
     CarafeChord pad_start[CARAFE_SOURCES];
     CarafeChord pad_current[CARAFE_SOURCES];
+    CarafeShortcut shortcuts[CARAFE_SHORTCUTS];
 } CarafeCatalog;
 
 extern const char* const carafe_source_names[CARAFE_SOURCES];
@@ -184,6 +194,14 @@ int carafePresetCurrent(const CarafeCatalog* catalog, const CarafeSection* secti
 bool carafePresetApply(CarafeCatalog* catalog, const CarafePreset* preset);
 bool carafeBindingSet(CarafeCatalog* catalog, bool pad, int source, const CarafeChord* chord);
 void carafeChordLabel(const CarafeCatalog* catalog, bool pad, const CarafeChord* chord, char* out, size_t size);
+/* The buttons a shortcut may be made of, in the order the menu offers them:
+ * - or + with another button, then the D-pad's directions pressed twice. */
+int carafeShortcutChoices(CarafeShortcut* out, int max);
+/* As "− · X" or "↑ ↑": the buttons by their glyphs, the same in every language. */
+void carafeShortcutButtonsLabel(const CarafeShortcut* shortcut, char* out, size_t size);
+/* Sets slot (0 to CARAFE_SHORTCUTS - 1) to shortcut, or empties it for NULL or
+ * one without buttons or keys, written to the game's controls at once. */
+bool carafeShortcutSet(CarafeCatalog* catalog, int slot, const CarafeShortcut* shortcut);
 bool carafeUndoPending(CarafeCatalog* catalog);
 bool carafeResetAll(CarafeCatalog* catalog, bool live);
 bool carafeSaveChanges(void);
