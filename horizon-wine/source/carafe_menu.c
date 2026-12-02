@@ -1074,7 +1074,10 @@ static int buildItems(Item* items) {
     if (g_shortcuts) {
         /* Vibration works in both input modes: its rows are here whatever
          * the mode, then a row for each slot. */
-        static const char* const VIBRATION[] = { "vibration-button", "vibration-type" };
+        static const char* const VIBRATION[] = {
+            "vibration-button", "vibration-type", "vibration-button-2", "vibration-type-2",
+            "vibration-button-3", "vibration-type-3", "vibration-button-4", "vibration-type-4",
+        };
         for (size_t i = 0; i < sizeof(VIBRATION) / sizeof(VIBRATION[0]); i++) {
             int index = carafeCatalogFindKey(g_catalog, CarafeFileKeys, VIBRATION[i]);
             if (index >= 0) {

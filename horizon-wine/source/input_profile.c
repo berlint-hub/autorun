@@ -67,8 +67,11 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     p->mode = INPUT_CONTROLLER;
     p->deadzone[0] = p->deadzone[1] = 5;
     p->mouse_speed = INPUT_MOUSE_SPEED_DEFAULT;
-    p->vibration_button = INPUT_VIBRATION_BUTTON_NONE;
-    p->vibration_type = INPUT_VIBRATION_PULSE;
+    for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)
+    {
+        p->vibration_button[i] = INPUT_VIBRATION_BUTTON_NONE;
+        p->vibration_type[i] = INPUT_VIBRATION_PULSE;
+    }
     p->keyboard_auto = !!keyboard_auto;
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
     {
@@ -287,19 +290,50 @@ static void input_shortcut_emit_binding( const struct input_binding *binding, ui
     }
 }
 
+void input_vibration_key( unsigned int slot, int type, char *out, size_t size )
+{
+    if (!slot) snprintf( out, size, "vibration-%s", type ? "type" : "button" );
+    else snprintf( out, size, "vibration-%s-%u", type ? "type" : "button", slot + 1 );
+}
+
 int input_vibration_step( const struct input_profile *p, struct input_vibration_state *s,
                           uint64_t held, int active )
 {
-    uint64_t button = 0;
-    int valid_type = p->vibration_type >= 0 && p->vibration_type < INPUT_VIBRATION_TYPE_COUNT;
+    uint64_t buttons[INPUT_VIBRATION_SLOTS], configured = 0, pressed = held & ~s->last_buttons;
 
-    if (p->vibration_button >= 0 && p->vibration_button < INPUT_VIBRATION_BUTTON_COUNT)
-        button = input_sources[p->vibration_button].button;
-    if (s->active_button != button) s->active_button = 0;
-    if (!active || !button || !valid_type || !(held & button)) s->active_button = 0;
-    else if (!(s->last_buttons & button)) s->active_button = button;
+    for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)
+    {
+        buttons[i] = 0;
+        if (p->vibration_button[i] >= 0 && p->vibration_button[i] < INPUT_VIBRATION_BUTTON_COUNT &&
+            p->vibration_type[i] >= 0 && p->vibration_type[i] < INPUT_VIBRATION_TYPE_COUNT)
+            buttons[i] = input_sources[p->vibration_button[i]].button;
+        configured |= buttons[i];
+    }
     s->last_buttons = held;
-    return s->active_button ? p->vibration_type : -1;
+    /* What is let go, or no longer a slot's, stops; nothing plays while inactive,
+     * and a button held through it is no fresh press after. */
+    s->latched &= held & configured;
+    if (!active)
+    {
+        s->latched = 0;
+        return -1;
+    }
+    for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)
+        if (buttons[i] & pressed)
+        {
+            s->latched |= buttons[i];
+            s->recent = (int)i;
+        }
+    if (!s->latched) return -1;
+    /* The last pressed was let go: another still held takes over. */
+    if (s->recent < 0 || s->recent >= INPUT_VIBRATION_SLOTS || !(buttons[s->recent] & s->latched))
+        for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)
+            if (buttons[i] & s->latched)
+            {
+                s->recent = (int)i;
+                break;
+            }
+    return p->vibration_type[s->recent];
 }
 
 void input_shortcuts_step( const struct input_profile *p, struct input_shortcut_state *s, uint64_t held,
@@ -472,10 +506,16 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
     p->keyboard_auto = setting( kv, "keyboard-auto", p->keyboard_auto, 0, 1 );
     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );
-    p->vibration_button = setting( kv, "vibration-button", p->vibration_button,
-                                   INPUT_VIBRATION_BUTTON_NONE, INPUT_VIBRATION_BUTTON_COUNT - 1 );
-    p->vibration_type = setting( kv, "vibration-type", p->vibration_type,
-                                 0, INPUT_VIBRATION_TYPE_COUNT - 1 );
+    for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)
+    {
+        char key[32];
+
+        input_vibration_key( i, 0, key, sizeof(key) );
+        p->vibration_button[i] = setting( kv, key, p->vibration_button[i],
+                                          INPUT_VIBRATION_BUTTON_NONE, INPUT_VIBRATION_BUTTON_COUNT - 1 );
+        input_vibration_key( i, 1, key, sizeof(key) );
+        p->vibration_type[i] = setting( kv, key, p->vibration_type[i], 0, INPUT_VIBRATION_TYPE_COUNT - 1 );
+    }
     /* A slot the file has replaces the one before it; "none" empties it. */
     for (unsigned int i = 0; i < INPUT_SHORTCUT_MAX; i++)
     {

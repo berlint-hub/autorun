@@ -26,6 +26,8 @@ enum input_vibration_type
 };
 #define INPUT_VIBRATION_BUTTON_NONE (-1)
 #define INPUT_VIBRATION_BUTTON_COUNT 16
+/* Buttons that vibrate while held, each with its own type. */
+#define INPUT_VIBRATION_SLOTS 4
 
 enum input_mode { INPUT_CONTROLLER = 1, INPUT_KEYBOARD_MOUSE };
 enum input_mouse_code
@@ -70,14 +72,15 @@ struct input_profile
     int mode, face_layout, deadzone[2], keyboard_auto;
     unsigned int left_inherit, pad_custom;
     int mouse_speed;   /* percent of the built-in cursor speed; 100 is the default */
-    int vibration_button; /* input_sources index, or INPUT_VIBRATION_BUTTON_NONE */
-    int vibration_type;   /* enum input_vibration_type */
+    int vibration_button[INPUT_VIBRATION_SLOTS]; /* input_sources index, or INPUT_VIBRATION_BUTTON_NONE */
+    int vibration_type[INPUT_VIBRATION_SLOTS];   /* enum input_vibration_type */
     struct input_shortcut shortcuts[INPUT_SHORTCUT_MAX];
 };
 /* Vibration latches on a fresh press and stays active until release or an
  * inactive poll; last_buttons prevents a held button returning from a menu
- * from starting a new pattern. */
-struct input_vibration_state { uint64_t last_buttons, active_button; };
+ * from starting a new pattern. latched holds the slots' buttons pressed
+ * fresh and still held; recent is the slot pressed last, whose type plays. */
+struct input_vibration_state { uint64_t last_buttons, latched; int recent; };
 struct input_pad { uint64_t buttons; int axis[4]; };
 struct input_output
 {
@@ -112,8 +115,14 @@ int input_shortcut_parse( struct input_shortcut *shortcut, const char *text );
 int input_shortcut_save( struct launcher_kv *kv, unsigned int slot, const struct input_shortcut *shortcut );
 void input_shortcut_buttons_label( uint64_t buttons, char *out, size_t size );
 void input_shortcut_label( const struct input_shortcut *shortcut, char *out, size_t size );
+/* The type to play now (enum input_vibration_type), or -1 for none: that of
+ * the slot pressed last of those held since a fresh press, while active. */
 int input_vibration_step( const struct input_profile *profile, struct input_vibration_state *state,
                           uint64_t held, int active );
+/* A slot's key in a controls file, its button's or (type) its type's:
+ * "vibration-button" and "vibration-type" for the first, as they always
+ * were, "vibration-button-2" and so on for the others. */
+void input_vibration_key( unsigned int slot, int type, char *out, size_t size );
 /* One poll of the controller: the keys and mouse buttons the shortcuts held
  * type (added to keys and *mouse), the buttons the game must not see now
  * (*hidden: a - or + waiting for the rest of a shortcut, and the buttons of

@@ -29,7 +29,8 @@ static void mapping( void )
     assert(p.keys[2].code[0] == 0x20 && p.keys[3].code[0] == 0x46);
     assert(p.mode == INPUT_CONTROLLER && !p.face_layout && p.deadzone[0] == 5 && p.deadzone[1] == 5);
     assert(p.mouse_speed == INPUT_MOUSE_SPEED_DEFAULT);
-    assert(p.vibration_button == INPUT_VIBRATION_BUTTON_NONE && p.vibration_type == INPUT_VIBRATION_PULSE);
+    assert(p.vibration_button[0] == INPUT_VIBRATION_BUTTON_NONE && p.vibration_type[0] == INPUT_VIBRATION_PULSE &&
+           p.vibration_button[3] == INPUT_VIBRATION_BUTTON_NONE);
     assert(p.keys[16].code[0] == 'W' && p.keys[17].code[0] == 'S' && p.keys[18].code[0] == 'A' && p.keys[19].code[0] == 'D');
     /* The d-pad is the arrow keys, as the README promises; the left stick has
      * W A S D and the right stick moves the pointer. */
@@ -80,13 +81,13 @@ static void mapping( void )
     launcher_kv_set(&kv, "vibration-button", "1");
     launcher_kv_set(&kv, "vibration-type", "2");
     input_profile_apply(&p, &kv);
-    assert(p.vibration_button == 1 && p.vibration_type == INPUT_VIBRATION_HIGH);
+    assert(p.vibration_button[0] == 1 && p.vibration_type[0] == INPUT_VIBRATION_HIGH);
     launcher_kv_set(&kv, "vibration-button", "16"); /* Invalid button leaves previous selection. */
     input_profile_apply(&p, &kv);
-    assert(p.vibration_button == 1);
+    assert(p.vibration_button[0] == 1);
     {
         struct input_vibration_state vibration = {0};
-        p.vibration_type = INPUT_VIBRATION_LOW;
+        p.vibration_type[0] = INPUT_VIBRATION_LOW;
         assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
@@ -96,10 +97,59 @@ static void mapping( void )
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == -1);
         assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_LOW);
-        p.vibration_type = INPUT_VIBRATION_HIGH;
+        p.vibration_type[0] = INPUT_VIBRATION_HIGH;
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == INPUT_VIBRATION_HIGH);
-        p.vibration_button = INPUT_VIBRATION_BUTTON_NONE;
+        p.vibration_button[0] = INPUT_VIBRATION_BUTTON_NONE;
         assert(input_vibration_step(&p, &vibration, input_sources[1].button, 1) == -1);
+    }
+    {
+        /* Several buttons, each with its own: of those held, the last pressed
+         * plays; let go, one still held takes over. */
+        struct input_vibration_state vibration = {0};
+        const uint64_t b = input_sources[1].button, a = input_sources[0].button, zr = input_sources[7].button;
+        char key[32];
+
+        input_vibration_key(0, 0, key, sizeof(key));
+        assert(!strcmp(key, "vibration-button"));
+        input_vibration_key(2, 1, key, sizeof(key));
+        assert(!strcmp(key, "vibration-type-3"));
+        launcher_kv_set(&kv, "vibration-button", "1");
+        launcher_kv_set(&kv, "vibration-type", "1");
+        launcher_kv_set(&kv, "vibration-button-2", "0");
+        launcher_kv_set(&kv, "vibration-type-2", "2");
+        launcher_kv_set(&kv, "vibration-button-4", "7");
+        launcher_kv_set(&kv, "vibration-type-4", "0");
+        launcher_kv_set(&kv, "vibration-type-3", "9");  /* out of range: stays */
+        input_profile_apply(&p, &kv);
+        assert(p.vibration_button[0] == 1 && p.vibration_type[0] == INPUT_VIBRATION_LOW);
+        assert(p.vibration_button[1] == 0 && p.vibration_type[1] == INPUT_VIBRATION_HIGH);
+        assert(p.vibration_button[2] == INPUT_VIBRATION_BUTTON_NONE && p.vibration_type[2] == INPUT_VIBRATION_PULSE);
+        assert(p.vibration_button[3] == 7 && p.vibration_type[3] == INPUT_VIBRATION_PULSE);
+        assert(input_vibration_step(&p, &vibration, b, 1) == INPUT_VIBRATION_LOW);
+        assert(input_vibration_step(&p, &vibration, b | a, 1) == INPUT_VIBRATION_HIGH);
+        assert(input_vibration_step(&p, &vibration, b | a | zr, 1) == INPUT_VIBRATION_PULSE);
+        assert(input_vibration_step(&p, &vibration, b | a, 1) == INPUT_VIBRATION_LOW);   /* the lowest slot held */
+        assert(input_vibration_step(&p, &vibration, a, 1) == INPUT_VIBRATION_HIGH);
+        assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+        /* Held through an inactive poll: neither is a fresh press after. */
+        assert(input_vibration_step(&p, &vibration, a | b, 1) == INPUT_VIBRATION_HIGH);
+        assert(input_vibration_step(&p, &vibration, a | b, 0) == -1);
+        assert(input_vibration_step(&p, &vibration, a | b, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, a, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, a | zr, 1) == INPUT_VIBRATION_PULSE);
+        /* A slot taken out while its button is held stops it. */
+        p.vibration_button[3] = INPUT_VIBRATION_BUTTON_NONE;
+        assert(input_vibration_step(&p, &vibration, a | zr, 1) == -1);
+        assert(input_vibration_step(&p, &vibration, 0, 1) == -1);
+        for (unsigned int i = 1; i < INPUT_VIBRATION_SLOTS; i++)
+        {
+            input_vibration_key(i, 0, key, sizeof(key));
+            launcher_kv_set(&kv, key, NULL);
+            input_vibration_key(i, 1, key, sizeof(key));
+            launcher_kv_set(&kv, key, NULL);
+        }
+        input_profile_defaults(&p, 1);
+        input_profile_apply(&p, &kv);
     }
     launcher_kv_set(&kv, "key.LUP", "none");
     input_profile_apply(&p, &kv);
@@ -213,7 +263,7 @@ static void persistence( void )
     strcpy(saved,path);
     snprintf(game,sizeof(game),"%s/Game.exe",root);
     assert(input_profile_program(root,game,1,&p,&kv,path,sizeof(path)));
-    assert(p.mode==2 && p.deadzone[0]==15 && p.vibration_button==8 && p.vibration_type==INPUT_VIBRATION_LOW);
+    assert(p.mode==2 && p.deadzone[0]==15 && p.vibration_button[0]==8 && p.vibration_type[0]==INPUT_VIBRATION_LOW);
     launcher_kv_set(&kv,"vibration-type","2");
     launcher_kv_set(&kv,"d3d","dxvk");
     launcher_kv_set(&kv,"left-deadzone","25");
@@ -223,7 +273,7 @@ static void persistence( void )
     assert(input_profile_save(&kv,path));
     assert(input_profile_program(root,game,1,&p,&kv,path,sizeof(path)));
     assert(p.deadzone[0]==25 && !p.keyboard_auto && p.keys[0].count==2 &&
-           p.vibration_button==8 && p.vibration_type==INPUT_VIBRATION_HIGH);
+           p.vibration_button[0]==8 && p.vibration_type[0]==INPUT_VIBRATION_HIGH);
     assert(launcher_kv_get(&kv,"d3d",text,sizeof(text)) && !strcmp(text,"dxvk"));
     assert(launcher_kv_set(&kv,"left-deadzone",NULL));
     assert(launcher_kv_set(&kv,"keyboard-auto",NULL));

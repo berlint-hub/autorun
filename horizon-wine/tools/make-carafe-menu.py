@@ -440,6 +440,23 @@ def build_menu(horizon_wine: Path) -> str:
         "Select the pulse, low, or high vibration used while the chosen button is held.",
         [("0", "Pulse"), ("1", "Low"), ("2", "High")],
     )
+    # Up to four buttons vibrate, each with its own style (input_vibration_key):
+    # of several held, the one pressed last plays.
+    for slot in range(2, 5):
+        emit_setting(
+            lines, f"vibration-button-{slot}", "keys", f"vibration-button-{slot}", "now", 0,
+            "show:input-mode=0", "-",
+            f"Vibration button {slot}",
+            "Another button that vibrates while held, with its own style. Of several held, the one pressed last "
+            "plays. Select None to leave this one out.",
+            vibration_values,
+        )
+        emit_setting(
+            lines, f"vibration-type-{slot}", "keys", f"vibration-type-{slot}", "now", 0, "show:input-mode=0", "-",
+            f"Vibration style {slot}",
+            f"The pulse, low, or high vibration used while vibration button {slot} is held.",
+            [("0", "Pulse"), ("1", "Low"), ("2", "High")],
+        )
 
     # --- Section: Graphics ---------------------------------------------------
     lines.append(f"section\tgraphics\t{t15('Graphics', CARAFE.same('Graphics', carafe['sections']['graphics']))}")

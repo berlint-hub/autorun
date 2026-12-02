@@ -186,8 +186,8 @@ int main(void)
         assert(!state.connected);
 
         input_profile_defaults( &wine_nx_input_profile, 1 );
-        wine_nx_input_profile.vibration_button = 1; /* The physical B button. */
-        wine_nx_input_profile.vibration_type = INPUT_VIBRATION_LOW;
+        wine_nx_input_profile.vibration_button[0] = 1; /* The physical B button. */
+        wine_nx_input_profile.vibration_type[0] = INPUT_VIBRATION_LOW;
         mock_style_set = HidNpadStyleTag_NpadFullKey;
         mock_buttons = 0;
         state.index = 0;
@@ -208,7 +208,7 @@ int main(void)
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!mock_vibration.amp_low && !mock_vibration.amp_high); /* Release stops the configured pattern. */
 
-        wine_nx_input_profile.vibration_type = INPUT_VIBRATION_HIGH;
+        wine_nx_input_profile.vibration_type[0] = INPUT_VIBRATION_HIGH;
         mock_buttons = NX_PAD_B;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!mock_vibration.amp_low && mock_vibration.amp_high == 0.55f);
@@ -219,7 +219,7 @@ int main(void)
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(!mock_vibration.amp_low && !mock_vibration.amp_high);
 
-        wine_nx_input_profile.vibration_type = INPUT_VIBRATION_PULSE;
+        wine_nx_input_profile.vibration_type[0] = INPUT_VIBRATION_PULSE;
         mock_buttons = NX_PAD_B;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(mock_vibration.amp_low == 0.18f && mock_vibration.amp_high == 0.48f);

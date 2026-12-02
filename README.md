@@ -270,7 +270,7 @@ settings, values and pages used to be English only; they now carry Carafe's
 texts in Russian, Simplified and Traditional Chinese, Japanese, Korean,
 French, Canadian French, German, Italian, Spanish, Latin American Spanish,
 Dutch, Portuguese and Brazilian Portuguese, for the settings both menus have:
-91 of the 144, with their values. What only Autorun has stays English there
+91 of the 150, with their values. What only Autorun has stays English there
 (among it 26 DXVK and 10 FEX options), and English itself reads as before. A
 console set to any other language gets English. The launcher is English only.
 
@@ -368,8 +368,12 @@ buttons, and **−** or **+** pressed alone still reaches it, a moment later.
 The runtime's own combinations below cannot be shortcuts. In a running game
 the settings menu (**−**, **+**, **L** and **R** together) sets them too: in
 its **Controls** tab, **X** opens **Shortcuts and vibration**, where a slot
-takes its buttons and then its keys, at once, with the vibration button and
-its type.
+takes its buttons and then its keys, at once, with the vibration buttons.
+
+**Vibration** in the same Controls menu makes the controller vibrate while a
+button is held: up to four buttons (**Vibration 1** to **4**), each with its
+own type, a pulse, a low-frequency rumble or a higher-frequency one. Of
+several held, the one pressed last plays.
 
 **Hold + and − together for a second** to close a game.
 
