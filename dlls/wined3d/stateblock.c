@@ -1910,6 +1910,12 @@ void CDECL wined3d_stateblock_set_texture(struct wined3d_stateblock *stateblock,
         return;
     }
 
+    if (stateblock->type == WINED3D_SBT_PRIMARY && prev == texture)
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
+
     if (texture)
         wined3d_texture_incref(texture);
     if (prev)
@@ -1929,6 +1935,13 @@ void CDECL wined3d_stateblock_set_transform(struct wined3d_stateblock *statebloc
     TRACE("%.8e %.8e %.8e %.8e\n", matrix->_21, matrix->_22, matrix->_23, matrix->_24);
     TRACE("%.8e %.8e %.8e %.8e\n", matrix->_31, matrix->_32, matrix->_33, matrix->_34);
     TRACE("%.8e %.8e %.8e %.8e\n", matrix->_41, matrix->_42, matrix->_43, matrix->_44);
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.transforms[d3dts], matrix, sizeof(*matrix)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
 
     stateblock->stateblock_state.transforms[d3dts] = *matrix;
     stateblock->changed.transform[d3dts >> 5] |= 1u << (d3dts & 0x1f);
@@ -1979,6 +1992,13 @@ void CDECL wined3d_stateblock_set_material(struct wined3d_stateblock *stateblock
         const struct wined3d_material *material)
 {
     TRACE("stateblock %p, material %p.\n", stateblock, material);
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.material, material, sizeof(*material)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
 
     stateblock->stateblock_state.material = *material;
     stateblock->changed.material = TRUE;

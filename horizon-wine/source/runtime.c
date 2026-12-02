@@ -2829,7 +2829,7 @@ static const char runtime_environment[] =
     /* Wine's data directory, the card's share/wine (WINE_NX_RUNTIME_DOS_ROOT):
      * mscoree looks for Wine Mono in its mono/wine-mono-<version>. */
     "WINEDATADIR=\\??\\Z:\\switch\\wine\\share\\wine\0"
-    "WINE_D3D_CONFIG=cs_spin_count=64,explicit_buffer_flush=1\0"
+    "WINE_D3D_CONFIG=cs_spin_count=512,explicit_buffer_flush=1\0"
     "WINE_NX_GRAPHICS_PATH=\0"
     "WINE_NX_WINDOW_PICTURE_EVENT=\0";
 
