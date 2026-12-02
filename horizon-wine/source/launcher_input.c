@@ -517,8 +517,8 @@ static const struct
     { NULL, "Shortcuts",
       "Two buttons together type keys, or double-press a D-pad direction within 250 ms. The first direction is "
       "delayed briefly and passed through if there is no second press." },
-    { "vibration-button", "Vibration button", "Play a short controller vibration on each fresh press of this physical button." },
-    { "vibration-type", "Vibration type", "Choose a pulse, a low-frequency rumble, or a higher-frequency rumble for the selected button." },
+    { "vibration-button", "Vibration button", "The controller vibrates while this button is held. None turns it off." },
+    { "vibration-type", "Vibration type", "A pulse, a low-frequency rumble, or a higher-frequency rumble while the button is held." },
 };
 
 static int option_count( int row )

@@ -283,6 +283,9 @@ jobs:
           # The rows for Carafe's builds: what the menu shows for each DXVK
           # and FEX build, against the launcher's and the runtime's own rules.
           python3 horizon-wine/tests/check_menu_builds.py
+          # The controller shortcuts the menu sets, in the game's keys file
+          # and the running game (tests/carafe_shortcuts.c).
+          python3 horizon-wine/tests/check_carafe_shortcuts.py
           commit=$(python3 -c "import json; print(json.load(open('horizon-wine/tools/carafe-menu-texts.json'))['commit'])")
           git init -q "$RUNNER_TEMP/carafe-source"
           git -C "$RUNNER_TEMP/carafe-source" fetch -q --depth 1 https://github.com/carafe-nx/carafe.git "$commit"

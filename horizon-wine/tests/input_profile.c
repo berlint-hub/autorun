@@ -461,6 +461,35 @@ static void shortcuts(void)
     assert(r.hidden == B_UP && !r.extra && !held(r.keys, 0x31));
     r = step(&p, &st, 0, 10270);
     assert(r.extra == B_UP && !held(r.keys, 0x31));
+
+    /* A chord with the direction (- + D-pad up) takes it: the double tap of
+     * D-pad up neither types nor gives the game a tap of it afterwards,
+     * whichever of the two was pressed first. */
+    input_profile_defaults(&p, 1);
+    memset(&st, 0, sizeof(st));
+    assert(input_shortcut_parse(&p.shortcuts[0], "MINUS+UP:0x74"));
+    assert(input_shortcut_parse(&p.shortcuts[1], "DOUBLE:UP:0x31"));
+    r = step(&p, &st, B_MINUS, 11000);
+    r = step(&p, &st, B_MINUS | B_UP, 11050);
+    assert(held(r.keys, 0x74) && !held(r.keys, 0x31) && r.hidden == (B_MINUS | B_UP));
+    r = step(&p, &st, 0, 11100);
+    assert(!r.extra && !held(r.keys, 0x31));
+    r = step(&p, &st, 0, 11400);
+    assert(!r.extra && !held(r.keys, 0x31));
+    r = step(&p, &st, B_UP, 12000);
+    assert(r.hidden == B_UP);
+    r = step(&p, &st, B_UP | B_MINUS, 12050);
+    assert(held(r.keys, 0x74) && !held(r.keys, 0x31));
+    r = step(&p, &st, 0, 12100);
+    assert(!r.extra);
+    r = step(&p, &st, 0, 12400);
+    assert(!r.extra && !held(r.keys, 0x31));
+    /* The double tap still works after it. */
+    r = step(&p, &st, B_UP, 13000);
+    r = step(&p, &st, 0, 13050);
+    r = step(&p, &st, B_UP, 13100);
+    assert(held(r.keys, 0x31) && r.hidden == B_UP);
+    r = step(&p, &st, 0, 13150);
 }
 
 int main(void)

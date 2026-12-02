@@ -36,8 +36,10 @@
 #define NX_SPEAKER_LIMIT 30000.0f
 #define NX_SPEAKER_LIMIT_RANGE (32767.0f - NX_SPEAKER_LIMIT)
 /* nx_pump runs about every 5 ms; checking 20 times keeps route changes quick
- * without making an IPC request for every audio buffer. */
+ * without making an IPC request for every audio buffer. A service that would
+ * not open is asked again after about two seconds, not every 100 ms. */
 #define NX_TARGET_POLL_PUMPS 20
+#define NX_TARGET_RETRY_PUMPS 400
 struct nx_audio_stream
 {
     struct nx_audio_stream *next;
@@ -68,6 +70,35 @@ static float crossfeed_lowpass[2];
 static float speaker_bass_lowpass[2], speaker_presence_lowpass[2];
 static struct nx_audio_stream *nx_stream(stream_handle handle) { return (void *)(UINT_PTR)handle; }
 
+/* The programs of a card run one after another in the loader's one process
+ * (the launcher, a game on either runtime, the error screen), and a service a
+ * program leaves open stays open in it (runtime.c, the floating keyboard's
+ * font): every game started would leave an audctl session behind until the
+ * service had none to give. Closed when the program ends; skipped if the
+ * audio thread still holds the lock, as the font's is. */
+static void nx_audctl_release(void)
+{
+    if (pthread_mutex_trylock(&audio_lock)) return;
+    if (audctl_initialized) audctlExit();
+    audctl_initialized = FALSE;
+    pthread_mutex_unlock(&audio_lock);
+}
+
+static BOOL nx_audctl_open(void)
+{
+    static BOOL registered;
+
+    if (audctl_initialized) return TRUE;
+    if (R_FAILED(audctlInitialize())) return FALSE;
+    audctl_initialized = TRUE;
+    if (!registered)
+    {
+        registered = TRUE;
+        atexit(nx_audctl_release);
+    }
+    return TRUE;
+}
+
 static NTSTATUS nx_not_implemented(void *args) { (void)args; return STATUS_NOT_IMPLEMENTED; }
 static NTSTATUS nx_process_attach(void *args) { (void)args; return STATUS_SUCCESS; }
 static NTSTATUS nx_test_connect(void *args)
@@ -86,7 +117,7 @@ static NTSTATUS nx_test_connect(void *args)
         if (automatic_audio_profile)
         {
             handheld_speaker_clarity = FALSE;
-            if (!audctl_initialized && R_SUCCEEDED(audctlInitialize())) audctl_initialized = TRUE;
+            nx_audctl_open();
             active_audio_target = AudioTarget_Invalid;
             target_poll_pumps = 0;
         }
@@ -388,12 +419,8 @@ static void nx_poll_audio_target(void)
             target_poll_pumps--;
             return;
         }
-        target_poll_pumps = NX_TARGET_POLL_PUMPS;
-        if (R_SUCCEEDED(audctlInitialize()))
-        {
-            audctl_initialized = TRUE;
-            target_poll_pumps = 0;
-        }
+        target_poll_pumps = NX_TARGET_RETRY_PUMPS;
+        if (nx_audctl_open()) target_poll_pumps = 0;
     }
     if (audctl_initialized)
     {

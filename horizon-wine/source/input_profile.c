@@ -350,6 +350,17 @@ void input_shortcuts_step( const struct input_profile *p, struct input_shortcut_
             s->double_output_until[i] = 0;
             continue;
         }
+        /* A chord with the direction (- + D-pad up) took it: no press of it
+         * waits for a second one, and no tap of it is given to the game
+         * after, whichever of the two was pressed first. */
+        if ((active | s->spent) & button)
+        {
+            s->double_pending &= ~slot;
+            s->double_released &= ~slot;
+            s->double_replay &= ~slot;
+            if (now < s->double_output_until[i]) input_shortcut_emit_binding( &shortcut->keys, keys, mouse );
+            continue;
+        }
         if ((s->double_pending & slot) && now - s->double_since[i] >= INPUT_SHORTCUT_DOUBLE_TAP_NS)
         {
             s->double_pending &= ~slot;
