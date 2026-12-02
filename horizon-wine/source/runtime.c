@@ -5890,7 +5890,6 @@ int main( int argc, char **argv )
             wine_nx_lazy_file_views = 1;
     }
 
-    horizon_server_profile_enabled = runtime_profile;
     open_game_log( target );
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
@@ -6101,16 +6100,6 @@ int main( int argc, char **argv )
     log_line( "[INIT] Wine paths/unix bridge ready" );
     virtual_init();
     log_line( "[INIT] virtual memory ready" );
-    /* After the launcher, where X may have turned it on or off, and after the
-     * guest's reservations: libnx puts the sampler's stack at random in its
-     * stack region, which on the 32-bit forwarder is where images go. Started
-     * before them, a native mapping made before the image took 0x2762000,
-     * inside the 0x400000-0x28f1000 Guitar Hero III cannot be moved from. */
-    if (runtime_profile)
-    {
-        extern void wine_nx_profile_start( void );
-        wine_nx_profile_start();
-    }
     server_init_process( virtual_alloc_first_thread_data() );
     log_line( "[INIT] server process initialized" );
 
@@ -6195,6 +6184,16 @@ int main( int argc, char **argv )
             }
             park_forever();
         }
+    }
+
+    /* Profiling creates a native sampler thread and instruments server calls.
+     * Keep both out of the first PE section mapping and process initialization:
+     * those paths must finish before optional profiling can perturb startup. */
+    horizon_server_profile_enabled = runtime_profile;
+    if (runtime_profile)
+    {
+        extern void wine_nx_profile_start( void );
+        wine_nx_profile_start();
     }
 
     /* With the image mapped, so no thread-local page can be put where it has

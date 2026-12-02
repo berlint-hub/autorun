@@ -176,7 +176,7 @@ jobs:
                        check_horizon_thread_fds check_horizon_thread_handles check_horizon_topology \
                        check_kernel_context check_kernel_hold check_key_names check_mouse_filter \
                        check_native_heap check_native_stack check_pe_release check_pointer_events \
-                       check_popup_restore check_positioned_io check_prince_resolution check_qpc_base \
+                       check_popup_restore check_positioned_io check_prince_resolution check_profiler_startup check_qpc_base \
                        check_quartz_empty_categories check_raw_mouse check_render_overhead \
                        check_resource_forks check_runtime_symbols check_select_wait check_setup_boot \
                        check_slow_server_calls check_static_unix_libs check_swap_game check_swap_native check_swap_threads \
