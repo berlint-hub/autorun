@@ -2389,6 +2389,11 @@ static HRESULT WINAPI d3d9_device_SetTransform(IDirect3DDevice9Ex *iface,
 
     TRACE("iface %p, state %#x, matrix %p.\n", iface, state, matrix);
 
+    if (!device->multithreaded && !device->recording
+            && (unsigned int)state < ARRAY_SIZE(device->stateblock_state->transforms)
+            && !memcmp(&device->stateblock_state->transforms[state], matrix, sizeof(*matrix)))
+        return D3D_OK;
+
     /* Note: D3DMATRIX is compatible with struct wined3d_matrix. */
     wined3d_mutex_lock();
     wined3d_stateblock_set_transform(device->update_state,
@@ -2476,6 +2481,10 @@ static HRESULT WINAPI d3d9_device_SetMaterial(IDirect3DDevice9Ex *iface, const D
     struct d3d9_device *device = impl_from_IDirect3DDevice9Ex(iface);
 
     TRACE("iface %p, material %p.\n", iface, material);
+
+    if (!device->multithreaded && !device->recording
+            && !memcmp(&device->stateblock_state->material, material, sizeof(*material)))
+        return D3D_OK;
 
     /* Note: D3DMATERIAL9 is compatible with struct wined3d_material. */
     wined3d_mutex_lock();

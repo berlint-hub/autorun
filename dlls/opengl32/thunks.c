@@ -3917,7 +3917,7 @@ static void WINAPI glBindVertexArray( GLuint array )
     struct glBindVertexArray_params args = { .teb = NtCurrentTeb(), .array = array };
     NTSTATUS status;
     TRACE( "array %d\n", array );
-    if ((status = UNIX_CALL( glBindVertexArray, &args ))) WARN( "glBindVertexArray returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBindVertexArray, &args ))) WARN( "glBindVertexArray returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -26683,7 +26683,7 @@ static void WINAPI glVertexAttribIPointer( GLuint index, GLint size, GLenum type
     struct glVertexAttribIPointer_params args = { .teb = NtCurrentTeb(), .index = index, .size = size, .type = type, .stride = stride, .pointer = pointer };
     NTSTATUS status;
     TRACE( "index %d, size %d, type %d, stride %d, pointer %p\n", index, size, type, stride, pointer );
-    if ((status = UNIX_CALL( glVertexAttribIPointer, &args ))) WARN( "glVertexAttribIPointer returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glVertexAttribIPointer, &args ))) WARN( "glVertexAttribIPointer returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 

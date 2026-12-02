@@ -170,6 +170,8 @@ my %manual_win_functions =
 # value until a draw call, which is not deferred.
 my %deferred_calls =
     (
+    "glBindVertexArray" => "",
+    "glVertexAttribIPointer" => "",
     "glUseProgram" => "",
     "glUniform1i" => "",
     "glUniform1f" => "",
