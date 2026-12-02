@@ -24,9 +24,9 @@
 #define NX_MAX_CHANNELS 8
 /* A 12% opposite-ear blend below roughly 650 Hz; both gains sum to one, so
  * centered material keeps its level and the effect does not add headroom. */
-#define NX_CROSSFEED_GAIN 0.12f
+#define NX_CROSSFEED_GAIN 0.25f
 #define NX_CROSSFEED_DIRECT (1.0f - NX_CROSSFEED_GAIN)
-#define NX_CROSSFEED_ALPHA 0.08f
+#define NX_CROSSFEED_ALPHA 0.12f
 /* Gentle handheld-speaker voicing: attenuate deep bass and lift upper detail
  * slightly. Filter histories persist across the 10 ms output chunks. */
 #define NX_SPEAKER_BASS_ALPHA 0.013f
