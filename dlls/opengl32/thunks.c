@@ -1786,7 +1786,7 @@ void WINAPI glPixelStorei( GLenum pname, GLint param )
     struct glPixelStorei_params args = { .teb = NtCurrentTeb(), .pname = pname, .param = param };
     NTSTATUS status;
     TRACE( "pname %d, param %d\n", pname, param );
-    if ((status = UNIX_CALL( glPixelStorei, &args ))) WARN( "glPixelStorei returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glPixelStorei, &args ))) WARN( "glPixelStorei returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -2772,7 +2772,7 @@ void WINAPI glTexParameteri( GLenum target, GLenum pname, GLint param )
     struct glTexParameteri_params args = { .teb = NtCurrentTeb(), .target = target, .pname = pname, .param = param };
     NTSTATUS status;
     TRACE( "target %d, pname %d, param %d\n", target, pname, param );
-    if ((status = UNIX_CALL( glTexParameteri, &args ))) WARN( "glTexParameteri returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glTexParameteri, &args ))) WARN( "glTexParameteri returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -3504,7 +3504,7 @@ static void WINAPI glBindBufferBase( GLenum target, GLuint index, GLuint buffer 
     TRACE( "target %d, index %d, buffer %d\n", target, index, buffer );
     if (!alloc_map_context_object( OBJ_TYPE_BUFFER, &buffer, FALSE )) return;
     args.buffer = buffer;
-    if ((status = UNIX_CALL( glBindBufferBase, &args ))) WARN( "glBindBufferBase returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBindBufferBase, &args ))) WARN( "glBindBufferBase returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -3559,7 +3559,7 @@ static void WINAPI glBindBufferRange( GLenum target, GLuint index, GLuint buffer
     TRACE( "target %d, index %d, buffer %d, offset %Id, size %Id\n", target, index, buffer, offset, size );
     if (!alloc_map_context_object( OBJ_TYPE_BUFFER, &buffer, FALSE )) return;
     args.buffer = buffer;
-    if ((status = UNIX_CALL( glBindBufferRange, &args ))) WARN( "glBindBufferRange returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBindBufferRange, &args ))) WARN( "glBindBufferRange returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -3661,7 +3661,7 @@ static void WINAPI glBindFramebuffer( GLenum target, GLuint framebuffer )
     TRACE( "target %d, framebuffer %d\n", target, framebuffer );
     if (!alloc_map_context_object( OBJ_TYPE_FRAMEBUFFER, &framebuffer, FALSE )) return;
     args.framebuffer = framebuffer;
-    if ((status = UNIX_CALL( glBindFramebuffer, &args ))) WARN( "glBindFramebuffer returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBindFramebuffer, &args ))) WARN( "glBindFramebuffer returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -3810,7 +3810,7 @@ static void WINAPI glBindSampler( GLuint unit, GLuint sampler )
     TRACE( "unit %d, sampler %d\n", unit, sampler );
     if (!alloc_map_context_object( OBJ_TYPE_SAMPLER, &sampler, FALSE )) return;
     args.sampler = sampler;
-    if ((status = UNIX_CALL( glBindSampler, &args ))) WARN( "glBindSampler returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBindSampler, &args ))) WARN( "glBindSampler returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -4123,7 +4123,7 @@ static void WINAPI glBlendColor( GLfloat red, GLfloat green, GLfloat blue, GLflo
     struct glBlendColor_params args = { .teb = NtCurrentTeb(), .red = red, .green = green, .blue = blue, .alpha = alpha };
     NTSTATUS status;
     TRACE( "red %f, green %f, blue %f, alpha %f\n", red, green, blue, alpha );
-    if ((status = UNIX_CALL( glBlendColor, &args ))) WARN( "glBlendColor returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBlendColor, &args ))) WARN( "glBlendColor returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -4177,7 +4177,7 @@ static void WINAPI glBlendEquationSeparate( GLenum modeRGB, GLenum modeAlpha )
     struct glBlendEquationSeparate_params args = { .teb = NtCurrentTeb(), .modeRGB = modeRGB, .modeAlpha = modeAlpha };
     NTSTATUS status;
     TRACE( "modeRGB %d, modeAlpha %d\n", modeRGB, modeAlpha );
-    if ((status = UNIX_CALL( glBlendEquationSeparate, &args ))) WARN( "glBlendEquationSeparate returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBlendEquationSeparate, &args ))) WARN( "glBlendEquationSeparate returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -4249,7 +4249,7 @@ static void WINAPI glBlendFuncSeparate( GLenum sfactorRGB, GLenum dfactorRGB, GL
     struct glBlendFuncSeparate_params args = { .teb = NtCurrentTeb(), .sfactorRGB = sfactorRGB, .dfactorRGB = dfactorRGB, .sfactorAlpha = sfactorAlpha, .dfactorAlpha = dfactorAlpha };
     NTSTATUS status;
     TRACE( "sfactorRGB %d, dfactorRGB %d, sfactorAlpha %d, dfactorAlpha %d\n", sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha );
-    if ((status = UNIX_CALL( glBlendFuncSeparate, &args ))) WARN( "glBlendFuncSeparate returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glBlendFuncSeparate, &args ))) WARN( "glBlendFuncSeparate returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -4865,7 +4865,7 @@ static void WINAPI glClipControl( GLenum origin, GLenum depth )
     struct glClipControl_params args = { .teb = NtCurrentTeb(), .origin = origin, .depth = depth };
     NTSTATUS status;
     TRACE( "origin %d, depth %d\n", origin, depth );
-    if ((status = UNIX_CALL( glClipControl, &args ))) WARN( "glClipControl returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glClipControl, &args ))) WARN( "glClipControl returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -5108,7 +5108,7 @@ static void WINAPI glColorMaski( GLuint index, GLboolean r, GLboolean g, GLboole
     struct glColorMaski_params args = { .teb = NtCurrentTeb(), .index = index, .r = r, .g = g, .b = b, .a = a };
     NTSTATUS status;
     TRACE( "index %d, r %d, g %d, b %d, a %d\n", index, r, g, b, a );
-    if ((status = UNIX_CALL( glColorMaski, &args ))) WARN( "glColorMaski returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glColorMaski, &args ))) WARN( "glColorMaski returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -6915,7 +6915,7 @@ static void WINAPI glDepthRangeArrayv( GLuint first, GLsizei count, const GLdoub
     struct glDepthRangeArrayv_params args = { .teb = NtCurrentTeb(), .first = first, .count = count, .v = v };
     NTSTATUS status;
     TRACE( "first %d, count %d, v %p\n", first, count, v );
-    if ((status = UNIX_CALL( glDepthRangeArrayv, &args ))) WARN( "glDepthRangeArrayv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glDepthRangeArrayv, &args, v, args.count * 2 * sizeof(GLdouble) ))) WARN( "glDepthRangeArrayv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -7108,7 +7108,7 @@ static void WINAPI glDisablei( GLenum target, GLuint index )
     struct glDisablei_params args = { .teb = NtCurrentTeb(), .target = target, .index = index };
     NTSTATUS status;
     TRACE( "target %d, index %d\n", target, index );
-    if ((status = UNIX_CALL( glDisablei, &args ))) WARN( "glDisablei returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glDisablei, &args ))) WARN( "glDisablei returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -7207,7 +7207,7 @@ static void WINAPI glDrawBuffers( GLsizei n, const GLenum *bufs )
     struct glDrawBuffers_params args = { .teb = NtCurrentTeb(), .n = n, .bufs = bufs };
     NTSTATUS status;
     TRACE( "n %d, bufs %p\n", n, bufs );
-    if ((status = UNIX_CALL( glDrawBuffers, &args ))) WARN( "glDrawBuffers returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glDrawBuffers, &args, bufs, args.n * sizeof(GLenum) ))) WARN( "glDrawBuffers returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -7680,7 +7680,7 @@ static void WINAPI glEnablei( GLenum target, GLuint index )
     struct glEnablei_params args = { .teb = NtCurrentTeb(), .target = target, .index = index };
     NTSTATUS status;
     TRACE( "target %d, index %d\n", target, index );
-    if ((status = UNIX_CALL( glEnablei, &args ))) WARN( "glEnablei returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glEnablei, &args ))) WARN( "glEnablei returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -8507,7 +8507,7 @@ static void WINAPI glFramebufferTexture2D( GLenum target, GLenum attachment, GLe
     NTSTATUS status;
     TRACE( "target %d, attachment %d, textarget %d, texture %d, level %d\n", target, attachment, textarget, texture, level );
     args.texture = *map_context_objects( OBJ_TYPE_TEXTURE, 1, &texture );
-    if ((status = UNIX_CALL( glFramebufferTexture2D, &args ))) WARN( "glFramebufferTexture2D returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glFramebufferTexture2D, &args ))) WARN( "glFramebufferTexture2D returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -17299,7 +17299,7 @@ static void WINAPI glPatchParameteri( GLenum pname, GLint value )
     struct glPatchParameteri_params args = { .teb = NtCurrentTeb(), .pname = pname, .value = value };
     NTSTATUS status;
     TRACE( "pname %d, value %d\n", pname, value );
-    if ((status = UNIX_CALL( glPatchParameteri, &args ))) WARN( "glPatchParameteri returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glPatchParameteri, &args ))) WARN( "glPatchParameteri returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -17760,7 +17760,7 @@ static void WINAPI glPointParameteri( GLenum pname, GLint param )
     struct glPointParameteri_params args = { .teb = NtCurrentTeb(), .pname = pname, .param = param };
     NTSTATUS status;
     TRACE( "pname %d, param %d\n", pname, param );
-    if ((status = UNIX_CALL( glPointParameteri, &args ))) WARN( "glPointParameteri returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glPointParameteri, &args ))) WARN( "glPointParameteri returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -20525,7 +20525,7 @@ static void WINAPI glSampleMaski( GLuint maskNumber, GLbitfield mask )
     struct glSampleMaski_params args = { .teb = NtCurrentTeb(), .maskNumber = maskNumber, .mask = mask };
     NTSTATUS status;
     TRACE( "maskNumber %d, mask %d\n", maskNumber, mask );
-    if ((status = UNIX_CALL( glSampleMaski, &args ))) WARN( "glSampleMaski returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glSampleMaski, &args ))) WARN( "glSampleMaski returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -20573,7 +20573,7 @@ static void WINAPI glSamplerParameterf( GLuint sampler, GLenum pname, GLfloat pa
     NTSTATUS status;
     TRACE( "sampler %d, pname %d, param %f\n", sampler, pname, param );
     args.sampler = *map_context_objects( OBJ_TYPE_SAMPLER, 1, &sampler );
-    if ((status = UNIX_CALL( glSamplerParameterf, &args ))) WARN( "glSamplerParameterf returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glSamplerParameterf, &args ))) WARN( "glSamplerParameterf returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -20593,7 +20593,7 @@ static void WINAPI glSamplerParameteri( GLuint sampler, GLenum pname, GLint para
     NTSTATUS status;
     TRACE( "sampler %d, pname %d, param %d\n", sampler, pname, param );
     args.sampler = *map_context_objects( OBJ_TYPE_SAMPLER, 1, &sampler );
-    if ((status = UNIX_CALL( glSamplerParameteri, &args ))) WARN( "glSamplerParameteri returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glSamplerParameteri, &args ))) WARN( "glSamplerParameteri returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -20630,7 +20630,7 @@ static void WINAPI glScissorArrayv( GLuint first, GLsizei count, const GLint *v 
     struct glScissorArrayv_params args = { .teb = NtCurrentTeb(), .first = first, .count = count, .v = v };
     NTSTATUS status;
     TRACE( "first %d, count %d, v %p\n", first, count, v );
-    if ((status = UNIX_CALL( glScissorArrayv, &args ))) WARN( "glScissorArrayv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glScissorArrayv, &args, v, args.count * 4 * sizeof(GLint) ))) WARN( "glScissorArrayv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -23419,7 +23419,7 @@ static void WINAPI glUniform1f( GLint location, GLfloat v0 )
     struct glUniform1f_params args = { .teb = NtCurrentTeb(), .location = location, .v0 = v0 };
     NTSTATUS status;
     TRACE( "location %d, v0 %f\n", location, v0 );
-    if ((status = UNIX_CALL( glUniform1f, &args ))) WARN( "glUniform1f returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glUniform1f, &args ))) WARN( "glUniform1f returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -23437,7 +23437,7 @@ static void WINAPI glUniform1fv( GLint location, GLsizei count, const GLfloat *v
     struct glUniform1fv_params args = { .teb = NtCurrentTeb(), .location = location, .count = count, .value = value };
     NTSTATUS status;
     TRACE( "location %d, count %d, value %p\n", location, count, value );
-    if ((status = UNIX_CALL( glUniform1fv, &args ))) WARN( "glUniform1fv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glUniform1fv, &args, value, args.count * sizeof(GLfloat) ))) WARN( "glUniform1fv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -23455,7 +23455,7 @@ static void WINAPI glUniform1i( GLint location, GLint v0 )
     struct glUniform1i_params args = { .teb = NtCurrentTeb(), .location = location, .v0 = v0 };
     NTSTATUS status;
     TRACE( "location %d, v0 %d\n", location, v0 );
-    if ((status = UNIX_CALL( glUniform1i, &args ))) WARN( "glUniform1i returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glUniform1i, &args ))) WARN( "glUniform1i returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -23509,7 +23509,7 @@ static void WINAPI glUniform1iv( GLint location, GLsizei count, const GLint *val
     struct glUniform1iv_params args = { .teb = NtCurrentTeb(), .location = location, .count = count, .value = value };
     NTSTATUS status;
     TRACE( "location %d, count %d, value %p\n", location, count, value );
-    if ((status = UNIX_CALL( glUniform1iv, &args ))) WARN( "glUniform1iv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glUniform1iv, &args, value, args.count * sizeof(GLint) ))) WARN( "glUniform1iv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -23833,7 +23833,7 @@ static void WINAPI glUniform3fv( GLint location, GLsizei count, const GLfloat *v
     struct glUniform3fv_params args = { .teb = NtCurrentTeb(), .location = location, .count = count, .value = value };
     NTSTATUS status;
     TRACE( "location %d, count %d, value %p\n", location, count, value );
-    if ((status = UNIX_CALL( glUniform3fv, &args ))) WARN( "glUniform3fv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glUniform3fv, &args, value, args.count * 3 * sizeof(GLfloat) ))) WARN( "glUniform3fv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -24031,7 +24031,7 @@ static void WINAPI glUniform4fv( GLint location, GLsizei count, const GLfloat *v
     struct glUniform4fv_params args = { .teb = NtCurrentTeb(), .location = location, .count = count, .value = value };
     NTSTATUS status;
     TRACE( "location %d, count %d, value %p\n", location, count, value );
-    if ((status = UNIX_CALL( glUniform4fv, &args ))) WARN( "glUniform4fv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glUniform4fv, &args, value, args.count * 4 * sizeof(GLfloat) ))) WARN( "glUniform4fv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -24103,7 +24103,7 @@ static void WINAPI glUniform4iv( GLint location, GLsizei count, const GLint *val
     struct glUniform4iv_params args = { .teb = NtCurrentTeb(), .location = location, .count = count, .value = value };
     NTSTATUS status;
     TRACE( "location %d, count %d, value %p\n", location, count, value );
-    if ((status = UNIX_CALL( glUniform4iv, &args ))) WARN( "glUniform4iv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glUniform4iv, &args, value, args.count * 4 * sizeof(GLint) ))) WARN( "glUniform4iv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -24385,7 +24385,7 @@ static void WINAPI glUniformMatrix4fv( GLint location, GLsizei count, GLboolean 
     struct glUniformMatrix4fv_params args = { .teb = NtCurrentTeb(), .location = location, .count = count, .transpose = transpose, .value = value };
     NTSTATUS status;
     TRACE( "location %d, count %d, transpose %d, value %p\n", location, count, transpose, value );
-    if ((status = UNIX_CALL( glUniformMatrix4fv, &args ))) WARN( "glUniformMatrix4fv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glUniformMatrix4fv, &args, value, args.count * 16 * sizeof(GLfloat) ))) WARN( "glUniformMatrix4fv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -24558,7 +24558,7 @@ static void WINAPI glUseProgram( GLuint program )
     NTSTATUS status;
     TRACE( "program %d\n", program );
     args.program = *map_context_objects( OBJ_TYPE_SHADER, 1, &program );
-    if ((status = UNIX_CALL( glUseProgram, &args ))) WARN( "glUseProgram returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glUseProgram, &args ))) WARN( "glUseProgram returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -26034,7 +26034,7 @@ static void WINAPI glVertexAttrib4f( GLuint index, GLfloat x, GLfloat y, GLfloat
     struct glVertexAttrib4f_params args = { .teb = NtCurrentTeb(), .index = index, .x = x, .y = y, .z = z, .w = w };
     NTSTATUS status;
     TRACE( "index %d, x %f, y %f, z %f, w %f\n", index, x, y, z, w );
-    if ((status = UNIX_CALL( glVertexAttrib4f, &args ))) WARN( "glVertexAttrib4f returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glVertexAttrib4f, &args ))) WARN( "glVertexAttrib4f returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -26269,7 +26269,7 @@ static void WINAPI glVertexAttribDivisor( GLuint index, GLuint divisor )
     struct glVertexAttribDivisor_params args = { .teb = NtCurrentTeb(), .index = index, .divisor = divisor };
     NTSTATUS status;
     TRACE( "index %d, divisor %d\n", index, divisor );
-    if ((status = UNIX_CALL( glVertexAttribDivisor, &args ))) WARN( "glVertexAttribDivisor returned %#lx\n", status );
+    if ((status = UNIX_DEFER( glVertexAttribDivisor, &args ))) WARN( "glVertexAttribDivisor returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -27800,7 +27800,7 @@ static void WINAPI glViewportArrayv( GLuint first, GLsizei count, const GLfloat 
     struct glViewportArrayv_params args = { .teb = NtCurrentTeb(), .first = first, .count = count, .v = v };
     NTSTATUS status;
     TRACE( "first %d, count %d, v %p\n", first, count, v );
-    if ((status = UNIX_CALL( glViewportArrayv, &args ))) WARN( "glViewportArrayv returned %#lx\n", status );
+    if ((status = UNIX_DEFER_DATA( glViewportArrayv, &args, v, args.count * 4 * sizeof(GLfloat) ))) WARN( "glViewportArrayv returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
