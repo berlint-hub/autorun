@@ -2536,6 +2536,14 @@ static int runtime_headphone_crossfeed;
 static int runtime_handheld_speaker_clarity;
 static int runtime_audio_auto_profile;
 
+/* The audio profile the program's audio driver gets (audio_unix.c), for [AUDIO]. */
+static const char *audio_profile_text( void )
+{
+    return runtime_audio_auto_profile ? "automatic output" :
+           runtime_handheld_speaker_clarity ? "handheld speakers" :
+           runtime_headphone_crossfeed ? "headphones (crossfeed)" : "neutral";
+}
+
 /* A setting, with the file it used to be for a card written by an earlier
  * build. The file is read only when the settings file has nothing to say, and
  * what it said is written into the settings file and the file itself taken
@@ -5340,9 +5348,7 @@ int main( int argc, char **argv )
     setenv( "WINE_NX_HEADPHONE_CROSSFEED", runtime_headphone_crossfeed ? "1" : "0", 1 );
     setenv( "WINE_NX_HANDHELD_SPEAKER_CLARITY", runtime_handheld_speaker_clarity ? "1" : "0", 1 );
     setenv( "WINE_NX_AUDIO_AUTO_PROFILE", runtime_audio_auto_profile ? "1" : "0", 1 );
-    log_line( "[AUDIO] profile %s", runtime_audio_auto_profile ? "automatic output" :
-              runtime_handheld_speaker_clarity ? "handheld speakers" :
-              runtime_headphone_crossfeed ? "headphones (crossfeed)" : "neutral" );
+    log_line( "[AUDIO] profile %s", audio_profile_text() );
     autorun = config_bool( "run-the-chosen-program", 0, "run-entry.txt", 0 );
     wine_nx_runtime_verbose = config_bool( "verbose-log", 0, "verbose.txt", 0 );
     /* Pinned GPU buffers are CPU-cacheable unless asked for the old mapping,
@@ -5641,6 +5647,8 @@ int main( int argc, char **argv )
         setenv( "WINE_NX_HEADPHONE_CROSSFEED", runtime_headphone_crossfeed ? "1" : "0", 1 );
         setenv( "WINE_NX_HANDHELD_SPEAKER_CLARITY", runtime_handheld_speaker_clarity ? "1" : "0", 1 );
         setenv( "WINE_NX_AUDIO_AUTO_PROFILE", runtime_audio_auto_profile ? "1" : "0", 1 );
+        /* The line at the start said what the file had; the program gets this. */
+        log_line( "[AUDIO] profile %s", audio_profile_text() );
         wine_nx_picture_mode = options.picture_mode < 0 || options.picture_mode > 3 ? 0 : options.picture_mode;
         log_line( "[INIT] the picture of another mode: %s", picture_mode_text( wine_nx_picture_mode ) );
         wine_nx_config_set( &runtime_config, "picture-mode",

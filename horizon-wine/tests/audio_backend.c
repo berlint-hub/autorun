@@ -9,8 +9,10 @@ static BOOL host_started;
 static AudioTarget simulated_audio_target = AudioTarget_Invalid;
 Result audoutInitialize(void) { return 0; }
 void audoutExit(void) { queued_count = ready = 0; host_started = FALSE; }
-Result audctlInitialize(void) { return 0; }
-void audctlExit(void) {}
+static unsigned int audctl_opens, audctl_closes;
+static BOOL audctl_refused;
+Result audctlInitialize(void) { audctl_opens++; return audctl_refused ? 1 : 0; }
+void audctlExit(void) { audctl_closes++; }
 Result audctlGetActiveOutputTarget(AudioTarget *target) { *target = simulated_audio_target; return 0; }
 Result audoutStartAudioOut(void) { host_started = TRUE; return 0; }
 Result audoutStopAudioOut(void) { host_started = FALSE; return 0; }
@@ -315,6 +317,38 @@ static void test_handheld_speaker_clarity(void)
     handheld_speaker_clarity = FALSE;
 }
 
+/* audctl that will not open is asked again after a while, not on every
+ * check; once open it is closed when the program ends. */
+static void test_audctl_session(void)
+{
+    unsigned int i, opens;
+
+    automatic_audio_profile = TRUE;
+    audctl_initialized = FALSE;
+    active_audio_target = AudioTarget_Invalid;
+    target_poll_pumps = 0;
+    audctl_refused = TRUE;
+    opens = audctl_opens;
+    nx_poll_audio_target();
+    assert(audctl_opens == opens + 1 && !audctl_initialized);
+    for (i = 0; i < NX_TARGET_RETRY_PUMPS; i++) nx_poll_audio_target();
+    assert(audctl_opens == opens + 1);
+    nx_poll_audio_target();
+    assert(audctl_opens == opens + 2);
+    audctl_refused = FALSE;
+    target_poll_pumps = 0;
+    simulated_audio_target = AudioTarget_Speaker;
+    nx_poll_audio_target();
+    assert(audctl_opens == opens + 3 && audctl_initialized && active_audio_target == AudioTarget_Speaker);
+    nx_audctl_release();
+    assert(audctl_closes == 1 && !audctl_initialized);
+    nx_audctl_release();
+    assert(audctl_closes == 1);
+    automatic_audio_profile = FALSE;
+    active_audio_target = AudioTarget_Invalid;
+    simulated_audio_target = AudioTarget_Invalid;
+}
+
 static void test_automatic_audio_profile(void)
 {
     int mix[] = {16000, 0};
@@ -557,6 +591,7 @@ int main(void)
     test_pcm_channels();
     test_headphone_crossfeed();
     test_handheld_speaker_clarity();
+    test_audctl_session();
     test_automatic_audio_profile();
     assert(!setenv("WINE_NX_HEADPHONE_CROSSFEED", "1", 1));
     assert(!setenv("WINE_NX_HANDHELD_SPEAKER_CLARITY", "1", 1));
