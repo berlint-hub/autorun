@@ -3360,7 +3360,8 @@ NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
 
     if (!batch && !call_batch_disabled && (batch = calloc( 1, sizeof(*batch) )))
         teb->glReserved1[WINE_GL_RESERVED_CALL_BATCH] = batch;
-    if (!batch || batch->flushing || (field && !data) || need > sizeof(batch->data))
+    if (!batch || batch->flushing || (field && !data) || data_size > sizeof(batch->data) ||
+        need > sizeof(batch->data))
     {
         flush_calls();
         return WINE_UNIX_CALL( func, params );

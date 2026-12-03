@@ -49,6 +49,14 @@ for name, data in deferred.items():
     # and its thunk reads no result after it.
     assert 'args.ret' not in thunk and 'return args' not in thunk, name
 assert thunks.count('UNIX_DEFER') == len(deferred)
+# An array of a count of elements: a count the host would refuse, or one whose
+# size would wrap around 32 bits, crosses at once rather than copied short.
+for name, data in deferred.items():
+    if data and 'args.' in data.split(':')[1]:
+        assert data.split(':')[1].startswith('DEFER_COUNT( args.'), name
+assert ('#define DEFER_COUNT( count, each ) \\\n'
+        '    ((count) >= 0 && (count) <= 0x10000 ? (unsigned int)(count) * (unsigned int)(each) : ~0u)') in private
+assert 'data_size > sizeof(batch->data) ||' in wgl
 # Appended, so every other call keeps its number; in both tables.
 enum = unixlib[unixlib.index('enum unix_funcs'):]
 enum = enum[:enum.index('};')]

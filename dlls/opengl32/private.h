@@ -186,6 +186,12 @@ static inline BOOL program_env_unchanged4( GLenum target, GLuint index, GLfloat 
 #define UNIX_DEFER( func, params ) defer_call( unix_ ## func, params, sizeof(*(params)), NULL, 0 )
 /* With an array the call reads, which goes into the batch: field is the
  * parameter pointing at it, size its size in bytes. */
+/* The size of count elements of each bytes, or one no batch takes for a
+ * count the host would refuse or that would not fit: such a call crosses at
+ * once, where the host reports its error, rather than with a size that
+ * wrapped around 32 bits and an array copied short. */
+#define DEFER_COUNT( count, each ) \
+    ((count) >= 0 && (count) <= 0x10000 ? (unsigned int)(count) * (unsigned int)(each) : ~0u)
 #define UNIX_DEFER_DATA( func, params, field, size ) \
     defer_call( unix_ ## func, params, sizeof(*(params)), (const void *const *)&(params)->field, size )
 
