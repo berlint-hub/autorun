@@ -1956,12 +1956,7 @@ print OUT "{\n";
 print OUT "    TEB *teb;\n";
 print OUT "    void *data;\n";
 print OUT "    unsigned int size;\n";
-print OUT "    unsigned int then;\n";
-print OUT "    void *then_params;\n";
 print OUT "};\n\n";
-print OUT "/* In flush_calls_params.size: the call then names, with then_params, is run\n";
-print OUT " * after the batch, in the same unix call, which returns its status. */\n";
-print OUT "#define FLUSH_CALLS_THEN 0x80000000u\n\n";
 
 print OUT "enum unix_funcs\n";
 print OUT "{\n";

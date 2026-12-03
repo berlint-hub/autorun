@@ -75,9 +75,15 @@ assert ('#define UNIX_CALL( func, params ) \\\n'
         '     call_after_batch( unix_ ## func, params ))') in private
 # The call after a batch: in its crossing only past the flag, which an opengl32
 # from before never sets (its batches are at most 16 KB), and fields read only
-# with it, as such an opengl32 sends three.
-assert '#define FLUSH_CALLS_THEN 0x80000000u' in unixlib
-assert 'unsigned int then;\n    void *then_params;\n};' in unixlib
+# with it, as such an opengl32 sends three. unixlib.h, whose hash the DLL pack
+# matches modules and runtimes by (runtime-interfaces.json), keeps the three:
+# the rest is asked for, so either side may be from before it.
+assert ('struct flush_calls_params\n{\n    TEB *teb;\n    void *data;\n    unsigned int size;\n};') in unixlib
+assert 'FLUSH_CALLS_THEN' not in unixlib and 'then_params' not in unixlib
+for text in (private, unix_wgl):
+    assert text.count('#define FLUSH_CALLS_THEN 0x80000000u') == 1
+assert ('struct flush_calls_then_params\n{\n    struct flush_calls_params batch;\n    unsigned int then;'
+        in private)
 assert 'unsigned char data[0x4000];' in private
 # The two deferred calls that set them ask first whether they would change anything.
 for name, check in (('glProgramEnvParameter4fvARB', 'program_env_unchanged( target, index, params )'),
@@ -133,8 +139,7 @@ static TEB teb;
 static TEB *NtCurrentTeb(void) { return &teb; }
 enum unix_funcs { unix_glBindTexture, unix_glProgramEnvParameter4fvARB, unix_glGetError, unix_flush_calls, unix_glCallList,
                   unix_glBegin, unix_glEnd, KEPT_CALLS funcs_count };
-struct flush_calls_params { TEB *teb; void *data; unsigned int size; unsigned int then; void *then_params; };
-#define FLUSH_CALLS_THEN 0x80000000u
+struct flush_calls_params { TEB *teb; void *data; unsigned int size; };
 struct glBindTexture_params { TEB *teb; GLenum target; GLuint texture; };
 struct glProgramEnvParameter4fvARB_params { TEB *teb; GLenum target; GLuint index; const GLfloat *params; };
 struct glGetError_params { TEB *teb; GLenum ret; };
@@ -208,10 +213,12 @@ static NTSTATUS host_call( enum unix_funcs func, void *params )
     crossings++;
     if (func == unix_flush_calls)
     {
-        /* The 32-bit parameters the unix side reads. */
+        /* The 32-bit parameters the unix side reads: the call after the
+         * batch only with the flag, as without it the program sends three. */
         struct flush_calls_params *p = params;
+        struct flush_calls_then_params *then = params;
         struct { PTR32 teb; PTR32 data; UINT32 size; UINT32 then; PTR32 then_params; } wow64 =
-            { 0, (PTR32)(uintptr_t)p->data, p->size, p->then, p->then_params ? THEN_PARAMS_STANDIN : 0 };
+            { 0, (PTR32)(uintptr_t)p->data, p->size, 0xdeadbeef, 0xdeadbeef };
         NTSTATUS status;
         assert( (uintptr_t)p->data < 0x100000000ull );
         if (old_host)
@@ -219,7 +226,12 @@ static NTSTATUS host_call( enum unix_funcs func, void *params )
             assert( !(p->size & FLUSH_CALLS_THEN) );
             if (!p->data && !p->size) return STATUS_SUCCESS;
         }
-        then_params = p->then_params;
+        if (p->size & FLUSH_CALLS_THEN)
+        {
+            wow64.then = then->then;
+            wow64.then_params = then->then_params ? THEN_PARAMS_STANDIN : 0;
+            then_params = then->then_params;
+        }
         status = wow64_flush_calls( &wow64 );
         p->size = wow64.size;
         return status;

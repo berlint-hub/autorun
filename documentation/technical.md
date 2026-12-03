@@ -559,7 +559,9 @@ changes, and fails if the pinned text moves.
   so the host runs every call in the program's order. A runtime from before
   the call after the batch is asked once (a flush of nothing, answered with
   `FLUSH_CALLS_THEN`) and is sent the batch and the call apart, and an
-  opengl32 from before sends the batch alone. A game the batches would not
+  opengl32 from before sends the batch alone; `dlls/opengl32/unixlib.h`, by
+  whose hash the DLL pack pairs opengl32 with a runtime, stays as it was. A
+  game the batches would not
   suit is given them off with `gl-batch=0` in its settings (`[INIT] OpenGL
   call batches off`). With them, a program environment parameter set to the
   values it already holds goes nowhere (`private.h`,

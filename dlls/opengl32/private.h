@@ -118,6 +118,21 @@ struct call_batch
     unsigned char data[0x4000];
 };
 
+/* A flush that runs the call made after the batch in its crossing, which the
+ * host returns the status of: flush_calls_params, whose size carries
+ * FLUSH_CALLS_THEN, and the call after it, which the host reads only with
+ * that flag (unix_wgl.c, wow64_flush_calls). unixlib.h, which the runtime
+ * and its DLLs are matched by, keeps the three fields every host reads: this
+ * is asked for once (wgl.c, probe_call_batch_then), not required of one. */
+#define FLUSH_CALLS_THEN 0x80000000u
+
+struct flush_calls_then_params
+{
+    struct flush_calls_params batch;
+    unsigned int then;      /* enum unix_funcs */
+    void *then_params;
+};
+
 extern void flush_call_batch( struct call_batch *batch );
 extern NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
                             const void *const *field, unsigned int data_size );

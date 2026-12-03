@@ -3351,8 +3351,8 @@ static BOOL call_batch_then;
 
 static void probe_call_batch_then(void)
 {
-    struct flush_calls_params args = { .teb = NtCurrentTeb() };
-    call_batch_then = !WINE_UNIX_CALL( unix_flush_calls, &args ) && args.size == FLUSH_CALLS_THEN;
+    struct flush_calls_then_params args = { .batch.teb = NtCurrentTeb() };
+    call_batch_then = !WINE_UNIX_CALL( unix_flush_calls, &args ) && args.batch.size == FLUSH_CALLS_THEN;
 }
 
 /* A call that is not deferred: what the batch holds runs first, and with a
@@ -3360,7 +3360,7 @@ static void probe_call_batch_then(void)
 NTSTATUS call_after_batch( enum unix_funcs func, void *params )
 {
     struct call_batch *batch = NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
-    struct flush_calls_params args;
+    struct flush_calls_then_params args;
     NTSTATUS status;
 
     if (!batch || !batch->used || batch->flushing) return WINE_UNIX_CALL( func, params );
@@ -3369,9 +3369,9 @@ NTSTATUS call_after_batch( enum unix_funcs func, void *params )
         flush_call_batch( batch );
         return WINE_UNIX_CALL( func, params );
     }
-    args.teb = NtCurrentTeb();
-    args.data = batch->data;
-    args.size = batch->used | FLUSH_CALLS_THEN;
+    args.batch.teb = NtCurrentTeb();
+    args.batch.data = batch->data;
+    args.batch.size = batch->used | FLUSH_CALLS_THEN;
     args.then = func;
     args.then_params = params;
     batch->flushing = 1;

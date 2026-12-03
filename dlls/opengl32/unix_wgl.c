@@ -2166,8 +2166,11 @@ static const void *batched_call( const unsigned char *data, unsigned int size, u
 /* With FLUSH_CALLS_THEN in its size, the call the program made after the
  * batch follows it in this one unix call, whose status is the call's: the
  * then and then_params fields are there only then, as an opengl32 from before
- * sends the first three alone. A flush of nothing at no address asks whether
- * the host does this, and is answered with FLUSH_CALLS_THEN in its size. */
+ * sends the first three alone (private.h, flush_calls_then_params). A flush
+ * of nothing at no address asks whether the host does this, and is answered
+ * with FLUSH_CALLS_THEN in its size. */
+#define FLUSH_CALLS_THEN 0x80000000u
+
 NTSTATUS wow64_flush_calls( void *args )
 {
     struct
