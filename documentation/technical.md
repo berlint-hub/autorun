@@ -543,7 +543,15 @@ changes, and fails if the pinned text moves.
   `horizon_egl_next_swap_hook`): it reads and puts back a dozen pieces of the
   program's state, and from the program's thread the first query waited for
   the GL thread to run the whole frame, 18-28% of Doom 3's main thread with the
-  frame rate shown.
+  frame rate shown. Mesa's glthread also waits for the GL thread to run
+  everything before a glBufferData whose data does not fit in one of its
+  batches (8 KB), or a glBufferSubData at offset 0 with as much: Doom 3's
+  vertex cache gives buffers their data that way every frame, and its main
+  thread spent a quarter of its time there at 60 FPS. `nxvk-patches/0005`
+  puts such data, up to 8 MB, in glthread's upload buffer as Mesa does for
+  glBufferSubData at other offsets, and the GL thread makes the storage
+  without it and copies it in on the GPU, only if glBufferData succeeded, so
+  a call that fails leaves the buffer as it was.
 - Every OpenGL call of a 32-bit program crosses from its x86 opengl32 into
   the unix side: FEX's bridge, the runtime's unix call dispatcher and its
   kernel state, some 17% of Doom 3's main thread at its 25000 calls a frame.
