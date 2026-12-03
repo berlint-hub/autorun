@@ -33,8 +33,11 @@ image="autorun-nxvk:$commit"
 # the swap before. 0004 lets the runtime draw into the back buffer at the
 # swap, where the swap is made (the GL thread): Wine's keyboard, cursor and
 # frame rate, whose state queries from the program's thread would wait for the
-# GL thread to run the whole frame. The package is kept for this commit and
-# these patches.
+# GL thread to run the whole frame. 0005 has glthread put a glBufferData's
+# data that does not fit in a batch (and a glBufferSubData's at offset 0) in
+# its upload buffer and copy it in on the GPU, instead of waiting for the GL
+# thread to run everything before (Doom 3's vertex cache, every frame). The
+# package is kept for this commit and these patches.
 stamp="$commit"
 for patch in "$hw"/nxvk-patches/*.patch; do
     [ -f "$patch" ] || continue

@@ -101,3 +101,52 @@ for cond in ('has_queued', 'has_space'):
     assert re.search(rf'\+\s+if \(queue->{cond}_waiters\)\n\+\s+cnd_signal\(&queue->{cond}_cond\);', queue), cond
 assert 'cnd_broadcast' not in queue  # ending the queue's threads still wakes them all
 print('gl-thread: Mesa queues signal only waiting threads')
+
+# 0005: glBufferData data past a batch, and glBufferSubData's at offset 0, go
+# through glthread's upload buffer and a GPU copy instead of a wait for the GL
+# thread to run everything before; the copy only if glBufferData succeeded.
+upload = (hw / 'nxvk-patches/0005-glthread-buffer-data-upload.patch').read_text()
+assert re.findall(r'^\+\+\+ b/(\S+)', upload, re.M) == ['src/mesa/main/glthread_bufferobj.c']
+added = '\n'.join(line[1:] for line in upload.splitlines() if line.startswith('+') and not line.startswith('+++'))
+removed = '\n'.join(line[1:] for line in upload.splitlines() if line.startswith('-') and not line.startswith('---'))
+assert '#define GLTHREAD_UPLOAD_INSTEAD_OF_SYNC_MAX (8 * 1024 * 1024)' in added
+# The marshal side: only data the batch cannot take, as much as the cap, with
+# the driver's leave (zink's) and a context not lost, and a valid name.
+hunks = re.split(r'^@@ .*?@@', upload, flags=re.M)
+marshal = next(h for h in hunks if 'unlikely(copy_data && cmd_size > MARSHAL_MAX_CMD_SIZE)' in h)
+for condition in ('size > 0 && size <= GLTHREAD_UPLOAD_INSTEAD_OF_SYNC_MAX',
+                  '!(named && target_or_name == 0)',
+                  'ctx->Const.AllowGLThreadBufferSubDataOpt',
+                  'ctx->Dispatch.Current != ctx->Dispatch.ContextLost',
+                  '_mesa_glthread_upload(ctx, data, size, &upload_offset, &upload_buffer,'):
+    assert condition in marshal, condition
+assert re.search(r'if \(upload_buffer\) \{\n\+\s+copy_data = false;\n\+\s+cmd_size = sizeof\(struct marshal_cmd_BufferData\);', marshal)
+# The command carries the upload, with no data of its own.
+assert 'cmd->upload_buffer = upload_buffer;' in added and 'cmd->upload_offset = upload_offset;' in added
+assert 'cmd->data_null = !data || upload_buffer;' in added and 'cmd->data_null = !data;' in removed
+# The GL thread: storage without the data, then the copy only with no error from
+# it; an error set before stays the one reported; the reference released either way.
+helper = added[added.index('buffer_data_from_upload(struct gl_context *ctx,'):]
+helper = helper[:helper.index('\n}\n')]
+assert helper.index('ctx->ErrorValue = GL_NO_ERROR;') < helper.index('CALL_BufferData(ctx->Dispatch.Current,')
+assert helper.count(', NULL, cmd->usage)') == 3  # BufferData, NamedBufferData, NamedBufferDataEXT
+assert 'made = ctx->ErrorValue == GL_NO_ERROR;' in helper
+assert re.search(r'if \(error != GL_NO_ERROR\)\n\s+ctx->ErrorValue = error;', helper)
+assert helper.index('if (made) {') < helper.index('CALL_InternalBufferSubDataCopyMESA(') < \
+    helper.index('_mesa_reference_buffer_object(ctx, &upload_buffer, NULL);')
+assert re.search(r'if \(cmd->upload_buffer\) \{\n\+\s+buffer_data_from_upload\(ctx, cmd\);\n\+\s+return cmd->num_slots;', upload)
+# BufferSubData: offset 0 only past a batch and under the cap; other offsets as Mesa has them.
+assert '       data && offset > 0 && size > 0) {' in removed
+assert re.search(r'\(offset > 0 \|\| \(offset == 0 && cmd_size > MARSHAL_MAX_CMD_SIZE &&\n\+\s+'
+                 r'size <= GLTHREAD_UPLOAD_INSTEAD_OF_SYNC_MAX\)\)\) \{', upload)
+# Applied after 0001-0004 on the pinned commit when the checkout is there.
+if (nxvk / '.git').exists() and subprocess.run(['git', '-C', str(nxvk), 'cat-file', '-e', commit],
+                                                capture_output=True).returncode == 0:
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(['git', '-C', str(nxvk), 'worktree', 'add', '-q', '--detach', directory, commit], check=True)
+        try:
+            for each in sorted((hw / 'nxvk-patches').glob('*.patch')):
+                subprocess.run(['git', 'apply', str(each)], cwd=directory, check=True)
+        finally:
+            subprocess.run(['git', '-C', str(nxvk), 'worktree', 'remove', '--force', directory], check=True)
+print('gl-thread: glBufferData past a batch goes through the upload buffer and a GPU copy, only if it succeeded')
