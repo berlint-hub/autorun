@@ -22,8 +22,9 @@
  * them (20 ms) broke up when a frame of the game overran its slice. */
 #define NX_BUFFERS 4
 #define NX_MAX_CHANNELS 8
-/* A 12% opposite-ear blend below roughly 650 Hz; both gains sum to one, so
- * centered material keeps its level and the effect does not add headroom. */
+/* A 25% opposite-ear blend below roughly 1 kHz (a one-pole low-pass at
+ * alpha 0.12 and 48 kHz); both gains sum to one, so centered low material
+ * keeps its level and the effect does not add headroom. */
 #define NX_CROSSFEED_GAIN 0.25f
 #define NX_CROSSFEED_DIRECT (1.0f - NX_CROSSFEED_GAIN)
 #define NX_CROSSFEED_ALPHA 0.12f
