@@ -11,6 +11,7 @@ typedef struct { int device; } DIR_ITER;
 
 typedef struct
 {
+    size_t structSize;  /* the per-open data newlib allocates for the device */
     int (*open_r)( struct _reent *, void *, const char *, int, int );
     int (*close_r)( struct _reent *, void * );
     ssize_t (*read_r)( struct _reent *, void *, char *, size_t );
