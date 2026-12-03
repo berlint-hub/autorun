@@ -2163,6 +2163,14 @@ static const void *batched_call( const unsigned char *data, unsigned int size, u
     return header + 2;
 }
 
+/* With FLUSH_CALLS_THEN in its size, the call the program made after the
+ * batch follows it in this one unix call, whose status is the call's: the
+ * then and then_params fields are there only then, as an opengl32 from before
+ * sends the first three alone (private.h, flush_calls_then_params). A flush
+ * of nothing at no address asks whether the host does this, and is answered
+ * with FLUSH_CALLS_THEN in its size. */
+#define FLUSH_CALLS_THEN 0x80000000u
+
 NTSTATUS wow64_flush_calls( void *args )
 {
     struct
@@ -2170,24 +2178,36 @@ NTSTATUS wow64_flush_calls( void *args )
         PTR32 teb;
         PTR32 data;
         UINT32 size;
+        UINT32 then;
+        PTR32 then_params;
     } *params = args;
     const unsigned char *data = ULongToPtr( params->data );
-    unsigned int offset = 0, func;
+    unsigned int size = params->size & ~FLUSH_CALLS_THEN, offset = 0, func;
     const void *call;
     NTSTATUS status;
 
-    if (params->size % 8) return STATUS_INVALID_PARAMETER;
-    while (offset < params->size)
+    if (!params->data && !params->size)
     {
-        if (!(call = batched_call( data, params->size, &offset, &func )))
+        params->size = FLUSH_CALLS_THEN;
+        return STATUS_SUCCESS;
+    }
+    if (size % 8) return STATUS_INVALID_PARAMETER;
+    while (offset < size)
+    {
+        if (!(call = batched_call( data, size, &offset, &func )))
         {
-            ERR( "Invalid batched call at %#x of %#x\n", offset, params->size );
-            return STATUS_INVALID_PARAMETER;
+            ERR( "Invalid batched call at %#x of %#x\n", offset, size );
+            if (!(params->size & FLUSH_CALLS_THEN)) return STATUS_INVALID_PARAMETER;
+            break;
         }
         if ((status = __wine_unix_call_wow64_funcs[func]( (void *)call )))
             WARN( "Batched call %u returned %#x\n", func, (int)status );
     }
-    return STATUS_SUCCESS;
+    if (!(params->size & FLUSH_CALLS_THEN)) return STATUS_SUCCESS;
+    /* The call that follows is run however the batch went, as it was when it
+     * crossed by itself. */
+    if ((func = params->then) >= funcs_count || func == unix_flush_calls) return STATUS_INVALID_PARAMETER;
+    return __wine_unix_call_wow64_funcs[func]( ULongToPtr( params->then_params ) );
 }
 
 NTSTATUS wow64_get_pixel_formats( void *args )

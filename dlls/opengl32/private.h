@@ -80,13 +80,16 @@ extern GLuint *del_context_objects( enum object_type type, UINT n, GLuint *handl
 extern GLuint *map_context_objects( enum object_type type, UINT n, GLuint *handles );
 extern BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL extension );
 
-/* A 32-bit program's calls that only set the current context's state are kept
+/* A 32-bit program's calls that only set the current context's state, or draw
+ * with nothing of the program's memory read but an array copied with them
+ * (glClear, a vertex between glBegin and glEnd, a display list), are kept
  * in a batch of its thread's (make_opengl, %deferred_calls) and cross the
  * WoW64 unix boundary together, which for a game such as Doom 3 is some 25000
  * crossings a frame fewer: each is FEX's bridge, the runtime's unix call
  * dispatcher and its kernel state, in translated and native code. Any other
  * call sends the batch first, so that the host runs them in the program's
- * order (UNIX_CALL), and so does the end of the thread. A 64-bit program's
+ * order, and is run after it in the same crossing (UNIX_CALL), and the end of
+ * the thread sends it too. A 64-bit program's
  * calls, and every call with WINE_NX_GL_BATCH=0, cross one by one. */
 #include "unixlib.h"
 
@@ -100,9 +103,10 @@ extern BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOO
  * already have: the same light, the same model, the same colours. The thread
  * keeps what it last sent for the first PROGRAM_ENV_KEPT of each target (24,
  * the fewest a fragment program may have), and a call that would set one to
- * what it holds goes nowhere. The deferred calls leave them alone, and so do
- * the calls keeps_program_env names; any other forgets them all (UNIX_CALL),
- * among them a context becoming current, a display list, glBegin and glEnd. */
+ * what it holds goes nowhere. The deferred calls leave them alone, but for
+ * glBegin, glEnd and glCallList (wgl.c, defer_call), and so do the calls
+ * keeps_program_env names; any other forgets them all (UNIX_CALL), among them
+ * a context becoming current and the start and end of a display list. */
 #define PROGRAM_ENV_KEPT 24
 
 struct call_batch
@@ -114,9 +118,25 @@ struct call_batch
     unsigned char data[0x4000];
 };
 
+/* A flush that runs the call made after the batch in its crossing, which the
+ * host returns the status of: flush_calls_params, whose size carries
+ * FLUSH_CALLS_THEN, and the call after it, which the host reads only with
+ * that flag (unix_wgl.c, wow64_flush_calls). unixlib.h, which the runtime
+ * and its DLLs are matched by, keeps the three fields every host reads: this
+ * is asked for once (wgl.c, probe_call_batch_then), not required of one. */
+#define FLUSH_CALLS_THEN 0x80000000u
+
+struct flush_calls_then_params
+{
+    struct flush_calls_params batch;
+    unsigned int then;      /* enum unix_funcs */
+    void *then_params;
+};
+
 extern void flush_call_batch( struct call_batch *batch );
 extern NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
                             const void *const *field, unsigned int data_size );
+extern NTSTATUS call_after_batch( enum unix_funcs func, void *params );
 
 static inline void flush_calls(void)
 {
@@ -126,7 +146,7 @@ static inline void flush_calls(void)
 
 /* Calls that leave the program environment parameters as they are, of those
  * not deferred that Doom 3 makes between them: draws, buffer and texture
- * uploads, matrices, queries. */
+ * uploads, queries. */
 static inline BOOL keeps_program_env( enum unix_funcs func )
 {
     switch (func)
@@ -137,10 +157,7 @@ static inline BOOL keeps_program_env( enum unix_funcs func )
     case unix_glMapBuffer: case unix_glMapBufferARB: case unix_glUnmapBuffer: case unix_glUnmapBufferARB:
     case unix_glLockArraysEXT: case unix_glUnlockArraysEXT:
     case unix_glTexImage2D: case unix_glTexSubImage2D: case unix_glCompressedTexImage2DARB:
-    case unix_glCopyTexSubImage2D: case unix_glTexParameteri: case unix_glTexParameterf:
-    case unix_glTexParameterfv: case unix_glTexParameteriv: case unix_glTexEnvfv: case unix_glTexGenfv:
-    case unix_glPushMatrix: case unix_glPopMatrix: case unix_glMultMatrixf: case unix_glClipPlane:
-    case unix_glClear: case unix_glViewport: case unix_glFlush:
+    case unix_glCopyTexSubImage2D: case unix_glFlush:
     case unix_glGetError: case unix_glGetIntegerv: case unix_glGetFloatv: case unix_glGetBooleanv:
         return TRUE;
     default:
@@ -179,10 +196,13 @@ static inline BOOL program_env_unchanged4( GLenum target, GLuint index, GLfloat 
     return program_env_unchanged( target, index, params );
 }
 
+/* A call that is not deferred is run after the batch, in the crossing that
+ * sends it where the host can (wgl.c, call_after_batch): a draw after the
+ * state it draws with crosses once, not twice. */
 #undef UNIX_CALL
 #define UNIX_CALL( func, params ) \
-    (flush_calls(), keeps_program_env( unix_ ## func ) ? (void)0 : forget_program_env(), \
-     WINE_UNIX_CALL( unix_ ## func, params ))
+    (keeps_program_env( unix_ ## func ) ? (void)0 : forget_program_env(), \
+     call_after_batch( unix_ ## func, params ))
 #define UNIX_DEFER( func, params ) defer_call( unix_ ## func, params, sizeof(*(params)), NULL, 0 )
 /* With an array the call reads, which goes into the batch: field is the
  * parameter pointing at it, size its size in bytes. */
@@ -192,6 +212,10 @@ static inline BOOL program_env_unchanged4( GLenum target, GLuint index, GLfloat 
  * wrapped around 32 bits and an array copied short. */
 #define DEFER_COUNT( count, each ) \
     ((count) >= 0 && (count) <= 0x10000 ? (unsigned int)(count) * (unsigned int)(each) : ~0u)
+/* The size of the values a call whose array depends on its pname reads: four
+ * for the pnames named (a colour, a plane, a swizzle), one for any other. */
+#define DEFER_PNAME( pname, four, four_too, each ) \
+    (((pname) == (four) || (pname) == (four_too) ? 4u : 1u) * (unsigned int)(each))
 #define UNIX_DEFER_DATA( func, params, field, size ) \
     defer_call( unix_ ## func, params, sizeof(*(params)), (const void *const *)&(params)->field, size )
 

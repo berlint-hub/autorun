@@ -161,10 +161,12 @@ my %manual_win_functions =
 # Calls a 32-bit program makes thousands of times a frame that only set the
 # current context's state: binds, enables, array pointers, program parameters,
 # blending, depth and stencil (Doom 3 makes some 25000 calls a frame, most of
-# them these). The PE side keeps them in a batch of its thread's and sends the
-# batch across the WoW64 unix boundary in one call, before the next call that
-# is not one of them (wgl.c, defer_call): every UNIX_CALL sends it first, so the
-# host sees the calls in the program's order. Each returns nothing, and reads
+# them these), and those that draw with nothing read but what they are given:
+# glClear, immediate mode's vertices between glBegin and glEnd, display lists.
+# The PE side keeps them in a batch of its thread's and sends the batch across
+# the WoW64 unix boundary in one call, with the next call that is not one of
+# them (wgl.c, defer_call, call_after_batch): every UNIX_CALL sends it first,
+# so the host sees the calls in the program's order. Each returns nothing, and reads
 # nothing of the program's memory when it is made but the array named here,
 # which goes into the batch with it; an array pointer (glVertexPointer) is a
 # value until a draw call, which is not deferred.
@@ -229,6 +231,59 @@ my %deferred_calls =
      "glLineWidth" => "", "glPointSize" => "",
      "glProgramLocalParameter4fARB" => "", "glProgramLocalParameter4fvARB" => "params:4 * sizeof(GLfloat)",
      "glColor3f" => "", "glColor3ub" => "",
+     # wined3d's draws, clears and render targets, Doom 3's views
+     "glViewport" => "", "glViewportIndexedf" => "", "glViewportIndexedfv" => "v:4 * sizeof(GLfloat)",
+     "glClear" => "", "glDrawBuffer" => "", "glReadBuffer" => "", "glProvokingVertex" => "",
+     "glBlendFuncSeparatei" => "", "glBlendEquationSeparatei" => "", "glBlendFunci" => "",
+     "glBlendEquationi" => "",
+     # texture, sampler, texture environment, texgen, fog and clip plane state
+     "glTexParameterf" => "",
+     "glTexParameterfv" => "params:DEFER_PNAME( args.pname, GL_TEXTURE_BORDER_COLOR, GL_TEXTURE_SWIZZLE_RGBA, sizeof(GLfloat) )",
+     "glTexParameteriv" => "params:DEFER_PNAME( args.pname, GL_TEXTURE_BORDER_COLOR, GL_TEXTURE_SWIZZLE_RGBA, sizeof(GLint) )",
+     "glSamplerParameterfv" => "param:DEFER_PNAME( args.pname, GL_TEXTURE_BORDER_COLOR, GL_TEXTURE_BORDER_COLOR, sizeof(GLfloat) )",
+     "glSamplerParameteriv" => "param:DEFER_PNAME( args.pname, GL_TEXTURE_BORDER_COLOR, GL_TEXTURE_BORDER_COLOR, sizeof(GLint) )",
+     "glTexEnvfv" => "params:DEFER_PNAME( args.pname, GL_TEXTURE_ENV_COLOR, GL_TEXTURE_ENV_COLOR, sizeof(GLfloat) )",
+     "glTexEnviv" => "params:DEFER_PNAME( args.pname, GL_TEXTURE_ENV_COLOR, GL_TEXTURE_ENV_COLOR, sizeof(GLint) )",
+     "glTexGeni" => "", "glTexGenf" => "",
+     "glTexGenfv" => "params:DEFER_PNAME( args.pname, GL_OBJECT_PLANE, GL_EYE_PLANE, sizeof(GLfloat) )",
+     "glFogf" => "", "glFogi" => "",
+     "glFogfv" => "params:DEFER_PNAME( args.pname, GL_FOG_COLOR, GL_FOG_COLOR, sizeof(GLfloat) )",
+     "glFogiv" => "params:DEFER_PNAME( args.pname, GL_FOG_COLOR, GL_FOG_COLOR, sizeof(GLint) )",
+     "glClipPlane" => "equation:4 * sizeof(GLdouble)",
+     # matrices
+     "glPushMatrix" => "", "glPopMatrix" => "", "glMultMatrixf" => "m:16 * sizeof(GLfloat)",
+     "glTranslatef" => "", "glRotatef" => "", "glScalef" => "", "glOrtho" => "", "glFrustum" => "",
+     # the uniforms of wined3d's GLSL shaders
+     "glUniform2f" => "", "glUniform3f" => "", "glUniform4f" => "", "glUniform2i" => "", "glUniform3i" => "",
+     "glUniform4i" => "", "glUniform2fv" => "value:DEFER_COUNT( args.count, 2 * sizeof(GLfloat) )",
+     "glUniform2iv" => "value:DEFER_COUNT( args.count, 2 * sizeof(GLint) )",
+     "glUniform3iv" => "value:DEFER_COUNT( args.count, 3 * sizeof(GLint) )",
+     "glUniformMatrix2fv" => "value:DEFER_COUNT( args.count, 4 * sizeof(GLfloat) )",
+     "glUniformMatrix3fv" => "value:DEFER_COUNT( args.count, 9 * sizeof(GLfloat) )",
+     # constant attributes (wined3d's attributes that are not in a buffer)
+     "glVertexAttrib1f" => "", "glVertexAttrib2f" => "", "glVertexAttrib3f" => "",
+     "glVertexAttrib1fv" => "v:sizeof(GLfloat)", "glVertexAttrib2fv" => "v:2 * sizeof(GLfloat)",
+     "glVertexAttrib3fv" => "v:3 * sizeof(GLfloat)", "glVertexAttrib4fv" => "v:4 * sizeof(GLfloat)",
+     "glVertexAttrib4Nubv" => "v:4 * sizeof(GLubyte)", "glVertexAttrib4ubv" => "v:4 * sizeof(GLubyte)",
+     "glVertexAttrib2sv" => "v:2 * sizeof(GLshort)", "glVertexAttrib4sv" => "v:4 * sizeof(GLshort)",
+     "glVertexAttrib4Nsv" => "v:4 * sizeof(GLshort)", "glVertexAttrib4Nusv" => "v:4 * sizeof(GLushort)",
+     # immediate mode, a vertex at a time between glBegin and glEnd (wgl.c forgets the
+     # program environment parameters at glBegin, glEnd and glCallList), and display lists
+     "glBegin" => "", "glEnd" => "", "glCallList" => "", "glVertex2f" => "", "glVertex2i" => "",
+     "glVertex3f" => "", "glVertex4f" => "", "glVertex2fv" => "v:2 * sizeof(GLfloat)",
+     "glVertex3fv" => "v:3 * sizeof(GLfloat)", "glVertex4fv" => "v:4 * sizeof(GLfloat)",
+     "glTexCoord1f" => "", "glTexCoord2f" => "", "glTexCoord3f" => "", "glTexCoord4f" => "",
+     "glTexCoord2fv" => "v:2 * sizeof(GLfloat)", "glTexCoord3fv" => "v:3 * sizeof(GLfloat)",
+     "glTexCoord4fv" => "v:4 * sizeof(GLfloat)", "glNormal3f" => "",
+     "glNormal3fv" => "v:3 * sizeof(GLfloat)", "glColor3fv" => "v:3 * sizeof(GLfloat)",
+     "glColor3ubv" => "v:3 * sizeof(GLubyte)", "glMultiTexCoord2f" => "", "glMultiTexCoord2fARB" => "",
+     "glMultiTexCoord2fv" => "v:2 * sizeof(GLfloat)", "glMultiTexCoord2fvARB" => "v:2 * sizeof(GLfloat)",
+     # more of wined3d's state: depth bias, hints, bindings, barriers, queries begun and ended
+     "glPolygonOffsetClamp" => "", "glClearDepthf" => "", "glHint" => "", "glLineStipple" => "",
+     "glLightModeli" => "", "glClampColorARB" => "", "glVertexAttrib4Nub" => "",
+     "glProvokingVertexEXT" => "", "glBindImageTexture" => "", "glUniformBlockBinding" => "",
+     "glMemoryBarrier" => "", "glTextureBarrier" => "", "glTextureBarrierNV" => "", "glBeginQuery" => "",
+     "glEndQuery" => "", "glBeginQueryIndexed" => "", "glEndQueryIndexed" => "", "glQueryCounter" => "",
     );
 # Deferred calls that go nowhere when they would set what is already set
 # (private.h, program_env_unchanged): Doom 3's program environment parameters.
