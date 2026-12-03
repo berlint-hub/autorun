@@ -24,14 +24,15 @@ static char *test_strdup( const char *str )
 #undef strdup
 
 struct _reent test_reent;
+u64 test_system_tick = 1;
 static char heap;
 char *fake_heap_start = &heap, *fake_heap_end = &heap;
 const devoptab_t *devoptab_list[1];
 
 static unsigned char data[15 * 1024 * 1024 + 17];
 static size_t data_size;
-static unsigned int card_reads, card_writes;
-static int fail_open;
+static unsigned int card_reads, card_writes, card_opens, card_closes, card_fstats;
+static int fail_open, fail_open_kept;
 static void (*during_write)(void);
 struct test_file { off_t pos; int flags; };
 static struct test_file reader, writer;
@@ -46,14 +47,17 @@ static int card_open( struct _reent *r, void *fd, const char *path, int flags, i
 
     (void)path;
     (void)mode;
+    card_opens++;
     if (fail_open) { r->_errno = EACCES; return -1; }
+    /* As a card out of handles while any are kept. */
+    if (fail_open_kept && sd_kept_count) { r->_errno = EMFILE; return -1; }
     file->pos = 0;
     file->flags = flags;
     if (flags & O_TRUNC) data_size = 0;
     return 0;
 }
 
-static int card_close( struct _reent *r, void *fd ) { (void)r; (void)fd; return 0; }
+static int card_close( struct _reent *r, void *fd ) { (void)r; (void)fd; card_closes++; return 0; }
 
 static off_t card_seek( struct _reent *r, void *fd, off_t offset, int dir )
 {
@@ -92,33 +96,53 @@ static ssize_t card_write( struct _reent *r, void *fd, const char *buf, size_t l
     return len;
 }
 
-static int card_fstat( struct _reent *r, void *fd, struct stat *st )
+/* The time moves with every write, as the card's does. */
+static int card_stat( struct _reent *r, const char *path, struct stat *st )
 {
     (void)r;
-    (void)fd;
+    (void)path;
     memset( st, 0, sizeof(*st) );
     st->st_size = data_size;
+    st->st_mode = S_IFREG | 0666;
+    st->st_mtime = 1000 + card_writes;
     return 0;
 }
 
-static int card_stat( struct _reent *r, const char *path, struct stat *st )
+static int card_fstat( struct _reent *r, void *fd, struct stat *st )
 {
-    (void)path;
-    return card_fstat( r, NULL, st );
+    (void)fd;
+    card_fstats++;
+    return card_stat( r, NULL, st );
 }
 
-static int card_unlink( struct _reent *r, const char *path ) { (void)r; (void)path; return 0; }
+static int kept( const char *path )
+{
+    unsigned int i;
+
+    for (i = 0; i < SD_KEPT_HANDLES; i++)
+        if (sd_kept[i].path && sd_cache_same_path( sd_kept[i].path, path )) return 1;
+    return 0;
+}
+
+/* The card refuses to delete or rename a file with a handle open. */
+static int card_unlink( struct _reent *r, const char *path )
+{
+    (void)r;
+    assert( !kept( path ) );
+    return 0;
+}
 
 static int card_rename( struct _reent *r, const char *from, const char *to )
 {
     (void)r;
     (void)from;
     (void)to;
+    assert( !sd_kept_count );
     return 0;
 }
 
 static const devoptab_t card = {
-    .open_r = card_open, .close_r = card_close, .read_r = card_read, .write_r = card_write,
+    .structSize = sizeof(struct test_file), .open_r = card_open, .close_r = card_close, .read_r = card_read, .write_r = card_write,
     .seek_r = card_seek, .fstat_r = card_fstat, .stat_r = card_stat,
     .unlink_r = card_unlink, .rename_r = card_rename,
 };
@@ -128,6 +152,8 @@ static void reset(void)
     size_t i;
 
     while (sd_cache_files) sd_cache_close( &test_reent, sd_cache_files->key );
+    sd_kept_close( &test_reent, NULL );
+    assert( !sd_kept_count );
     /* What closed readers left for the next open of their paths. */
     sd_cache_shelf_forget( &sd_cache_pool, NULL );
     sd_cache_pool.no_shelf = 0;
@@ -135,8 +161,10 @@ static void reset(void)
     memset( sd_cache_closed_tally, 0, sizeof(sd_cache_closed_tally) );
     assert( !sd_cache_pool.used && !sd_cache_pool.held && !sd_write_buffers );
     sd_cache_pool.max = SD_CACHE_POOL_MIN;
-    sd_cache_off = fail_open = 0;
+    sd_cache_off = fail_open = fail_open_kept = 0;
     card_reads = card_writes = wine_nx_sd_reads = wine_nx_sd_hits = 0;
+    card_opens = card_closes = card_fstats = wine_nx_sd_kept_opens = wine_nx_sd_fstat_hits = 0;
+    test_system_tick = 1;
     sd_cache_settled_at = 0;
     during_write = NULL;
     data_size = sizeof(data);
@@ -324,6 +352,129 @@ static void test_reopen(void)
     assert( !sd_cache_pool.used );
 }
 
+/* The handle of a file opened only to read stays open for the next open of
+ * its path, which libnx then makes without asking the FS service, at the
+ * start of the file. A writer's open of the path, a write, its deletion or
+ * renaming close it first, as does a card out of handles, and time. */
+static void test_kept_handles(void)
+{
+    static const char pk4[] = "sdmc:/Roms/Windows/Doom 3/base/pak000.pk4";
+    char name[64];
+    unsigned int i, closes;
+
+    assert( sd_kept_on );
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
+    assert( sd_cache_seek( &test_reent, &reader, 1000, SEEK_SET ) == 1000 );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    assert( card_opens == 1 && !card_closes && sd_kept_count == 1 );
+    memset( &reader, 0xcc, sizeof(reader) );
+    assert( !sd_cache_open( &test_reent, &reader, "/ROMS/windows/Doom 3/base//PAK000.pk4", O_RDONLY, 0 ) );
+    assert( card_opens == 1 && !sd_kept_count && wine_nx_sd_kept_opens == 1 );
+    assert( reader.flags == O_RDONLY && !sd_cache_seek( &test_reent, &reader, 0, SEEK_CUR ) );
+    assert( read_byte( &reader ) == data[0] );
+    assert( !sd_cache_close( &test_reent, &reader ) && !card_closes );
+
+    /* Only opened just to read, by a whole path. */
+    assert( !sd_cache_open( &test_reent, &writer, "base/pak000.pk4", O_RDONLY, 0 ) );
+    assert( !sd_cache_close( &test_reent, &writer ) && card_closes == 1 );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/other.bin", O_RDWR, 0 ) );
+    assert( !sd_cache_close( &test_reent, &writer ) && card_closes == 2 );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/other.bin", O_RDONLY | O_CREAT, 0 ) );
+    assert( !sd_cache_close( &test_reent, &writer ) && card_closes == 3 && sd_kept_count == 1 );
+
+    /* A writer's open of the path: closed before the card is asked. */
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/roms/windows/doom 3/base/pak000.pk4", O_RDWR, 0 ) );
+    assert( !sd_kept_count && card_closes == 4 && card_opens == 5 );
+    /* A reader opened beside it is kept, until the writer's bytes go out. */
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
+    assert( !sd_cache_close( &test_reent, &reader ) && sd_kept_count == 1 );
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_SET ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "Z", 1 ) == 1 );
+    assert( !sd_kept_count && card_closes == 5 && data[0] == 'Z' );
+    assert( !sd_cache_close( &test_reent, &writer ) && card_closes == 6 );
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) && card_opens == 7 );
+    assert( read_byte( &reader ) == 'Z' );
+    assert( !sd_cache_close( &test_reent, &reader ) && sd_kept_count == 1 );
+
+    /* Deleting or renaming the path, or a folder above it. */
+    assert( !sd_cache_unlink( &test_reent, "sdmc:/Roms/Windows/Doom 3/base/pak001.pk4" ) && sd_kept_count == 1 );
+    assert( !sd_cache_unlink( &test_reent, pk4 ) && !sd_kept_count );
+    /* A relative path could be any of them. */
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
+    assert( !sd_cache_close( &test_reent, &reader ) && sd_kept_count == 1 );
+    assert( !sd_cache_unlink( &test_reent, "pak000.pk4" ) && !sd_kept_count );
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
+    assert( !sd_cache_close( &test_reent, &reader ) && sd_kept_count == 1 );
+    assert( !sd_cache_rename( &test_reent, "sdmc:/Roms/Windows/Doom 3", "sdmc:/Roms/Windows/Doom3" ) );
+    assert( !sd_kept_count );
+
+    /* Eight at most: the one closed longest ago goes. */
+    closes = card_closes;
+    for (i = 0; i < SD_KEPT_HANDLES + 1; i++)
+    {
+        snprintf( name, sizeof(name), "sdmc:/Roms/pak%03u.pk4", i );
+        assert( !sd_cache_open( &test_reent, &reader, name, O_RDONLY, 0 ) );
+        test_system_tick++;
+        assert( !sd_cache_close( &test_reent, &reader ) );
+    }
+    assert( sd_kept_count == SD_KEPT_HANDLES && card_closes == closes + 1 );
+    i = card_opens;
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/Roms/pak000.pk4", O_RDONLY, 0 ) && card_opens == i + 1 );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/Roms/pak008.pk4", O_RDONLY, 0 ) && card_opens == i + 1 );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+
+    /* A card out of handles has the kept ones back and is asked again. */
+    fail_open_kept = 1;
+    i = card_opens;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/Roms/new.pk4", O_RDONLY, 0 ) );
+    assert( card_opens == i + 2 && !sd_kept_count );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_kept_count == 1 );
+    fail_open_kept = 0;
+
+    /* Two seconds after its close, the timer closes it. */
+    closes = card_closes;
+    test_system_tick += SD_KEPT_NS - 1;
+    wine_nx_sd_cache_flush();
+    assert( sd_kept_count == 1 );
+    test_system_tick++;
+    wine_nx_sd_cache_flush();
+    assert( !sd_kept_count && card_closes == closes + 1 );
+}
+
+/* fstat of a file opened only to read is what stat said of its path, which
+ * Wine asks for before it opens it: libnx makes four requests for it. */
+static void test_fstat_known(void)
+{
+    static const char pk4[] = "sdmc:/Roms/Windows/Doom 3/base/pak001.pk4";
+    struct stat st, from_card;
+
+    assert( !sd_cache_stat( &test_reent, pk4, &from_card ) && from_card.st_mtime == 1000 );
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
+    assert( !sd_cache_fstat( &test_reent, &reader, &st ) );
+    assert( !card_fstats && wine_nx_sd_fstat_hits == 1 );
+    assert( !memcmp( &st, &from_card, sizeof(st) ) );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+
+    /* A path stat was not asked about goes to the card, as does a writer. */
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/Roms/other.pk4", O_RDONLY, 0 ) );
+    assert( !sd_cache_fstat( &test_reent, &reader, &st ) && card_fstats == 1 );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    assert( !sd_cache_open( &test_reent, &writer, pk4, O_RDWR, 0 ) );
+    assert( !sd_cache_fstat( &test_reent, &writer, &st ) && card_fstats == 2 );
+
+    /* A write to the path is seen by a reader's fstat. */
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
+    assert( !sd_cache_fstat( &test_reent, &reader, &st ) && card_fstats == 2 && st.st_mtime == 1000 );
+    assert( sd_cache_write_file( &test_reent, &writer, "W", 1 ) == 1 && card_writes == 1 );
+    assert( !sd_cache_fstat( &test_reent, &reader, &st ) && card_fstats == 3 && st.st_mtime == 1001 );
+    assert( wine_nx_sd_fstat_hits == 2 );
+
+    /* A write through a file opened only to read is refused, not held. */
+    assert( sd_cache_write_file( &test_reent, &reader, "W", 1 ) == -1 && test_reent._errno == EBADF );
+    assert( !sd_write_buffers || !sd_write_find( sd_write_buffers, &reader ) );
+}
+
 /* [SDFILES]: what the card gave each open file against what was asked of it,
  * scattered small reads costing whole chunks, and big reads straight through. */
 static void test_report_files(void)
@@ -488,7 +639,8 @@ int main( int argc, char **argv )
         { "held-write", test_held_write }, { "shared-write", test_shared_write },
         { "append", test_append }, { "tiny-reads", test_tiny_reads },
         { "report-files", test_report_files }, { "reopen", test_reopen },
-        { "fex-code-cache", test_fex_code_cache },
+        { "fex-code-cache", test_fex_code_cache }, { "kept-handles", test_kept_handles },
+        { "fstat-known", test_fstat_known },
     };
     unsigned int i;
 

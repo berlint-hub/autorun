@@ -184,6 +184,7 @@ struct sd_cache_file
     char *path;
     int writable;
     int append;        /* opened with O_APPEND: every write lands at the end */
+    int plain_read;    /* opened only to read: sd_cache.c keeps its handle and knows its stat */
     int shared;        /* the path was open more than once at some point */
     unsigned int direct_writes;  /* writes that went straight to the card */
     int cacheable;

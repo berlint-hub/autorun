@@ -4,7 +4,9 @@
 #include <stdint.h>
 
 typedef uint64_t u64;
-static inline u64 armGetSystemTick(void) { return 1; }
+/* tests/sd_cache_device.c moves it to see kept handles go. */
+extern u64 test_system_tick;
+static inline u64 armGetSystemTick(void) { return test_system_tick; }
 static inline u64 armTicksToNs( u64 ticks ) { return ticks; }
 
 #endif
