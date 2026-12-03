@@ -101,10 +101,22 @@ assert not re.search(r'\bWINE_UNIX_CALL\(', thunks)
 assert re.findall(r'WINE_UNIX_CALL\( (\w+)', wgl) == ['unix_flush_calls', 'unix_flush_calls', 'func', 'func',
                                                         'unix_flush_calls'], re.findall(r'WINE_UNIX_CALL\( (\w+)', wgl)
 assert 'if (!call_batch_disabled) probe_call_batch_then();' in wgl
+# The parameters and the array go into the batch by copy_small, not memcpy:
+# ucrtbase's, through the import table, cost more than the copy for a 32-bit
+# program on the Switch, and the compiler is not to make the loop one again.
+defer = wgl[wgl.index('NO_BUILTIN_MEMCPY NTSTATUS defer_call('):]
+defer = defer[:defer.index('\n}\n')]
+assert 'memcpy' not in defer and defer.count('copy_small( ') == 2, defer
+assert 'static inline NO_BUILTIN_MEMCPY void copy_small(' in wgl
+assert '#define NO_BUILTIN_MEMCPY __attribute__((no_builtin("memcpy")))' in wgl
+# The calls' parameters stay at offsets of 8 from the start of the batch.
+assert 'C_ASSERT( offsetof(struct call_batch, data) % 8 == 0 );' in wgl
 
 # --- The PE side and the unix side over a recording host ---------------------
-pe = wgl[wgl.index('#ifndef _WIN64\n\n/* WINE_NX_GL_BATCH=0'):]
+pe = wgl[wgl.index('#ifndef _WIN64\n\n/* The host reads the batch'):]
 pe = pe[len('#ifndef _WIN64\n'):pe.index('\n#endif\n')]
+assert '/* WINE_NX_GL_BATCH=0' in pe
+copy = wgl[wgl.index('/* A copy of a few bytes'):wgl.index('static CRITICAL_SECTION wgl_cs;')]
 header = private[private.index('#define WINE_GL_RESERVED_CALL_BATCH'):private.index('#else\n\nstatic inline void flush_calls(void) {}')]
 header = header.replace('#ifndef _WIN64\n', '')
 unix = unix_wgl[unix_wgl.index('static const void *batched_call('):]
@@ -113,12 +125,15 @@ unix = unix[:unix.index('NTSTATUS wow64_get_pixel_formats(')]
 fixture = r'''
 #define _GNU_SOURCE
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 typedef int NTSTATUS; typedef int BOOL; typedef unsigned int UINT32, PTR32, GLenum, GLuint; typedef float GLfloat;
+typedef int LONG; typedef void *HGLRC;
+#define C_ASSERT(e) _Static_assert(e, #e)
 #define TRUE 1
 #define FALSE 0
 #define GL_VERTEX_PROGRAM_ARB 0x8620
@@ -416,6 +431,23 @@ int main( void )
             assert( !wow64_flush_calls( &probe ) && !probe.size );
         }
     }
+    /* copy_small: every size a call's parameters and arrays come in, from
+     * and to any alignment, as memcpy would, and nothing past it. */
+    {
+        static unsigned char from[600], to[600], want[600];
+        unsigned int size, a, b;
+        for (i = 0; i < sizeof(from); i++) from[i] = (unsigned char)(i * 7 + 3);
+        for (size = 0; size <= 520; size++)
+            for (a = 0; a < 8; a++)
+                for (b = 0; b < 8; b++)
+                {
+                    memset( to, 0xa5, sizeof(to) );
+                    memset( want, 0xa5, sizeof(want) );
+                    memcpy( want + b, from + a, size );
+                    copy_small( to + b, from + a, size );
+                    assert( !memcmp( to, want, sizeof(to) ) );
+                }
+    }
     printf( "3000 binds in %d crossings", full );
     return 0;
 }
@@ -425,7 +457,7 @@ extra = [k for k in kept if k not in ('glBindTexture', 'glProgramEnvParameter4fv
 fixture = fixture.replace('KEPT_CALLS', ''.join(f'unix_{k}, ' for k in extra))
 source = (fixture + 'typedef NTSTATUS (*unixlib_entry_t)( void *args );\n'
           'extern const unixlib_entry_t __wine_unix_call_wow64_funcs[funcs_count];\n' +
-          header +
+          header + copy +
           pe + unix + test)
 cc = os.environ.get('WINE_NX_HOST_CC') or shutil.which('clang') or 'cc'
 with tempfile.TemporaryDirectory(prefix='wine-nx-gl-batch-') as directory:

@@ -51,6 +51,33 @@ static const MAT2 identity = { {0,1},{0,0},{0,0},{0,1} };
  * state (every bit of used set, which no call clears): see there. */
 #define WINE_GL_RESERVED_UNTRACKED_RC     6
 
+/* A copy of a few bytes, the parameters of a call or the array it reads, in
+ * place of memcpy, which is ucrtbase's: for a 32-bit program on the Switch,
+ * an indirect jump through the import table and a general copy in translated
+ * code, which cost more than the copy itself (Doom 3: some 5% of its x86 time,
+ * for each call put in a batch). The functions using it are not to have the
+ * compiler make its loop a memcpy call again. */
+#ifdef __clang__
+#define NO_BUILTIN_MEMCPY __attribute__((no_builtin("memcpy")))
+#else
+#define NO_BUILTIN_MEMCPY __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
+
+typedef unsigned int __attribute__((aligned(1), may_alias)) unaligned_uint;
+
+static inline NO_BUILTIN_MEMCPY void copy_small( void *restrict dst, const void *restrict src, unsigned int size )
+{
+    unaligned_uint *to = dst;
+    const unaligned_uint *from = src;
+    unsigned char *to_byte;
+    const unsigned char *from_byte;
+
+    for (; size >= sizeof(*to); size -= sizeof(*to)) *to++ = *from++;
+    to_byte = (unsigned char *)to;
+    from_byte = (const unsigned char *)from;
+    while (size--) *to_byte++ = *from_byte++;
+}
+
 static CRITICAL_SECTION wgl_cs;
 static CRITICAL_SECTION_DEBUG wgl_cs_debug = {
     0, 0, &wgl_cs,
@@ -359,6 +386,18 @@ static void unlock_object_table( struct object_table *table, BOOL exclusive, BOO
 #define LOCK_OBJECT_TABLE( table, exclusive ) { BOOL table_locked = lock_object_table( table, exclusive );
 #define UNLOCK_OBJECT_TABLE( table, exclusive ) unlock_object_table( table, exclusive, table_locked ); }
 
+/* Counts the changes to what a context's name stands for: an object table
+ * entry set or cleared, a table freed, a context made or freed, lists shared.
+ * A thread's binds keep what they found while it holds (private.h,
+ * OBJECT_CACHE_SIZE). Another thread's change reaches this one with whatever
+ * orders the two threads' use of the object, as the object itself does. */
+static LONG object_generation;
+
+static inline void objects_changed(void)
+{
+    InterlockedIncrement( &object_generation );
+}
+
 static GLuint *find_object_id( GLuint **ids[L1_COUNT], GLuint client_id )
 {
     GLuint i = client_id / L3_COUNT / L2_COUNT, j = (client_id / L3_COUNT) % L2_COUNT, k = client_id % L3_COUNT;
@@ -419,6 +458,7 @@ static GLuint set_object( struct object_table *table, GLuint client_id, GLuint h
 
     if (!(ids = alloc_object_ids( table->host_ids, client_id ))) goto failed;
     ids[client_id % L3_COUNT] = host_id;
+    objects_changed();
 
     if (table->implicit || table->type == OBJ_TYPE_SHADER /* for destruction check */)
     {
@@ -439,6 +479,7 @@ static GLuint del_object( struct object_table *table, GLuint client_id )
     GLuint *object, host_id = 0;
 
     if (!client_id || !(object = find_object_id( table->host_ids, client_id ))) return -1;
+    objects_changed();
     table->min_free = min( table->min_free, client_id - 1 );
     host_id = *object;
     if (table->type != OBJ_TYPE_SHADER) *object = 0; /* shader objects may outlive their deletion */
@@ -589,6 +630,7 @@ static void display_lists_release( struct display_lists *lists, BOOL destroy )
         UNIX_CALL( wglMakeContextCurrentARB, &args );
     }
 
+    objects_changed();
     for (UINT i = 0; i < OBJ_TYPE_COUNT; i++)
         free_object_table( lists->tables + i, destroy );
 
@@ -732,6 +774,7 @@ static struct handle_entry *alloc_client_context( struct context *share )
     rb_init( &context->wow64_strings, string_entry_cmp );
 
     if (!(context->lists = share ? display_lists_acquire( share->lists ) : display_lists_create())) goto failed;
+    objects_changed();
     if ((ptr = alloc_handle( &contexts, context ))) return ptr;
 
     display_lists_release( context->lists, share ? !share->base.broken_sharing : TRUE );
@@ -751,6 +794,7 @@ static void free_client_context( struct handle_entry *ptr )
     display_lists_release( context->lists, !context->base.broken_sharing );
     free( context->extensions );
 
+    objects_changed();
     free_handle( &contexts, ptr );
     free( context );
 }
@@ -963,6 +1007,37 @@ BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL exten
     struct object_table *table;
     struct context *ctx;
     GLuint host_id;
+#ifndef _WIN64
+    TEB *teb = NtCurrentTeb();
+    struct call_batch *batch = teb->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
+    struct object_cache_entry *entry = NULL;
+    unsigned int key = 0;
+
+    /* Read before the table is: a change made meanwhile empties the cache at
+     * the next bind instead of being missed. */
+    if (batch && *handle && teb->glCurrentRC)
+    {
+        LONG generation = ReadNoFence( &object_generation );
+
+        if (batch->object_generation != generation || batch->object_context != teb->glCurrentRC)
+        {
+            batch->object_generation = generation;
+            batch->object_context = teb->glCurrentRC;
+            if (++batch->object_epoch == 1u << 24)
+            {
+                for (unsigned int i = 0; i < OBJECT_CACHE_SIZE; i++) batch->objects[i].key = 0;
+                batch->object_epoch = 1;
+            }
+        }
+        key = type | batch->object_epoch << 8;
+        entry = &batch->objects[(*handle + type * 0x9d) % OBJECT_CACHE_SIZE];
+        if (entry->key == key && entry->client == *handle)
+        {
+            *handle = entry->host;
+            return TRUE;
+        }
+    }
+#endif
 
     if (!(ctx = get_current_context())) return TRUE;
     if (!(table = get_object_table( ctx, type, FALSE ))) return TRUE;
@@ -975,6 +1050,14 @@ BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL exten
     UNLOCK_OBJECT_TABLE( table, FALSE )
     if (host_id)
     {
+#ifndef _WIN64
+        if (entry)
+        {
+            entry->client = *handle;
+            entry->host = host_id;
+            entry->key = key;
+        }
+#endif
         *handle = host_id;
         return TRUE;
     }
@@ -1293,6 +1376,7 @@ BOOL WINAPI wglShareLists( HGLRC src_handle, HGLRC dst_handle )
 
     lists = display_lists_acquire( src_context->lists );
     lists = InterlockedExchangePointer( (void *)&dst_context->lists, lists );
+    objects_changed();
     display_lists_release( lists, TRUE );
 
     return TRUE;
@@ -1337,15 +1421,26 @@ static int compare_context_attributes( const void *v1, const void *v2 )
     return (int)a1->name - (int)a2->name;
 };
 
+/* A binary search of the table, sorted at start-up, by hand: bsearch is
+ * ucrtbase's, through the import table, and calls the comparison through a
+ * pointer at each step, for every glEnable and glDisable a program makes,
+ * which a 32-bit program on the Switch runs as translated code. */
 static const struct context_attribute_desc *find_context_attribute( GLenum name )
 {
-    struct context_attribute_desc key = { .name = name };
+    unsigned int low = 0, high = ARRAY_SIZE(context_attributes);
 
-    return bsearch( &key, context_attributes, ARRAY_SIZE(context_attributes),
-                    sizeof(*context_attributes), compare_context_attributes );
+    while (low < high)
+    {
+        unsigned int middle = (low + high) / 2;
+
+        if (context_attributes[middle].name == name) return &context_attributes[middle];
+        if (context_attributes[middle].name < name) low = middle + 1;
+        else high = middle;
+    }
+    return NULL;
 }
 
-void set_context_attribute( GLenum name, const void *value, size_t size )
+NO_BUILTIN_MEMCPY void set_context_attribute( GLenum name, const void *value, size_t size )
 {
     const struct context_attribute_desc *desc;
     TEB *teb = NtCurrentTeb();
@@ -1358,7 +1453,13 @@ void set_context_attribute( GLenum name, const void *value, size_t size )
      * program on the Switch (about 1.8% of Doom 3's). The context remembered
      * here is forgotten when another becomes current (wglMakeContextCurrentARB),
      * so it is always the thread's current one, alive. */
-    if (name == -1 && teb->glCurrentRC && teb->glReserved1[WINE_GL_RESERVED_UNTRACKED_RC] == teb->glCurrentRC) return;
+    if (teb->glCurrentRC && teb->glReserved1[WINE_GL_RESERVED_UNTRACKED_RC] == teb->glCurrentRC)
+    {
+        /* So does any attribute that is not in the table: glEnable and
+         * glDisable of all but six capabilities. GL_FRAMEBUFFER is not, and
+         * neither are the two it stands for. */
+        if (name == -1 || !find_context_attribute( name )) return;
+    }
     if (!(ctx = get_current_context())) return;
 
     if (name == GL_FRAMEBUFFER)
@@ -1372,7 +1473,7 @@ void set_context_attribute( GLenum name, const void *value, size_t size )
         if (size && size != desc->size) ERR( "Invalid state attrib %#x parameter size %#Ix\n", name, size );
         else
         {
-            memcpy( (char *)ctx + desc->offset, value, desc->size );
+            copy_small( (char *)ctx + desc->offset, value, desc->size );
             ctx->used |= desc->bit;
         }
     }
@@ -3324,6 +3425,9 @@ static NTSTATUS WINAPI call_gl_debug_message_callback( void *args, ULONG size )
 
 #ifndef _WIN64
 
+/* The host reads the batch's calls at offsets of 8 from data. */
+C_ASSERT( offsetof(struct call_batch, data) % 8 == 0 );
+
 /* WINE_NX_GL_BATCH=0 in the program's environment (its gl-batch=0 setting):
  * every call crosses at once, as before batches. */
 static BOOL call_batch_disabled;
@@ -3387,8 +3491,8 @@ NTSTATUS call_after_batch( enum unix_funcs func, void *params )
  * parameter is pointed at. Without a batch (WINE_NX_GL_BATCH=0, or no memory
  * for one), while it is being run, or with no array where one is read, the
  * call crosses at once, after what is batched. */
-NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
-                     const void *const *field, unsigned int data_size )
+NO_BUILTIN_MEMCPY NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
+                                       const void *const *field, unsigned int data_size )
 {
     TEB *teb = NtCurrentTeb();
     struct call_batch *batch = teb->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
@@ -3402,7 +3506,10 @@ NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
      * when they crossed one by one. */
     if (func == unix_glBegin || func == unix_glEnd || func == unix_glCallList) forget_program_env();
     if (!batch && !call_batch_disabled && (batch = calloc( 1, sizeof(*batch) )))
+    {
+        batch->object_epoch = 1;
         teb->glReserved1[WINE_GL_RESERVED_CALL_BATCH] = batch;
+    }
     if (!batch || batch->flushing || (field && !data) || data_size > sizeof(batch->data) ||
         need > sizeof(batch->data))
         return call_after_batch( func, params );
@@ -3412,10 +3519,10 @@ NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
     header[0] = func;
     header[1] = need;
     copy = (unsigned char *)(header + 2);
-    memcpy( copy, params, size );
+    copy_small( copy, params, size );
     if (field)
     {
-        memcpy( copy + params_size, data, data_size );
+        copy_small( copy + params_size, data, data_size );
         *(const void **)(copy + ((const unsigned char *)field - (const unsigned char *)params)) = copy + params_size;
     }
     batch->used += need;

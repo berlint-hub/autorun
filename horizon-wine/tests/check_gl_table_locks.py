@@ -115,8 +115,8 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-gl-locks-') as directory:
     path = pathlib.Path(directory)
     (path / 'test.c').write_text(fixture + code + acquire + test)
     for sanitizer in ('thread', 'address,undefined'):
-        subprocess.run([cc, '-std=gnu11', '-g', '-O1', '-Wall', '-Werror', '-pthread', '-fsanitize=' + sanitizer,
-                        str(path / 'test.c'), '-o', str(path / 'test')], check=True)
+        subprocess.run([cc, '-std=gnu11', '-g', '-O1', '-Wall', '-Werror', '-Wno-unused-function', '-pthread',
+                        '-fsanitize=' + sanitizer, str(path / 'test.c'), '-o', str(path / 'test')], check=True)
         out = subprocess.run([str(path / 'test')], check=True, timeout=300, capture_output=True, text=True).stdout
 print('opengl32 object tables: ' + out.strip() + '; no two in a table at once')
 

@@ -13,11 +13,18 @@ for each kind of context alloc_context_objects tells apart. Every bind must end
 the same: whether the thunk returns early, the name it passes on, the errors
 and the objects it creates, and the tables afterwards.
 
+A 32-bit thread keeps the objects its binds found last in its call batch
+(private.h, OBJECT_CACHE_SIZE): the binds take the same way with it, and a
+bind that finds its name there must give what the table would. Every change
+to a table, a context or the lists it uses must empty it; another context
+current must not find the first one's objects; and its epochs coming round
+again must not bring back an entry from the last time.
+
 set_context_attribute( -1 ), which nearly every thunk calls, returns at once
-for a context whose state it no longer tracks, which it remembers in the TEB:
-it must still look the context up for its first such call, after another
-context became current, and for an attribute it tracks, which must still be
-written."""
+for a context whose state it no longer tracks, which it remembers in the TEB,
+and so does an attribute it does not track: it must still look the context
+up for its first such call, after another context became current, and for an
+attribute it tracks, which must still be written."""
 import os
 import pathlib
 import re
@@ -29,6 +36,7 @@ root = pathlib.Path(__file__).resolve().parents[2]
 wgl = (root / 'dlls/opengl32/wgl.c').read_text()
 thunks = (root / 'dlls/opengl32/thunks.c').read_text()
 generator = (root / 'dlls/opengl32/make_opengl').read_text()
+private = (root / 'dlls/opengl32/private.h').read_text()
 
 
 def between(start, end):
@@ -60,11 +68,45 @@ for path in (root / 'dlls').rglob('*.c'):
     if path.parent.name != 'opengl32' and 'glCurrentRC' in path.read_text(errors='replace'):
         assert not re.search(r'glCurrentRC\s*=[^=]', path.read_text(errors='replace')), path
 
+# Everything that changes what a name stands for says so: the table entries
+# are written in set_object and del_object only, and a context, its lists
+# and their sharing change in the places named.
+assert len(re.findall(r'\bids\[\w+ % L3_COUNT\] = ', wgl)) == 2 and len(re.findall(r'\*object = 0;', wgl)) == 2
+for function, after in (('static GLuint set_object(', '    ids[client_id % L3_COUNT] = host_id;\n    objects_changed();\n'),
+                        ('static GLuint del_object(', ' return -1;\n    objects_changed();\n'),
+                        ('static void display_lists_release(', '    objects_changed();\n    for (UINT i = 0; i < OBJ_TYPE_COUNT; i++)\n'
+                                                                '        free_object_table('),
+                        ('static struct handle_entry *alloc_client_context(', 'display_lists_create())) goto failed;\n'
+                                                                              '    objects_changed();\n'),
+                        ('static void free_client_context(', '    objects_changed();\n    free_handle( &contexts, ptr );\n'),
+                        ('BOOL WINAPI wglShareLists(', '    lists = InterlockedExchangePointer( (void *)&dst_context->lists, lists );\n'
+                                                       '    objects_changed();\n')):
+    body = re.search(re.escape(function) + r'.*?\n}\n', wgl, re.S).group(0)
+    assert after in body, function
+assert wgl.count('objects_changed();') == 6
+# The thread reads the count before it looks at the table: a change made
+# meanwhile empties what it keeps at its next bind.
+bind = between('BOOL alloc_map_context_object(', 'static GLuint get_pname_object_type(')
+assert bind.index('ReadNoFence( &object_generation )') < bind.index('get_current_context()') < bind.index('entry->host = host_id;')
+assert 'batch->object_epoch = 1;' in between('NTSTATUS defer_call(', '\n}\n')
+
 tables = (between('#define L1_COUNT', '#define MAKE_OBJECT_CALL') +
           between('static void init_object_table(', 'struct display_lists\n{'))
+copy = between('/* A copy of a few bytes', 'static CRITICAL_SECTION wgl_cs;')
+batch = (re.search(r'#define WINE_GL_RESERVED_CALL_BATCH +\d+\n', private).group(0) +
+         re.search(r'#define PROGRAM_ENV_KEPT +\d+\n', private).group(0) +
+         private[private.index('#define OBJECT_CACHE_SIZE'):private.index('};\n', private.index('struct call_batch\n{')) + 3])
 objects = between('static struct object_table *get_object_table(', 'static GLuint get_pname_object_type(')
 attributes = between('static const struct context_attribute_desc *find_context_attribute(',
                      '/***********************************************************************\n *      wglCopyContext')
+# An untracked context returns at once for an attribute the table does not
+# have: GL_FRAMEBUFFER is not in it, nor are the two it stands for, which it
+# would set otherwise. The table is sorted before the first lookup, which is
+# a binary search by hand, not bsearch.
+table = re.findall(r'CONTEXT_ATTRIBUTE_DESC\( (\w+), (\w+), ', between('static struct context_attribute_desc context_attributes[]', '};'))
+assert len(table) > 15 and not [n for _, n in table if 'FRAMEBUFFER' in n], table
+assert 'qsort( context_attributes, ARRAY_SIZE(context_attributes), sizeof(*context_attributes), compare_context_attributes );' in wgl
+assert 'bsearch(' not in attributes and 'memcpy(' not in attributes
 reserved = re.search(r'#define WINE_GL_RESERVED_UNTRACKED_RC +\d+\n', wgl).group(0)
 
 fixture = r'''
@@ -75,7 +117,7 @@ fixture = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef int BOOL; typedef unsigned int UINT; typedef unsigned int GLuint; typedef unsigned int GLenum;
-typedef int LONG; typedef unsigned int GLbitfield; typedef void *HGLRC; typedef int SRWLOCK;
+typedef int LONG; typedef unsigned int GLbitfield; typedef void *HGLRC; typedef int SRWLOCK; typedef float GLfloat;
 #define TRUE 1
 #define FALSE 0
 #define TRACE(...) do {} while (0)
@@ -87,6 +129,7 @@ typedef int LONG; typedef unsigned int GLbitfield; typedef void *HGLRC; typedef 
 #define AcquireSRWLockShared(l) (assert(*(l) >= 0), ++*(l))
 #define ReleaseSRWLockShared(l) (--*(l))
 #define InterlockedExchange(p, v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
+#define InterlockedIncrement(p) __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST)
 #define ReadNoFence(p) __atomic_load_n(p, __ATOMIC_RELAXED)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -101,11 +144,15 @@ typedef int LONG; typedef unsigned int GLbitfield; typedef void *HGLRC; typedef 
 #define GL_SHADE_MODEL 0x0b54
 #define GL_DEPTH_BUFFER_BIT 0x100
 #define GL_LIGHTING_BIT 0x40
+#define GL_BLEND 0x0be2
 enum object_type { OBJ_TYPE_BUFFER, OBJ_TYPE_DISPLAY_LIST, OBJ_TYPE_FRAMEBUFFER, OBJ_TYPE_MEMORY, OBJ_TYPE_PATH,
                    OBJ_TYPE_PROGRAM, OBJ_TYPE_RENDERBUFFER, OBJ_TYPE_SAMPLER, OBJ_TYPE_SEMAPHORE, OBJ_TYPE_SHADER,
                    OBJ_TYPE_SHADER_ATI, OBJ_TYPE_SHADER_EXT, OBJ_TYPE_TEXTURE, OBJ_TYPE_COUNT };
 static const char *debugstr_object_type( enum object_type type ) { (void)type; return ""; }
-'''
+typedef struct { HGLRC glCurrentRC; void *glReserved1[29]; } TEB;
+static TEB teb_of_thread;
+static TEB *NtCurrentTeb(void) { return &teb_of_thread; }
+''' + copy + batch
 
 objects_fixture = fixture + tables + r'''
 struct opengl_client_context { int major_version, minor_version, profile_mask, context_flags; unsigned char *extensions; };
@@ -114,15 +161,21 @@ struct context { struct opengl_client_context base; struct display_lists *lists;
 struct world { struct context context; struct display_lists lists; unsigned char extensions[1];
                GLuint next_host; int errors, created; };
 static struct world worlds[2], *current;
-static struct context *get_current_context(void) { return current ? &current->context : NULL; }
+static long lookups;     /* of the current context: what a bind found in the thread's cache skips */
+static struct context *get_current_context(void) { lookups++; return current ? &current->context : NULL; }
 static void set_gl_error( GLenum error ) { assert( error == GL_INVALID_OPERATION ); current->errors++; }
 static GLuint create_object( enum object_type type ) { (void)type; current->created++; return 0x40000000 + ++current->next_host; }
 ''' + objects + r'''
 static unsigned long long seed = 0x9e3779b97f4a7c15ull;
 static unsigned int rnd( unsigned int n ) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return (unsigned int)(seed % n); }
 
+static struct call_batch thread_batch;
+
 static void setup( int kind )
 {
+    /* As the program makes them: new contexts, the second current. */
+    teb_of_thread.glReserved1[WINE_GL_RESERVED_CALL_BATCH] = &thread_batch;
+    teb_of_thread.glCurrentRC = (HGLRC)(uintptr_t)(0x10 + kind);
     for (int w = 0; w < 2; w++)
     {
         struct world *world = worlds + w;
@@ -142,7 +195,115 @@ static void setup( int kind )
         world->context.base.minor_version = versions[kind][1];
         world->context.base.profile_mask = versions[kind][2];
         world->context.base.context_flags = kind == 2;
+        objects_changed();       /* as alloc_client_context does */
     }
+}
+
+/* One bind each way: the same outcome. A hit is a bind that did not look up
+ * the context. */
+static long hits;
+static int bind_both( int kind, int step, enum object_type type, GLuint name, BOOL extension )
+{
+    GLuint old_name = name, old_args = 0xdeadbeef, new_name = name, new_args = 0xdeadbeef;
+    BOOL old_went_on, new_went_on;
+    long before;
+
+    /* as the thunk was */
+    current = worlds;
+    old_went_on = alloc_context_objects( type, 1, &old_name, extension );
+    if (old_went_on) old_args = *map_context_objects( type, 1, &old_name );
+
+    /* as it is */
+    current = worlds + 1;
+    before = lookups;
+    new_went_on = alloc_map_context_object( type, &new_name, extension );
+    if (new_went_on) new_args = new_name;
+    if (lookups == before) { assert( name && new_went_on ); hits++; }
+
+    if (old_went_on != new_went_on || old_args != new_args ||
+        worlds[0].errors != worlds[1].errors || worlds[0].created != worlds[1].created)
+    {
+        fprintf( stderr, "context %d step %d type %d name %#x extension %d: went on %d/%d, passed %#x/%#x, "
+                 "errors %d/%d, created %d/%d\n", kind, step, type, name, extension, old_went_on, new_went_on,
+                 old_args, new_args, worlds[0].errors, worlds[1].errors, worlds[0].created, worlds[1].created );
+        exit( 1 );
+    }
+    return new_went_on;
+}
+
+/* A bind in world w only, with the context current as hrc. */
+static GLuint bind_in( int w, HGLRC hrc, enum object_type type, GLuint name, long *looked_up )
+{
+    long before = lookups;
+    current = worlds + w;
+    teb_of_thread.glCurrentRC = hrc;
+    assert( alloc_map_context_object( type, &name, TRUE ) );
+    *looked_up = lookups - before;
+    return name;
+}
+
+/* Two contexts current in turn in the thread, each with its own lists. */
+static void two_contexts(void)
+{
+    HGLRC a = (HGLRC)0x101, b = (HGLRC)0x102;
+    GLuint got, host;
+    long looked;
+
+    setup( 0 );
+    /* Framebuffers have client names of their own: name 1 is a different
+     * object in each. */
+    current = worlds; teb_of_thread.glCurrentRC = a;
+    host = 0x500; put_context_objects( OBJ_TYPE_FRAMEBUFFER, 1, &host ); assert( host == 1 );
+    current = worlds + 1; teb_of_thread.glCurrentRC = b;
+    host = 0x600; put_context_objects( OBJ_TYPE_FRAMEBUFFER, 1, &host ); assert( host == 1 );
+
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x500 && looked );
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x500 && !looked );
+    got = bind_in( 1, b, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x600 && looked );
+    got = bind_in( 1, b, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x600 && !looked );
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x500 && looked );
+    /* Another type of the same name is not the framebuffer: a renderbuffer
+     * that name 1 makes, which empties what was kept. */
+    got = bind_in( 0, a, OBJ_TYPE_RENDERBUFFER, 1, &looked ); assert( got != 0x500 && looked );
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x500 && looked );
+    got = bind_in( 0, a, OBJ_TYPE_RENDERBUFFER, 1, &looked ); assert( got != 0x500 && looked );
+    got = bind_in( 0, a, OBJ_TYPE_RENDERBUFFER, 1, &looked ); assert( got != 0x500 && !looked );
+
+    /* Deleted and its name given to another object: the new one. */
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x500 && !looked );
+    got = 1; del_context_objects( OBJ_TYPE_FRAMEBUFFER, 1, &got );
+    host = 0x501; put_context_objects( OBJ_TYPE_FRAMEBUFFER, 1, &host ); assert( host == 1 );
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x501 && looked );
+
+    /* The epochs come round again: what was kept the last time epoch 1 was
+     * is not found. */
+    thread_batch.object_epoch = 0;
+    objects_changed();
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x501 && looked );
+    assert( thread_batch.object_epoch == 1 );
+    got = 1; del_context_objects( OBJ_TYPE_FRAMEBUFFER, 1, &got );
+    host = 0x502; put_context_objects( OBJ_TYPE_FRAMEBUFFER, 1, &host ); assert( host == 1 );
+    thread_batch.object_epoch = (1u << 24) - 1;
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x502 && looked );
+    assert( thread_batch.object_epoch == 1 );
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x502 && !looked );
+
+    /* Name 0 and no batch: as before, through the context. */
+    got = bind_in( 0, a, OBJ_TYPE_TEXTURE, 0, &looked ); assert( got == 0 && looked );
+    teb_of_thread.glReserved1[WINE_GL_RESERVED_CALL_BATCH] = NULL;
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x502 && looked );
+    got = bind_in( 0, a, OBJ_TYPE_FRAMEBUFFER, 1, &looked ); assert( got == 0x502 && looked );
+    teb_of_thread.glReserved1[WINE_GL_RESERVED_CALL_BATCH] = &thread_batch;
+    /* No context current: nothing kept is used. */
+    current = NULL; teb_of_thread.glCurrentRC = NULL;
+    got = 1; assert( alloc_map_context_object( OBJ_TYPE_FRAMEBUFFER, &got, TRUE ) && got == 1 );
+
+    for (int w = 0; w < 2; w++)
+        for (UINT type = 0; type < OBJ_TYPE_COUNT; type++)
+        {
+            free_object_ids( worlds[w].lists.tables + type, worlds[w].lists.tables[type].host_ids, NULL );
+            free_object_ids( worlds[w].lists.tables + type, worlds[w].lists.tables[type].client_ids, NULL );
+        }
 }
 
 int main( void )
@@ -184,6 +345,16 @@ int main( void )
                 continue;
             }
 
+            if (op == 2 && rnd( 8 ) == 0)
+            {
+                /* The thread's current context under another handle for a
+                 * while (two_contexts has two of them), then this one again:
+                 * each time, what the thread kept is of the other. */
+                teb_of_thread.glCurrentRC = (HGLRC)(uintptr_t)(teb_of_thread.glCurrentRC == (HGLRC)(uintptr_t)(0x10 + kind)
+                                                                ? 0x20 + kind : 0x10 + kind);
+                continue;
+            }
+
             switch (rnd( 4 ))
             {
             case 0: name = 0; break;
@@ -191,32 +362,22 @@ int main( void )
             case 2: name = 1 + rnd( 40 ); break;
             default: name = rnd( 1u << 18 ); break;   /* across several id blocks */
             }
-            BOOL extension = rnd( 2 );
-
-            /* as the thunk was */
-            GLuint old_name = name, old_args = 0xdeadbeef;
-            current = worlds;
-            BOOL old_went_on = alloc_context_objects( type, 1, &old_name, extension );
-            if (old_went_on) old_args = *map_context_objects( type, 1, &old_name );
-
-            /* as it is */
-            GLuint new_name = name, new_args = 0xdeadbeef;
-            current = worlds + 1;
-            BOOL new_went_on = alloc_map_context_object( type, &new_name, extension );
-            if (new_went_on) new_args = new_name;
-
-            if (old_went_on != new_went_on || old_args != new_args ||
-                worlds[0].errors != worlds[1].errors || worlds[0].created != worlds[1].created)
-            {
-                fprintf( stderr, "context %d step %d type %d name %#x extension %d: went on %d/%d, passed %#x/%#x, "
-                         "errors %d/%d, created %d/%d\n", kind, step, type, name, extension, old_went_on, new_went_on,
-                         old_args, new_args, worlds[0].errors, worlds[1].errors, worlds[0].created, worlds[1].created );
-                return 1;
-            }
+            BOOL went_on = bind_both( kind, step, type, name, rnd( 2 ) );
             binds++;
-            early += !new_went_on;
+            early += !went_on;
             if (worlds[1].created > made) made = worlds[1].created;
         }
+        /* A frame's binds: the names the program has, again and again, with
+         * nothing changed in between but what a bind of a deleted name makes. */
+        long frame_hits = hits;
+        for (int step = 0; step < 20000; step++)
+        {
+            enum object_type type = rnd( OBJ_TYPE_COUNT );
+            if (!count[type]) continue;
+            bind_both( kind, step, type, names[type][rnd( min( count[type], 8 ) )], TRUE );
+            binds++;
+        }
+        assert( hits - frame_hits > 10000 );
         for (UINT type = 0; type < OBJ_TYPE_COUNT; type++)
         {
             struct object_table *a = worlds[0].lists.tables + type, *b = worlds[1].lists.tables + type;
@@ -232,15 +393,14 @@ int main( void )
                 free_object_ids( worlds[w].lists.tables + type, worlds[w].lists.tables[type].client_ids, NULL );
             }
     }
-    printf( "%ld binds the same both ways in 4 kinds of context (%ld refused, objects created on the way)", binds, early );
+    two_contexts();
+    printf( "%ld binds the same both ways in 4 kinds of context (%ld refused, objects created on the way, "
+            "%ld found in the thread's cache), two contexts in turn", binds, early, hits );
     return 0;
 }
 '''
 
 attributes_fixture = fixture + reserved + r'''
-typedef struct { HGLRC glCurrentRC; void *glReserved1[29]; } TEB;
-static TEB teb_of_thread;
-static TEB *NtCurrentTeb(void) { return &teb_of_thread; }
 struct context { GLbitfield used; GLenum depth_func; GLenum shade_model; };
 struct context_attribute_desc { GLenum name; GLbitfield bit; UINT offset; UINT size; };
 static const struct context_attribute_desc context_attributes[] =
@@ -296,10 +456,70 @@ int main( void )
     set_context_attribute( -1, NULL, 0 );
     set_context_attribute( -1, NULL, 0 );
     assert( lookups == 7 && contexts[2].used == GL_DEPTH_BUFFER_BIT );
+    /* An attribute it does not track, untracked: nothing, and no lookup;
+     * one it does track is still written. */
+    set_context_attribute( GL_BLEND, &flat, sizeof(flat) );
+    set_context_attribute( GL_FRAMEBUFFER, &flat, sizeof(flat) );
+    assert( lookups == 7 );
+    set_context_attribute( GL_DEPTH_FUNC, &flat, sizeof(flat) );
+    assert( lookups == 8 && contexts[0].depth_func == flat );
+    /* Tracked: an attribute it does not track gives up, once. */
+    make_current( (HGLRC)3 );
+    set_context_attribute( GL_BLEND, &flat, sizeof(flat) );
+    assert( lookups == 9 && contexts[2].used == (GLbitfield)-1 );
+    set_context_attribute( GL_BLEND, &flat, sizeof(flat) );
+    set_context_attribute( -1, NULL, 0 );
+    assert( lookups == 9 );
     make_current( NULL );
     set_context_attribute( -1, NULL, 0 );
-    assert( lookups == 8 );
+    assert( lookups == 10 );
+    for (i = 0; i < 2; i++) assert( find_context_attribute( context_attributes[i].name ) == &context_attributes[i] );
+    assert( !find_context_attribute( 0 ) && !find_context_attribute( 0x0b60 ) && !find_context_attribute( -1 ) );
     printf( "the first unsupported attribute of a context looks it up, the next do not, a switch or a tracked one does" );
+    return 0;
+}
+'''
+
+# The search over tables of the real one's size and around it, sorted as
+# DllMain sorts it: every name is found where it is, and no other.
+search_fixture = fixture + r'''
+struct context_attribute_desc { GLenum name; GLbitfield bit; UINT offset; UINT size; };
+static const struct context_attribute_desc *context_attributes;
+#undef ARRAY_SIZE
+static UINT attribute_count;
+#define ARRAY_SIZE(a) attribute_count
+''' + attributes[:attributes.index('\n}\n') + 3] + r'''
+static int compare( const void *v1, const void *v2 )
+{
+    const struct context_attribute_desc *a1 = v1, *a2 = v2;
+    return (int)a1->name - (int)a2->name;
+}
+int main( void )
+{
+    static struct context_attribute_desc table[64];
+    unsigned long long seed = 0x2545f4914f6cdd1dull;
+    int searches = 0;
+    for (UINT count = 0; count < 64; count++)
+        for (int round = 0; round < 50; round++)
+        {
+            for (UINT i = 0; i < count; i++)
+            {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                table[i].name = 0x0b00 + 2 * (UINT)(seed % 0x8000);   /* even: the odd ones are never there */
+                for (UINT j = 0; j < i; j++) if (table[j].name == table[i].name) { i--; break; }
+            }
+            qsort( table, count, sizeof(*table), compare );
+            context_attributes = table;
+            attribute_count = count;
+            for (UINT i = 0; i < count; i++)
+            {
+                assert( find_context_attribute( table[i].name ) == &table[i] );
+                assert( !find_context_attribute( table[i].name + 1 ) && !find_context_attribute( table[i].name - 1 ) );
+                searches += 3;
+            }
+            assert( !find_context_attribute( 0 ) && !find_context_attribute( -1 ) );
+        }
+    printf( "%d searches of sorted tables of up to 63 attributes", searches );
     return 0;
 }
 '''
@@ -308,7 +528,7 @@ cc = os.environ.get('WINE_NX_HOST_CC') or shutil.which('clang') or 'cc'
 out = []
 with tempfile.TemporaryDirectory(prefix='wine-nx-gl-binds-') as directory:
     path = pathlib.Path(directory)
-    for name, source in (('objects', objects_fixture), ('attributes', attributes_fixture)):
+    for name, source in (('objects', objects_fixture), ('attributes', attributes_fixture), ('search', search_fixture)):
         (path / f'{name}.c').write_text(source)
         subprocess.run([cc, '-std=gnu11', '-g', '-O1', '-Wall', '-Werror', '-Wno-unused-function',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all',

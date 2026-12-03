@@ -579,6 +579,19 @@ changes, and fails if the pinned text moves.
   target, and forgets them at any call not known to leave them alone
   (`keeps_program_env`: draws, buffer and texture uploads, queries), a
   context becoming current, display lists, glBegin and glEnd among them.
+  A thread's binds keep the objects they found last beside its batch
+  (`private.h`, `OBJECT_CACHE_SIZE`): a bind of one of them takes its host
+  name from there, without the context's handle, its table and the two
+  interlocked exchanges around it, which the Switch's A57 has no single
+  instruction for. Any change to a table, a context or the sharing of lists
+  empties it (`objects_changed`), as does another context becoming current.
+  An attribute wglCopyContext does not track returns at once for a context
+  that already gave up tracking (glEnable and glDisable of nearly every
+  capability), the attributes are found by a search of opengl32's own, not
+  ucrtbase's bsearch, and a call's parameters and arrays go into the batch
+  by a copy of opengl32's own, not ucrtbase's memcpy: each import is an
+  indirect jump and a general routine in translated code, which cost more
+  than the work. This is opengl32 v10 in the DLL pack.
 - A 32-bit program whose image is not large address aware is given addresses
   below 2 GiB only. **Large address aware** in the game's settings
   (`large-address-aware=1`) gives it those up to 4 GiB without patching the
