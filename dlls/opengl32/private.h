@@ -109,12 +109,33 @@ extern BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOO
  * a context becoming current and the start and end of a display list. */
 #define PROGRAM_ENV_KEPT 24
 
+/* The objects the thread's binds found last (wgl.c, alloc_map_context_object):
+ * a bind of one of them takes its host name from here, without the context's
+ * handle, its table or the two interlocked exchanges around it, which the
+ * Switch's A57 has no single instruction for. The entries are of the context
+ * in object_context, and stand while no table, context or list sharing has
+ * changed since (object_generation); one whose key has another epoch is
+ * empty. */
+#define OBJECT_CACHE_SIZE 256
+
+struct object_cache_entry
+{
+    GLuint client;
+    GLuint host;
+    unsigned int key;       /* enum object_type | epoch << 8 */
+};
+
 struct call_batch
 {
     unsigned int used;      /* bytes of data in use */
     unsigned int flushing;  /* the batch is being run: a call made meanwhile crosses at once */
     unsigned int program_env_known[2];  /* bit i: program_env[target][i] is the context's */
     GLfloat program_env[2][PROGRAM_ENV_KEPT][4];  /* GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB */
+    LONG object_generation;
+    HGLRC object_context;
+    unsigned int object_epoch;  /* from 1; the entries of the others are empty */
+    unsigned int padding;
+    struct object_cache_entry objects[OBJECT_CACHE_SIZE];
     unsigned char data[0x4000];
 };
 
