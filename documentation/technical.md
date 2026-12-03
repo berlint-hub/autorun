@@ -548,11 +548,18 @@ changes, and fails if the pinned text moves.
   the unix side: FEX's bridge, the runtime's unix call dispatcher and its
   kernel state, some 17% of Doom 3's main thread at its 25000 calls a frame.
   The calls that only set the current context's state (binds, enables, array
-  pointers, program parameters, blending, depth and stencil:
-  `%deferred_calls` in `dlls/opengl32/make_opengl`) are kept in a batch of the
-  thread's and cross together, before any other call (`UNIX_CALL` sends the
-  batch first), at the end of the thread, or when the batch is full, so the
-  host runs every call in the program's order. A game the batches would not
+  pointers, program parameters, blending, depth and stencil, viewports,
+  texture and sampler parameters, uniforms, matrices), and those that draw
+  with nothing read but what they are given (glClear, immediate mode's
+  vertices between glBegin and glEnd, display lists: `%deferred_calls` in
+  `dlls/opengl32/make_opengl`) are kept in a batch of the thread's and cross
+  together, with any other call (`UNIX_CALL`, `call_after_batch`: the host
+  runs that call after the batch in the same crossing, so a draw after its
+  state crosses once), at the end of the thread, or when the batch is full,
+  so the host runs every call in the program's order. A runtime from before
+  the call after the batch is asked once (a flush of nothing, answered with
+  `FLUSH_CALLS_THEN`) and is sent the batch and the call apart, and an
+  opengl32 from before sends the batch alone. A game the batches would not
   suit is given them off with `gl-batch=0` in its settings (`[INIT] OpenGL
   call batches off`). With them, a program environment parameter set to the
   values it already holds goes nowhere (`private.h`,
@@ -560,8 +567,8 @@ changes, and fails if the pinned text moves.
   for every surface a light falls on, nearly all to what they were for the
   surface before. The thread keeps what it sent for the first 24 of each
   target, and forgets them at any call not known to leave them alone
-  (`keeps_program_env`: draws, buffer and texture uploads, matrices, queries),
-  a context becoming current and display lists among them.
+  (`keeps_program_env`: draws, buffer and texture uploads, queries), a
+  context becoming current, display lists, glBegin and glEnd among them.
 - A 32-bit program whose image is not large address aware is given addresses
   below 2 GiB only. **Large address aware** in the game's settings
   (`large-address-aware=1`) gives it those up to 4 GiB without patching the

@@ -3342,6 +3342,45 @@ void flush_call_batch( struct call_batch *batch )
     batch->used = 0;
 }
 
+/* The host runs the call made after a batch in the crossing that sends the
+ * batch (unix_wgl.c, wow64_flush_calls, FLUSH_CALLS_THEN), asked once when the
+ * process attaches: a host that does answers a flush of nothing by setting
+ * FLUSH_CALLS_THEN in its size, one from before leaves it 0, and then the
+ * batch crosses by itself before the call, as it did. */
+static BOOL call_batch_then;
+
+static void probe_call_batch_then(void)
+{
+    struct flush_calls_params args = { .teb = NtCurrentTeb() };
+    call_batch_then = !WINE_UNIX_CALL( unix_flush_calls, &args ) && args.size == FLUSH_CALLS_THEN;
+}
+
+/* A call that is not deferred: what the batch holds runs first, and with a
+ * host that can, in the same crossing, which returns the call's status. */
+NTSTATUS call_after_batch( enum unix_funcs func, void *params )
+{
+    struct call_batch *batch = NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
+    struct flush_calls_params args;
+    NTSTATUS status;
+
+    if (!batch || !batch->used || batch->flushing) return WINE_UNIX_CALL( func, params );
+    if (!call_batch_then)
+    {
+        flush_call_batch( batch );
+        return WINE_UNIX_CALL( func, params );
+    }
+    args.teb = NtCurrentTeb();
+    args.data = batch->data;
+    args.size = batch->used | FLUSH_CALLS_THEN;
+    args.then = func;
+    args.then_params = params;
+    batch->flushing = 1;
+    status = WINE_UNIX_CALL( unix_flush_calls, &args );
+    batch->flushing = 0;
+    batch->used = 0;
+    return status;
+}
+
 /* The call's parameters, and the array one of them points at, go into the
  * thread's batch: a header (the call, the size of the entry, a multiple of 8,
  * as unix_wgl.c reads it), the parameters, and the array, which the copied
@@ -3358,14 +3397,15 @@ NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
     unsigned int *header;
     unsigned char *copy;
 
+    /* The calls that may set the program environment parameters, or make
+     * them not be set (one between glBegin and glEnd fails), forget them, as
+     * when they crossed one by one. */
+    if (func == unix_glBegin || func == unix_glEnd || func == unix_glCallList) forget_program_env();
     if (!batch && !call_batch_disabled && (batch = calloc( 1, sizeof(*batch) )))
         teb->glReserved1[WINE_GL_RESERVED_CALL_BATCH] = batch;
     if (!batch || batch->flushing || (field && !data) || data_size > sizeof(batch->data) ||
         need > sizeof(batch->data))
-    {
-        flush_calls();
-        return WINE_UNIX_CALL( func, params );
-    }
+        return call_after_batch( func, params );
     if (need > sizeof(batch->data) - batch->used) flush_call_batch( batch );
 
     header = (unsigned int *)(batch->data + batch->used);
@@ -3412,6 +3452,9 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
             ERR( "Failed to load unixlib, status %#lx\n", status );
             return FALSE;
         }
+#ifndef _WIN64
+        if (!call_batch_disabled) probe_call_batch_then();
+#endif
         qsort( context_attributes, ARRAY_SIZE(context_attributes), sizeof(*context_attributes), compare_context_attributes );
 
         /* fallthrough */

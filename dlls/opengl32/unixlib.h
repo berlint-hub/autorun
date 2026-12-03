@@ -25781,7 +25781,13 @@ struct flush_calls_params
     TEB *teb;
     void *data;
     unsigned int size;
+    unsigned int then;
+    void *then_params;
 };
+
+/* In flush_calls_params.size: the call then names, with then_params, is run
+ * after the batch, in the same unix call, which returns its status. */
+#define FLUSH_CALLS_THEN 0x80000000u
 
 enum unix_funcs
 {

@@ -9,8 +9,11 @@ and the unix side as the sources have them over a recording host: the host
 must see every call in the program's order, with the arrays as they were when
 the call was made, however the batch fills, with batching off, with an array
 missing, with a call made while the batch runs, and a batch that is not one
-is refused without reading past it. A program environment parameter set to what
-it holds goes nowhere, until a call that is not known to leave them alone.""" 
+is refused without reading past it. The call that is not deferred crosses with
+the batch where the host runs it after the batch (FLUSH_CALLS_THEN, asked once),
+and after it by itself where the host is from before. A program environment
+parameter set to what it holds goes nowhere, until a call that is not known to
+leave them alone, or glBegin, glEnd or glCallList."""
 import os
 import pathlib
 import re
@@ -51,9 +54,12 @@ for name, data in deferred.items():
 assert thunks.count('UNIX_DEFER') == len(deferred)
 # An array of a count of elements: a count the host would refuse, or one whose
 # size would wrap around 32 bits, crosses at once rather than copied short.
+# An array whose size depends on its pname: four values for the pnames named.
 for name, data in deferred.items():
     if data and 'args.' in data.split(':')[1]:
-        assert data.split(':')[1].startswith('DEFER_COUNT( args.'), name
+        assert data.split(':')[1].startswith(('DEFER_COUNT( args.', 'DEFER_PNAME( args.pname, ')), name
+assert ('#define DEFER_PNAME( pname, four, four_too, each ) \\\n'
+        '    (((pname) == (four) || (pname) == (four_too) ? 4u : 1u) * (unsigned int)(each))') in private
 assert ('#define DEFER_COUNT( count, each ) \\\n'
         '    ((count) >= 0 && (count) <= 0x10000 ? (unsigned int)(count) * (unsigned int)(each) : ~0u)') in private
 assert 'data_size > sizeof(batch->data) ||' in wgl
@@ -65,8 +71,14 @@ assert '    flush_calls,\n};' in unix_thunks and '    wow64_flush_calls,\n};' in
 # Every call that is not deferred sends the batch first, and forgets the
 # program environment parameters unless it is known to leave them alone.
 assert ('#define UNIX_CALL( func, params ) \\\n'
-        '    (flush_calls(), keeps_program_env( unix_ ## func ) ? (void)0 : forget_program_env(), \\\n'
-        '     WINE_UNIX_CALL( unix_ ## func, params ))') in private
+        '    (keeps_program_env( unix_ ## func ) ? (void)0 : forget_program_env(), \\\n'
+        '     call_after_batch( unix_ ## func, params ))') in private
+# The call after a batch: in its crossing only past the flag, which an opengl32
+# from before never sets (its batches are at most 16 KB), and fields read only
+# with it, as such an opengl32 sends three.
+assert '#define FLUSH_CALLS_THEN 0x80000000u' in unixlib
+assert 'unsigned int then;\n    void *then_params;\n};' in unixlib
+assert 'unsigned char data[0x4000];' in private
 # The two deferred calls that set them ask first whether they would change anything.
 for name, check in (('glProgramEnvParameter4fvARB', 'program_env_unchanged( target, index, params )'),
                     ('glProgramEnvParameter4fARB', 'program_env_unchanged4( target, index, x, y, z, w )')):
@@ -76,8 +88,13 @@ assert thunks.count('program_env_unchanged') == 2
 # The calls kept: none of them sets a program environment parameter.
 kept = re.findall(r'case unix_(\w+):', private[private.index('static inline BOOL keeps_program_env('):])
 assert kept and not [k for k in kept if 'Program' in k or 'List' in k or k in ('glBegin', 'glEnd')], kept
+assert not [k for k in kept if k in deferred], kept
+for name in ('glBegin', 'glEnd', 'glCallList'):
+    assert name in deferred and f'unix_{name}' in wgl[wgl.index('NTSTATUS defer_call('):], name
 assert not re.search(r'\bWINE_UNIX_CALL\(', thunks)
-assert re.findall(r'WINE_UNIX_CALL\( (\w+)', wgl) == ['unix_flush_calls', 'func']
+assert re.findall(r'WINE_UNIX_CALL\( (\w+)', wgl) == ['unix_flush_calls', 'unix_flush_calls', 'func', 'func',
+                                                        'unix_flush_calls'], re.findall(r'WINE_UNIX_CALL\( (\w+)', wgl)
+assert 'if (!call_batch_disabled) probe_call_batch_then();' in wgl
 
 # --- The PE side and the unix side over a recording host ---------------------
 pe = wgl[wgl.index('#ifndef _WIN64\n\n/* WINE_NX_GL_BATCH=0'):]
@@ -105,17 +122,24 @@ typedef unsigned short WCHAR;
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
 #define WARN(...) do {} while (0)
 #define ERR(...) do {} while (0)
-#define ULongToPtr(u) ((void *)(uintptr_t)(u))
+/* The call after a batch has its parameters on the test's stack, above 4 GB:
+ * the host is given a stand-in for their address. */
+#define THEN_PARAMS_STANDIN 0x10
+static void *then_params;
+static void *ulong_to_ptr( uintptr_t u ) { return u == THEN_PARAMS_STANDIN ? then_params : (void *)u; }
+#define ULongToPtr(u) ulong_to_ptr( u )
 typedef struct { void *glReserved1[29]; } TEB;
 static TEB teb;
 static TEB *NtCurrentTeb(void) { return &teb; }
 enum unix_funcs { unix_glBindTexture, unix_glProgramEnvParameter4fvARB, unix_glGetError, unix_flush_calls, unix_glCallList,
-                  KEPT_CALLS funcs_count };
-struct flush_calls_params { TEB *teb; void *data; unsigned int size; };
+                  unix_glBegin, unix_glEnd, KEPT_CALLS funcs_count };
+struct flush_calls_params { TEB *teb; void *data; unsigned int size; unsigned int then; void *then_params; };
+#define FLUSH_CALLS_THEN 0x80000000u
 struct glBindTexture_params { TEB *teb; GLenum target; GLuint texture; };
 struct glProgramEnvParameter4fvARB_params { TEB *teb; GLenum target; GLuint index; const GLfloat *params; };
 struct glGetError_params { TEB *teb; GLenum ret; };
 struct glCallList_params { TEB *teb; GLuint list; };
+struct glBegin_params { TEB *teb; GLenum mode; };
 /* The batch below 4 GB, as a 32-bit program's heap is. */
 static void *low_calloc( size_t count, size_t size )
 {
@@ -161,10 +185,23 @@ static NTSTATUS env_parameter( void *args )
     note( text );
     return STATUS_SUCCESS;
 }
-static NTSTATUS get_error( void *args ) { (void)args; note( "error" ); return STATUS_SUCCESS; }
+/* Writes its result to the program's parameters, and returns a status of its
+ * own, which the program is given back whichever way the call crossed. */
+static NTSTATUS get_error( void *args )
+{
+    struct glGetError_params *p = args;
+    note( "error" );
+    p->ret = 0x502;
+    return 0x1234;
+}
 static NTSTATUS never( void *args ) { (void)args; abort(); }
 static NTSTATUS call_list( void *args ) { (void)args; note( "list" ); return STATUS_SUCCESS; }
-const unixlib_entry_t __wine_unix_call_wow64_funcs[funcs_count] = { bind_texture, env_parameter, get_error, never, call_list };
+static NTSTATUS begin( void *args ) { (void)args; note( "begin" ); return STATUS_SUCCESS; }
+const unixlib_entry_t __wine_unix_call_wow64_funcs[funcs_count] = { bind_texture, env_parameter, get_error, never, call_list,
+                                                                    begin };
+/* A host from before FLUSH_CALLS_THEN: it runs the batch of the first three
+ * fields alone, and a flush of nothing does nothing. */
+static int old_host;
 
 static NTSTATUS host_call( enum unix_funcs func, void *params )
 {
@@ -172,10 +209,20 @@ static NTSTATUS host_call( enum unix_funcs func, void *params )
     if (func == unix_flush_calls)
     {
         /* The 32-bit parameters the unix side reads. */
-        const struct flush_calls_params *p = params;
-        struct { PTR32 teb; PTR32 data; UINT32 size; } wow64 = { 0, (PTR32)(uintptr_t)p->data, p->size };
+        struct flush_calls_params *p = params;
+        struct { PTR32 teb; PTR32 data; UINT32 size; UINT32 then; PTR32 then_params; } wow64 =
+            { 0, (PTR32)(uintptr_t)p->data, p->size, p->then, p->then_params ? THEN_PARAMS_STANDIN : 0 };
+        NTSTATUS status;
         assert( (uintptr_t)p->data < 0x100000000ull );
-        return wow64_flush_calls( &wow64 );
+        if (old_host)
+        {
+            assert( !(p->size & FLUSH_CALLS_THEN) );
+            if (!p->data && !p->size) return STATUS_SUCCESS;
+        }
+        then_params = p->then_params;
+        status = wow64_flush_calls( &wow64 );
+        p->size = wow64.size;
+        return status;
     }
     return __wine_unix_call_wow64_funcs[func]( params );
 }
@@ -193,7 +240,12 @@ static void env( GLuint index, GLfloat *v )
 static void error_call(void)
 {
     struct glGetError_params args = { &teb, 0 };
-    UNIX_CALL( glGetError, &args );
+    assert( UNIX_CALL( glGetError, &args ) == 0x1234 && args.ret == 0x502 );
+}
+static void begin_call(void)
+{
+    struct glBegin_params args = { &teb, 4 };
+    assert( !UNIX_DEFER( glBegin, &args ) );
 }
 /* As the thunk of glProgramEnvParameter4fvARB is. */
 static void env_thunk( GLenum target, GLuint index, const GLfloat *v )
@@ -217,13 +269,32 @@ int main( void )
     int full;
     (void)dummy;
 
-    /* Deferred, then a call that is not: all of them cross once, in order, and
-     * the array is what it was when the call was made. */
+    /* The host is asked once whether it runs the call after a batch: one
+     * from before is not, and says nothing. */
+    old_host = 1;
+    probe_call_batch_then();
+    assert( !call_batch_then && crossings == 1 );
+    /* Deferred, then a call that is not: all of them run once, in order, and
+     * the array is what it was when the call was made; with a host from
+     * before, the batch crosses and then the call. */
     reset();
     bind( 1 ); env( 7, v ); v[0] = 9; bind( 2 );
     assert( crossings == 0 && !seen[0] );
     error_call();
     assert( !strcmp( seen, "bind1 env7=1,2,3,4 bind2 error " ) && crossings == 2 );
+    old_host = 0;
+    reset();
+    probe_call_batch_then();
+    assert( call_batch_then && crossings == 1 );
+    /* With a host that runs it, the call goes with the batch, in one crossing,
+     * and its result and status come back; with nothing batched it goes alone. */
+    reset();
+    v[0] = 1;
+    bind( 1 ); env( 7, v ); v[0] = 9; bind( 2 );
+    error_call();
+    assert( !strcmp( seen, "bind1 env7=1,2,3,4 bind2 error " ) && crossings == 1 );
+    error_call();
+    assert( !strcmp( seen, "bind1 env7=1,2,3,4 bind2 error error " ) && crossings == 2 );
 
     /* More than a batch holds: it goes when full, and nothing is lost or reordered. */
     reset();
@@ -234,14 +305,15 @@ int main( void )
     assert( !strcmp( seen, expected ) && crossings > 3 && crossings < 3000 / 100 );
     full = crossings;
 
-    /* No array where one is read: it crosses at once, after what is batched. */
+    /* No array where one is read: it crosses at once, after what is batched,
+     * in the crossing that sends it. */
     reset();
     bind( 5 );
     {
         struct glProgramEnvParameter4fvARB_params args = { &teb, 2, 3, NULL };
         UNIX_DEFER_DATA( glProgramEnvParameter4fvARB, &args, params, 4 * sizeof(GLfloat) );
     }
-    assert( !strcmp( seen, "bind5 env3=null " ) && crossings == 2 );
+    assert( !strcmp( seen, "bind5 env3=null " ) && crossings == 1 );
 
     /* A call made while the batch runs crosses at once and the batch ends empty. */
     reset();
@@ -277,10 +349,14 @@ int main( void )
         list_call();
         env_thunk( GL_VERTEX_PROGRAM_ARB, 3, a );
         env_thunk( GL_FRAGMENT_PROGRAM_ARB, 3, b );
+        /* glBegin is deferred, and forgets them as well. */
+        env_thunk( GL_VERTEX_PROGRAM_ARB, 3, a );
+        begin_call();
+        env_thunk( GL_VERTEX_PROGRAM_ARB, 3, a );
         flush_calls();
     }
     assert( !strcmp( seen, "env3=1,2,3,4 bind9 error env3=1,2,3,5 env3=1,2,3,5 env24=1,2,3,4 env24=1,2,3,4 "
-                           "env3=1,2,3,4 env3=1,2,3,4 list env3=1,2,3,4 env3=1,2,3,5 " ) );
+                           "env3=1,2,3,4 env3=1,2,3,4 list env3=1,2,3,4 env3=1,2,3,5 begin env3=1,2,3,4 " ) );
 
     /* Batching off (WINE_NX_GL_BATCH=0): each call crosses by itself. */
     munmap( teb.glReserved1[WINE_GL_RESERVED_CALL_BATCH], sizeof(struct call_batch) );
@@ -304,17 +380,40 @@ int main( void )
             assert( wow64_flush_calls( &wow64 ) == STATUS_INVALID_PARAMETER && !seen[0] );
         }
     }
+    /* A batch that is not one, with a call after it: the call is run as it
+     * would have been by itself, and a call that is not one is refused. */
+    {
+        unsigned int *bad = low_calloc( 1, 4096 );
+        struct glGetError_params error = { &teb, 0 };
+        struct { PTR32 teb; PTR32 data; UINT32 size; UINT32 then; PTR32 then_params; } wow64 =
+            { 0, (PTR32)(uintptr_t)bad, 16 | FLUSH_CALLS_THEN, unix_glGetError, THEN_PARAMS_STANDIN };
+        bad[0] = funcs_count; bad[1] = 16;
+        then_params = &error;
+        reset();
+        assert( wow64_flush_calls( &wow64 ) == 0x1234 && !strcmp( seen, "error " ) && error.ret == 0x502 );
+        wow64.then = unix_flush_calls;
+        assert( wow64_flush_calls( &wow64 ) == STATUS_INVALID_PARAMETER );
+        wow64.then = funcs_count;
+        assert( wow64_flush_calls( &wow64 ) == STATUS_INVALID_PARAMETER );
+        /* And the probe is answered, which a flush of an empty batch is not. */
+        {
+            struct { PTR32 teb; PTR32 data; UINT32 size; UINT32 then; PTR32 then_params; } probe = { 0 };
+            assert( !wow64_flush_calls( &probe ) && probe.size == FLUSH_CALLS_THEN );
+            probe.data = (PTR32)(uintptr_t)bad;
+            probe.size = 0;
+            assert( !wow64_flush_calls( &probe ) && !probe.size );
+        }
+    }
     printf( "3000 binds in %d crossings", full );
     return 0;
 }
 '''
 
-extra = [k for k in kept if k not in ('glBindTexture', 'glProgramEnvParameter4fvARB', 'glGetError', 'glCallList')]
+extra = [k for k in kept if k not in ('glBindTexture', 'glProgramEnvParameter4fvARB', 'glGetError', 'glCallList', 'glBegin', 'glEnd')]
 fixture = fixture.replace('KEPT_CALLS', ''.join(f'unix_{k}, ' for k in extra))
 source = (fixture + 'typedef NTSTATUS (*unixlib_entry_t)( void *args );\n'
           'extern const unixlib_entry_t __wine_unix_call_wow64_funcs[funcs_count];\n' +
-          header.replace('#undef UNIX_CALL\n#define UNIX_CALL( func, params ) (flush_calls(), WINE_UNIX_CALL( unix_ ## func, params ))\n',
-                         '#undef UNIX_CALL\n#define UNIX_CALL( func, params ) (flush_calls(), WINE_UNIX_CALL( unix_ ## func, params ))\n') +
+          header +
           pe + unix + test)
 cc = os.environ.get('WINE_NX_HOST_CC') or shutil.which('clang') or 'cc'
 with tempfile.TemporaryDirectory(prefix='wine-nx-gl-batch-') as directory:
