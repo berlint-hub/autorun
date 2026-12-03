@@ -399,6 +399,10 @@ static void test_kept_handles(void)
     /* Deleting or renaming the path, or a folder above it. */
     assert( !sd_cache_unlink( &test_reent, "sdmc:/Roms/Windows/Doom 3/base/pak001.pk4" ) && sd_kept_count == 1 );
     assert( !sd_cache_unlink( &test_reent, pk4 ) && !sd_kept_count );
+    /* A relative path could be any of them. */
+    assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
+    assert( !sd_cache_close( &test_reent, &reader ) && sd_kept_count == 1 );
+    assert( !sd_cache_unlink( &test_reent, "pak000.pk4" ) && !sd_kept_count );
     assert( !sd_cache_open( &test_reent, &reader, pk4, O_RDONLY, 0 ) );
     assert( !sd_cache_close( &test_reent, &reader ) && sd_kept_count == 1 );
     assert( !sd_cache_rename( &test_reent, "sdmc:/Roms/Windows/Doom 3", "sdmc:/Roms/Windows/Doom3" ) );

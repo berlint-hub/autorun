@@ -111,12 +111,14 @@ static void sd_kept_release_locked( struct _reent *r, struct sd_kept_handle *slo
     __atomic_store_n( &sd_kept_count, sd_kept_count - 1, __ATOMIC_RELAXED );
 }
 
-/* Closes the kept handles of path, or all of them (NULL). Lock held. */
+/* Closes the kept handles of path, or all of them (NULL, or a relative path,
+ * which could name any of them). Lock held. */
 static void sd_kept_close_locked( struct _reent *r, const char *path )
 {
     unsigned int i;
 
     if (!sd_kept_count) return;
+    if (path && !sd_stat_cacheable( path )) path = NULL;
     for (i = 0; i < SD_KEPT_HANDLES; i++)
         if (sd_kept[i].path && (!path || sd_cache_same_path( sd_kept[i].path, path )))
             sd_kept_release_locked( r, &sd_kept[i] );
@@ -620,7 +622,7 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
 
     /* The open may be of a file with bytes held, or may truncate one. */
     sd_cache_flush_path( r, path );
-    if (!plain) sd_kept_close( r, path );
+    if (writable || (flags & (O_CREAT | O_TRUNC))) sd_kept_close( r, path );
     if (!plain || !sd_kept_take( r, fd, path ))
     {
         if (sd_cache_base->open_r( r, fd, path, flags, mode ) == -1)
