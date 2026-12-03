@@ -3891,6 +3891,23 @@ static HRESULT WINAPI d3d9_device_SetStreamSource(IDirect3DDevice9Ex *iface,
         return WINED3DERR_INVALIDCALL;
     }
 
+    if (!device->multithreaded && !device->recording)
+    {
+        const struct wined3d_stream_state *stream = &device->stateblock_state->streams[stream_idx];
+
+        if (!buffer_impl)
+        {
+            if (!stream->buffer)
+                return D3D_OK;
+        }
+        else
+        {
+            wined3d_buffer = buffer_impl->draw_buffer ? buffer_impl->draw_buffer : buffer_impl->wined3d_buffer;
+            if (stream->buffer == wined3d_buffer && stream->offset == offset && stream->stride == stride)
+                return D3D_OK;
+        }
+    }
+
     wined3d_mutex_lock();
     if (!buffer_impl)
     {
