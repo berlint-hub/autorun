@@ -592,6 +592,29 @@ changes, and fails if the pinned text moves.
   by a copy of opengl32's own, not ucrtbase's memcpy: each import is an
   indirect jump and a general routine in translated code, which cost more
   than the work. This is opengl32 v10 in the DLL pack.
+- Direct3D through wined3d leaves out what changes nothing, for every game.
+  Setting a state of the device's primary stateblock to what it already
+  holds returns at once (`dlls/wined3d/stateblock.c`, "Ignoring redundant
+  call"): shaders, shader constants, the vertex declaration, the index
+  buffer, the scissor rectangle and clip planes, as render states,
+  transforms, textures, the viewport and the material already did. Nothing
+  is then marked changed, so the next draw sends no command for it to
+  wined3d's command thread: no constants uploaded again, no fixed-function
+  shader looked up again after `SetVertexShader(NULL)`, no shader,
+  declaration or buffer referenced and released. Direct3D 8, 9 and DirectDraw
+  all set their state this way. Direct3D 9 also returns before the wined3d
+  lock for those, as for render, sampler and texture stage states,
+  transforms, materials and stream sources (`dlls/d3d9/device.c`), on a
+  device created without `D3DCREATE_MULTITHREADED` and outside stateblock
+  recording: a texture only while its stage's automatic mipmaps agree with
+  it, an index buffer only while its system memory flag does, vertex shader
+  constants only within the device's count. A recorded stateblock still
+  records every call. A command from the command thread itself is told
+  apart by the thread's ID read from the TEB, not by a call into kernel32
+  for each one (`dlls/wined3d/cs.c`). The command queue's interlocked
+  operations stay as they are: with FEX's TSO emulation off, Autorun's
+  default, they are what orders the queue between the two threads. This is
+  wined3d and d3d9 v4 in the DLL pack.
 - A 32-bit program whose image is not large address aware is given addresses
   below 2 GiB only. **Large address aware** in the game's settings
   (`large-address-aware=1`) gives it those up to 4 GiB without patching the

@@ -3368,6 +3368,14 @@ static const struct wined3d_device_context_ops wined3d_cs_st_ops =
     wined3d_cs_reference_command_list,
 };
 
+/* Whether the caller is the CS thread, whose own commands run at once. The
+ * thread's ID as GetCurrentThreadId() reads it from the TEB, without a call
+ * into kernel32 for each command. */
+static inline BOOL wined3d_cs_is_cs_thread(const struct wined3d_cs *cs)
+{
+    return cs->thread_id == HandleToULong(NtCurrentTeb()->ClientId.UniqueThread);
+}
+
 static BOOL wined3d_cs_queue_is_empty(const struct wined3d_cs *cs, const struct wined3d_cs_queue *queue)
 {
     wined3d_from_cs(cs);
@@ -3397,7 +3405,7 @@ static void wined3d_cs_mt_submit(struct wined3d_device_context *context, enum wi
 {
     struct wined3d_cs *cs = wined3d_cs_from_context(context);
 
-    if (cs->thread_id == GetCurrentThreadId())
+    if (wined3d_cs_is_cs_thread(cs))
         return wined3d_cs_st_submit(context, queue_id);
 
     wined3d_cs_queue_submit(&cs->queue[queue_id], cs);
@@ -3469,7 +3477,7 @@ static void *wined3d_cs_mt_require_space(struct wined3d_device_context *context,
 {
     struct wined3d_cs *cs = wined3d_cs_from_context(context);
 
-    if (cs->thread_id == GetCurrentThreadId())
+    if (wined3d_cs_is_cs_thread(cs))
         return wined3d_cs_st_require_space(context, size, queue_id);
 
     return wined3d_cs_queue_require_space(&cs->queue[queue_id], size, cs);
@@ -3480,7 +3488,7 @@ static void wined3d_cs_mt_finish(struct wined3d_device_context *context, enum wi
     struct wined3d_cs *cs = wined3d_cs_from_context(context);
     unsigned int spin_count = 0;
 
-    if (cs->thread_id == GetCurrentThreadId())
+    if (wined3d_cs_is_cs_thread(cs))
         return wined3d_cs_st_finish(context, queue_id);
 
     TRACE_(d3d_perf)("Waiting for queue %u to be empty.\n", queue_id);

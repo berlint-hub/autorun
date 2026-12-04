@@ -2448,6 +2448,10 @@ static HRESULT WINAPI d3d9_device_SetViewport(IDirect3DDevice9Ex *iface, const D
     vp.min_z = viewport->MinZ;
     vp.max_z = viewport->MaxZ;
 
+    if (!device->multithreaded && !device->recording
+            && !memcmp(&device->stateblock_state->viewport, &vp, sizeof(vp)))
+        return D3D_OK;
+
     wined3d_mutex_lock();
     wined3d_stateblock_set_viewport(device->update_state, &vp);
     wined3d_mutex_unlock();
@@ -2853,6 +2857,16 @@ static HRESULT WINAPI d3d9_device_SetTexture(IDirect3DDevice9Ex *iface, DWORD st
     if (stage >= D3DVERTEXTEXTURESAMPLER0 && stage <= D3DVERTEXTEXTURESAMPLER3)
         stage -= D3DVERTEXTEXTURESAMPLER0 - WINED3D_VERTEX_SAMPLER_OFFSET;
 
+    /* The same texture again: nothing changes, neither the stateblock nor the
+     * stage's automatic mipmap generation. */
+    if (!device->multithreaded && !device->recording
+            && stage < ARRAY_SIZE(device->stateblock_state->textures)
+            && device->stateblock_state->textures[stage]
+                    == (texture_impl ? d3d9_texture_get_draw_texture(texture_impl) : NULL)
+            && (stage >= D3D9_MAX_TEXTURE_UNITS || !(device->auto_mipmaps & (1u << stage))
+                    == !(texture_impl && texture_impl->usage & D3DUSAGE_AUTOGENMIPMAP)))
+        return D3D_OK;
+
     wined3d_mutex_lock();
     wined3d_stateblock_set_texture(device->update_state, stage,
             texture_impl ? d3d9_texture_get_draw_texture(texture_impl) : NULL);
@@ -3057,6 +3071,10 @@ static HRESULT WINAPI d3d9_device_SetScissorRect(IDirect3DDevice9Ex *iface, cons
     struct d3d9_device *device = impl_from_IDirect3DDevice9Ex(iface);
 
     TRACE("iface %p, rect %p.\n", iface, rect);
+
+    if (!device->multithreaded && !device->recording
+            && !memcmp(&device->stateblock_state->scissor_rect, rect, sizeof(*rect)))
+        return D3D_OK;
 
     wined3d_mutex_lock();
     wined3d_stateblock_set_scissor_rect(device->update_state, rect);
@@ -3553,6 +3571,10 @@ static HRESULT WINAPI d3d9_device_SetVertexDeclaration(IDirect3DDevice9Ex *iface
 
     TRACE("iface %p, declaration %p.\n", iface, declaration);
 
+    if (!device->multithreaded && !device->recording && device->stateblock_state->vertex_declaration
+            == (decl_impl ? decl_impl->wined3d_declaration : NULL))
+        return D3D_OK;
+
     wined3d_mutex_lock();
     wined3d_stateblock_set_vertex_declaration(device->update_state,
             decl_impl ? decl_impl->wined3d_declaration : NULL);
@@ -3741,6 +3763,10 @@ static HRESULT WINAPI d3d9_device_SetVertexShader(IDirect3DDevice9Ex *iface, IDi
 
     TRACE("iface %p, shader %p.\n", iface, shader);
 
+    if (!device->multithreaded && !device->recording
+            && device->stateblock_state->vs == (shader_obj ? shader_obj->wined3d_shader : NULL))
+        return D3D_OK;
+
     wined3d_mutex_lock();
     wined3d_stateblock_set_vertex_shader(device->update_state,
             shader_obj ? shader_obj->wined3d_shader : NULL);
@@ -3789,6 +3815,12 @@ static HRESULT WINAPI d3d9_device_SetVertexShaderConstantF(IDirect3DDevice9Ex *i
              reg_idx + count, D3D9_MAX_VERTEX_SHADER_CONSTANTF);
         return D3DERR_INVALIDCALL;
     }
+
+    /* Within the device's constants, which wined3d accepts too. */
+    if (!device->multithreaded && !device->recording && data
+            && wined3d_bound_range(reg_idx, count, device->vs_uniform_count)
+            && !memcmp(&device->stateblock_state->vs_consts_f[reg_idx], data, count * sizeof(struct wined3d_vec4)))
+        return D3D_OK;
 
     wined3d_mutex_lock();
     hr = wined3d_stateblock_set_vs_consts_f(device->update_state, reg_idx,
@@ -4020,6 +4052,12 @@ static HRESULT WINAPI d3d9_device_SetIndices(IDirect3DDevice9Ex *iface, IDirect3
     else
         wined3d_buffer = ib->wined3d_buffer;
 
+    if (!device->multithreaded && !device->recording
+            && device->stateblock_state->index_buffer == wined3d_buffer
+            && device->stateblock_state->index_format == (ib ? ib->format : WINED3DFMT_UNKNOWN)
+            && device->sysmem_ib == (ib && ib->sysmem))
+        return D3D_OK;
+
     wined3d_mutex_lock();
     wined3d_stateblock_set_index_buffer(device->update_state, wined3d_buffer, ib ? ib->format : WINED3DFMT_UNKNOWN);
     if (!device->recording)
@@ -4091,6 +4129,10 @@ static HRESULT WINAPI d3d9_device_SetPixelShader(IDirect3DDevice9Ex *iface, IDir
     struct d3d9_pixelshader *shader_obj = unsafe_impl_from_IDirect3DPixelShader9(shader);
 
     TRACE("iface %p, shader %p.\n", iface, shader);
+
+    if (!device->multithreaded && !device->recording
+            && device->stateblock_state->ps == (shader_obj ? shader_obj->wined3d_shader : NULL))
+        return D3D_OK;
 
     wined3d_mutex_lock();
     wined3d_stateblock_set_pixel_shader(device->update_state,

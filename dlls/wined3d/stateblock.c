@@ -1332,6 +1332,12 @@ void CDECL wined3d_stateblock_set_vertex_shader(struct wined3d_stateblock *state
 
     TRACE("stateblock %p, shader %p.\n", stateblock, shader);
 
+    if (stateblock->type == WINED3D_SBT_PRIMARY && shader == prev)
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
+
     if (shader)
         wined3d_shader_incref(shader);
     if (prev)
@@ -1382,6 +1388,13 @@ HRESULT CDECL wined3d_stateblock_set_vs_consts_f(struct wined3d_stateblock *stat
     if (!constants || !wined3d_bound_range(start_idx, count, d3d_info->limits.vs_uniform_count))
         return WINED3DERR_INVALIDCALL;
 
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.vs_consts_f[start_idx], constants, count * sizeof(*constants)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return WINED3D_OK;
+    }
+
     memcpy(&stateblock->stateblock_state.vs_consts_f[start_idx], constants, count * sizeof(*constants));
     wined3d_bitmap_set_bits(stateblock->changed.vs_consts_f, start_idx, count);
     return WINED3D_OK;
@@ -1400,6 +1413,13 @@ HRESULT CDECL wined3d_stateblock_set_vs_consts_i(struct wined3d_stateblock *stat
 
     if (count > WINED3D_MAX_CONSTS_I - start_idx)
         count = WINED3D_MAX_CONSTS_I - start_idx;
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.vs_consts_i[start_idx], constants, count * sizeof(*constants)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return WINED3D_OK;
+    }
 
     memcpy(&stateblock->stateblock_state.vs_consts_i[start_idx], constants, count * sizeof(*constants));
     for (i = start_idx; i < count + start_idx; ++i)
@@ -1420,6 +1440,13 @@ HRESULT CDECL wined3d_stateblock_set_vs_consts_b(struct wined3d_stateblock *stat
 
     if (count > WINED3D_MAX_CONSTS_B - start_idx)
         count = WINED3D_MAX_CONSTS_B - start_idx;
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.vs_consts_b[start_idx], constants, count * sizeof(*constants)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return WINED3D_OK;
+    }
 
     memcpy(&stateblock->stateblock_state.vs_consts_b[start_idx], constants, count * sizeof(*constants));
     for (i = start_idx; i < count + start_idx; ++i)
@@ -1475,6 +1502,12 @@ void CDECL wined3d_stateblock_set_pixel_shader(struct wined3d_stateblock *stateb
 {
     TRACE("stateblock %p, shader %p.\n", stateblock, shader);
 
+    if (stateblock->type == WINED3D_SBT_PRIMARY && shader == stateblock->stateblock_state.ps)
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
+
     if (shader)
         wined3d_shader_incref(shader);
     if (stateblock->stateblock_state.ps)
@@ -1495,6 +1528,13 @@ HRESULT CDECL wined3d_stateblock_set_ps_consts_f(struct wined3d_stateblock *stat
     if (!constants || !wined3d_bound_range(start_idx, count, d3d_info->limits.ps_uniform_count))
         return WINED3DERR_INVALIDCALL;
 
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.ps_consts_f[start_idx], constants, count * sizeof(*constants)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return WINED3D_OK;
+    }
+
     memcpy(&stateblock->stateblock_state.ps_consts_f[start_idx], constants, count * sizeof(*constants));
     wined3d_bitmap_set_bits(stateblock->changed.ps_consts_f, start_idx, count);
     return WINED3D_OK;
@@ -1513,6 +1553,13 @@ HRESULT CDECL wined3d_stateblock_set_ps_consts_i(struct wined3d_stateblock *stat
 
     if (count > WINED3D_MAX_CONSTS_I - start_idx)
         count = WINED3D_MAX_CONSTS_I - start_idx;
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.ps_consts_i[start_idx], constants, count * sizeof(*constants)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return WINED3D_OK;
+    }
 
     memcpy(&stateblock->stateblock_state.ps_consts_i[start_idx], constants, count * sizeof(*constants));
     for (i = start_idx; i < count + start_idx; ++i)
@@ -1533,6 +1580,13 @@ HRESULT CDECL wined3d_stateblock_set_ps_consts_b(struct wined3d_stateblock *stat
 
     if (count > WINED3D_MAX_CONSTS_B - start_idx)
         count = WINED3D_MAX_CONSTS_B - start_idx;
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.ps_consts_b[start_idx], constants, count * sizeof(*constants)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return WINED3D_OK;
+    }
 
     memcpy(&stateblock->stateblock_state.ps_consts_b[start_idx], constants, count * sizeof(*constants));
     for (i = start_idx; i < count + start_idx; ++i)
@@ -1588,6 +1642,12 @@ void CDECL wined3d_stateblock_set_vertex_declaration(struct wined3d_stateblock *
     struct wined3d_vertex_declaration *prev = stateblock->stateblock_state.vertex_declaration;
 
     TRACE("stateblock %p, declaration %p.\n", stateblock, declaration);
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY && declaration == prev)
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
 
     if (declaration)
         wined3d_vertex_declaration_incref(declaration);
@@ -1983,6 +2043,13 @@ HRESULT CDECL wined3d_stateblock_set_clip_plane(struct wined3d_stateblock *state
         return WINED3DERR_INVALIDCALL;
     }
 
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(&stateblock->stateblock_state.clip_planes[plane_idx], plane, sizeof(*plane)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return S_OK;
+    }
+
     stateblock->stateblock_state.clip_planes[plane_idx] = *plane;
     stateblock->changed.clipplane |= 1u << plane_idx;
     return S_OK;
@@ -2025,6 +2092,13 @@ void CDECL wined3d_stateblock_set_scissor_rect(struct wined3d_stateblock *stateb
 {
     TRACE("stateblock %p, rect %s.\n", stateblock, wine_dbgstr_rect(rect));
 
+    if (stateblock->type == WINED3D_SBT_PRIMARY
+            && !memcmp(rect, &stateblock->stateblock_state.scissor_rect, sizeof(*rect)))
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
+
     stateblock->stateblock_state.scissor_rect = *rect;
     stateblock->changed.scissorRect = TRUE;
 }
@@ -2033,6 +2107,13 @@ void CDECL wined3d_stateblock_set_index_buffer(struct wined3d_stateblock *stateb
         struct wined3d_buffer *buffer, enum wined3d_format_id format_id)
 {
     TRACE("stateblock %p, buffer %p, format %s.\n", stateblock, buffer, debug_d3dformat(format_id));
+
+    if (stateblock->type == WINED3D_SBT_PRIMARY && buffer == stateblock->stateblock_state.index_buffer
+            && format_id == stateblock->stateblock_state.index_format)
+    {
+        TRACE("Ignoring redundant call on a primary stateblock.\n");
+        return;
+    }
 
     if (buffer)
         wined3d_buffer_incref(buffer);
