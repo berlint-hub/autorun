@@ -2143,6 +2143,7 @@ static void runtime_report_interpreter(void)
         extern unsigned long long wine_nx_file_read_100ns __attribute__((weak));
         extern unsigned int wine_nx_syscalls __attribute__((weak));
         extern unsigned int wine_nx_audio_underruns __attribute__((weak));
+        extern void wine_nx_audio_describe( char *buffer, size_t size ) __attribute__((weak));
         extern unsigned int wine_nx_sd_reads, wine_nx_sd_hits;
         extern unsigned long long wine_nx_sd_read_ns, wine_nx_sd_bytes;
         extern unsigned int wine_nx_sd_writes, wine_nx_sd_writes_held;
@@ -2193,7 +2194,7 @@ static void runtime_report_interpreter(void)
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
         unsigned int syscalls = &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0;
-        char native[384] = "", gl[512] = "", audio[32] = "", systop[64] = "", usb[128] = "", yields[32] = "";
+        char native[384] = "", gl[512] = "", audio[96] = "", systop[64] = "", usb[128] = "", yields[32] = "";
 
         if (!start) start = now;
         if (++calls % 2) return;
@@ -2321,6 +2322,13 @@ static void runtime_report_interpreter(void)
         if (&wine_nx_audio_underruns && wine_nx_audio_underruns)
             snprintf( audio, sizeof(audio), " audio_under=%u",
                       __atomic_load_n( &wine_nx_audio_underruns, __ATOMIC_RELAXED ) );
+        /* The audio profile's effect, when it went over the sound since the
+         * line before (audio_fx=), and the output the automatic one found. */
+        if (wine_nx_audio_describe)
+        {
+            size_t used = strlen( audio );
+            wine_nx_audio_describe( audio + used, sizeof(audio) - used );
+        }
         if (usb_reads || usb_hits)
             snprintf( usb, sizeof(usb), " usb_reads=%u usb_sectors=%u usb_ms=%llu usb_hits=%u usb_fail=%u",
                       usb_reads,

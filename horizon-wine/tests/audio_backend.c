@@ -1,5 +1,6 @@
 /* Exercise the real backend with an audout ownership simulator. */
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include "../source/audio_unix.c"
 
@@ -257,6 +258,65 @@ static void test_headphone_crossfeed(void)
     headphone_crossfeed = FALSE;
 }
 
+/* What the crossfeed does to what a listener hears: the middle untouched,
+ * a side's low frequencies 4.5 dB down in the other ear, its high ones
+ * kept on its side. */
+static void test_crossfeed_response(void)
+{
+    static int mono[4800 * 2], tone[4800 * 2];
+    float state[2] = {0};
+    char text[64];
+    unsigned int i;
+    double left, right, level;
+
+    /* Centred material of any kind comes out exactly as it went in. */
+    for (i = 0; i < 4800; i++)
+        mono[i * 2] = mono[i * 2 + 1] = (int)(12000 * sin(i * 0.013) + 9000 * sin(i * 1.7) + (i % 7) * 300 - 900);
+    memcpy(tone, mono, sizeof(tone));
+    nx_crossfeed_process(tone, 4800, state);
+    assert(!memcmp(tone, mono, sizeof(tone)));
+
+    /* A low tone (100 Hz) hard left: the right ear hears it 4 to 5 dB below
+     * the left, once the filter has settled. */
+    memset(state, 0, sizeof(state));
+    for (i = 0; i < 4800; i++)
+    {
+        tone[i * 2] = (int)(16000 * sin(2 * M_PI * 100 * i / NX_RATE));
+        tone[i * 2 + 1] = 0;
+    }
+    nx_crossfeed_process(tone, 4800, state);
+    for (i = 2400, left = right = 0; i < 4800; i++)
+    {
+        left += (double)tone[i * 2] * tone[i * 2];
+        right += (double)tone[i * 2 + 1] * tone[i * 2 + 1];
+    }
+    level = 10 * log10(left / right);
+    assert(level > 4.0 && level < 5.5);
+
+    /* A high one (12 kHz) hard left stays on the left: the right ear gets
+     * next to nothing of it, the left nearly all. */
+    memset(state, 0, sizeof(state));
+    for (i = 0; i < 4800; i++)
+    {
+        tone[i * 2] = (int)(16000 * sin(2 * M_PI * 12000 * i / NX_RATE));
+        tone[i * 2 + 1] = 0;
+    }
+    nx_crossfeed_process(tone, 4800, state);
+    for (i = 2400, left = right = 0; i < 4800; i++)
+    {
+        left += (double)tone[i * 2] * tone[i * 2];
+        right += (double)tone[i * 2 + 1] * tone[i * 2 + 1];
+    }
+    assert(10 * log10(left / right) > 25);
+    assert(left > 0.97 * 0.97 * 2400 * 16000.0 * 16000 / 2);
+
+    /* The runtime's line says the crossfeed went over the sound, once. */
+    wine_nx_audio_describe(text, sizeof(text));
+    assert(!strcmp(text, " audio_fx=crossfeed"));
+    wine_nx_audio_describe(text, sizeof(text));
+    assert(!strcmp(text, ""));
+}
+
 static void test_handheld_speaker_clarity(void)
 {
     int original[] = {16000, 0, 0, 0, 0, 0, 0, 0};
@@ -397,6 +457,12 @@ static void test_automatic_audio_profile(void)
     nx_audio_process(mix, 1);
     assert(mix[1] > 0);
 
+    {
+        char text[64];
+        wine_nx_audio_describe(text, sizeof(text));
+        assert(!strcmp(text, " audio_out=headphones audio_fx=crossfeed"));
+    }
+
     simulated_audio_target = AudioTarget_Bluetooth;
     target_poll_pumps = 0;
     nx_poll_audio_target();
@@ -412,6 +478,12 @@ static void test_automatic_audio_profile(void)
     mix[0] = 16000; mix[1] = 0;
     nx_audio_process(mix, 1);
     assert(mix[0] == 16000 && mix[1] == 0);
+    {
+        char text[64];
+        wine_nx_audio_describe(text, sizeof(text));   /* the Bluetooth one */
+        wine_nx_audio_describe(text, sizeof(text));
+        assert(!strcmp(text, " audio_out=tv"));
+    }
     automatic_audio_profile = FALSE;
 }
 
@@ -615,6 +687,7 @@ int main(void)
     test_multichannel();
     test_pcm_channels();
     test_headphone_crossfeed();
+    test_crossfeed_response();
     test_handheld_speaker_clarity();
     test_audctl_session();
     test_profile_set();

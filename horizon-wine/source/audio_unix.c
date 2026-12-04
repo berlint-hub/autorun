@@ -1,6 +1,7 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
  * Native audout backend behind the packaged winenxaudio.drv PE module.
  * Shared render clients mixed to stereo 48 kHz signed 16-bit PCM. */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
@@ -22,12 +23,20 @@
  * them (20 ms) broke up when a frame of the game overran its slice. */
 #define NX_BUFFERS 4
 #define NX_MAX_CHANNELS 8
-/* A 25% opposite-ear blend below roughly 1 kHz (a one-pole low-pass at
- * alpha 0.12 and 48 kHz); both gains sum to one, so centered low material
- * keeps its level and the effect does not add headroom. */
-#define NX_CROSSFEED_GAIN 0.25f
-#define NX_CROSSFEED_DIRECT (1.0f - NX_CROSSFEED_GAIN)
-#define NX_CROSSFEED_ALPHA 0.12f
+/* Headphone crossfeed after Bauer, as bs2b's default does it: each ear also
+ * hears the other channel below about 700 Hz, through a first-order
+ * low-pass, as it would from a pair of speakers in front, and the same
+ * low-passed share of its own channel is taken from it. A sound panned hard
+ * to one side reaches the other ear 4.5 dB down at low frequencies, and its
+ * high frequencies stay on its side, where the head would shade them;
+ * anything in the middle (left = right) comes out exactly as it went in,
+ * with its level and its treble. The earlier blend (a quarter of the other
+ * channel below 1 kHz, three quarters of its own at every frequency) set
+ * the low frequencies apart by 9.5 dB and dulled the treble of everything,
+ * the side little and the middle as much: switched on in a game it was
+ * hardly to be told from off. */
+#define NX_CROSSFEED_FEED 0.37f     /* (1 - 0.37) / 0.37: 4.5 dB */
+#define NX_CROSSFEED_ALPHA 0.0876f  /* 1 - exp(-2 pi 700 / 48000) */
 /* Gentle handheld-speaker voicing: attenuate deep bass and lift upper detail
  * slightly. Filter histories persist across the 10 ms output chunks. */
 #define NX_SPEAKER_BASS_ALPHA 0.013f
@@ -348,22 +357,30 @@ static short nx_sample(int value)
     return value;
 }
 
+/* Frames each profile's effect went over, for the runtime's [PROGRESS] line
+ * (wine_nx_audio_describe): a profile that is chosen but never reaches the
+ * sound shows there. */
+static unsigned int crossfeed_frames, speaker_frames;
+
 /* The low-pass history is deliberately outside the chunk loop: audio callbacks
  * hand us 10 ms at a time, but a headphone crossfeed must not restart at each
- * callback. The gains sum to one, so steady centered material keeps its level. */
+ * callback. What one ear gains of the other's low frequencies it gives up of
+ * its own, so the middle of the picture keeps its level exactly. */
 static void nx_crossfeed_process(int *mix, unsigned int frames, float state[2])
 {
     unsigned int i;
 
     for (i = 0; i < frames; i++)
     {
-        float left = mix[i * 2], right = mix[i * 2 + 1];
+        float left = mix[i * 2], right = mix[i * 2 + 1], difference;
 
         state[0] += NX_CROSSFEED_ALPHA * (left - state[0]);
         state[1] += NX_CROSSFEED_ALPHA * (right - state[1]);
-        mix[i * 2] = (int)(NX_CROSSFEED_DIRECT * left + NX_CROSSFEED_GAIN * state[1]);
-        mix[i * 2 + 1] = (int)(NX_CROSSFEED_DIRECT * right + NX_CROSSFEED_GAIN * state[0]);
+        difference = NX_CROSSFEED_FEED * (state[1] - state[0]);
+        mix[i * 2] = (int)(left + difference);
+        mix[i * 2 + 1] = (int)(right - difference);
     }
+    __atomic_fetch_add(&crossfeed_frames, frames, __ATOMIC_RELAXED);
 }
 
 static void nx_headphone_process(int *mix, unsigned int frames)
@@ -406,6 +423,29 @@ static void nx_speaker_process(int *mix, unsigned int frames)
                   ((float)mix[i * 2 + channel] - speaker_presence_lowpass[channel]);
         mix[i * 2 + channel] = nx_speaker_limit(sample);
     }
+    __atomic_fetch_add(&speaker_frames, frames, __ATOMIC_RELAXED);
+}
+
+/* For the runtime's [PROGRESS] line: the effect the sound went through since
+ * the last call, and in the automatic profile the output it was chosen by.
+ * Nothing when the sound went out as it came. */
+void wine_nx_audio_describe(char *buffer, size_t size)
+{
+    static const char *const targets[] = { "unknown", "speaker", "headphones", "tv", "usb", "bluetooth" };
+    static unsigned int last_crossfeed, last_speaker;
+    unsigned int crossfeed = __atomic_load_n(&crossfeed_frames, __ATOMIC_RELAXED);
+    unsigned int speaker = __atomic_load_n(&speaker_frames, __ATOMIC_RELAXED);
+    unsigned int target = __atomic_load_n(&active_audio_target, __ATOMIC_RELAXED);
+    const char *effect = crossfeed != last_crossfeed ? "crossfeed" : speaker != last_speaker ? "speakers" : NULL;
+    int len = 0;
+
+    if (!size) return;
+    buffer[0] = 0;
+    last_crossfeed = crossfeed;
+    last_speaker = speaker;
+    if (__atomic_load_n(&automatic_audio_profile, __ATOMIC_RELAXED))
+        len = snprintf(buffer, size, " audio_out=%s", target < ARRAY_SIZE(targets) ? targets[target] : "other");
+    if (effect && len >= 0 && (size_t)len < size) snprintf(buffer + len, size - len, " audio_fx=%s", effect);
 }
 
 /* The program's audio profile chosen while it runs (runtime.c, from the
