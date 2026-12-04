@@ -2568,8 +2568,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s", p->title );
 
         ADD_ROW( ROW_AUDIO_PROFILE, SECTION_GENERAL, "Audio profile",
-                 "How the game's sound is voiced. Headphones mix a little softened sound into the other ear "
-                 "(crossfeed); Handheld speakers trim deep bass and lift detail for the built-in speakers; "
+                 "How the game's sound is voiced. Headphones let the bass of a sound to one side reach the "
+                 "other ear too (crossfeed); Handheld speakers trim deep bass and lift detail for the built-in speakers; "
                  "Automatic picks one of the two by the output in use. Settings default follows Settings (-). "
                  "The in-game settings menu changes it too, heard at once." );
         row->kind = UI_ROW_DROPDOWN;
@@ -3828,8 +3828,9 @@ static void settings_menu( struct launcher *l )
                   on_off[!!l->options->headphone_crossfeed] );
         rows[SET_HEADPHONE_CROSSFEED].kind = UI_ROW_SWITCH;
         rows[SET_HEADPHONE_CROSSFEED].on = !!l->options->headphone_crossfeed;
-        rows[SET_HEADPHONE_CROSSFEED].help = "Optional gentle crossfeed for headphone listening: a little softened sound "
-                                             "from each channel reaches the opposite ear. Manual mode; off by default.";
+        rows[SET_HEADPHONE_CROSSFEED].help = "Crossfeed for headphones, as speakers in front would sound: the bass of a "
+                                             "sound to one side reaches the other ear too, its treble stays on its side, "
+                                             "and what is in the middle is unchanged. Manual mode; off by default.";
         snprintf( rows[SET_HANDHELD_SPEAKER].label, sizeof(rows[0].label), "Handheld speaker clarity" );
         snprintf( rows[SET_HANDHELD_SPEAKER].value, sizeof(rows[0].value), "%s",
                   on_off[!!l->options->handheld_speaker_clarity] );

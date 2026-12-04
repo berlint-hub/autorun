@@ -9,5 +9,5 @@ flags="-std=gnu11 -Wall -Wextra -Werror -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -
 "$build/registry_server"
 "${CC:-clang}" $flags -I"$root/horizon-wine/tests/audio-shims" -I"$root/include" \
     -I"${WINE_NX_PE_BUILD_DIR:-$root/horizon-wine/build-wine-amd64-pe}/include" \
-    "$root/horizon-wine/tests/audio_backend.c" -o "$build/audio"
+    "$root/horizon-wine/tests/audio_backend.c" -o "$build/audio" -lm
 "$build/audio"
