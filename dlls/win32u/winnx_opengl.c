@@ -574,7 +574,7 @@ struct nx_osk_target
 static void nx_osk_draw_gl( const struct nx_osk_target *target );
 
 /* An OpenGL program's post-processing (gl_postfx.h), from its settings
- * (runtime.c): FXAA, and with Upscaling on FSR 1.0 FSR's upscaling (EASU) of
+ * (runtime.c): FXAA or CMAA2, and with Upscaling on FSR 1.0 FSR's upscaling (EASU) of
  * a picture smaller than the screen and its sharpening (RCAS), over its frame
  * at the swap, under the overlays. */
 static int nx_postfx_aa, nx_postfx_upscale;
@@ -609,6 +609,7 @@ static void *nx_postfx_get( const char *name )
 static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, SIZE picture )
 {
     static SIZE logged;
+    static int logged_aa;
     BOOL easu = nx_postfx_upscale && picture.cx > 0 && picture.cy > 0 && picture.cx <= width &&
                 picture.cy <= height && (picture.cx < width || picture.cy < height);
     char error[256];
@@ -623,13 +624,16 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
     if (gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture.cx, picture.cy,
                                 nx_postfx_aa, easu, nx_postfx_rcas, error, sizeof(error) ))
     {
-        /* Once, and again for each picture of another size. */
-        if (logged.cx != picture.cx || logged.cy != picture.cy)
+        /* Once for the context: why CMAA2 gave way to FXAA. */
+        if (error[0]) nx_log( "[NXGL] %s", error );
+        /* Once, and again for each picture of another size or anti-aliasing. */
+        if (logged.cx != picture.cx || logged.cy != picture.cy || logged_aa != osk->postfx.aa)
         {
             logged = picture;
+            logged_aa = osk->postfx.aa;
             nx_log( "[NXGL] post-processing over the frame at its swap: %s%s%s%s%s, %dx%d to %dx%d",
-                    nx_postfx_aa == GL_POSTFX_AA_FXAA ? "FXAA" : "",
-                    nx_postfx_aa != GL_POSTFX_AA_OFF && (easu || nx_postfx_rcas > 0) ? " then " : "",
+                    gl_postfx_aa_name( osk->postfx.aa ),
+                    osk->postfx.aa != GL_POSTFX_AA_OFF && (easu || nx_postfx_rcas > 0) ? " then " : "",
                     easu ? "FSR upscaling (EASU)" : "", easu && nx_postfx_rcas > 0 ? " then " : "",
                     nx_postfx_rcas > 0 ? "FSR sharpening (RCAS)" : "", (int)picture.cx, (int)picture.cy,
                     (int)width, (int)height );
