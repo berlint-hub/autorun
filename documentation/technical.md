@@ -558,6 +558,20 @@ changes, and fails if the pinned text moves.
   glBufferSubData at other offsets, and the GL thread makes the storage
   without it and copies it in on the GPU, only if glBufferData succeeded, so
   a call that fails leaves the buffer as it was.
+- mesa-switch's EGL starts glthread for every context by itself (its
+  `MESA_GLTHREAD`, unset, is on), with nvc0 and with Zink, so the **OpenGL
+  thread** setting is not needed in the main runtime. The commit
+  `build-mesa-switch.sh` pins has nxvk's changes too, in its own EGL
+  (`src/egl/drivers/switch/egl_switch.c`): the GL thread presents the frame
+  once it has run the frame's last batch, the game's thread waits only for
+  the present before, and what failed in a present is said at the next swap;
+  `horizon_egl_next_swap_hook` draws win32u's overlays there; glBufferData
+  and glBufferSubData at offset 0 with more than a batch of data go through
+  the upload buffer; and Mesa's queues signal a condition only when a thread
+  waits on it, as `nxvk-patches/0002` has nxvk's do. A swap after a glFlush,
+  which leaves glthread's batch empty, is the GL thread's as well: an empty
+  batch carries the present. `MESA_SWITCH_GLTHREAD_SWAP=false` has the
+  program's thread present, as before.
 - Every OpenGL call of a 32-bit program crosses from its x86 opengl32 into
   the unix side: FEX's bridge, the runtime's unix call dispatcher and its
   kernel state, some 17% of Doom 3's main thread at its 25000 calls a frame.

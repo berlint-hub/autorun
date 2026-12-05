@@ -23,7 +23,12 @@
 # GPFIFO submission capacity accounting, NVK's depth-stencil memory bindings,
 # and nouveau_horizon_runtime_shutdown closing the devices' cached buffers,
 # without which the homebrew menu could not take the heap back (0xD401) after
-# a program that leaked a VkDeviceMemory.
+# a program that leaked a VkDeviceMemory. And what nxvk-patches/ give nxvk, in
+# mesa-switch's own EGL (egl_switch.c): with glthread, which its EGL starts
+# for every context, the GL thread presents the frame and the program's
+# thread goes on with the next; horizon_egl_next_swap_hook, which win32u
+# draws its overlays with (winnx_opengl.c); glBufferData's large data through
+# glthread's upload buffer; and queues that signal only a waiting thread.
 #
 # One option differs from the image's recipe: Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -35,7 +40,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=0ff52079ca9e9e837ed27eb95a8d239f439a1864
+commit=f825970a169f1e730427039c00a25b47fc8df844
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
