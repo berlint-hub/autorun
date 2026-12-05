@@ -14,7 +14,7 @@ root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).reso
 wine = root / 'horizon-wine'
 
 postfx = (wine / 'source/gl_postfx.h').read_text()
-assert 'enum gl_postfx_aa { GL_POSTFX_AA_OFF, GL_POSTFX_AA_FXAA, GL_POSTFX_AA_COUNT };' in postfx
+assert 'enum gl_postfx_aa { GL_POSTFX_AA_OFF, GL_POSTFX_AA_FXAA, GL_POSTFX_AA_CMAA2, GL_POSTFX_AA_COUNT };' in postfx
 # RCAS counts sharpness as the Vulkan presentation does.
 assert 'exp2f( -2.0f * (1.0f - sharpness) )' in postfx
 vulkan = (root / 'dlls/win32u/vulkan.c').read_text()
@@ -54,6 +54,18 @@ assert '(nx_postfx_upscale && target->picture.cx)' in draw
 postfx_draw = winnx[winnx.index('static void nx_postfx_draw('):]
 postfx_draw = postfx_draw[:postfx_draw.index('\n}\n')]
 assert 'gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture.cx, picture.cy,' in postfx_draw
+# What ran is logged, CMAA2 or the FXAA it gave way to, and why it did, once.
+assert 'gl_postfx_aa_name( osk->postfx.aa ),' in postfx_draw
+assert 'if (error[0]) nx_log( "[NXGL] %s", error );' in postfx_draw
+
+# CMAA2 (Intel, Apache-2.0): credited where its port is, and in the documentation.
+assert 'Copyright (c) 2018 Intel Corporation, Apache\n * License 2.0' in postfx
+technical = (root / 'documentation/technical.md').read_text()
+assert '[CMAA2](https://github.com/GameTechDev/CMAA2) | Intel Corporation | Apache-2.0 |' in technical
+# Its four passes, and the buffers bound as it wants them and put back.
+for name in ('gl_postfx_cmaa2_edges', 'gl_postfx_cmaa2_args', 'gl_postfx_cmaa2_candidates', 'gl_postfx_cmaa2_apply'):
+    assert f'static const char {name}[] =' in postfx, name
+assert 'gl_postfx_compute_save( f, &compute );' in postfx and 'gl_postfx_compute_restore( f, &compute );' in postfx
 
 runtime = (wine / 'source/runtime.c').read_text()
 assert 'wine_nx_gl_postfx_configure( 0, 0, 0.4f );' in runtime
@@ -66,6 +78,6 @@ launcher = (wine / 'source/launcher.c').read_text()
 assert 'ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",' in launcher
 assert 'case ROW_ANTI_ALIASING:' in launcher
 settings = (wine / 'source/launcher_settings.h').read_text()
-assert 'static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa" };' in settings
-print('OpenGL post-processing: settings, the runtime, the swap under the overlays, FSR upscaling of a smaller '
-      'mode and the state put back')
+assert 'static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };' in settings
+print('OpenGL post-processing: settings, the runtime, the swap under the overlays, CMAA2 or the FXAA it gives way '
+      'to, FSR upscaling of a smaller mode and the state put back')

@@ -1,9 +1,9 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later. */
 /*
  * Post-processing of an OpenGL program's frame at its swap: anti-aliasing
- * (FXAA) and AMD FidelityFX FSR 1, its upscaling (EASU) and its sharpening
- * (RCAS), drawn over the back buffer before it is shown, with the program's
- * own context current. win32u calls it where it draws its overlays
+ * (FXAA or CMAA2) and AMD FidelityFX FSR 1, its upscaling (EASU) and its
+ * sharpening (RCAS), drawn over the back buffer before it is shown, with the
+ * program's own context current. win32u calls it where it draws its overlays
  * (winnx_opengl.c, nx_osk_draw_gl): on nxvk at the swap made on Mesa's GL
  * thread, after the frame's commands.
  *
@@ -13,26 +13,40 @@
  * texture of its size, and each pass draws a triangle over its target: FXAA
  * at the picture's size, EASU from it over the whole surface, RCAS over the
  * whole surface, the last of them into the back buffer and each before it
- * into a texture. Everything the passes set is put back as the program left
- * it: what is bound, enabled and masked, the viewport and the clip origin. No
- * GL error is raised for the program to find, and none of its errors is
- * taken from it.
+ * into a texture. CMAA2 instead changes the copy in place with compute
+ * shaders (OpenGL 4.3), which is then copied back or read by EASU or RCAS; a
+ * context without them gets FXAA. Everything the passes set is put back as
+ * the program left it: what is bound, enabled and masked, the viewport and
+ * the clip origin, and for CMAA2 the storage buffers and image units it
+ * uses. No GL error is raised for the program to find, and none of its
+ * errors is taken from it.
  *
  * Self-contained, without GL headers, so that tests/gl_postfx.c runs it over
  * Mesa on the host. FXAA follows Timothy Lottes' FXAA 3.11 quality algorithm
  * (preset 12); EASU and RCAS follow tools/fsr1/ffx_fsr1.h (FsrEasuF and
- * FsrRcasF, MIT), as the Vulkan presentation's tools/fshack_*.comp do.
+ * FsrRcasF, MIT), as the Vulkan presentation's tools/fshack_*.comp do. CMAA2
+ * is a port of Intel's Conservative Morphological Anti-Aliasing 2.3
+ * (CMAA2.hlsl, Filip Strugar, Copyright (c) 2018 Intel Corporation, Apache
+ * License 2.0, https://github.com/GameTechDev/CMAA2) to GLSL: its high
+ * preset, luma edges, without MSAA.
  */
 #ifndef WINE_NX_GL_POSTFX_H
 #define WINE_NX_GL_POSTFX_H
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-enum gl_postfx_aa { GL_POSTFX_AA_OFF, GL_POSTFX_AA_FXAA, GL_POSTFX_AA_COUNT };
+enum gl_postfx_aa { GL_POSTFX_AA_OFF, GL_POSTFX_AA_FXAA, GL_POSTFX_AA_CMAA2, GL_POSTFX_AA_COUNT };
 
-/* The GL entry points the passes use; BindSampler and ClipControl may be NULL. */
+static inline const char *gl_postfx_aa_name( int aa )
+{
+    return aa == GL_POSTFX_AA_FXAA ? "FXAA" : aa == GL_POSTFX_AA_CMAA2 ? "CMAA2" : "";
+}
+
+/* The GL entry points the passes use; BindSampler, ClipControl and the ones
+ * after them, CMAA2's, may be NULL. */
 struct gl_postfx_funcs
 {
     void (*GetIntegerv)( unsigned int pname, int *data );
@@ -82,12 +96,37 @@ struct gl_postfx_funcs
                              unsigned int mask, unsigned int filter );
     void (*BindSampler)( unsigned int unit, unsigned int sampler );
     void (*ClipControl)( unsigned int origin, unsigned int depth );
+    const unsigned char *(*GetString)( unsigned int name );
+    void (*DispatchCompute)( unsigned int x, unsigned int y, unsigned int z );
+    void (*DispatchComputeIndirect)( intptr_t indirect );
+    void (*MemoryBarrier)( unsigned int barriers );
+    void (*BindImageTexture)( unsigned int unit, unsigned int texture, int level, unsigned char layered, int layer,
+                              unsigned int access, unsigned int format );
+    void (*BindBufferBase)( unsigned int target, unsigned int index, unsigned int buffer );
+    void (*BindBufferRange)( unsigned int target, unsigned int index, unsigned int buffer, intptr_t offset,
+                             intptr_t size );
+    void (*GenBuffers)( int n, unsigned int *buffers );
+    void (*BufferData)( unsigned int target, intptr_t size, const void *data, unsigned int usage );
+    unsigned char (*IsBuffer)( unsigned int buffer );
+    void (*DeleteTextures)( int n, const unsigned int *textures );
+    void (*TexStorage2D)( unsigned int target, int levels, unsigned int internalformat, int width, int height );
+    void (*TextureView)( unsigned int texture, unsigned int target, unsigned int origtexture,
+                         unsigned int internalformat, unsigned int minlevel, unsigned int numlevels,
+                         unsigned int minlayer, unsigned int numlayers );
+    void (*GetIntegeri_v)( unsigned int target, unsigned int index, int *data );
+    void (*GetInteger64i_v)( unsigned int target, unsigned int index, int64_t *data );
 };
+
+/* CMAA2's working set (gl_postfx_cmaa2_*): its four programs, and the
+ * buffers they hand on. */
+enum { GLPFX_CMAA2_EDGES, GLPFX_CMAA2_ARGS, GLPFX_CMAA2_CANDIDATES, GLPFX_CMAA2_APPLY, GLPFX_CMAA2_PROGRAMS };
+enum { GLPFX_CMAA2_SHAPES, GLPFX_CMAA2_LOCATIONS, GLPFX_CMAA2_ITEMS, GLPFX_CMAA2_CONTROL, GLPFX_CMAA2_BUFFERS };
 
 /* What one context holds for the passes: its own names, made in it. */
 struct gl_postfx
 {
     int failed;                     /* the passes could not be built here */
+    int aa;                         /* the anti-aliasing the last frame got: CMAA2 may have given way to FXAA */
     int width, height;              /* of the picture's copy */
     int mid_width, mid_height;      /* of FXAA's result */
     int up_width, up_height;        /* of EASU's, for RCAS */
@@ -96,6 +135,12 @@ struct gl_postfx
     unsigned int array;
     unsigned int fxaa, easu, rcas;  /* programs */
     int fxaa_rcp, easu_scale, easu_offset, rcas_sharpness;  /* their uniforms */
+    int cmaa2_failed;               /* CMAA2 could not be built here: FXAA instead */
+    int cmaa2_width, cmaa2_height;  /* of its picture */
+    unsigned int cmaa2_color, cmaa2_srgb, cmaa2_fb;  /* the picture, a view of it read as sRGB, and its framebuffer */
+    unsigned int cmaa2_edges, cmaa2_heads;           /* each pixel's edges, and each 2x2 quad's blends */
+    unsigned int cmaa2_buffers[GLPFX_CMAA2_BUFFERS];
+    unsigned int cmaa2[GLPFX_CMAA2_PROGRAMS];
 };
 
 #define GLPFX_TEXTURE_2D                0x0DE1
@@ -145,6 +190,34 @@ struct gl_postfx
 #define GLPFX_COMPILE_STATUS            0x8B81
 #define GLPFX_LINK_STATUS               0x8B82
 #define GLPFX_PASS_UNITS                1
+#define GLPFX_VERSION                   0x1F02
+#define GLPFX_COMPUTE_SHADER            0x91B9
+#define GLPFX_SHADER_STORAGE_BUFFER     0x90D2
+#define GLPFX_SHADER_STORAGE_BUFFER_BINDING 0x90D3
+#define GLPFX_SHADER_STORAGE_BUFFER_START 0x90D4
+#define GLPFX_SHADER_STORAGE_BUFFER_SIZE 0x90D5
+#define GLPFX_DISPATCH_INDIRECT_BUFFER  0x90EE
+#define GLPFX_DISPATCH_INDIRECT_BUFFER_BINDING 0x90EF
+#define GLPFX_IMAGE_BINDING_NAME        0x8F3A
+#define GLPFX_IMAGE_BINDING_LEVEL       0x8F3B
+#define GLPFX_IMAGE_BINDING_LAYERED     0x8F3C
+#define GLPFX_IMAGE_BINDING_LAYER       0x8F3D
+#define GLPFX_IMAGE_BINDING_ACCESS      0x8F3E
+#define GLPFX_IMAGE_BINDING_FORMAT      0x906E
+#define GLPFX_WRITE_ONLY                0x88B9
+#define GLPFX_READ_WRITE                0x88BA
+#define GLPFX_R8UI                      0x8232
+#define GLPFX_R32UI                     0x8236
+#define GLPFX_RED_INTEGER               0x8D94
+#define GLPFX_UNSIGNED_INT              0x1405
+#define GLPFX_SRGB8_ALPHA8              0x8C43
+#define GLPFX_TEXTURE_MAX_LEVEL         0x813D
+#define GLPFX_DYNAMIC_COPY              0x88EA
+#define GLPFX_SHADER_IMAGE_ACCESS_BARRIER_BIT 0x00000020
+#define GLPFX_COMMAND_BARRIER_BIT       0x00000040
+#define GLPFX_SHADER_STORAGE_BARRIER_BIT 0x00002000
+#define GLPFX_ALL_BARRIER_BITS          0xFFFFFFFFu
+#define GLPFX_CMAA2_IMAGES              3  /* image units 0 to 2 */
 
 /* A triangle over the whole viewport, and where in the frame each pixel is:
  * (0,0) its bottom left, as the copy of the back buffer has it. */
@@ -346,6 +419,323 @@ static const char gl_postfx_rcas[] =
     "    color = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
     "}\n";
 
+/* CMAA2, after CMAA2.hlsl: four compute passes over the picture's copy, in
+ * texel coordinates (CMAA2's "above" is y - 1, the row below on the screen;
+ * the algorithm does not mind). frame is the copy read through an sRGB view,
+ * so the colours are linear, as CMAA2 blends them; target is the copy itself,
+ * written back sRGB-encoded where CMAA2 changed it. Reads clamp to the
+ * picture where Direct3D's give black, so its border gets no edge. Each
+ * buffer's capacity is checked before it is written, where Direct3D drops
+ * what falls outside. The control buffer holds the next dispatch's size in
+ * [0..2] for DispatchComputeIndirect, the count to process in [3], and the
+ * counters of shape candidates, blend locations and blend items in [4], [8]
+ * and [12], which the last pass of the arguments puts back to 0. */
+static const char gl_postfx_cmaa2_common[] =
+    "#version 430\n"
+    "layout(std430, binding = 0) buffer cmaa2_shapes { uint shapes[]; };\n"
+    "layout(std430, binding = 1) buffer cmaa2_locations { uint locations[]; };\n"
+    "layout(std430, binding = 2) buffer cmaa2_items { uvec2 items[]; };\n"
+    "layout(std430, binding = 3) buffer cmaa2_control { uint control[]; };\n"
+    "layout(binding = 0, r8ui) uniform uimage2D edges;\n"
+    "layout(binding = 1, r32ui) uniform uimage2D heads;\n"
+    "layout(binding = 2, rgba8) uniform writeonly image2D target;\n"
+    "layout(binding = 0) uniform sampler2D frame;\n"
+    "vec3 color_at(ivec2 p) { return texelFetch(frame, clamp(p, ivec2(0), textureSize(frame, 0) - 1), 0).rgb; }\n"
+    /* Two pixels' four edges in each texel: 1 right, 2 below, 4 left, 8
+     * above. Outside the picture, none. */
+    "uint edge_at(ivec2 p) { return (imageLoad(edges, ivec2(p.x >> 1, p.y)).x >> uint((p.x & 1) * 4)) & 15u; }\n"
+    "vec4 edges_of(uint e) { return vec4((uvec4(e) >> uvec4(0u, 1u, 2u, 3u)) & 1u); }\n";
+
+/* EdgesColor2x2CS: a 2x2 block of pixels for each invocation, 14x14 blocks a
+ * work group with a block of border around them. Each pixel's luma
+ * difference to the one to its right and below, less a share of its
+ * neighbours' (local contrast adaptation), above 0.07 is an edge; a pixel
+ * with two edges at a corner is a shape candidate. Every block's edges are
+ * written, none included; a block with any difference has its quad's list of
+ * blends emptied. */
+static const char gl_postfx_cmaa2_edges[] =
+    "layout(local_size_x = 16, local_size_y = 16) in;\n"
+    "shared vec4 fractions_h[256], fractions_v[256];\n"
+    "vec2 nb[16];\n"
+    "#define NB(x, y) nb[(x) * 4 + (y)]\n"
+    "float luma(ivec2 p) { return dot(sqrt(color_at(p)), vec3(0.299, 0.587, 0.114)); }\n"
+    "float contrast_v(int x, int y)\n"
+    "{\n"
+    "    return max(max(NB(x + 1, y).y, NB(x + 1, y + 1).y), max(NB(x + 2, y).y, NB(x + 2, y + 1).y)) * 0.10;\n"
+    "}\n"
+    "float contrast_h(int x, int y)\n"
+    "{\n"
+    "    return max(max(NB(x, y + 1).x, NB(x + 1, y + 1).x), max(NB(x, y + 2).x, NB(x + 1, y + 2).x)) * 0.10;\n"
+    "}\n"
+    "void quad(int at, out vec2 e00, out vec2 e10, out vec2 e01, out vec2 e11)\n"
+    "{\n"
+    "    vec4 h = fractions_h[at], v = fractions_v[at];\n"
+    "    e00 = vec2(v.x, h.x); e10 = vec2(v.y, h.y); e01 = vec2(v.z, h.z); e11 = vec2(v.w, h.w);\n"
+    "}\n"
+    "vec2 over(vec2 e, vec2 contrast) { return vec2(greaterThan(e - contrast, vec2(0.07))); }\n"
+    "void main()\n"
+    "{\n"
+    "    ivec2 t = ivec2(gl_LocalInvocationID.xy);\n"
+    "    ivec2 p = (ivec2(gl_WorkGroupID.xy) * 14 + t - 1) * 2;\n"
+    "    int c = t.x + t.y * 16;\n"
+    "    bool inner = t.x != 0 && t.x != 15 && t.y != 0 && t.y != 15;\n"
+    "    float l[8];\n"
+    "    for (int i = 0; i < 8; i++) l[i] = luma(p + ivec2(i % 3, i / 3));\n"
+    "    vec2 qe0 = abs(vec2(l[0] - l[1], l[0] - l[3])), qe1 = abs(vec2(l[1] - l[2], l[1] - l[4]));\n"
+    "    vec2 qe2 = abs(vec2(l[3] - l[4], l[3] - l[6])), qe3 = abs(vec2(l[4] - l[5], l[4] - l[7]));\n"
+    "    fractions_v[c] = vec4(qe0.x, qe1.x, qe2.x, qe3.x);\n"
+    "    fractions_h[c] = vec4(qe0.y, qe1.y, qe2.y, qe3.y);\n"
+    "    memoryBarrierShared();\n"
+    "    barrier();\n"
+    "    if (!inner) return;\n"
+    "    uint written[4] = uint[4](0u, 0u, 0u, 0u);\n"
+    "    vec2 top = fractions_h[c - 16].zw, left = fractions_v[c - 1].yw;\n"
+    "    if (any(notEqual(vec4(qe0, qe1) + vec4(qe2, qe3) + vec4(top, left), vec4(0.0))))\n"
+    "    {\n"
+    "        vec2 d0, d1, d2;\n"
+    "        imageStore(heads, p >> 1, uvec4(0xFFFFFFFFu));\n"
+    "        quad(c - 17, d0, d1, d2, NB(0, 0));\n"
+    "        quad(c - 16, d0, d1, NB(1, 0), NB(2, 0));\n"
+    "        quad(c - 15, d0, d1, NB(3, 0), d2);\n"
+    "        quad(c - 1, d0, NB(0, 1), d1, NB(0, 2));\n"
+    "        quad(c + 1, NB(3, 1), d0, NB(3, 2), d1);\n"
+    "        quad(c + 15, d0, NB(0, 3), d1, d2);\n"
+    "        quad(c + 16, NB(1, 3), NB(2, 3), d0, d1);\n"
+    "        NB(1, 1) = qe0; NB(2, 1) = qe1; NB(1, 2) = qe2; NB(2, 2) = qe3;\n"
+    "        top = over(top, vec2(contrast_h(0, -1), contrast_h(1, -1)));\n"
+    "        left = over(left, vec2(contrast_v(-1, 0), contrast_v(-1, 1)));\n"
+    "        vec2 ce0 = over(qe0, vec2(contrast_v(0, 0), contrast_h(0, 0)));\n"
+    "        vec2 ce1 = over(qe1, vec2(contrast_v(1, 0), contrast_h(1, 0)));\n"
+    "        vec2 ce2 = over(qe2, vec2(contrast_v(0, 1), contrast_h(0, 1)));\n"
+    "        vec2 ce3 = over(qe3, vec2(contrast_v(1, 1), contrast_h(1, 1)));\n"
+    /* right, below, left, above */
+    "        vec4 ce[4] = vec4[4](vec4(ce0, left.x, top.x), vec4(ce1, ce0.x, top.y),\n"
+    "                             vec4(ce2, left.y, ce0.y), vec4(ce3, ce2.x, ce1.y));\n"
+    "        for (int i = 0; i < 4; i++)\n"
+    "        {\n"
+    "            vec4 e = ce[i];\n"
+    "            if (e.x * e.y + e.y * e.z + e.z * e.w + e.w * e.x != 0.0)\n"
+    "            {\n"
+    "                ivec2 q = p + ivec2(i & 1, i >> 1);\n"
+    "                uint at = atomicAdd(control[4], 1u);\n"
+    "                if (at < uint(shapes.length())) shapes[at] = (uint(q.x) << 18) | uint(q.y);\n"
+    "            }\n"
+    "            written[i] = uint(dot(e, vec4(1.0, 2.0, 4.0, 8.0)));\n"
+    "        }\n"
+    "    }\n"
+    "    imageStore(edges, ivec2(p.x >> 1, p.y), uvec4((written[1] << 4) | written[0]));\n"
+    "    imageStore(edges, ivec2(p.x >> 1, p.y + 1), uvec4((written[3] << 4) | written[2]));\n"
+    "}\n";
+
+/* ComputeDispatchArgsCS: run as 2x1x1 for the candidates' pass and as 1x2x1
+ * for the last; it also clears the counters for the next frame. */
+static const char gl_postfx_cmaa2_args[] =
+    "layout(local_size_x = 1) in;\n"
+    "void main()\n"
+    "{\n"
+    "    if (gl_WorkGroupID.x == 1u)\n"
+    "    {\n"
+    "        uint n = min(control[4], uint(shapes.length()));\n"
+    "        control[0] = (n + 127u) / 128u; control[1] = 1u; control[2] = 1u; control[3] = n;\n"
+    "    }\n"
+    "    else if (gl_WorkGroupID.y == 1u)\n"
+    "    {\n"
+    "        uint n = min(control[8], uint(locations.length()));\n"
+    "        control[0] = 1u; control[1] = (n + 31u) / 32u; control[2] = 1u; control[3] = n;\n"
+    "        control[4] = 0u; control[8] = 0u; control[12] = 0u;\n"
+    "    }\n"
+    "}\n";
+
+/* ProcessCandidatesCS: for each candidate, its simple shape's blend (an L or
+ * a corner, from its neighbours) and, where it sits on a Z-shaped step, the
+ * blend along the step's line, each pixel's blend stored in its quad's list.
+ * The lines' blends are gathered in the work group and spread over its
+ * invocations; a group with more than 768 does the rest itself. A colour is
+ * kept as R11G11B10 with 4-bit exponents (Pack_R11G11B10_E4_FLOAT). */
+static const char gl_postfx_cmaa2_candidates[] =
+    "layout(local_size_x = 128) in;\n"
+    "shared uint blend_count;\n"
+    "shared uvec2 blend_items[768];\n"
+    "uint half_of(float v) { return packHalf2x16(vec2(v, 0.0)) & 0xFFFFu; }\n"
+    "void store(ivec2 p, vec3 color, bool z_shape)\n"
+    "{\n"
+    "    uint index = atomicAdd(control[12], 1u);\n"
+    "    if (index >= uint(items.length())) return;\n"
+    "    ivec2 quad = p >> 1;\n"
+    "    uint header = (uint((p.y & 1) * 2 + (p.x & 1)) << 30) | (z_shape ? 1u << 26 : 0u);\n"
+    "    uint next = imageAtomicExchange(heads, quad, index | header);\n"
+    "    color = clamp(color, 0.0, 1.0);\n"
+    "    items[index] = uvec2(next, (((half_of(color.r) + 4u) >> 3) & 0x000007FFu) |\n"
+    "                               (((half_of(color.g) + 4u) << 8) & 0x003FF800u) |\n"
+    "                               (((half_of(color.b) + 8u) << 18) & 0xFFC00000u));\n"
+    "    if (next == 0xFFFFFFFFu)\n"
+    "    {\n"
+    "        uint at = atomicAdd(control[8], 1u);\n"
+    "        if (at < uint(locations.length())) locations[at] = (uint(quad.x) << 16) | uint(quad.y);\n"
+    "    }\n"
+    "}\n"
+    /* ComputeSimpleShapeBlendValues, its shape known valid: left, above,
+     * right, below. */
+    "vec4 simple_shape(vec4 e, vec4 l, vec4 r, vec4 t, vec4 b)\n"
+    "{\n"
+    "    float from_right = e.x, from_below = e.y, from_left = e.z, from_above = e.w, blur = 0.10;\n"
+    "    float around = dot(l.zyw + r.xyw + t.xzw + b.xyz, vec3(1.0));\n"
+    "    if (dot(e, vec4(1.0)) == 2.0)\n"
+    "    {\n"
+    "        blur *= 0.75;\n"
+    "        from_right += 0.9 * (e.y * t.x * (1.0 - l.y) + e.w * b.x * (1.0 - l.w));\n"
+    "        from_below += 0.9 * (e.z * r.y * (1.0 - t.z) + e.x * l.y * (1.0 - t.x));\n"
+    "        from_left += 0.9 * (e.w * b.z * (1.0 - r.w) + e.y * t.z * (1.0 - r.y));\n"
+    "        from_above += 0.9 * (e.x * l.w * (1.0 - b.x) + e.z * r.w * (1.0 - b.z));\n"
+    "    }\n"
+    "    blur *= clamp(1.30 - around / 10.0, 0.0, 1.0);\n"
+    "    return vec4(from_left, from_above, from_right, from_below) * blur;\n"
+    "}\n"
+    /* DetectZsHorizontal */
+    "void z_scores(vec4 e, vec4 m1, vec4 p1, vec4 p2, out float inverted, out float normal)\n"
+    "{\n"
+    "    inverted = e.x * e.y * p1.w;\n"
+    "    inverted *= 2.0 + (m1.y + p2.w) - (e.w + p1.y) - 0.7 * (p2.y + m1.w + e.z + p1.x);\n"
+    "    normal = e.x * e.w * p1.y;\n"
+    "    normal *= 2.0 + (m1.w + p2.y) - (e.y + p1.w) - 0.7 * (p2.w + m1.y + e.z + p1.x);\n"
+    "}\n"
+    /* FindZLineLengths: the step's edge followed both ways, up to 86 pixels. */
+    "void line_lengths(ivec2 p, bool horizontal, bool inverted, out float left, out float right)\n"
+    "{\n"
+    "    ivec2 step_right = horizontal ? ivec2(1, 0) : ivec2(0, -1);\n"
+    "    uint mask_left = horizontal ? 8u : 4u, mask_right = horizontal ? 2u : 1u;\n"
+    "    if (inverted) { uint swap = mask_left; mask_left = mask_right; mask_right = swap; }\n"
+    "    bool go_left = true, go_right = true;\n"
+    "    left = 1.0; right = 1.0;\n"
+    "    for (int i = 0; i < 128; i++)\n"
+    "    {\n"
+    "        uint edge_left = edge_at(p - step_right * int(left));\n"
+    "        uint edge_right = edge_at(p + step_right * (int(right) + 1));\n"
+    "        go_left = go_left && (edge_left & mask_left) == mask_left;\n"
+    "        go_right = go_right && (edge_right & mask_right) == mask_right;\n"
+    "        left += go_left ? 1.0 : 0.0;\n"
+    "        right += go_right ? 1.0 : 0.0;\n"
+    "        float longest = go_left || go_right ? max(left, right) : 86.0;\n"
+    "        if (longest >= min(86.0, 1.25 * min(left, right) - 0.25)) break;\n"
+    "    }\n"
+    "}\n"
+    "float fmod2(float x) { return x - 2.0 * trunc(x * 0.5); }\n"
+    /* CollectBlendZs, and BlendZs where the group's list is full: what is
+     * reserved there and not filled is marked to be passed over. */
+    "void blend_zs(ivec2 p, bool horizontal, bool inverted, float quality, float left, float right)\n"
+    "{\n"
+    "    float left_odd = 0.22 * fmod2(left), right_odd = 0.22 * fmod2(right);\n"
+    "    float dampen = clamp((left + right - quality) * 0.15, 0.0, 1.0);\n"
+    "    int from = int(-floor((left + 1.0) / 2.0)) + 1, to = int(floor((right + 1.0) / 2.0));\n"
+    "    float lerp_step = 1.0 / (float(to - from + 1) - left_odd - right_odd);\n"
+    "    float lerp_from = (0.5 - left_odd - float(from)) * lerp_step;\n"
+    "    uint count = uint(to - from + 1), index = atomicAdd(blend_count, count);\n"
+    "    bool gather = index + count <= 768u;\n"
+    "    uint header = (uint(p.x) << 18) | uint(p.y), shape = (horizontal ? 1u << 31 : 0u) | (inverted ? 1u << 30 : 0u);\n"
+    "    ivec2 step_right = horizontal ? ivec2(1, 0) : ivec2(0, -1);\n"
+    "    ivec2 blend_dir = (horizontal ? ivec2(0, -1) : ivec2(-1, 0)) * (inverted ? -1 : 1);\n"
+    "    for (int i = from; i <= to; i++, index++)\n"
+    "    {\n"
+    "        float second = i > 0 ? 1.0 : 0.0, offset = 1.0 - second * 2.0;\n"
+    "        float k = ((lerp_step * float(i) + lerp_from) * offset + second) * dampen;\n"
+    "        if (gather)\n"
+    "        {\n"
+    "            blend_items[index] = uvec2(header, shape | (uint(i + 256) << 20) | (uint(offset + 256.0) << 10) |\n"
+    "                                               uint(clamp(k, 0.0, 1.0) * 1023.0 + 0.5));\n"
+    "            continue;\n"
+    "        }\n"
+    "        if (index < 768u) blend_items[index] = uvec2(0xFFFFFFFFu);\n"
+    "        ivec2 q = p + step_right * i;\n"
+    "        store(q, mix(color_at(q), color_at(q + blend_dir * int(offset)), k), true);\n"
+    "    }\n"
+    "}\n"
+    "void candidate(uint id)\n"
+    "{\n"
+    "    ivec2 p = ivec2(int(id >> 18), int(id & 0x3FFFu));\n"
+    "    vec4 e = edges_of(edge_at(p));\n"
+    "    vec4 el = edges_of(edge_at(p + ivec2(-1, 0))), er = edges_of(edge_at(p + ivec2(1, 0)));\n"
+    "    vec4 eb = edges_of(edge_at(p + ivec2(0, 1))), et = edges_of(edge_at(p + ivec2(0, -1)));\n"
+    "    vec4 b = simple_shape(e, el, er, et, eb);\n"
+    "    vec3 color = color_at(p) * (1.0 - dot(b, vec4(1.0)));\n"
+    "    if (b.x > 0.0) color += b.x * color_at(p + ivec2(-1, 0));\n"
+    "    if (b.y > 0.0) color += b.y * color_at(p + ivec2(0, -1));\n"
+    "    if (b.z > 0.0) color += b.z * color_at(p + ivec2(1, 0));\n"
+    "    if (b.w > 0.0) color += b.w * color_at(p + ivec2(0, 1));\n"
+    "    store(p, color, false);\n"
+    "    float inverted_score, normal_score;\n"
+    "    z_scores(e, el, er, edges_of(edge_at(p + ivec2(2, 0))), inverted_score, normal_score);\n"
+    "    float score = max(inverted_score, normal_score);\n"
+    "    bool horizontal = true, inverted = score > 0.0 && inverted_score > normal_score;\n"
+    /* The same turned a quarter: left below, above left, right above,
+     * below right. */
+    "    z_scores(e.wxyz, eb.wxyz, et.wxyz, edges_of(edge_at(p + ivec2(0, -2))).wxyz, inverted_score, normal_score);\n"
+    "    if (max(inverted_score, normal_score) > score)\n"
+    "    {\n"
+    "        score = max(inverted_score, normal_score);\n"
+    "        horizontal = false;\n"
+    "        inverted = inverted_score > normal_score;\n"
+    "    }\n"
+    "    if (score <= 0.0) return;\n"
+    "    float quality = floor(clamp(4.0 - score, 0.0, 3.0)), left, right;\n"
+    "    line_lengths(p, horizontal, inverted, left, right);\n"
+    "    left -= quality;\n"
+    "    right -= quality;\n"
+    "    if (left + right >= 5.0) blend_zs(p, horizontal, inverted, quality, left, right);\n"
+    "}\n"
+    "void main()\n"
+    "{\n"
+    "    if (gl_LocalInvocationID.x == 0u) blend_count = 0u;\n"
+    "    memoryBarrierShared();\n"
+    "    barrier();\n"
+    "    if (gl_GlobalInvocationID.x < control[3]) candidate(shapes[gl_GlobalInvocationID.x]);\n"
+    "    memoryBarrierShared();\n"
+    "    barrier();\n"
+    "    uint total = min(768u, blend_count);\n"
+    "    for (uint at = gl_LocalInvocationID.x; at < total; at += 128u)\n"
+    "    {\n"
+    "        uvec2 item = blend_items[at];\n"
+    "        if (item.x == 0xFFFFFFFFu) continue;\n"
+    "        bool horizontal = (item.y & (1u << 31)) != 0u, inverted = (item.y & (1u << 30)) != 0u;\n"
+    "        int along = int((item.y >> 20) & 0x3FFu) - 256, offset = int((item.y >> 10) & 0x3FFu) - 256;\n"
+    "        ivec2 blend_dir = (horizontal ? ivec2(0, -1) : ivec2(-1, 0)) * (inverted ? -1 : 1);\n"
+    "        ivec2 q = ivec2(int(item.x >> 18), int(item.x & 0x3FFFu)) + (horizontal ? ivec2(1, 0) : ivec2(0, -1)) * along;\n"
+    "        store(q, mix(color_at(q), color_at(q + blend_dir * offset), float(item.y & 0x3FFu) / 1023.0), true);\n"
+    "    }\n"
+    "}\n";
+
+/* DeferredColorApply2x2CS: four invocations to a quad with blends, each
+ * averaging its pixel's from the quad's list, a line's weighed 1.8 to a
+ * simple shape's 0.8, written sRGB-encoded. */
+static const char gl_postfx_cmaa2_apply[] =
+    "layout(local_size_x = 4, local_size_y = 32) in;\n"
+    "vec3 to_srgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }\n"
+    "void main()\n"
+    "{\n"
+    "    uint corner = gl_LocalInvocationID.x;\n"
+    "    if (gl_GlobalInvocationID.y >= control[3]) return;\n"
+    "    uint id = locations[gl_GlobalInvocationID.y];\n"
+    "    ivec2 quad = ivec2(int(id >> 16), int(id & 0xFFFFu));\n"
+    "    uint head = imageLoad(heads, quad).x;\n"
+    "    vec4 sum = vec4(0.0);\n"
+    "    for (int i = 0; i < 32 && head != 0xFFFFFFFFu; i++)\n"
+    "    {\n"
+    "        uint index = head & 0x3FFFFFFu;\n"
+    "        if (index >= uint(items.length())) break;\n"
+    "        uvec2 item = items[index];\n"
+    "        if ((head >> 30) == corner)\n"
+    "        {\n"
+    "            float w = (head & (1u << 26)) != 0u ? 1.8 : 0.8;\n"
+    "            vec3 c = vec3(unpackHalf2x16((item.y << 3) & 0x3FF8u).x, unpackHalf2x16((item.y >> 8) & 0x3FF8u).x,\n"
+    "                          unpackHalf2x16((item.y >> 18) & 0x3FF0u).x);\n"
+    "            sum += vec4(c * w, w);\n"
+    "        }\n"
+    "        head = item.x;\n"
+    "    }\n"
+    "    if (sum.a == 0.0) return;\n"
+    "    imageStore(target, quad * 2 + ivec2(int(corner & 1u), int(corner >> 1)),\n"
+    "               vec4(to_srgb(clamp(sum.rgb / sum.a, 0.0, 1.0)), 1.0));\n"
+    "}\n";
+
 static int gl_postfx_load( struct gl_postfx_funcs *f, void *(*get)( const char *name ) )
 {
 #define GLPFX_GET(name) (*(void **)&f->name = get( "gl" #name ))
@@ -361,8 +751,12 @@ static int gl_postfx_load( struct gl_postfx_funcs *f, void *(*get)( const char *
     GLPFX_GET(Uniform2f); GLPFX_GET(GenVertexArrays); GLPFX_GET(BindVertexArray); GLPFX_GET(IsVertexArray);
     GLPFX_GET(GenFramebuffers); GLPFX_GET(BindFramebuffer); GLPFX_GET(FramebufferTexture2D);
     GLPFX_GET(IsFramebuffer); GLPFX_GET(BlitFramebuffer); GLPFX_GET(BindSampler); GLPFX_GET(ClipControl);
+    GLPFX_GET(GetString); GLPFX_GET(DispatchCompute); GLPFX_GET(DispatchComputeIndirect); GLPFX_GET(MemoryBarrier);
+    GLPFX_GET(BindImageTexture); GLPFX_GET(BindBufferBase); GLPFX_GET(BindBufferRange); GLPFX_GET(GenBuffers);
+    GLPFX_GET(BufferData); GLPFX_GET(IsBuffer); GLPFX_GET(DeleteTextures); GLPFX_GET(TexStorage2D);
+    GLPFX_GET(TextureView); GLPFX_GET(GetIntegeri_v); GLPFX_GET(GetInteger64i_v);
 #undef GLPFX_GET
-    /* Every one but the last two is needed. */
+    /* Every one before BindSampler is needed. */
     for (void **entry = (void **)f; entry < (void **)&f->BindSampler; entry++)
         if (!*entry) return 0;
     return 1;
@@ -376,14 +770,18 @@ static inline float gl_postfx_rcas_strength( float sharpness )
     return sharpness > 0 ? exp2f( -2.0f * (1.0f - sharpness) ) : 0;
 }
 
-static unsigned int gl_postfx_shader( const struct gl_postfx_funcs *f, unsigned int type, const char *source,
-                                      char *error, size_t error_size )
+static unsigned int gl_postfx_shader( const struct gl_postfx_funcs *f, unsigned int type, int count,
+                                      const char *const *sources, char *error, size_t error_size )
 {
     unsigned int shader = f->CreateShader( type );
     int compiled = 0, length = 0;
 
-    if (!shader) return 0;
-    f->ShaderSource( shader, 1, &source, NULL );
+    if (!shader)
+    {
+        snprintf( error, error_size, "no shader could be made" );
+        return 0;
+    }
+    f->ShaderSource( shader, count, sources, NULL );
     f->CompileShader( shader );
     f->GetShaderiv( shader, GLPFX_COMPILE_STATUS, &compiled );
     if (compiled) return shader;
@@ -398,17 +796,22 @@ static unsigned int gl_postfx_shader( const struct gl_postfx_funcs *f, unsigned 
     return 0;
 }
 
-static unsigned int gl_postfx_program( const struct gl_postfx_funcs *f, const char *fragment, char *error,
-                                       size_t error_size )
+/* A program of a vertex and a fragment shader (fragment set), or of a compute
+ * shader (compute set): CMAA2's common part and one of its passes. */
+static unsigned int gl_postfx_link( const struct gl_postfx_funcs *f, const char *fragment, const char *compute,
+                                    char *error, size_t error_size )
 {
-    unsigned int vs = gl_postfx_shader( f, GLPFX_VERTEX_SHADER, gl_postfx_vertex, error, error_size );
-    unsigned int fs = vs ? gl_postfx_shader( f, GLPFX_FRAGMENT_SHADER, fragment, error, error_size ) : 0;
+    const char *const vertex_source[1] = { gl_postfx_vertex }, *const fragment_source[1] = { fragment };
+    const char *const compute_source[2] = { gl_postfx_cmaa2_common, compute };
+    unsigned int vs = compute ? 0 : gl_postfx_shader( f, GLPFX_VERTEX_SHADER, 1, vertex_source, error, error_size );
+    unsigned int fs = compute ? gl_postfx_shader( f, GLPFX_COMPUTE_SHADER, 2, compute_source, error, error_size )
+                    : vs ? gl_postfx_shader( f, GLPFX_FRAGMENT_SHADER, 1, fragment_source, error, error_size ) : 0;
     unsigned int program = fs ? f->CreateProgram() : 0;
     int linked = 0;
 
     if (program)
     {
-        f->AttachShader( program, vs );
+        if (vs) f->AttachShader( program, vs );
         f->AttachShader( program, fs );
         f->LinkProgram( program );
         f->GetProgramiv( program, GLPFX_LINK_STATUS, &linked );
@@ -422,6 +825,12 @@ static unsigned int gl_postfx_program( const struct gl_postfx_funcs *f, const ch
     if (vs) f->DeleteShader( vs );
     if (fs) f->DeleteShader( fs );
     return program;
+}
+
+static unsigned int gl_postfx_program( const struct gl_postfx_funcs *f, const char *fragment, char *error,
+                                       size_t error_size )
+{
+    return gl_postfx_link( f, fragment, NULL, error, error_size );
 }
 
 /* The programs, made once in the context; the program may delete names it
@@ -468,6 +877,202 @@ static void gl_postfx_target( const struct gl_postfx_funcs *f, unsigned int *tex
     f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, *framebuffer );
     if (resized)
         f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, GLPFX_COLOR_ATTACHMENT0, GLPFX_TEXTURE_2D, *texture, 0 );
+}
+
+/* CMAA2 needs OpenGL 4.3: compute shaders, image load and store, storage
+ * buffers and texture views. Its version is read from the string, as a
+ * query of GL_MAJOR_VERSION would raise an error in a context below 3.0;
+ * OpenGL ES's is not one ("OpenGL ES 3.2 ..."). */
+static int gl_postfx_cmaa2_supported( const struct gl_postfx_funcs *f )
+{
+    const char *version;
+    int major = 0, minor = 0;
+
+    for (void *const *entry = (void *const *)&f->GetString; entry < (void *const *)(f + 1); entry++)
+        if (!*entry) return 0;
+    version = (const char *)f->GetString( GLPFX_VERSION );
+    if (!version || sscanf( version, "%d.%d", &major, &minor ) != 2) return 0;
+    return major > 4 || (major == 4 && minor >= 3);
+}
+
+/* CMAA2's programs, made once in the context like the others: 1 when they
+ * are there; 0 when the context cannot have them, error then saying why. */
+static int gl_postfx_cmaa2_prepare( const struct gl_postfx_funcs *f, struct gl_postfx *fx, char *error,
+                                    size_t error_size )
+{
+    static const char *const passes[GLPFX_CMAA2_PROGRAMS] =
+        { gl_postfx_cmaa2_edges, gl_postfx_cmaa2_args, gl_postfx_cmaa2_candidates, gl_postfx_cmaa2_apply };
+    char why[400] = "";
+    int i, ready = 1;
+
+    for (i = 0; i < GLPFX_CMAA2_PROGRAMS; i++) ready = ready && fx->cmaa2[i] && f->IsProgram( fx->cmaa2[i] );
+    if (ready) return 1;
+    if (!gl_postfx_cmaa2_supported( f ))
+        snprintf( why, sizeof(why), "it needs OpenGL 4.3's compute shaders, which this context does not have" );
+    else
+        for (i = 0; i < GLPFX_CMAA2_PROGRAMS && !why[0]; i++)
+            if (!fx->cmaa2[i] || !f->IsProgram( fx->cmaa2[i] ))
+                fx->cmaa2[i] = gl_postfx_link( f, NULL, passes[i], why, sizeof(why) );
+    if (!why[0]) return 1;
+    snprintf( error, error_size, "CMAA2 off for this context, FXAA instead: %s", why );
+    return 0;
+}
+
+static void gl_postfx_filter( const struct gl_postfx_funcs *f, int filter )
+{
+    f->TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_MIN_FILTER, filter );
+    f->TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_MAG_FILTER, filter );
+    f->TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_WRAP_S, GLPFX_CLAMP_TO_EDGE );
+    f->TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_WRAP_T, GLPFX_CLAMP_TO_EDGE );
+}
+
+/* An integer texture of width x height for an image unit. */
+static void gl_postfx_cmaa2_image( const struct gl_postfx_funcs *f, unsigned int *texture, int format,
+                                   unsigned int type, int width, int height, int resized )
+{
+    if (!*texture || !f->IsTexture( *texture )) f->GenTextures( 1, texture ), resized = 1;
+    if (!resized) return;
+    f->BindTexture( GLPFX_TEXTURE_2D, *texture );
+    f->TexImage2D( GLPFX_TEXTURE_2D, 0, format, width, height, 0, GLPFX_RED_INTEGER, type, NULL );
+    gl_postfx_filter( f, GLPFX_NEAREST );
+    f->TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_MAX_LEVEL, 0 );
+}
+
+/* What CMAA2 works in for a picture of width x height, as CMAA2's own sizes
+ * them (vaCMAA2DX11.cpp): the picture, RGBA8 of a fixed size for the view
+ * that reads it as sRGB, made again for another size; two pixels' edges a
+ * texel; a list head for each 2x2 quad; and the buffers, the shape
+ * candidates for a quarter of the pixels, the blend locations for a sixth
+ * and the blend items for half, as many as an indirect dispatch can count. */
+static void gl_postfx_cmaa2_targets( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height )
+{
+    static const unsigned int zeros[16];
+    unsigned int pixels = (unsigned int)width * (unsigned int)height, capacity[GLPFX_CMAA2_BUFFERS];
+    int resized = fx->cmaa2_width != width || fx->cmaa2_height != height, attach = 0;
+
+    capacity[GLPFX_CMAA2_SHAPES] = pixels / 4 + 16;
+    if (capacity[GLPFX_CMAA2_SHAPES] > 65535u * 128) capacity[GLPFX_CMAA2_SHAPES] = 65535u * 128;
+    capacity[GLPFX_CMAA2_LOCATIONS] = (pixels + 3) / 6 + 16;
+    if (capacity[GLPFX_CMAA2_LOCATIONS] > 65535u * 32) capacity[GLPFX_CMAA2_LOCATIONS] = 65535u * 32;
+    capacity[GLPFX_CMAA2_ITEMS] = (pixels / 2 + 16) * 2;  /* two words each, an index of 26 bits */
+    if (capacity[GLPFX_CMAA2_ITEMS] > 2u << 26) capacity[GLPFX_CMAA2_ITEMS] = 2u << 26;
+    capacity[GLPFX_CMAA2_CONTROL] = 16;
+    fx->cmaa2_width = width;
+    fx->cmaa2_height = height;
+
+    /* A picture the program deleted is made again; the view left of it, if
+     * the program has not made the name its own since, stays. */
+    if (!fx->cmaa2_color || !f->IsTexture( fx->cmaa2_color ) || !fx->cmaa2_srgb || !f->IsTexture( fx->cmaa2_srgb ))
+        fx->cmaa2_color = fx->cmaa2_srgb = 0;
+    else if (resized)
+    {
+        unsigned int old[2] = { fx->cmaa2_color, fx->cmaa2_srgb };
+
+        f->DeleteTextures( 2, old );
+        fx->cmaa2_color = fx->cmaa2_srgb = 0;
+    }
+    if (!fx->cmaa2_color)
+    {
+        f->GenTextures( 1, &fx->cmaa2_color );
+        f->BindTexture( GLPFX_TEXTURE_2D, fx->cmaa2_color );
+        f->TexStorage2D( GLPFX_TEXTURE_2D, 1, GLPFX_RGBA8, width, height );
+        gl_postfx_filter( f, GLPFX_LINEAR );
+        f->GenTextures( 1, &fx->cmaa2_srgb );
+        f->TextureView( fx->cmaa2_srgb, GLPFX_TEXTURE_2D, fx->cmaa2_color, GLPFX_SRGB8_ALPHA8, 0, 1, 0, 1 );
+        f->BindTexture( GLPFX_TEXTURE_2D, fx->cmaa2_srgb );
+        gl_postfx_filter( f, GLPFX_NEAREST );
+        attach = 1;
+    }
+    if (!fx->cmaa2_fb || !f->IsFramebuffer( fx->cmaa2_fb )) f->GenFramebuffers( 1, &fx->cmaa2_fb ), attach = 1;
+    f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, fx->cmaa2_fb );
+    if (attach)
+        f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, GLPFX_COLOR_ATTACHMENT0, GLPFX_TEXTURE_2D, fx->cmaa2_color, 0 );
+    gl_postfx_cmaa2_image( f, &fx->cmaa2_edges, GLPFX_R8UI, GLPFX_UNSIGNED_BYTE, (width + 1) / 2, height, resized );
+    gl_postfx_cmaa2_image( f, &fx->cmaa2_heads, GLPFX_R32UI, GLPFX_UNSIGNED_INT, (width + 1) / 2, (height + 1) / 2,
+                           resized );
+    for (int i = 0; i < GLPFX_CMAA2_BUFFERS; i++)
+    {
+        int fresh = !fx->cmaa2_buffers[i] || !f->IsBuffer( fx->cmaa2_buffers[i] );
+
+        if (fresh) f->GenBuffers( 1, &fx->cmaa2_buffers[i] );
+        else if (!resized || i == GLPFX_CMAA2_CONTROL) continue;
+        f->BindBuffer( GLPFX_SHADER_STORAGE_BUFFER, fx->cmaa2_buffers[i] );
+        f->BufferData( GLPFX_SHADER_STORAGE_BUFFER, (intptr_t)capacity[i] * 4,
+                       i == GLPFX_CMAA2_CONTROL ? zeros : NULL, GLPFX_DYNAMIC_COPY );
+    }
+}
+
+/* The bindings CMAA2 takes from the program: the storage buffers and image
+ * units it binds, with the ranges and levels the program had there. */
+struct gl_postfx_compute_saved
+{
+    int storage, indirect, buffer[GLPFX_CMAA2_BUFFERS], image[GLPFX_CMAA2_IMAGES][6];
+    int64_t start[GLPFX_CMAA2_BUFFERS], size[GLPFX_CMAA2_BUFFERS];
+};
+
+static const unsigned int gl_postfx_image_state[6] = { GLPFX_IMAGE_BINDING_NAME, GLPFX_IMAGE_BINDING_LEVEL,
+                                                       GLPFX_IMAGE_BINDING_LAYERED, GLPFX_IMAGE_BINDING_LAYER,
+                                                       GLPFX_IMAGE_BINDING_ACCESS, GLPFX_IMAGE_BINDING_FORMAT };
+
+static void gl_postfx_compute_save( const struct gl_postfx_funcs *f, struct gl_postfx_compute_saved *s )
+{
+    f->GetIntegerv( GLPFX_SHADER_STORAGE_BUFFER_BINDING, &s->storage );
+    f->GetIntegerv( GLPFX_DISPATCH_INDIRECT_BUFFER_BINDING, &s->indirect );
+    for (unsigned int i = 0; i < GLPFX_CMAA2_BUFFERS; i++)
+    {
+        f->GetIntegeri_v( GLPFX_SHADER_STORAGE_BUFFER_BINDING, i, &s->buffer[i] );
+        f->GetInteger64i_v( GLPFX_SHADER_STORAGE_BUFFER_START, i, &s->start[i] );
+        f->GetInteger64i_v( GLPFX_SHADER_STORAGE_BUFFER_SIZE, i, &s->size[i] );
+    }
+    for (unsigned int i = 0; i < GLPFX_CMAA2_IMAGES; i++)
+        for (int j = 0; j < 6; j++) f->GetIntegeri_v( gl_postfx_image_state[j], i, &s->image[i][j] );
+}
+
+static void gl_postfx_compute_restore( const struct gl_postfx_funcs *f, const struct gl_postfx_compute_saved *s )
+{
+    for (unsigned int i = 0; i < GLPFX_CMAA2_IMAGES; i++)
+        f->BindImageTexture( i, s->image[i][0], s->image[i][1], s->image[i][2] != 0, s->image[i][3], s->image[i][4],
+                             s->image[i][5] );
+    for (unsigned int i = 0; i < GLPFX_CMAA2_BUFFERS; i++)
+    {
+        if (s->buffer[i] && s->size[i] > 0)
+            f->BindBufferRange( GLPFX_SHADER_STORAGE_BUFFER, i, s->buffer[i], (intptr_t)s->start[i],
+                                (intptr_t)s->size[i] );
+        else f->BindBufferBase( GLPFX_SHADER_STORAGE_BUFFER, i, s->buffer[i] );
+    }
+    f->BindBuffer( GLPFX_SHADER_STORAGE_BUFFER, s->storage );
+    f->BindBuffer( GLPFX_DISPATCH_INDIRECT_BUFFER, s->indirect );
+}
+
+/* CMAA2 over its picture of width x height, in place, as vaCMAA2DX11.cpp
+ * dispatches it: the edges, the arguments, the candidates, the arguments
+ * again and the blends; texture unit 0 active. */
+static void gl_postfx_cmaa2_run( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height )
+{
+    for (unsigned int i = 0; i < GLPFX_CMAA2_BUFFERS; i++)
+        f->BindBufferBase( GLPFX_SHADER_STORAGE_BUFFER, i, fx->cmaa2_buffers[i] );
+    f->BindBuffer( GLPFX_DISPATCH_INDIRECT_BUFFER, fx->cmaa2_buffers[GLPFX_CMAA2_CONTROL] );
+    f->BindImageTexture( 0, fx->cmaa2_edges, 0, 0, 0, GLPFX_READ_WRITE, GLPFX_R8UI );
+    f->BindImageTexture( 1, fx->cmaa2_heads, 0, 0, 0, GLPFX_READ_WRITE, GLPFX_R32UI );
+    f->BindImageTexture( 2, fx->cmaa2_color, 0, 0, 0, GLPFX_WRITE_ONLY, GLPFX_RGBA8 );
+    f->BindTexture( GLPFX_TEXTURE_2D, fx->cmaa2_srgb );
+
+    f->UseProgram( fx->cmaa2[GLPFX_CMAA2_EDGES] );
+    f->DispatchCompute( (unsigned int)((width + 1) / 2 + 13) / 14, (unsigned int)((height + 1) / 2 + 13) / 14, 1 );
+    f->MemoryBarrier( GLPFX_SHADER_STORAGE_BARRIER_BIT | GLPFX_SHADER_IMAGE_ACCESS_BARRIER_BIT );
+    f->UseProgram( fx->cmaa2[GLPFX_CMAA2_ARGS] );
+    f->DispatchCompute( 2, 1, 1 );
+    f->MemoryBarrier( GLPFX_SHADER_STORAGE_BARRIER_BIT | GLPFX_COMMAND_BARRIER_BIT );
+    f->UseProgram( fx->cmaa2[GLPFX_CMAA2_CANDIDATES] );
+    f->DispatchComputeIndirect( 0 );
+    f->MemoryBarrier( GLPFX_SHADER_STORAGE_BARRIER_BIT | GLPFX_SHADER_IMAGE_ACCESS_BARRIER_BIT );
+    f->UseProgram( fx->cmaa2[GLPFX_CMAA2_ARGS] );
+    f->DispatchCompute( 1, 2, 1 );
+    f->MemoryBarrier( GLPFX_SHADER_STORAGE_BARRIER_BIT | GLPFX_COMMAND_BARRIER_BIT );
+    f->UseProgram( fx->cmaa2[GLPFX_CMAA2_APPLY] );
+    f->DispatchComputeIndirect( 0 );
+    /* For the copy back, EASU's or RCAS's reads, and the next frame's. */
+    f->MemoryBarrier( GLPFX_ALL_BARRIER_BITS );
 }
 
 struct gl_postfx_saved
@@ -567,14 +1172,17 @@ static void gl_postfx_pass_sized( const struct gl_postfx_funcs *f, unsigned int 
  * picture_height of it (the whole of it, or for EASU less): aa one of enum
  * gl_postfx_aa, upscale nonzero for EASU where the picture is smaller than
  * the surface, rcas_strength FSR's (gl_postfx_rcas_strength), 0 for none. 1
- * when the frame was processed; 0 when there was nothing to do or the passes
- * could not be built in this context, which error then says the first time. */
+ * when the frame was processed, fx->aa its anti-aliasing, error then saying
+ * the first time why CMAA2 gave way to FXAA; 0 when there was nothing to do
+ * or the passes could not be built in this context, which error then says
+ * the first time. */
 static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
                                    int picture_width, int picture_height, int aa, int upscale,
                                    float rcas_strength, char *error, size_t error_size )
 {
     struct gl_postfx_saved saved;
-    int fxaa = aa == GL_POSTFX_AA_FXAA, rcas = rcas_strength > 0, easu, resized;
+    struct gl_postfx_compute_saved compute;
+    int fxaa = aa == GL_POSTFX_AA_FXAA, cmaa2 = aa == GL_POSTFX_AA_CMAA2, rcas = rcas_strength > 0, easu;
     unsigned int picture;
 
     if (error_size) error[0] = 0;
@@ -583,7 +1191,7 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
     /* EASU only enlarges: a picture of the surface's size keeps it. */
     easu = upscale && (picture_width < width || picture_height < height);
     if (!easu) picture_width = width, picture_height = height;
-    if ((!fxaa && !rcas && !easu) || fx->failed || width <= 0 || height <= 0) return 0;
+    if ((!fxaa && !cmaa2 && !rcas && !easu) || fx->failed || width <= 0 || height <= 0) return 0;
     gl_postfx_save( f, &saved );
     if (!gl_postfx_prepare( f, fx, error, error_size ))
     {
@@ -591,14 +1199,28 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
         gl_postfx_restore( f, &saved );
         return 0;
     }
-    resized = fx->width != picture_width || fx->height != picture_height;
-    fx->width = picture_width;
-    fx->height = picture_height;
+    /* CMAA2 where the context has what it needs, FXAA where it has not.
+     * CMAA2's coordinates take 14 bits. */
+    if (cmaa2 && !fx->cmaa2_failed && !gl_postfx_cmaa2_prepare( f, fx, error, error_size )) fx->cmaa2_failed = 1;
+    if (cmaa2 && (fx->cmaa2_failed || picture_width >= 16384 || picture_height >= 16384)) cmaa2 = 0, fxaa = 1;
+    fx->aa = cmaa2 ? GL_POSTFX_AA_CMAA2 : fxaa ? GL_POSTFX_AA_FXAA : GL_POSTFX_AA_OFF;
 
     f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
     f->ActiveTexture( GLPFX_TEXTURE0 );
     if (f->BindSampler) f->BindSampler( 0, 0 );
-    gl_postfx_target( f, &fx->scene, &fx->scene_fb, picture_width, picture_height, resized );
+    if (cmaa2)
+    {
+        gl_postfx_compute_save( f, &compute );
+        gl_postfx_cmaa2_targets( f, fx, picture_width, picture_height );
+    }
+    else
+    {
+        int resized = fx->width != picture_width || fx->height != picture_height;
+
+        fx->width = picture_width;
+        fx->height = picture_height;
+        gl_postfx_target( f, &fx->scene, &fx->scene_fb, picture_width, picture_height, resized );
+    }
     if (fxaa && (rcas || easu))
     {
         gl_postfx_target( f, &fx->mid, &fx->mid_fb, picture_width, picture_height,
@@ -627,11 +1249,24 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
     /* The picture, as it is in the back buffer. */
     f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
     f->ReadBuffer( GLPFX_BACK );
-    f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, fx->scene_fb );
+    f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, cmaa2 ? fx->cmaa2_fb : fx->scene_fb );
     f->BlitFramebuffer( 0, 0, picture_width, picture_height, 0, 0, picture_width, picture_height,
                         GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
-    picture = fx->scene;
+    picture = cmaa2 ? fx->cmaa2_color : fx->scene;
 
+    if (cmaa2)
+    {
+        gl_postfx_cmaa2_run( f, fx, picture_width, picture_height );
+        gl_postfx_compute_restore( f, &compute );
+        /* Changed in place: copied back unless a pass follows. */
+        if (!rcas && !easu)
+        {
+            f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, fx->cmaa2_fb );
+            f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, 0 );
+            f->BlitFramebuffer( 0, 0, picture_width, picture_height, 0, 0, picture_width, picture_height,
+                                GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
+        }
+    }
     if (fxaa)
     {
         f->UseProgram( fx->fxaa );

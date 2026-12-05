@@ -348,9 +348,13 @@ static void test_settings( const char *dir )
     assert( settings.anti_aliasing == 0 );
     settings.anti_aliasing = 1;
     assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "anti-aliasing=fxaa" ) );
+    load_text( &kv, "anti-aliasing=cmaa2\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anti_aliasing == 2 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "anti-aliasing=cmaa2" ) );
     settings.anti_aliasing = 0;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "anti-aliasing=" ) );
-    settings.anti_aliasing = 2;
+    settings.anti_aliasing = 3;
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.anti_aliasing = 0;
 

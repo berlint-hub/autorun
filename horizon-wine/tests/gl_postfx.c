@@ -92,6 +92,97 @@ static void test_fxaa( struct gl_postfx *fx )
     assert( pixels[2][2][0] == 255 && pixels[H - 2][W - 2][0] == 0 );
 }
 
+static void draw_corner_picture( void );
+
+static int black_or_white( void )
+{
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            if (pixels[y][x][0] != 0 && pixels[y][x][0] != 255) return 0;
+    return 1;
+}
+
+/* CMAA2: the steps of the triangle's edges are blended, with values between
+ * black and white, and nothing far from them changes; a straight edge stays
+ * as hard as it was. */
+static void test_cmaa2( struct gl_postfx *fx )
+{
+    char error[512];
+    unsigned int before, after;
+
+    draw_edge();
+    read_back();
+    before = grey_pixels();
+    assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    if (error[0]) fprintf( stderr, "%s\n", error );
+    assert( !error[0] && fx->aa == GL_POSTFX_AA_CMAA2 && !fx->cmaa2_failed );
+    no_error();
+    read_back();
+    after = grey_pixels();
+    printf( "CMAA2: %u grey pixels along the edge, %u before\n", after, before );
+    assert( before == 0 && after > 20 );
+    assert( pixels[2][2][0] == 255 && pixels[H - 2][W - 2][0] == 0 );
+    /* Grey stays grey, but for blue's one bit less (R11G11B10). */
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            assert( pixels[y][x][0] == pixels[y][x][1] && abs( pixels[y][x][1] - pixels[y][x][2] ) <= 2 );
+
+    /* The same frame again: the lists of the last are not taken for this
+     * one's. */
+    draw_edge();
+    assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    no_error();
+    read_back();
+    assert( grey_pixels() == after );
+
+    /* A straight edge, white on the left and black on the right. */
+    f.Enable( GLPFX_SCISSOR_TEST );
+    glScissor_( 0, 0, W / 2 + 1, H );
+    glClearColor_( 1, 1, 1, 1 );
+    glClear_( GLPFX_COLOR_BUFFER_BIT );
+    glScissor_( W / 2 + 1, 0, W, H );
+    glClearColor_( 0, 0, 0, 1 );
+    glClear_( GLPFX_COLOR_BUFFER_BIT );
+    f.Disable( GLPFX_SCISSOR_TEST );
+    assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    no_error();
+    read_back();
+    assert( black_or_white() && pixels[0][W / 2][0] == 255 && pixels[0][W / 2 + 1][0] == 0 );
+
+    /* Before EASU and RCAS, at the picture's size. */
+    draw_corner_picture();
+    assert( gl_postfx_apply_scaled( &f, fx, W, H, W / 2, H / 2, GL_POSTFX_AA_CMAA2, 1, gl_postfx_rcas_strength( 0.8f ),
+                                    error, sizeof(error) ) );
+    no_error();
+    assert( fx->aa == GL_POSTFX_AA_CMAA2 && fx->cmaa2_width == W / 2 && fx->cmaa2_height == H / 2 );
+    read_back();
+    assert( pixels[H - 1][W - 1][0] == pixels[H - 1][W - 1][2] && pixels[H - 1][W - 1][1] == pixels[H - 1][W - 1][0] );
+    assert( abs( pixels[H / 2][4][0] - 51 ) <= 1 && abs( pixels[H / 2][W - 4][0] - 204 ) <= 1 );
+}
+
+/* Without compute shaders, CMAA2 gives way to FXAA, which says why once. */
+static void test_cmaa2_fallback( void )
+{
+    struct gl_postfx_funcs without = f;
+    struct gl_postfx fx = {0};
+    char error[512];
+
+    without.DispatchCompute = NULL;
+    draw_edge();
+    assert( gl_postfx_apply( &without, &fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    printf( "CMAA2 without compute shaders: %s\n", error );
+    assert( strstr( error, "CMAA2 off for this context, FXAA instead: " ) && fx.cmaa2_failed && fx.aa == GL_POSTFX_AA_FXAA );
+    no_error();
+    read_back();
+    assert( grey_pixels() > 20 );
+    draw_edge();
+    assert( gl_postfx_apply( &without, &fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    assert( !error[0] && fx.aa == GL_POSTFX_AA_FXAA );
+    no_error();
+    assert( !strcmp( gl_postfx_aa_name( GL_POSTFX_AA_CMAA2 ), "CMAA2" ) &&
+            !strcmp( gl_postfx_aa_name( GL_POSTFX_AA_FXAA ), "FXAA" ) && !gl_postfx_aa_name( GL_POSTFX_AA_OFF )[0] );
+}
+
 static void test_rcas( struct gl_postfx *fx )
 {
     char error[512];
@@ -261,6 +352,65 @@ static void test_state( struct gl_postfx *fx )
     f.Disable( GLPFX_CULL_FACE );
 }
 
+/* The storage buffers, image units and indirect buffer a game has bound come
+ * back from CMAA2 as they were, ranges and levels included. */
+static void test_compute_state( struct gl_postfx *fx )
+{
+    unsigned int buffers[3], texture, program;
+    int value, layered;
+    int64_t start, size;
+    char error[512];
+
+    f.GenBuffers( 3, buffers );
+    for (int i = 0; i < 3; i++)
+    {
+        f.BindBuffer( GLPFX_SHADER_STORAGE_BUFFER, buffers[i] );
+        f.BufferData( GLPFX_SHADER_STORAGE_BUFFER, 4096, NULL, GLPFX_DYNAMIC_COPY );
+    }
+    f.BindBufferBase( GLPFX_SHADER_STORAGE_BUFFER, 0, buffers[0] );
+    f.BindBufferRange( GLPFX_SHADER_STORAGE_BUFFER, 2, buffers[1], 256, 512 );
+    f.BindBuffer( GLPFX_SHADER_STORAGE_BUFFER, buffers[2] );
+    f.BindBuffer( GLPFX_DISPATCH_INDIRECT_BUFFER, buffers[1] );
+    f.GenTextures( 1, &texture );
+    f.ActiveTexture( GLPFX_TEXTURE0 );
+    f.BindTexture( GLPFX_TEXTURE_2D, texture );
+    f.TexImage2D( GLPFX_TEXTURE_2D, 0, GLPFX_RGBA8, 8, 8, 0, GLPFX_RGBA, GLPFX_UNSIGNED_BYTE, NULL );
+    f.TexImage2D( GLPFX_TEXTURE_2D, 1, GLPFX_RGBA8, 4, 4, 0, GLPFX_RGBA, GLPFX_UNSIGNED_BYTE, NULL );
+    f.BindImageTexture( 1, texture, 1, 0, 0, GLPFX_WRITE_ONLY, GLPFX_RGBA8 );
+    program = gl_postfx_program( &f, gl_postfx_fxaa, error, sizeof(error) );
+    f.UseProgram( program );
+
+    draw_edge();
+    assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, gl_postfx_rcas_strength( 0.5f ), error, sizeof(error) ) );
+    assert( fx->aa == GL_POSTFX_AA_CMAA2 );
+    no_error();
+
+    f.GetIntegerv( GLPFX_SHADER_STORAGE_BUFFER_BINDING, &value ); assert( value == (int)buffers[2] );
+    f.GetIntegerv( GLPFX_DISPATCH_INDIRECT_BUFFER_BINDING, &value ); assert( value == (int)buffers[1] );
+    f.GetIntegeri_v( GLPFX_SHADER_STORAGE_BUFFER_BINDING, 0, &value ); assert( value == (int)buffers[0] );
+    f.GetIntegeri_v( GLPFX_SHADER_STORAGE_BUFFER_BINDING, 1, &value ); assert( value == 0 );
+    f.GetIntegeri_v( GLPFX_SHADER_STORAGE_BUFFER_BINDING, 2, &value ); assert( value == (int)buffers[1] );
+    f.GetInteger64i_v( GLPFX_SHADER_STORAGE_BUFFER_START, 2, &start );
+    f.GetInteger64i_v( GLPFX_SHADER_STORAGE_BUFFER_SIZE, 2, &size );
+    assert( start == 256 && size == 512 );
+    f.GetIntegeri_v( GLPFX_SHADER_STORAGE_BUFFER_BINDING, 3, &value ); assert( value == 0 );
+    f.GetIntegeri_v( GLPFX_IMAGE_BINDING_NAME, 0, &value ); assert( value == 0 );
+    f.GetIntegeri_v( GLPFX_IMAGE_BINDING_NAME, 1, &value ); assert( value == (int)texture );
+    f.GetIntegeri_v( GLPFX_IMAGE_BINDING_LEVEL, 1, &value ); assert( value == 1 );
+    f.GetIntegeri_v( GLPFX_IMAGE_BINDING_LAYERED, 1, &layered ); assert( !layered );
+    f.GetIntegeri_v( GLPFX_IMAGE_BINDING_ACCESS, 1, &value ); assert( value == GLPFX_WRITE_ONLY );
+    f.GetIntegeri_v( GLPFX_IMAGE_BINDING_FORMAT, 1, &value ); assert( value == GLPFX_RGBA8 );
+    f.GetIntegeri_v( GLPFX_IMAGE_BINDING_NAME, 2, &value ); assert( value == 0 );
+    f.GetIntegerv( GLPFX_CURRENT_PROGRAM, &value ); assert( value == (int)program );
+    f.GetIntegerv( GLPFX_TEXTURE_BINDING_2D, &value ); assert( value == (int)texture );
+    no_error();
+
+    f.UseProgram( 0 );
+    f.BindTexture( GLPFX_TEXTURE_2D, 0 );
+    f.BindBuffer( GLPFX_SHADER_STORAGE_BUFFER, 0 );
+    f.BindBuffer( GLPFX_DISPATCH_INDIRECT_BUFFER, 0 );
+}
+
 /* The program deletes names it never made, as some games purge everything:
  * the passes make theirs again. A new size takes new textures. */
 static void test_names_and_sizes( struct gl_postfx *fx )
@@ -283,6 +433,24 @@ static void test_names_and_sizes( struct gl_postfx *fx )
     assert( gl_postfx_apply( &f, fx, W / 2, H / 2, GL_POSTFX_AA_FXAA, gl_postfx_rcas_strength( 0.6f ), error,
                              sizeof(error) ) );
     assert( fx->width == W / 2 && fx->height == H / 2 );
+    no_error();
+
+    /* CMAA2's too, its buffers and a program among them, then at another
+     * size than its last. */
+    void (*glDeleteBuffers_)( int, const unsigned int * ) = get( "glDeleteBuffers" );
+    glDeleteTextures_( 64, names );
+    glDeleteFramebuffers_( 64, names );
+    glDeleteBuffers_( 64, names );
+    f.DeleteProgram( fx->cmaa2[GLPFX_CMAA2_CANDIDATES] );
+    draw_edge();
+    assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    assert( !error[0] && fx->aa == GL_POSTFX_AA_CMAA2 && fx->cmaa2_width == W && fx->cmaa2_height == H );
+    no_error();
+    read_back();
+    assert( grey_pixels() > 20 );
+    draw_edge();
+    assert( gl_postfx_apply( &f, fx, W / 2, H / 2, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    assert( fx->cmaa2_width == W / 2 && fx->cmaa2_height == H / 2 );
     no_error();
 }
 
@@ -328,11 +496,15 @@ int main( void )
     glFinish_ = get( "glFinish" );
 
     test_fxaa( &fx );
+    test_cmaa2( &fx );
+    test_cmaa2_fallback();
     test_rcas( &fx );
     test_easu( &fx );
     test_state( &fx );
+    test_compute_state( &fx );
     test_names_and_sizes( &fx );
     glFinish_();
-    printf( "gl_postfx: FXAA, EASU, RCAS, the program's state and errors, names it deleted and a new size passed\n" );
+    printf( "gl_postfx: FXAA, CMAA2, EASU, RCAS, the program's state and errors, names it deleted and a new size "
+            "passed\n" );
     return 0;
 }

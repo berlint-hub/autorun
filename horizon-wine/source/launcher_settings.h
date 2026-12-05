@@ -280,7 +280,7 @@ enum {
     LAUNCHER_FRAME_LIMIT_COUNT = 8,
     LAUNCHER_HUD_COUNT = 4,
     LAUNCHER_UPSCALING_COUNT = 3,
-    LAUNCHER_ANTI_ALIASING_COUNT = 2,
+    LAUNCHER_ANTI_ALIASING_COUNT = 3,
     LAUNCHER_ANISOTROPY_COUNT = 6,
     LAUNCHER_AUDIO_PROFILE_COUNT = 5,
     LAUNCHER_SHARPNESS_COUNT = 6
@@ -296,8 +296,8 @@ static const char *const launcher_lsfg_flow_values[] = { "0.125", "0.25", "0.5" 
 static const char *const launcher_upscaling_labels[] = { "Off (Bilinear)", "FSR 1.0", "Integer" };
 static const char *const launcher_upscaling_values[] = { "off", "fsr", "integer" };
 static const char *const launcher_sharpness_labels[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
-static const char *const launcher_anti_aliasing_labels[] = { "Off", "FXAA" };
-static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa" };
+static const char *const launcher_anti_aliasing_labels[] = { "Off", "FXAA", "CMAA2" };
+static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };
 static const char *const launcher_anisotropy_labels[] = { "Application", "Off", "2x", "4x", "8x", "16x" };
 static const char *const launcher_anisotropy_values[] = { NULL, "off", "2x", "4x", "8x", "16x" };
 /* NOUVEAU_SWITCH_TEX_ANISO's value for each: N:1, 1 for none. */
