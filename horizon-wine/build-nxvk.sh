@@ -36,7 +36,9 @@ image="autorun-nxvk:$commit"
 # GL thread to run the whole frame. 0005 has glthread put a glBufferData's
 # data that does not fit in a batch (and a glBufferSubData's at offset 0) in
 # its upload buffer and copy it in on the GPU, instead of waiting for the GL
-# thread to run everything before (Doom 3's vertex cache, every frame). The
+# thread to run everything before (Doom 3's vertex cache, every frame). 0006
+# has NVK's samplers take the program's texture filtering settings from
+# NOUVEAU_SWITCH_TEX_ANISO and NOUVEAU_SWITCH_TEX_HQ, as mesa-switch's do. The
 # package is kept for this commit and these patches.
 stamp="$commit"
 for patch in "$hw"/nxvk-patches/*.patch; do

@@ -5776,6 +5776,8 @@ int main( int argc, char **argv )
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
         wine_nx_gl_postfx_configure( 0, 0, 0.4f );
+        unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
+        unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
 #endif
 #ifdef WINE_NX_LSFG
         wine_nx_lsfg_configure( 0, 1, 1 );
@@ -5878,6 +5880,22 @@ int main( int argc, char **argv )
             wine_nx_upscaling_configure( settings.upscaling, launcher_sharpness_values[settings.upscaling_sharpness] );
             wine_nx_gl_postfx_configure( settings.anti_aliasing, settings.upscaling,
                                          launcher_sharpness_values[settings.upscaling_sharpness] );
+            /* The program's texture filtering: nvc0 and NVK read these for
+             * each sampler they make (nv50_state.c, nvk_sampler.c; nxvk's
+             * from nxvk-patches/0006), so the program's OpenGL, Direct3D
+             * and Vulkan all have them. */
+            if (settings.anisotropy)
+            {
+                char level[8];
+
+                snprintf( level, sizeof(level), "%d", launcher_anisotropy_levels[settings.anisotropy] );
+                setenv( "NOUVEAU_SWITCH_TEX_ANISO", level, 1 );
+            }
+            if (settings.texture_hq) setenv( "NOUVEAU_SWITCH_TEX_HQ", "1", 1 );
+            if (settings.anisotropy || settings.texture_hq)
+                log_line( "[NXGL] texture filtering from the program's settings: anisotropic %s, "
+                          "trilinear optimization %s", launcher_anisotropy_labels[settings.anisotropy],
+                          settings.texture_hq ? "off" : "on" );
             /* The program's own audio profile over the launcher's. */
             if (settings.audio_profile)
             {

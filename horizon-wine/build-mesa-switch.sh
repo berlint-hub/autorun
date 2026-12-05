@@ -28,7 +28,10 @@
 # for every context, the GL thread presents the frame and the program's
 # thread goes on with the next; horizon_egl_next_swap_hook, which win32u
 # draws its overlays with (winnx_opengl.c); glBufferData's large data through
-# glthread's upload buffer; and queues that signal only a waiting thread.
+# glthread's upload buffer; and queues that signal only a waiting thread. And
+# nvc0's and NVK's samplers take the program's texture filtering settings
+# (forced anisotropy, no trilinear optimization) from NOUVEAU_SWITCH_TEX_ANISO
+# and NOUVEAU_SWITCH_TEX_HQ (runtime.c), as nxvk-patches/0006 gives nxvk's NVK.
 #
 # One option differs from the image's recipe: Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -40,7 +43,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=f825970a169f1e730427039c00a25b47fc8df844
+commit=808a46240f5685f9179bd3d002533fab44111a7f
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"

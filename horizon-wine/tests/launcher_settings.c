@@ -354,6 +354,33 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.anti_aliasing = 0;
 
+    /* Texture filtering: the program's own anisotropy and the drivers'
+     * trilinear optimization unless the file says otherwise. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anisotropy == 0 && !settings.texture_hq );
+    load_text( &kv, "anisotropic-filtering=16X\ntexture-optimizations=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anisotropy == 5 && launcher_anisotropy_levels[settings.anisotropy] == 16 );
+    assert( settings.texture_hq );
+    load_text( &kv, "anisotropic-filtering=off\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anisotropy == 1 && launcher_anisotropy_levels[settings.anisotropy] == 1 );
+    load_text( &kv, "anisotropic-filtering=32x\ntexture-optimizations=maybe\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anisotropy == 0 && !settings.texture_hq );
+    settings.anisotropy = 3;
+    settings.texture_hq = 1;
+    assert( launcher_settings_write( &kv, &settings ) );
+    assert( strstr( kv.text, "anisotropic-filtering=4x" ) && strstr( kv.text, "texture-optimizations=0" ) );
+    settings.anisotropy = 0;
+    settings.texture_hq = 0;
+    assert( launcher_settings_write( &kv, &settings ) );
+    assert( !strstr( kv.text, "anisotropic-filtering=" ) && !strstr( kv.text, "texture-optimizations=" ) );
+    settings.anisotropy = LAUNCHER_ANISOTROPY_COUNT;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.anisotropy = 0;
+
     /* The program's audio profile: the launcher's setting unless the file
      * names one (the in-game menu writes these words too). */
     load_text( &kv, "audio-profile=Headphones\n" );

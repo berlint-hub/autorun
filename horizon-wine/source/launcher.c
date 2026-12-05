@@ -1813,7 +1813,8 @@ enum program_row
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_GL_THREAD, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
-    ROW_ANTI_ALIASING, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_AUDIO_PROFILE,
+    ROW_ANTI_ALIASING, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY, ROW_TEXTURE_OPTIMIZATIONS,
+    ROW_AUDIO_PROFILE,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
 };
@@ -2873,6 +2874,27 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             }
         }
 
+        /* mesa-switch's and nxvk's nvc0 and NVK read these for each sampler
+         * the game makes (source/runtime.c), so OpenGL, Direct3D through Wine
+         * or DXVK, and Vulkan all have them. */
+        ADD_ROW( ROW_ANISOTROPY, SECTION_GRAPHICS, "Anisotropic filtering",
+                 "Keeps textures seen at an angle, such as floors, roads and walls, sharp into the distance. "
+                 "Application keeps what the game asks for. 2x to 16x replace it for every texture with "
+                 "mipmaps the game filters smoothly, also in a game without the option; Off turns it off. "
+                 "16x is the sharpest and costs a little GPU time." );
+        row->kind = UI_ROW_DROPDOWN;
+        snprintf( row->value, sizeof(row->value), "%s", launcher_anisotropy_labels[p->settings.anisotropy] );
+        row->choices = LAUNCHER_ANISOTROPY_COUNT;
+
+        ADD_ROW( ROW_TEXTURE_OPTIMIZATIONS, SECTION_GRAPHICS, "Texture filtering optimizations",
+                 "The drivers' trilinear optimization: with anisotropic filtering from 2x to 10x they blend "
+                 "between a texture's mipmaps over a shorter distance, which costs less GPU time. Disabled "
+                 "blends over the whole distance for the highest quality; at 16x the drivers use the whole "
+                 "distance either way." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = !p->settings.texture_hq;
+        snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled (high quality)" );
+
 #ifdef WINE_NX_LSFG
         runtime_file( l, "lsfg/Lossless.dll", path, sizeof(path) );
         lsfg_installed = file_exists( path );
@@ -3389,6 +3411,28 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 p->settings.upscaling = selected;
             }
             else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_ANISOTROPY:
+            if (action == UI_ACTION_RESET) p->settings.anisotropy = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_ANISOTROPY_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_ANISOTROPY_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_anisotropy_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_ANISOTROPY_COUNT, p->settings.anisotropy );
+                if (selected < 0) break;
+                p->settings.anisotropy = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_TEXTURE_OPTIMIZATIONS:
+            p->settings.texture_hq = action == UI_ACTION_RESET ? 0 : !p->settings.texture_hq;
             save_program_settings( l, p );
             break;
 
