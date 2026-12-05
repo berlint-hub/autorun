@@ -76,7 +76,8 @@ runtime; the full package now ships the Mesa 26 one.
 - **Graphics.** Windows are drawn as layers of one OpenGL compositor, or
   straight to the framebuffer. The runtime links Mesa 26 from
   [mesa-switch](https://github.com/danfromtico/mesa-switch): OpenGL through
-  nvc0 and Vulkan through NVK, with Wine's winevulkan on top. Direct3D runs
+  nvc0 (or Zink on NVK, for a game set to it) and Vulkan through NVK, with
+  Wine's winevulkan on top. Direct3D runs
   through wined3d on OpenGL, or through architecture-specific DXVK payloads on
   Vulkan for programs set to use it; frames of another size than the screen's
   (800x600 or 640x480 in full screen) are placed and scaled according to
@@ -409,9 +410,14 @@ mesa-switch from `horizon-wine/vendor/mesa-switch/pkg`: `build-mesa-switch.sh`
 builds the commit it pins (berlint-hub/mesa-switch, Mesa 26.2.4 and the Horizon
 fixes after the image's d4a00ea) in the image, with the image's own recipe
 (`/usr/local/share/switch-dev/mesa-build.sh`), and stages the archives and the
-headers that changed. `WINE_NX_MESA_SWITCH_DIR` names the folder of archives,
-as a path in the build container; `build.sh --image-mesa` links the image's
-portlibs instead, as `build.sh` does when the newer one cannot be built. A build
+headers that changed. It differs from that recipe in one option: Gallium's Zink
+is built next to nvc0, so mesa-switch's EGL has Zink on NVK, and a game set to
+mesa-switch (Zink) under Graphics driver is drawn by this runtime, with frame
+generation, rather than sent to the nxvk runtime as it is from a build that
+links the image's mesa-switch, which has none. `WINE_NX_MESA_SWITCH_DIR` names
+the folder of archives, as a path in the build container;
+`build.sh --image-mesa` links the image's portlibs instead, as `build.sh` does
+when the newer one cannot be built. A build
 records the image's revisions (`switch-dev.json` in the build folder) in the
 package's `build-manifest.json`, with the commit of the mesa-switch it linked. A
 change to LSFG-VK's port or libusbhsfs's UASP patches is made in switch-dev and

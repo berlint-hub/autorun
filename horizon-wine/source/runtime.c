@@ -2630,10 +2630,11 @@ static int config_bool( const char *key, int fallback, const char *was, int flip
 
 #ifdef WINE_NX_MESA_SWITCH
 /* Whether this runtime's Mesa has Zink. mesa-switch's has it only when its SDK
- * was built with it (egl_switch.c, HAVE_SWITCH_ZINK); the switch-dev image's is
- * not, and its EGL then refuses a display set to Zink: a game set to it drew
- * nothing at all. Its EGL refers to zink_create_screen when it has Zink, which
- * brings it into the link; a weak reference alone does not. nxvk always has. */
+ * was built with it (egl_switch.c, HAVE_SWITCH_ZINK): build-mesa-switch.sh's
+ * is, the switch-dev image's (build.sh --image-mesa) is not, and its EGL then
+ * refuses a display set to Zink: a game set to it drew nothing at all. Its EGL
+ * refers to zink_create_screen when it has Zink, which brings it into the
+ * link; a weak reference alone does not. nxvk always has. */
 static int runtime_mesa_has_zink( void )
 {
 #ifdef WINE_NX_NXVK

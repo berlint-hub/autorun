@@ -24,6 +24,13 @@
 # and nouveau_horizon_runtime_shutdown closing the devices' cached buffers,
 # without which the homebrew menu could not take the heap back (0xD401) after
 # a program that leaked a VkDeviceMemory.
+#
+# One option differs from the image's recipe: Gallium's Zink is built next to
+# nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
+# (src/egl/meson.build, HAVE_SWITCH_ZINK), which MESA_SWITCH_GL_DRIVER=zink
+# picks, so a game set to mesa-switch (Zink) is drawn by this runtime, with
+# frame generation, instead of being sent to the nxvk runtime (runtime.c,
+# runtime_mesa_has_zink). The image's mesa-switch has no Zink.
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
@@ -34,7 +41,9 @@ pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
 # What the runtime links (CMakeLists.txt), and the rest of what Mesa installs.
 libs="EGL GL glapi vulkan mesa_util_c11 blake3 mesa_util mesa_util_simd xmlconfig GLESv1_CM GLESv2"
-stamp="$commit $image"
+# The recipe's -Dgallium-drivers=nouveau, with Zink.
+gallium_drivers=nouveau,zink
+stamp="$commit $image gallium-drivers=$gallium_drivers"
 
 if [ -f "$pkg/lib/libvulkan.a" ] && [ "$(cat "$pkg/commit" 2>/dev/null)" = "$stamp" ]; then
     echo "mesa-switch $commit: package already built in $pkg"
@@ -63,7 +72,20 @@ docker run --rm -v "$src:/mesa" -v "$pkg.new:/out" -w /mesa "$image" bash -ec '
     # What the container writes is given back to the caller, also on failure.
     trap "chown -R \"$1\" /out /mesa" EXIT
     (cd $portlibs/include && find . -type f -exec md5sum {} + | sort) > /tmp/include-before
-    bash /usr/local/share/switch-dev/mesa-build.sh
+    # The image recipe with its Gallium drivers replaced; a recipe that no
+    # longer names them in that one line stops the build here.
+    recipe=/usr/local/share/switch-dev/mesa-build.sh
+    [ "$(grep -c -- "-Dgallium-drivers=nouveau \\\\\$" $recipe)" = 1 ] ||
+        { echo "mesa-build.sh: no single -Dgallium-drivers=nouveau line to add Zink to" >&2; exit 1; }
+    sed "s/-Dgallium-drivers=nouveau \\\\\$/-Dgallium-drivers=$3 \\\\/" $recipe > /tmp/mesa-build.sh
+    grep -q -- "-Dgallium-drivers=$3 \\\\\$" /tmp/mesa-build.sh
+    bash /tmp/mesa-build.sh
+    # Zink is in the EGL archive, as the runtime finds it (zink_create_screen).
+    case ",$3," in *,zink,*)
+        aarch64-none-elf-nm -g --defined-only $portlibs/lib/libEGL.a 2>/dev/null |
+            grep -q " T zink_create_screen\$" ||
+            { echo "libEGL.a has no zink_create_screen" >&2; exit 1; } ;;
+    esac
     (cd $portlibs/include && find . -type f -exec md5sum {} + | sort) > /tmp/include-after
     mkdir -p /out/lib /out/include
     for lib in $2; do
@@ -72,7 +94,7 @@ docker run --rm -v "$src:/mesa" -v "$pkg.new:/out" -w /mesa "$image" bash -ec '
     comm -13 /tmp/include-before /tmp/include-after | sed "s/^[0-9a-f]*  //" > /tmp/include-changed
     tar -C $portlibs/include -cf - -T /tmp/include-changed | tar -C /out/include -xf -
     cp -p $portlibs/share/licenses/mesa-switch/license.rst /out/
-    ' sh "$(id -u):$(id -g)" "$libs"
+    ' sh "$(id -u):$(id -g)" "$libs" "$gallium_drivers"
 for lib in EGL GL glapi vulkan mesa_util_c11 blake3 mesa_util mesa_util_simd xmlconfig; do
     [ -f "$pkg.new/lib/lib$lib.a" ] || { echo "mesa-switch did not install lib$lib.a" >&2; exit 1; }
 done
