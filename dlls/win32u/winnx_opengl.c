@@ -643,14 +643,15 @@ static void nx_osk_draw_hook( void *data )
     nx_osk_draw_gl( data );
 }
 
-/* nxvk's EGL (horizon-wine/nxvk-patches/0004): what to draw into the back
- * buffer at the thread's next swap, called where the swap is made. With Mesa's
- * glthread that is the GL thread, after the frame's commands: the program's
- * state the overlays read and put back (a dozen glGet and glIsEnabled) is read
- * there at once, where from the program's thread the first query waited for
- * the GL thread to run the whole frame, some 20% of Doom 3's main thread with
- * the frame rate shown. mesa-switch's EGL has no such call: the overlays are
- * drawn here, as before. */
+/* The Switch EGL's call, in nxvk's (horizon-wine/nxvk-patches/0004) and
+ * mesa-switch's (egl_switch.c, the commit build-mesa-switch.sh pins): what to
+ * draw into the back buffer at the thread's next swap, called where the swap
+ * is made. With Mesa's glthread that is the GL thread, after the frame's
+ * commands: the program's state the overlays read and put back (a dozen glGet
+ * and glIsEnabled) is read there at once, where from the program's thread the
+ * first query waited for the GL thread to run the whole frame, some 20% of
+ * Doom 3's main thread with the frame rate shown. A Mesa without it, such as
+ * the switch-dev image's mesa-switch, has the overlays drawn here. */
 extern void horizon_egl_next_swap_hook( void (*hook)(void *), void *data ) __attribute__((weak));
 
 static void nx_osk_draw( struct opengl_drawable *base )
