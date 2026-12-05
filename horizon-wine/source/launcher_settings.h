@@ -259,6 +259,14 @@ struct launcher_settings
     int upscaling;
     int upscaling_sharpness;
     int anti_aliasing;  /* drawn over an OpenGL program's frame at its swap (gl_postfx.h) */
+    /* Texture filtering the drivers give the program's samplers, through
+     * NOUVEAU_SWITCH_TEX_ANISO and NOUVEAU_SWITCH_TEX_HQ, which mesa-switch's
+     * and nxvk's nvc0 and NVK read (source/runtime.c): the anisotropic
+     * filtering of launcher_anisotropy_values, 0 the program's own; and 1
+     * for high quality, without the trilinear optimization they give 2x to
+     * 10x anisotropy. */
+    int anisotropy;
+    int texture_hq;
     /* The voicing of the program's sound (audio_unix.c): 0 the launcher's
      * setting for every program, else launcher_audio_profile_values'. */
     int audio_profile;
@@ -273,6 +281,7 @@ enum {
     LAUNCHER_HUD_COUNT = 4,
     LAUNCHER_UPSCALING_COUNT = 3,
     LAUNCHER_ANTI_ALIASING_COUNT = 2,
+    LAUNCHER_ANISOTROPY_COUNT = 6,
     LAUNCHER_AUDIO_PROFILE_COUNT = 5,
     LAUNCHER_SHARPNESS_COUNT = 6
 };
@@ -289,6 +298,10 @@ static const char *const launcher_upscaling_values[] = { "off", "fsr", "integer"
 static const char *const launcher_sharpness_labels[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
 static const char *const launcher_anti_aliasing_labels[] = { "Off", "FXAA" };
 static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa" };
+static const char *const launcher_anisotropy_labels[] = { "Application", "Off", "2x", "4x", "8x", "16x" };
+static const char *const launcher_anisotropy_values[] = { NULL, "off", "2x", "4x", "8x", "16x" };
+/* NOUVEAU_SWITCH_TEX_ANISO's value for each: N:1, 1 for none. */
+static const int launcher_anisotropy_levels[] = { 0, 1, 2, 4, 8, 16 };
 static const char *const launcher_audio_profile_labels[] =
     { "Settings default", "Neutral", "Automatic (by output)", "Headphones (crossfeed)", "Handheld speakers" };
 static const char *const launcher_audio_profile_values[] = { "-", "neutral", "auto", "headphones", "speakers" };
@@ -603,6 +616,11 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "anti-aliasing", value, sizeof(value) ))
         for (int i = 0; i < LAUNCHER_ANTI_ALIASING_COUNT; i++)
             if (!strcasecmp( value, launcher_anti_aliasing_values[i] )) settings->anti_aliasing = i;
+    settings->anisotropy = 0;
+    if (launcher_kv_get( kv, "anisotropic-filtering", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_ANISOTROPY_COUNT; i++)
+            if (!strcasecmp( value, launcher_anisotropy_values[i] )) settings->anisotropy = i;
+    settings->texture_hq = launcher_setting_state( kv, "texture-optimizations" ) == 0;
     settings->audio_profile = 0;
     if (launcher_kv_get( kv, "audio-profile", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_AUDIO_PROFILE_COUNT; i++)
@@ -630,6 +648,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
         settings->anti_aliasing < 0 || settings->anti_aliasing >= LAUNCHER_ANTI_ALIASING_COUNT ||
+        settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
         settings->audio_profile < 0 || settings->audio_profile >= LAUNCHER_AUDIO_PROFILE_COUNT ||
         settings->picture_mode < -1 || settings->picture_mode > 3 ||
         settings->mode_emulation < -1 || settings->mode_emulation > 1) return 0;
@@ -685,6 +704,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                             launcher_sharpness_labels[settings->upscaling_sharpness] : NULL ) &&
            launcher_kv_set( kv, "anti-aliasing", settings->anti_aliasing ?
                             launcher_anti_aliasing_values[settings->anti_aliasing] : NULL ) &&
+           launcher_kv_set( kv, "anisotropic-filtering", launcher_anisotropy_values[settings->anisotropy] ) &&
+           launcher_kv_set( kv, "texture-optimizations", settings->texture_hq ? "0" : NULL ) &&
            launcher_kv_set( kv, "audio-profile", settings->audio_profile ?
                             launcher_audio_profile_values[settings->audio_profile] : NULL );
 }

@@ -319,6 +319,21 @@ this runs on Mesa's GL thread, in the swap's hook. `[NXGL] post-processing
 over the frame at its swap` says which passes run, from what size to what.
 `tests/gl_postfx.c` runs the passes over Mesa's llvmpipe on the host.
 
+A game's texture filtering is the drivers' to change, so it reaches OpenGL
+(nvc0 or Zink), Wine's Direct3D, DXVK, VKD3D and Vulkan alike. Its
+Anisotropic filtering setting sets `NOUVEAU_SWITCH_TEX_ANISO` (1 for Off, 2
+to 16) and its Texture filtering optimizations turned off set
+`NOUVEAU_SWITCH_TEX_HQ=1` before the game starts (`source/runtime.c`).
+mesa-switch's nvc0 and NVK (`nv50_state.c`, `nvk_sampler.c`) and nxvk's NVK
+(`horizon-wine/nxvk-patches/0006`) read them for each sampler they make: the
+anisotropy replaces the game's for every sampler that filters a mipmapped
+texture linearly without depth comparison (2D drawing, fonts and
+post-processing, without mipmaps or nearest-filtered, keep the game's), and
+high quality leaves out the trilinear optimization the drivers otherwise give
+the hardware from 2x to 10x anisotropy, which blends between mipmaps over a
+shorter distance. `[NXGL] texture filtering from the program's settings` says
+what the game got.
+
 `[FRAMES]`, with every thread report and without the profiler, is the
 stutter: the median frame, the 99th percentile, the frames that took over
 twice the median (and 8 ms more) or over 100 ms, and for the three slowest
