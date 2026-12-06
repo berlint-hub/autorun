@@ -650,10 +650,18 @@ static void sd_parked_send( struct _reent *r, struct sd_parked *park )
     r->_errno = err;
 }
 
+/* Paths parked closes went out for, which the flusher asks the card about
+ * again (sd_stat_refill). */
+static char *sd_refill[SD_PARKED_MAX];  /* under sd_cache_mutex */
+unsigned int wine_nx_sd_stat_refills;   /* stats the flusher asked for them */
+
 /* A busy parked close is done with: off the list, its path changed on the
- * card, and whoever waits for it told. Lock held. */
-static void sd_parked_done_locked( struct sd_parked *park )
+ * card, and whoever waits for it told. sent when its handle was closed, not
+ * taken back by an open. Lock held. */
+static void sd_parked_done_locked( struct sd_parked *park, int sent )
 {
+    unsigned int i;
+
     struct sd_parked **prev;
 
     for (prev = &sd_parked; *prev; prev = &(*prev)->next)
@@ -670,8 +678,54 @@ static void sd_parked_done_locked( struct sd_parked *park )
         free( park->wb->data );
         free( park->wb );
     }
+    for (i = 0; sent && i < SD_PARKED_MAX; i++)
+    {
+        if (sd_refill[i]) continue;
+        sd_refill[i] = park->path;
+        park->path = NULL;
+        break;
+    }
     free( park->path );
     free( park );
+}
+
+/* What stat says of the paths parked closes went out for, asked from the
+ * runtime's flusher. Wine looks a name up before it opens it, a stat the
+ * program waits for, and our own writes and closes made the card's answer go:
+ * Doom 3 rewrites the same six files every half minute, and each lookup cost
+ * its main thread five requests. Kept only when nothing changed on the card
+ * while it was asked. Called without the lock. */
+static void sd_stat_refill( struct _reent *r )
+{
+    for (;;)
+    {
+        unsigned int generation, i;
+        char *path = NULL;
+        struct stat st;
+        int err, error, known = 0;
+
+        pthread_mutex_lock( &sd_cache_mutex );
+        for (i = 0; i < SD_PARKED_MAX && !path; i++)
+        {
+            path = sd_refill[i];
+            sd_refill[i] = NULL;
+        }
+        generation = sd_stat_generation;
+        if (path) known = sd_stat_lookup( &sd_stat_cache, path, &st, &error );
+        pthread_mutex_unlock( &sd_cache_mutex );
+        if (!path) return;
+        if (!known)
+        {
+            err = r->_errno;
+            error = sd_cache_base->stat_r( r, path, &st ) ? r->_errno : 0;
+            r->_errno = err;
+            __atomic_add_fetch( &wine_nx_sd_stat_refills, 1, __ATOMIC_RELAXED );
+            pthread_mutex_lock( &sd_cache_mutex );
+            if (generation == sd_stat_generation) sd_stat_store( &sd_stat_cache, path, &st, error );
+            pthread_mutex_unlock( &sd_cache_mutex );
+        }
+        free( path );
+    }
 }
 
 /* Sends the parked closes of path, or all of them (NULL, or a relative path,
@@ -699,7 +753,7 @@ static void sd_parked_finish( struct _reent *r, const char *path )
             pthread_mutex_unlock( &sd_cache_mutex );
             sd_parked_send( r, park );
             pthread_mutex_lock( &sd_cache_mutex );
-            sd_parked_done_locked( park );
+            sd_parked_done_locked( park, 1 );
             continue;
         }
         if (!waiting) break;
@@ -753,7 +807,7 @@ static int sd_parked_take( struct _reent *r, void *fd, const char *path, int fla
         (*window)->key = fd;
         sd_write_seek( *window, 0 );
     }
-    sd_parked_done_locked( park );
+    sd_parked_done_locked( park, 0 );
     pthread_mutex_unlock( &sd_cache_mutex );
     if (taken) __atomic_add_fetch( &wine_nx_sd_parked_taken, 1, __ATOMIC_RELAXED );
     return taken;
@@ -800,6 +854,7 @@ void wine_nx_sd_cache_flush(void)
     if (!sd_cache_base) return;
     sd_cache_flush_all( _REENT );
     sd_parked_finish( _REENT, NULL );
+    sd_stat_refill( _REENT );
     sd_kept_expire( _REENT );
 }
 
@@ -812,22 +867,55 @@ static long long sd_cache_write_at( struct _reent *r, void *fd, const struct sd_
     return card == -1 ? -1 : sd_write_position( wb, card );
 }
 
+/* A file stat said is at path, as far as the card was last asked. */
+static int sd_stat_known_file( const char *path )
+{
+    struct stat st;
+    int error, known;
+
+    pthread_mutex_lock( &sd_cache_mutex );
+    known = sd_stat_lookup( &sd_stat_cache, path, &st, &error ) && !error && S_ISREG( st.st_mode );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    return known;
+}
+
+/* Opens path on the card. Without O_CREAT for a file that is there: libnx
+ * asks the card to create it first otherwise, a request of its own, and Wine
+ * opens every file it writes with O_CREAT. *there goes to 0 when it was not
+ * there after all, and it is created as asked. */
+static int sd_cache_open_card( struct _reent *r, void *fd, const char *path, int flags, int mode, int *there )
+{
+    int err = r->_errno;
+
+    if (*there && (flags & O_CREAT))
+    {
+        if (!sd_cache_base->open_r( r, fd, path, flags & ~O_CREAT, mode )) return 0;
+        if (r->_errno != ENOENT) return -1;
+        *there = 0;
+        r->_errno = err;
+    }
+    return sd_cache_base->open_r( r, fd, path, flags, mode );
+}
+
 static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flags, int mode )
 {
     int writable = (flags & O_ACCMODE) != O_RDONLY, keep_whole = sd_cache_keeps_whole( path ), sized = 0;
-    int plain = sd_kept_plain( path, flags ), taken;
+    int plain = sd_kept_plain( path, flags ), taken, there;
     struct sd_write_buffer *window;
     struct sd_cache_file *file;
     struct stat st;
 
     /* A close of the path may still be on its way to the card. */
     if (!(taken = sd_parked_take( r, fd, path, flags, &window ))) sd_parked_finish( r, path );
+    /* O_CREAT of a file that is there creates nothing, and what stat said of
+     * it stays true. */
+    there = taken || ((flags & (O_CREAT | O_EXCL | O_TRUNC)) == O_CREAT && sd_stat_known_file( path ));
     /* The open may be of a file with bytes held, or may truncate one. */
     sd_cache_flush_path( r, path );
     if (writable || (flags & (O_CREAT | O_TRUNC))) sd_kept_close( r, path );
     if (!taken && (!plain || !sd_kept_take( r, fd, path )))
     {
-        if (sd_cache_base->open_r( r, fd, path, flags, mode ) == -1)
+        if (sd_cache_open_card( r, fd, path, flags, mode, &there ) == -1)
         {
             int err = r->_errno;
 
@@ -842,7 +930,7 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
             sd_kept_close( r, NULL );
             sd_parked_finish( r, NULL );
             r->_errno = err;
-            if (sd_cache_base->open_r( r, fd, path, flags, mode ) == -1) return -1;
+            if (sd_cache_open_card( r, fd, path, flags, mode, &there ) == -1) return -1;
         }
     }
     /* Where FEX's code cache ends, so the blocks it adds there are kept as
@@ -896,7 +984,7 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
         r->_errno = err;
     }
     if (flags & O_TRUNC) sd_cache_written( sd_cache_files, &sd_cache_pool, path );
-    if (flags & (O_CREAT | O_TRUNC)) sd_stat_changed( path );
+    if ((flags & O_TRUNC) || ((flags & O_CREAT) && !there)) sd_stat_changed( path );
     if (sized && st.st_size >= 0 && (file = sd_cache_find( sd_cache_files, fd )) && file->keep_whole && !file->shared)
     {
         file->size = st.st_size;

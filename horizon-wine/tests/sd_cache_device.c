@@ -32,8 +32,9 @@ const devoptab_t *devoptab_list[1];
 static unsigned char data[15 * 1024 * 1024 + 17];
 static size_t data_size;
 static unsigned int card_reads, card_writes, card_opens, card_closes, card_fstats, card_truncates;
-static int fail_open, fail_open_kept, fail_truncate, fail_write;
-static void (*during_write)(void);
+static int fail_open, fail_open_kept, fail_truncate, fail_write, card_missing, card_dir, fail_stat;
+static unsigned int card_stats;
+static void (*during_write)(void), (*during_stat)(void);
 struct test_file { off_t pos; int flags; };
 static struct test_file reader, writer;
 
@@ -49,6 +50,9 @@ static int card_open( struct _reent *r, void *fd, const char *path, int flags, i
     (void)mode;
     card_opens++;
     if (fail_open) { r->_errno = EACCES; return -1; }
+    /* As a card that lost the file: opened only by creating it again. */
+    if (card_missing && !(flags & O_CREAT)) { r->_errno = ENOENT; return -1; }
+    card_missing = 0;
     /* As a card out of handles while any are kept or parked. */
     if (fail_open_kept && (sd_kept_count || sd_parked_count)) { r->_errno = EMFILE; return -1; }
     file->pos = 0;
@@ -102,9 +106,19 @@ static int card_stat( struct _reent *r, const char *path, struct stat *st )
 {
     (void)r;
     (void)path;
+    if (path)
+    {
+        card_stats++;
+        if (during_stat) during_stat();
+        if (fail_stat)
+        {
+            r->_errno = ENOENT;
+            return -1;
+        }
+    }
     memset( st, 0, sizeof(*st) );
     st->st_size = data_size;
-    st->st_mode = S_IFREG | 0666;
+    st->st_mode = (card_dir ? S_IFDIR : S_IFREG) | 0666;
     st->st_mtime = 1000 + card_writes;
     return 0;
 }
@@ -187,7 +201,14 @@ static void reset(void)
     card_reads = card_writes = wine_nx_sd_reads = wine_nx_sd_hits = 0;
     card_opens = card_closes = card_fstats = wine_nx_sd_kept_opens = wine_nx_sd_fstat_hits = 0;
     card_truncates = wine_nx_sd_closes_parked = wine_nx_sd_parked_taken = 0;
-    fail_truncate = fail_write = 0;
+    fail_truncate = fail_write = card_missing = card_dir = fail_stat = 0;
+    card_stats = wine_nx_sd_stat_refills = wine_nx_sd_stats = wine_nx_sd_stat_hits = 0;
+    during_stat = NULL;
+    for (i = 0; i < SD_PARKED_MAX; i++)
+    {
+        free( sd_refill[i] );
+        sd_refill[i] = NULL;
+    }
     test_system_tick = 1;
     sd_cache_settled_at = 0;
     during_write = NULL;
@@ -890,6 +911,104 @@ static void test_parked_closes(void)
     assert( !sd_cache_close( &test_reent, &writer ) );
 }
 
+/* A change on the card while the flusher asks about a path. */
+static void change_elsewhere(void)
+{
+    struct _reent r = {0};
+
+    assert( !sd_cache_unlink( &r, "sdmc:/Roms/other.cfg" ) );
+}
+
+/* Wine looks a name up, then opens the file it rewrites with O_CREAT: a file
+ * stat said is there is opened without asking the card to create it, and what
+ * stat said stays. A close the flusher sends has the flusher ask the card
+ * about the path again, so the next lookup is answered without the card. */
+static void test_stat_refill(void)
+{
+    static const char cfg[] = "sdmc:/Roms/Windows/Doom 3/base/DoomConfig.cfg";
+    unsigned int stats, opens, refills;
+    struct stat st;
+
+    data_size = 10;
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 10 && card_stats == 1 );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/roms/windows/doom 3/base/doomconfig.cfg", O_RDWR | O_CREAT, 0 ) );
+    assert( writer.flags == O_RDWR && card_opens == 1 );
+    /* What stat said stays: the server asks again (realpath). */
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 10 && card_stats == 1 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 0 ) && !data_size );
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    stats = card_stats;
+    wine_nx_sd_cache_flush();
+    /* The flusher asked once, after the close; the next lookup is answered. */
+    assert( card_stats == stats + 1 && wine_nx_sd_stat_refills == 1 && !sd_refill[0] && data_size == 3 );
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 3 && card_stats == stats + 1 );
+    wine_nx_sd_cache_flush();
+    assert( card_stats == stats + 1 && wine_nx_sd_stat_refills == 1 );
+
+    /* A close an open takes back is not asked about: the file is open. */
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "d", 1 ) == 1 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT, 0 ) && wine_nx_sd_parked_taken == 1 );
+    assert( !sd_refill[0] && !sd_cache_close( &test_reent, &writer ) );
+    wine_nx_sd_cache_flush();
+    assert( wine_nx_sd_stat_refills == 2 && !memcmp( data, "dbc", 3 ) );
+
+    /* A file the card lost after all: created as asked, and stat asks again. */
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) );
+    card_missing = 1;
+    opens = card_opens;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT, 0 ) );
+    assert( card_opens == opens + 2 && writer.flags == (O_RDWR | O_CREAT) && !card_missing );
+    stats = card_stats;
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && card_stats == stats + 1 );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+
+    /* Truncating, exclusive, a directory, or a path stat knows nothing of:
+     * as asked, and a truncation has stat ask again. */
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) && writer.flags == (O_RDWR | O_TRUNC) );
+    stats = card_stats;
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && !st.st_size && card_stats == stats + 1 );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    card_dir = 1;
+    assert( !sd_cache_stat( &test_reent, "sdmc:/Roms/dir", &st ) && S_ISDIR( st.st_mode ) );
+    card_dir = 0;
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/Roms/dir", O_RDWR | O_CREAT, 0 ) );
+    assert( writer.flags == (O_RDWR | O_CREAT) && !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) );
+    assert( writer.flags == (O_RDWR | O_CREAT | O_TRUNC) && !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_EXCL, 0 ) );
+    assert( writer.flags == (O_RDWR | O_CREAT | O_EXCL) && !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/Roms/new.cfg", O_RDWR | O_CREAT, 0 ) );
+    assert( writer.flags == (O_RDWR | O_CREAT) && !sd_cache_close( &test_reent, &writer ) );
+
+    /* A change on the card while the flusher asks: its answer may be old. */
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "xyz", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    refills = wine_nx_sd_stat_refills;
+    during_stat = change_elsewhere;
+    wine_nx_sd_cache_flush();
+    during_stat = NULL;
+    assert( wine_nx_sd_stat_refills == refills + 1 );
+    stats = card_stats;
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 3 && card_stats == stats + 1 );
+
+    /* What the card says when the flusher asks, an error too. */
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "q", 1 ) == 1 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    fail_stat = 1;
+    wine_nx_sd_cache_flush();
+    fail_stat = 0;
+    stats = card_stats;
+    test_reent._errno = 0;
+    assert( sd_cache_stat( &test_reent, cfg, &st ) == -1 && test_reent._errno == ENOENT && card_stats == stats );
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -900,6 +1019,7 @@ int main( int argc, char **argv )
         { "report-files", test_report_files }, { "reopen", test_reopen },
         { "fex-code-cache", test_fex_code_cache }, { "kept-handles", test_kept_handles },
         { "fstat-known", test_fstat_known }, { "parked-closes", test_parked_closes },
+        { "stat-refill", test_stat_refill },
     };
     unsigned int i;
 
