@@ -12,7 +12,7 @@ set to it are not touched by anything here.
 
 ## What each version tries
 
-| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-3`) |
+| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-4`) |
 | --- | --- |
 | `2609-1` | Nothing: Carafe's build under another name. Its release was removed once `2609-4` came, to keep the list short. |
 | `2609-2` | FEX's own code compiled for the console's CPU (`-mcpu=cortex-a57`). No patch: the translated code is the same, the translator and its helpers are tuned for the A57. (Link-time optimization was tried with it and does not link, see `../build-fex.sh`.) |
@@ -23,6 +23,7 @@ set to it are not touched by anything here.
 | `2611-1` | `2609-6` carried to FEX-2611.1, on top of Carafe's `fex=2611-1`. `0001` is gone: FEX-2611 has `preserve_all` itself. `0002`, `0003` and `0004` are the same changes fitted to FEX-2611.1. It did not start on a console: the module trapped while loading (CNTVCT_EL0, see `horizon-2611.patch`). |
 | `2611-2` | `2611-1` on the fixed `horizon-2611.patch`, on top of Carafe's `fex=2611-2`: the module loads on Horizon. |
 | `2611-3` | `2611-2` on top of Carafe's `fex=2611-3`, whose `horizon-2611.patch` no longer has every block and loop of a 32-bit program load the ARM64EC suspend doorbell, which WOW64 never rings (about 2% of Doom 3's translated time). |
+| `2611-4` | `2611-3` on top of Carafe's `fex=2611-4`, whose `horizon-2611.patch` reads and writes the calling thread's own context without the server. WOW64 does both on every callback into x86 code, each window procedure a message reaches among them, and each pair cost about twenty server requests: Doom 3 sent some three thousand a second while it played. |
 
 A game with **FEX options, disk cache** on keeps translated code on the card.
 The cache does not know which FEX filled it, so from `2609-5` on the version is

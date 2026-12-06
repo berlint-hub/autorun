@@ -2040,7 +2040,7 @@ index ded646b..8d803fd 100644
    if (Status) {
      SetLastError(RtlNtStatusToDosError(Status));
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index b998af8..a6f5174 100644
+index b998af8..be0efdf 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -63,6 +63,18 @@ $end_info$
@@ -2176,11 +2176,16 @@ index b998af8..a6f5174 100644
    auto& State = Thread->CurrentFrame->State;
  
    // General register state
-@@ -350,23 +287,23 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+@@ -350,23 +287,28 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
    Context->FloatSave.DataOffset = XSave->DataOffset;
    Context->FloatSave.DataSelector = XSave->DataSelector;
    Context->FloatSave.Cr0NpxState = XSave->StatusWord | 0xffff0000;
--
++}
++
++// TLS is that of the thread Thread names.
++NTSTATUS FlushThreadStateContext(TLS TLS, HANDLE Thread) {
++  WOW64_CONTEXT TmpWowContext {.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS};
+ 
 -  // Save the debug register state to the context.
 -  Context->Dr0 = State.Dr[0];
 -  Context->Dr1 = State.Dr[1];
@@ -2188,6 +2193,8 @@ index b998af8..a6f5174 100644
 -  Context->Dr3 = State.Dr[3];
 -  Context->Dr6 = State.Dr6;
 -  Context->Dr7 = State.Dr7;
++  Context::StoreWowContextFromState(TLS.ThreadState(), &TmpWowContext);
++  return RtlWow64SetThreadContext(Thread, &TmpWowContext);
  }
  
 -void FlushThreadStateContext() {
@@ -2198,10 +2205,7 @@ index b998af8..a6f5174 100644
 +    return Err;
 +  }
 +
-+  WOW64_CONTEXT TmpWowContext {.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS};
-+
-+  Context::StoreWowContextFromState(TLS.ThreadState(), &TmpWowContext);
-+  return RtlWow64SetThreadContext(Thread, &TmpWowContext);
++  return FlushThreadStateContext(TLS, Thread);
  }
  
 -void ReconstructThreadState(CONTEXT* Context) {
@@ -2212,7 +2216,7 @@ index b998af8..a6f5174 100644
    auto& State = Thread->CurrentFrame->State;
  
    State.rip = CTX->RestoreRIPFromHostPC(Thread, Context->Pc);
-@@ -386,24 +323,27 @@ void ReconstructThreadState(CONTEXT* Context) {
+@@ -386,24 +328,27 @@ void ReconstructThreadState(CONTEXT* Context) {
    CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
  }
  
@@ -2247,7 +2251,7 @@ index b998af8..a6f5174 100644
    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) {
      return false;
    }
-@@ -414,37 +354,60 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
+@@ -414,37 +359,60 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
    return Result.has_value();
  }
  
@@ -2329,7 +2333,7 @@ index b998af8..a6f5174 100644
  
    // Adjust context to return to the dispatcher, reloading SRA from thread state
    const auto& Config = SignalDelegator->GetConfig();
-@@ -489,7 +452,7 @@ public:
+@@ -489,7 +457,7 @@ public:
    static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
      const uint64_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
      uint64_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
@@ -2338,7 +2342,7 @@ index b998af8..a6f5174 100644
  
      if (Frame->State.rip == (uint64_t)BridgeInstrs::UnixCall) {
        struct StackLayout {
-@@ -501,10 +464,10 @@ public:
+@@ -501,10 +469,10 @@ public:
        Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP + sizeof(StackLayout);
        Frame->State.rip = ReturnRIP;
  
@@ -2353,7 +2357,7 @@ index b998af8..a6f5174 100644
        Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
      } else if (Frame->State.rip == (uint64_t)BridgeInstrs::Syscall) {
        const uint64_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
-@@ -512,11 +475,11 @@ public:
+@@ -512,11 +480,11 @@ public:
        Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
        Frame->State.rip = ReturnRIP;
  
@@ -2369,7 +2373,7 @@ index b998af8..a6f5174 100644
        Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
      }
    }
-@@ -583,13 +546,16 @@ void BTCpuProcessInit() {
+@@ -583,13 +551,16 @@ void BTCpuProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
    FEX::Windows::UnixLib::Init(NtDll);
@@ -2388,7 +2392,7 @@ index b998af8..a6f5174 100644
      CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
    }
  
-@@ -611,7 +577,9 @@ void BTCpuProcessInit() {
+@@ -611,7 +582,9 @@ void BTCpuProcessInit() {
    // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
    SIZE_T Size = 4;
    void* Addr = nullptr;
@@ -2399,7 +2403,7 @@ index b998af8..a6f5174 100644
    InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Addr), Size, PAGE_EXECUTE);
    *reinterpret_cast<uint32_t*>(Addr) = 0x2ecd2ecd;
    BridgeInstrs::Syscall = Addr;
-@@ -621,6 +589,9 @@ void BTCpuProcessInit() {
+@@ -621,6 +594,9 @@ void BTCpuProcessInit() {
    if (Sym) {
      WineUnixCall = *reinterpret_cast<decltype(WineUnixCall)*>(Sym);
    }
@@ -2409,7 +2413,7 @@ index b998af8..a6f5174 100644
  
    FEX::Windows::SetupEnvironmentVariableValues(NtDll);
  
-@@ -645,6 +616,9 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+@@ -645,6 +621,9 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
  
  void BTCpuThreadInit() {
    static constexpr size_t DefaultWow64CS {4};
@@ -2419,7 +2423,7 @@ index b998af8..a6f5174 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    auto* Thread = CTX->CreateThread();
-@@ -671,8 +645,9 @@ void BTCpuThreadInit() {
+@@ -671,8 +650,9 @@ void BTCpuThreadInit() {
  
    const auto TLS = GetTLS();
    TLS.ThreadState() = Thread;
@@ -2430,7 +2434,7 @@ index b998af8..a6f5174 100644
  
    auto ThreadTID = GetCurrentThreadId();
    Threads.emplace(ThreadTID, Thread);
-@@ -686,27 +661,25 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -686,27 +666,25 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
      return;
    }
  
@@ -2463,7 +2467,7 @@ index b998af8..a6f5174 100644
      return;
    }
  
-@@ -715,6 +688,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -715,6 +693,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
      auto it = Threads.find(ThreadTID);
      if (it == Threads.end()) {
        // Thread already terminated
@@ -2471,7 +2475,7 @@ index b998af8..a6f5174 100644
        return;
      }
  
-@@ -725,7 +699,6 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -725,7 +704,6 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
    }
    auto ThreadState = TLS.ThreadState();
  
@@ -2479,7 +2483,7 @@ index b998af8..a6f5174 100644
    delete GetFrontendThreadData(ThreadState);
  
    // GDT and LDT are mirrored, only free one.
-@@ -733,6 +706,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -733,6 +711,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
  
    FEX::Windows::CallRetStack::DestroyThread(ThreadState);
    CTX->DestroyThread(ThreadState);
@@ -2487,11 +2491,61 @@ index b998af8..a6f5174 100644
    if (Self) {
      FEX::Windows::DeinitCRTThread();
    }
-@@ -747,11 +721,60 @@ void* __wine_get_unix_opcode() {
+@@ -746,12 +725,85 @@ void* __wine_get_unix_opcode() {
+   return BridgeInstrs::UnixCall;
  }
  
++// The context of the thread Handle names, whose TLS is TLS.
++static NTSTATUS GetThreadContextLocked(TLS TLS, HANDLE Handle, WOW64_CONTEXT* Context) {
++  Context::ScopedJITContextLock Lk {TLS};
++  if (NTSTATUS Err = Context::FlushThreadStateContext(TLS, Handle); Err) {
++    return Err;
++  }
++
++  return RtlWow64GetThreadContext(Handle, Context);
++}
++
++// Self: Handle is the calling thread's pseudo-handle.
++static NTSTATUS SetThreadContextLocked(TLS TLS, HANDLE Handle, bool Self, WOW64_CONTEXT* Context) {
++  // Back-up the input context incase we've been passed the CPU area (the flush below would wipe it out otherwise)
++  WOW64_CONTEXT TmpContext = *Context;
++  NTSTATUS Err;
++
++  Context::ScopedJITContextLock Lk {TLS};
++  if (Err = Context::FlushThreadStateContext(TLS, Handle); Err) {
++    return Err;
++  }
++
++  // Merge the input context into the CPU area then pass the full context into the JIT
++  if (Err = RtlWow64SetThreadContext(Handle, &TmpContext); Err) {
++    return Err;
++  }
++
++  TmpContext.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS;
++
++  if (Err = RtlWow64GetThreadContext(Handle, &TmpContext); Err) {
++    return Err;
++  }
++
++  if (Self && TLS.CachedCallRetSp()) {
++    TLS.ThreadState()->CurrentFrame->State.callret_sp = TLS.CachedCallRetSp();
++  }
++
++  Context::LoadStateFromWowContext(TLS.ThreadState(), GetWowTEB(TLS.TEB), &TmpContext);
++  return STATUS_SUCCESS;
++}
++
++// wow64.dll asks for the calling thread's own context, by its pseudo-handle, on every callback into x86 code (each
++// window procedure and hook a message reaches), every exception and every APC, a get and a set each time. That
++// handle grants every access and names this thread, whose TLS is at hand, so it needs neither the access check nor a
++// duplicate and the TEB query: the server would see about twenty requests for one callback, a few thousand a second
++// in a game that pumps its messages every frame.
  NTSTATUS BTCpuGetContext(HANDLE Thread, HANDLE Process, void* Unknown, WOW64_CONTEXT* Context) {
 -  return RtlWow64GetThreadContext(Thread, Context);
++  if (Thread == GetCurrentThread()) {
++    return GetThreadContextLocked(GetTLS(), Thread, Context);
++  }
++
 +  if (!FEX::Windows::ValidateHandleAccess(Thread, THREAD_GET_CONTEXT)) {
 +    return STATUS_ACCESS_DENIED;
 +  }
@@ -2502,16 +2556,15 @@ index b998af8..a6f5174 100644
 +    return Err;
 +  }
 +
-+  Context::ScopedJITContextLock Lk {TLS};
-+  if (Err = Context::FlushThreadStateContext(*ThreadDup); Err) {
-+    return Err;
-+  }
-+
-+  return RtlWow64GetThreadContext(*ThreadDup, Context);
++  return GetThreadContextLocked(TLS, *ThreadDup, Context);
  }
  
  NTSTATUS BTCpuSetContext(HANDLE Thread, HANDLE Process, void* Unknown, WOW64_CONTEXT* Context) {
 -  return RtlWow64SetThreadContext(Thread, Context);
++  if (Thread == GetCurrentThread()) {
++    return SetThreadContextLocked(GetTLS(), Thread, true, Context);
++  }
++
 +  if (!FEX::Windows::ValidateHandleAccess(Thread, THREAD_SET_CONTEXT)) {
 +    return STATUS_ACCESS_DENIED;
 +  }
@@ -2522,35 +2575,11 @@ index b998af8..a6f5174 100644
 +    return Err;
 +  }
 +
-+  // Back-up the input context incase we've been passed the CPU area (the flush below would wipe it out otherwise)
-+  WOW64_CONTEXT TmpContext = *Context;
-+
-+  Context::ScopedJITContextLock Lk {TLS};
-+  if (Err = Context::FlushThreadStateContext(*ThreadDup); Err) {
-+    return Err;
-+  }
-+
-+  // Merge the input context into the CPU area then pass the full context into the JIT
-+  if (Err = RtlWow64SetThreadContext(*ThreadDup, &TmpContext); Err) {
-+    return Err;
-+  }
-+
-+  TmpContext.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS;
-+
-+  if (Err = RtlWow64GetThreadContext(*ThreadDup, &TmpContext); Err) {
-+    return Err;
-+  }
-+
-+  if (Thread == GetCurrentThread() && TLS.CachedCallRetSp()) {
-+    TLS.ThreadState()->CurrentFrame->State.callret_sp = TLS.CachedCallRetSp();
-+  }
-+
-+  Context::LoadStateFromWowContext(TLS.ThreadState(), GetWowTEB(TLS.TEB), &TmpContext);
-+  return STATUS_SUCCESS;
++  return SetThreadContextLocked(TLS, *ThreadDup, false, Context);
  }
  
  // .seh_pushframe doesn't restore the frame pointer, so if when unwinding from RtlCaptureContext an operation is used
-@@ -779,26 +802,118 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
+@@ -779,26 +831,118 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
    TLS.EntryContext() = entry_context;
    TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
  
@@ -2675,7 +2704,7 @@ index b998af8..a6f5174 100644
        return true;
      }
  
-@@ -806,6 +921,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -806,6 +950,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
        return true;
      }
  
@@ -2688,7 +2717,7 @@ index b998af8..a6f5174 100644
      if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), Context->X,
                                                         reinterpret_cast<__uint128_t*>(Context->V), &Context->Pc)) {
        return true;
-@@ -814,10 +935,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -814,10 +964,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
      if (Thread) {
        std::scoped_lock Lock(ThreadCreationMutex);
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
@@ -2701,7 +2730,7 @@ index b998af8..a6f5174 100644
            LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                              Thread->CurrentFrame->State.rip, FaultAddress);
  
-@@ -833,42 +954,33 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -833,42 +983,33 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
      }
    }
  
@@ -2752,7 +2781,7 @@ index b998af8..a6f5174 100644
    return false;
  }
  
-@@ -952,6 +1064,17 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+@@ -952,6 +1093,17 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
    if (!InvalidationTracker || !ThreadState) {
      return;
    }
