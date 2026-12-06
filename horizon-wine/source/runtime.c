@@ -2151,7 +2151,7 @@ static void runtime_report_interpreter(void)
         extern unsigned int wine_nx_sd_stats, wine_nx_sd_stat_hits, wine_nx_sd_flush_jump, wine_nx_sd_flush_path,
                             wine_nx_sd_flush_end, wine_nx_sd_flush_close, wine_nx_sd_flush_timer;
         extern unsigned int wine_nx_sd_kept_opens, wine_nx_sd_fstat_hits;
-        extern unsigned int wine_nx_sd_closes_parked, wine_nx_sd_parked_taken;
+        extern unsigned int wine_nx_sd_closes_parked, wine_nx_sd_parked_taken, wine_nx_sd_stat_refills;
         extern unsigned long long wine_nx_file_read_bytes __attribute__((weak));
         extern unsigned int wine_nx_sd_cache_mb( void );
         extern unsigned int wine_nx_usb_reads __attribute__((weak));
@@ -2353,7 +2353,7 @@ static void runtime_report_interpreter(void)
          * bytes again, which the request counts alone cannot. cache_mb is what
          * the cache holds, which follows the heap the game leaves free. */
         log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
-                  "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u kept_opens=%u fstat_hits=%u "
+                  "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u stat_refills=%u kept_opens=%u fstat_hits=%u "
                   "flushes=%u/%u/%u/%u/%u closes_later=%u/%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
                   "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s",
@@ -2368,6 +2368,7 @@ static void runtime_report_interpreter(void)
                   __atomic_load_n( &wine_nx_sd_writes_held, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_stats, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_stat_hits, __ATOMIC_RELAXED ),
+                  __atomic_load_n( &wine_nx_sd_stat_refills, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_kept_opens, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_fstat_hits, __ATOMIC_RELAXED ),
                   wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
