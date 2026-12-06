@@ -603,9 +603,9 @@ static int sd_cache_keeps_whole( const char *path )
  * is opened, deleted or renamed, or a folder listed. An open that writes the
  * path the way it was opened before takes the handle back instead, and what
  * is held with it (sd_parked_take): a file rewritten a frame later, as Doom 3
- * does, sends nothing but the truncation. stat adds what is held to the size. The per-open data is kept as
- * a kept handle's is (it has to fit a slot), and at most SD_PARKED_MAX at once,
- * as each is a handle the card has open. */
+ * does, sends nothing but the truncation. stat adds what is held to the size.
+ * The per-open data is kept as a kept handle's is (it has to fit a slot), and
+ * at most SD_PARKED_MAX at once, as each is a handle the card has open. */
 #define SD_PARKED_MAX   8
 #define SD_PARKED_FLAGS (O_ACCMODE | O_APPEND | O_SYNC)  /* what libnx keeps of the open's flags */
 
@@ -1412,18 +1412,27 @@ static int sd_cache_ftruncate( struct _reent *r, void *fd, off_t len )
 {
     struct sd_write_buffer *wb;
     struct sd_cache_file *file;
+    int ret = 0, cut;
 
     pthread_mutex_lock( &sd_cache_mutex );
     wb = sd_write_find( sd_write_buffers, fd );
     /* What is held from the new end on goes with the truncation instead of
      * reaching the card first: Wine truncates a file it replaces right after
-     * it opens it, which may have taken a parked close's window back. */
-    if (wb && wb->len && len >= 0 && (long long)len <= wb->start)
+     * it opens it, which may have taken a parked close's window back. Under
+     * the lock, so the flusher cannot send it after the truncation, and only
+     * once the card has truncated, so a failure leaves the file as it was. */
+    if ((cut = wb && wb->len && len >= 0 && (long long)len <= wb->start))
     {
         long long pos = wb->pos;
+        int err;
 
-        sd_write_drop( wb );
-        sd_cache_base->seek_r( r, fd, pos, SEEK_SET );
+        if (!(ret = sd_cache_base->ftruncate_r( r, fd, len )))
+        {
+            err = r->_errno;
+            sd_write_drop( wb );
+            sd_cache_base->seek_r( r, fd, pos, SEEK_SET );
+            r->_errno = err;
+        }
     }
     else if (sd_cache_flush_locked( r, wb ))
     {
@@ -1433,7 +1442,7 @@ static int sd_cache_ftruncate( struct _reent *r, void *fd, off_t len )
     if ((file = sd_cache_find( sd_cache_files, fd ))) sd_cache_forget_path( sd_cache_files, &sd_cache_pool, file->path );
     sd_stat_changed( file ? file->path : NULL );
     pthread_mutex_unlock( &sd_cache_mutex );
-    return sd_cache_base->ftruncate_r( r, fd, len );
+    return cut ? ret : sd_cache_base->ftruncate_r( r, fd, len );
 }
 
 /* Replace the sdmc device in place: its index is the default device, which

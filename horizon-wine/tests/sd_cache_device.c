@@ -764,8 +764,14 @@ static void test_parked_closes(void)
     assert( wine_nx_sd_parked_taken == 2 && !writer.pos && sd_write_dirty( sd_write_find( sd_write_buffers, &writer ) ) );
     assert( !sd_cache_fstat( &test_reent, &writer, &st ) && st.st_size == 6 );
     assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 6 );
+    /* A truncation the card refuses leaves them held. */
+    fail_truncate = 1;
+    assert( sd_cache_ftruncate( &test_reent, &writer, 0 ) == -1 );
+    fail_truncate = 0;
+    assert( card_writes == writes && sd_write_dirty( sd_write_find( sd_write_buffers, &writer ) ) );
+    assert( !sd_cache_fstat( &test_reent, &writer, &st ) && st.st_size == 6 );
     assert( !sd_cache_ftruncate( &test_reent, &writer, 0 ) );
-    assert( card_truncates == truncates + 1 && card_writes == writes && !data_size );
+    assert( card_truncates == truncates + 2 && card_writes == writes && !data_size );
     assert( !sd_cache_stat( &test_reent, cfg, &st ) && !st.st_size );
     assert( sd_cache_write_file( &test_reent, &writer, "xy", 2 ) == 2 );
     assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
