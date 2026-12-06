@@ -476,6 +476,15 @@ def build_menu(horizon_wine: Path) -> str:
         unset="1",
     )
     emit_setting(
+        lines, "low-latency", "program", "low-latency", "now", 0, "-", "-",
+        "Low latency",
+        "Like NVIDIA Reflex: an OpenGL game begins each frame as late as it can still be shown at the next "
+        "refresh, so what you press reaches the screen a frame or more sooner. Takes effect immediately for "
+        "OpenGL; wined3d and DXVK queue one frame ahead, not three, from the next start.",
+        [("-", "Enabled"), ("0", "Disabled")],
+        unset="1",
+    )
+    emit_setting(
         lines, "upscaling", "program", "upscaling", "restart", 0, "-", "-",
         "Upscaling",
         "Scales lower game resolutions to the Switch screen using bilinear filtering, AMD FSR 1.0, or integer scaling.",

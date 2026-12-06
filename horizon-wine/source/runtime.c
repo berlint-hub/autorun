@@ -798,6 +798,8 @@ int wine_nx_fps_counter;
  * config/settings.json, or fpslocker=0 in a program's settings file, turns it
  * off. */
 int wine_nx_fpslocker = 1;
+/* Low latency (low_latency.c), the program's setting. */
+extern int wine_nx_low_latency;
 
 /* The DXVK payload a program runs with has a ddraw.dll of its own (DXVK-Sarek's
  * D3D7 over D3D9): that one passes DirectDraw on to Wine's, whose wined3d then
@@ -2822,6 +2824,7 @@ static void put_process_string( WCHAR **cursor, UNICODE_STRING *string, const ch
  * ends the block). Console programs and Wine's DLLs look these up. The user
  * profile is where programs keep saves and settings, and where DXVK keeps
  * its shader cache (LOCALAPPDATA); its directories are made at start-up. */
+#define LOW_LATENCY_D3D_CONFIG ",max_frame_latency=1"
 static const char runtime_environment[] =
     "ALLUSERSPROFILE=C:\\ProgramData\0"
     "APPDATA=C:\\users\\steamuser\\AppData\\Roaming\0"
@@ -3190,6 +3193,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     chars += strlen( dos_path ) + 1;
     chars += strlen( nt_path ) + 1;
     chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( dxvk_hud ) - 1;
+    chars += sizeof(LOW_LATENCY_D3D_CONFIG) - 1;
     chars += fex_environment_size;
     chars += strlen( picture_event );
     if (left4dead) chars += sizeof(LEFT4DEAD_ENVIRONMENT) - 1;
@@ -3240,6 +3244,13 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         {
             for (i = 0; i < 29; i++) *cursor++ = (unsigned char)*value++;
             value = picture_event;
+        }
+        if (!strncmp( entry, "WINE_D3D_CONFIG=", 16 ) && wine_nx_low_latency)
+        {
+            /* Low latency: wined3d lets the program one present ahead of its
+             * command stream thread, not three (wined3d_main.c). */
+            while (*value) *cursor++ = (unsigned char)*value++;
+            value = LOW_LATENCY_D3D_CONFIG;
         }
         do *cursor++ = (unsigned char)*value; while (*value++);
     }
@@ -5793,6 +5804,7 @@ int main( int argc, char **argv )
         wine_nx_gl_old_extensions = 0;
         runtime_gl_thread = 0;
         runtime_gl_batch_off = 0;
+        wine_nx_low_latency = 1;
         runtime_video_memory_mb = runtime_memory_mb = 0;
         if (target[1] != ':' &&
             launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
@@ -5881,6 +5893,7 @@ int main( int argc, char **argv )
             runtime_dxvk_hud = settings.dxvk_hud;
             wine_nx_fps_counter = settings.dxvk_hud != 0;
             wine_nx_graphics_configure( launcher_frame_limits[settings.frame_limit], settings.vsync );
+            wine_nx_low_latency = settings.low_latency;
             wine_nx_upscaling_configure( settings.upscaling, launcher_sharpness_values[settings.upscaling_sharpness] );
             wine_nx_gl_postfx_configure( settings.anti_aliasing, settings.upscaling,
                                          launcher_sharpness_values[settings.upscaling_sharpness] );
@@ -6053,6 +6066,9 @@ int main( int argc, char **argv )
     log_wine_mono();
     log_line( "[INIT] FPSLocker %s (fpslocker)%s", wine_nx_fpslocker ? "on" : "off",
               wine_nx_fpslocker ? ": the frame rate goes to it, its target and display sync come back" : "" );
+    log_line( "[INIT] low latency %s (low-latency)%s", wine_nx_low_latency ? "on" : "off",
+              wine_nx_low_latency ? ": an OpenGL frame begins as late as it can still be shown at the next "
+              "refresh, one frame queued ahead of the GPU for wined3d and DXVK" : "" );
     log_line( "[INIT] yield backoff %s (yield-backoff)%s", wine_nx_yield_backoff ? "on" : "off",
               wine_nx_yield_backoff ? ": after 2 ms of quick Sleep(0) or SwitchToThread, each sleeps 100 us" : "" );
     log_line( "[TARGET] %s", target );

@@ -2741,6 +2741,8 @@ void CDECL wined3d_device_set_max_frame_latency(struct wined3d_device *device, u
 
     if (!latency)
         latency = 3;
+    if (wined3d_settings.max_frame_latency && latency > wined3d_settings.max_frame_latency)
+        latency = wined3d_settings.max_frame_latency;
 
     device->max_frame_latency = latency;
     for (i = 0; i < device->swapchain_count; ++i)
@@ -5648,6 +5650,8 @@ HRESULT wined3d_device_init(struct wined3d_device *device, struct wined3d *wined
     }
 
     device->max_frame_latency = 3;
+    if (wined3d_settings.max_frame_latency && device->max_frame_latency > wined3d_settings.max_frame_latency)
+        device->max_frame_latency = wined3d_settings.max_frame_latency;
 
     if (!(device->cs = wined3d_cs_create(device, levels, level_count)))
     {

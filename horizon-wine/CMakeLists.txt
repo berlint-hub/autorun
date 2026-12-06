@@ -659,6 +659,7 @@ add_executable(wine-nx-runtime
     source/carafe_waits.c
     source/carafe_fex_stats.c
     source/frame_pacing.c
+    source/low_latency.c
     source/orchestrator.c
     source/orchestrator_policy.c
     source/saltynx.c
@@ -809,8 +810,8 @@ set_source_files_properties(source/forwarder.c source/carafe_hid.c
     source/carafe_draw.c source/carafe_text.c
     source/carafe_settings.c source/carafe_registry.c source/carafe_menu.c
     source/carafe_diag.c source/carafe_bench.c source/carafe_waits.c source/carafe_fex_stats.c
-    source/frame_pacing.c source/carafe_lock_boost.c source/carafe_mesa.c source/orchestrator.c source/orchestrator_policy.c
-    source/saltynx.c
+    source/frame_pacing.c source/low_latency.c source/carafe_lock_boost.c source/carafe_mesa.c source/orchestrator.c
+    source/orchestrator_policy.c source/saltynx.c
     PROPERTIES COMPILE_OPTIONS "-std=gnu11")
 set_property(SOURCE source/carafe_hid.c ../dlls/winebus.sys/hid.c APPEND PROPERTY
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../dlls/winebus.sys")
@@ -958,6 +959,9 @@ target_link_options(wine-nx-runtime PRIVATE -Wl,--gc-sections -Wl,--wrap=svcCrea
     -Wl,--wrap=virtmemFindStack -Wl,--wrap=virtmemAddReservation -Wl,--wrap=virtmemRemoveReservation
     -Wl,--wrap=main -Wl,--wrap=wine_nx_osk_visible -Wl,--wrap=wine_nx_osk_generation
     -Wl,--wrap=wine_nx_osk_frame -Wl,--wrap=wine_nx_osk_copy -Wl,--wrap=wine_nx_compositor_cursor)
+# Low latency (source/low_latency.c): the display libnx opens, for its vsync
+# event, and each frame queued for the screen, with its GPU fence.
+target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=viOpenDisplay -Wl,--wrap=nwindowQueueBuffer)
 # Carafe's diagnostics (source/carafe_diag.c, carafe_waits.c): the stall report
 # also prints the server's last events and the alertable waits, the thread
 # report the frame rate, the clocks and, with the profiler on, what each thread

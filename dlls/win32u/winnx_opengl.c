@@ -875,10 +875,12 @@ static void nx_screen_clear( void )
  * the panel at the target or a multiple of it (display sync puts it there),
  * the swap interval that many refreshes; otherwise the frame waits for its
  * time. With no target the program's own interval is back (INT_MIN until Wine
- * first set one: the surface's is left as it is). */
+ * first set one: the surface's is left as it is). Returns the frame's swap
+ * interval, 1 when it was never set (EGL's own), or 0 when FPSLocker made it
+ * wait for its time. */
 static uint64_t nx_fps_lock_due;  /* 100 ns */
 
-static void nx_fps_lock_frame( struct opengl_drawable *base )
+static int nx_fps_lock_frame( struct opengl_drawable *base )
 {
     int target = &wine_nx_fps_lock_target ? __atomic_load_n( &wine_nx_fps_lock_target, __ATOMIC_ACQUIRE ) : 0;
     int panel = &wine_nx_fps_lock_panel ? __atomic_load_n( &wine_nx_fps_lock_panel, __ATOMIC_RELAXED ) : 0;
@@ -894,7 +896,7 @@ static void nx_fps_lock_frame( struct opengl_drawable *base )
     if (target <= 0 || multiple)
     {
         nx_fps_lock_due = 0;
-        return;
+        return interval < 0 ? 1 : interval;
     }
     if ((wait = fpslocker_pace( &nx_fps_lock_due, horizon_interrupt_time(), 10000000ull / target )))
     {
@@ -902,19 +904,25 @@ static void nx_fps_lock_frame( struct opengl_drawable *base )
 
         nanosleep( &delay, NULL );
     }
+    return 0;
 }
+
+/* Low latency (the runtime's low_latency.c): after a frame went to the screen,
+ * the program's thread waits for the frame after it to have its turn. */
+extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));
 
 static void nx_screen_fit( struct opengl_drawable *base );
 
 static BOOL nx_drawable_swap( struct opengl_drawable *base )
 {
     unsigned long long start;
+    int interval;
     BOOL ret;
 
     if (!impl_from_opengl_drawable( base )->screen)
         return funcs->p_eglSwapBuffers( egl->display, base->surface );
     nx_osk_draw( base );
-    nx_fps_lock_frame( base );
+    interval = nx_fps_lock_frame( base );
     start = horizon_interrupt_time();
     ret = funcs->p_eglSwapBuffers( egl->display, base->surface );
     start = horizon_interrupt_time() - start;
@@ -935,6 +943,7 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
         if (clears) nx_screen_clear();
     }
     if (ret) nx_screen_fit( base );
+    if (ret && wine_nx_low_latency_frame) wine_nx_low_latency_frame( interval );
     return ret;
 }
 

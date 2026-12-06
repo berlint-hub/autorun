@@ -474,6 +474,9 @@ struct wined3d_settings
     unsigned int cs_multithreaded;
     unsigned int cs_spin_count;
     unsigned int explicit_buffer_flush;
+    /* The most presents a program may be ahead of the command stream thread,
+     * whatever it asks for; 0 as it asks (Wine-NX's low latency sets 1). */
+    unsigned int max_frame_latency;
     unsigned int max_gl_version;
     unsigned short pci_vendor_id;
     unsigned short pci_device_id;

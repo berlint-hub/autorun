@@ -348,6 +348,7 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
     {
         get_config_key_dword(hkey, appkey, env, "cs_spin_count", &wined3d_settings.cs_spin_count);
         get_config_key_dword(hkey, appkey, env, "explicit_buffer_flush", &wined3d_settings.explicit_buffer_flush);
+        get_config_key_dword(hkey, appkey, env, "max_frame_latency", &wined3d_settings.max_frame_latency);
         if (!get_config_key_dword(hkey, appkey, env, "csmt", &wined3d_settings.cs_multithreaded))
             ERR_(winediag)("Setting multithreaded command stream to %#x.\n", wined3d_settings.cs_multithreaded);
         if (!get_config_key_dword(hkey, appkey, env, "MaxVersionGL", &tmpvalue))

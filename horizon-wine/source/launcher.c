@@ -1812,7 +1812,7 @@ enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_GL_THREAD, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
-    ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
+    ROW_LOW_LATENCY, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
     ROW_ANTI_ALIASING, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY, ROW_TEXTURE_OPTIMIZATIONS,
     ROW_AUDIO_PROFILE,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS,
@@ -2847,6 +2847,15 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             row->on = p->settings.vsync;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.vsync ? "Enabled" : "Disabled" );
 
+            ADD_ROW( ROW_LOW_LATENCY, SECTION_GRAPHICS, "Low latency",
+                     "Like NVIDIA Reflex: an OpenGL game begins each frame as late as it can still be shown at the "
+                     "next refresh, so what you press reaches the screen a frame or more sooner, and wined3d and "
+                     "DXVK queue one frame ahead, not three. With VSync at the display's rate; a game slower than "
+                     "the screen is never held back." );
+            row->kind = UI_ROW_SWITCH;
+            row->on = p->settings.low_latency;
+            snprintf( row->value, sizeof(row->value), "%s", p->settings.low_latency ? "Enabled" : "Disabled" );
+
             ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",
                      "Smooths jagged edges over an OpenGL game's picture before it is shown. FXAA costs about a "
                      "millisecond of the GPU a frame and softens the picture slightly. CMAA2 smooths only clear "
@@ -3380,6 +3389,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             save_program_settings( l, p );
             break;
         }
+
+        case ROW_LOW_LATENCY:
+            p->settings.low_latency = action == UI_ACTION_RESET ? 1 : !p->settings.low_latency;
+            save_program_settings( l, p );
+            break;
 
         case ROW_ANTI_ALIASING:
             if (action == UI_ACTION_RESET) p->settings.anti_aliasing = 0;

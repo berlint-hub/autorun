@@ -404,11 +404,32 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.audio_profile = 0;
 
+    /* Low latency: on unless the file says 0; the launcher's DXVK lines then
+     * queue one frame, before the game's options and its dxvk.conf. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.low_latency == 1 );
+    settings.dxvk_hud = settings.frame_limit = 0;
+    assert( launcher_dxvk_config( &settings, config, sizeof(config) ) );
+    assert( !strcmp( config, "dxgi.syncInterval = 1\nd3d9.presentInterval = 1\n"
+                             "dxgi.maxFrameLatency = 1\nd3d9.maxFrameLatency = 1\n" ) );
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "low-latency" ) );
+    settings.low_latency = 0;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "low-latency=0\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.low_latency == 0 );
+    assert( launcher_dxvk_config( &settings, config, sizeof(config) ) && !strstr( config, "maxFrameLatency" ) );
+    load_text( &kv, "low-latency=1\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.low_latency == 1 );
+    /* Cut short: refused, not half written. */
+    assert( !launcher_dxvk_config( &settings, config, 60 ) );
+
     snprintf( path, sizeof(path), "%s/game.wine-nx.txt", dir );
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = 1;
-    settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
+    settings.vsync = settings.low_latency = settings.lsfg_performance = settings.lsfg_flow = 1;
     settings.verbose = settings.profile = settings.framebuffer = settings.picture_mode = -1;
     strcpy( settings.title, "Need for Speed" );
     settings.hidden = 1;
@@ -429,7 +450,7 @@ static void test_settings( const char *dir )
     settings.fex = settings.four_cores = 1;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = settings.picture_mode = -1;
-    settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
+    settings.vsync = settings.low_latency = settings.lsfg_performance = settings.lsfg_flow = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strcmp( kv.text, "# written by hand\n" ) );
     assert( launcher_kv_save( &kv, path ) && !access( path, F_OK ) );
     load_text( &kv, "" );
@@ -464,7 +485,7 @@ static void test_reset(void)
                     "sync=horizon\ncpu=box64\nfex-build=carafe\nfour-cores=0\nlazy-file-views=1\nlarge-address-aware=1\ngl-old-extensions=1\ngl-thread=1\n"
                     "orchestrator=1\nlock-boost=1\nserver-pool=1\nwindows=framebuffer\npicture=edges\n"
                     "video-memory=512\nmemory=1536\n"
-                    "mode-emulation=0\ngraphics-driver=zink\nd3d=wine\ndxvk-hud=fps\nvsync=0\nlsfg=1\n"
+                    "mode-emulation=0\ngraphics-driver=zink\nd3d=wine\ndxvk-hud=fps\nvsync=0\nlow-latency=0\nlsfg=1\n"
                     "large-pages=1\nyield-backoff=0\nfpslocker=0\nverbose=1\nprofile=0\nFEX_TSOENABLED=1\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.gl_thread == 1 && settings.gl_old_extensions == 1 );
@@ -485,7 +506,8 @@ static void test_reset(void)
             !strstr( kv.text, "large-pages" ) && !strstr( kv.text, "yield-backoff" ) && !strstr( kv.text, "verbose" ) &&
             !strstr( kv.text, "fpslocker" ) && !strstr( kv.text, "large-address" ) && !strstr( kv.text, "gl-old" ) &&
             !strstr( kv.text, "gl-thread" ) && !strstr( kv.text, "video-memory" ) && !strstr( kv.text, "memory=" ) &&
-            !strstr( kv.text, "d3d=" ) && !strstr( kv.text, "cpu=" ) && !strstr( kv.text, "lsfg" ) );
+            !strstr( kv.text, "d3d=" ) && !strstr( kv.text, "cpu=" ) && !strstr( kv.text, "lsfg" ) &&
+            !strstr( kv.text, "low-latency" ) );
 
     /* An empty file stays empty but for what the defaults always write. */
     kv = empty;
