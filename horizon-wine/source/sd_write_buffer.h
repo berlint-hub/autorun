@@ -15,7 +15,8 @@
  * periodic flush does not cut a save in two and send every length that falls
  * before the cut on its own. The caller drops the window before anything that
  * reads the file or moves its position on the card: a read, a seek from the
- * end, ftruncate, fsync or closing it, and opening, renaming or deleting it.
+ * end, ftruncate or fsync, and opening, renaming or deleting it. Closing it
+ * sends the window, or hands it on to be sent later (sd_write_detach).
  * It only holds writes for a file open once and not for appending (sd_cache.c).
  *
  * Pure logic, so tests/sd_write_buffer.c can drive it on the host.
@@ -153,6 +154,22 @@ static inline int sd_write_take( struct sd_write_buffer **list, void *key, long 
     }
     wb->pos = pos + (long long)len;
     return 1;
+}
+
+/* Takes the buffer of key off the list without freeing it, for its bytes to
+ * be sent later under another key (a close sd_cache.c sends later). */
+static inline struct sd_write_buffer *sd_write_detach( struct sd_write_buffer **list, void *key )
+{
+    struct sd_write_buffer **prev, *wb;
+
+    for (prev = list; (wb = *prev); prev = &wb->next)
+    {
+        if (wb->key != key) continue;
+        *prev = wb->next;
+        wb->next = NULL;
+        return wb;
+    }
+    return NULL;
 }
 
 /* Frees the buffer of a file being closed; what it held has to be sent first. */

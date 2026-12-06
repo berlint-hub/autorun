@@ -353,9 +353,33 @@ static void test_two_files(void)
     free( two );
 }
 
+/* A file closed with bytes held: its buffer leaves the list, and is sent
+ * later under another key (sd_cache.c's parked closes). */
+static void test_detach(void)
+{
+    struct sd_write_buffer *list = NULL, *wb;
+    struct fake_card *card = new_card();
+    int key_one, key_two, later;
+    char a = 'a', b = 'b';
+
+    program_write( &list, card, &key_one, &a, 1 );
+    program_write( &list, card, &key_two, &b, 1 );
+    assert( !sd_write_detach( &list, &later ) );
+    wb = sd_write_detach( &list, &key_one );
+    assert( wb && !wb->next && !sd_write_find( list, &key_one ) && sd_write_find( list, &key_two ) );
+    wb->key = &later;
+    assert( !sd_write_flush( wb, out, card ) && card->requests == 1 && card->data[0] == 'a' );
+    free( wb->data );
+    free( wb );
+    sd_write_forget( &list, &key_two );
+    assert( !list );
+    free( card );
+}
+
 int main(void)
 {
     test_value_at_a_time();
+    test_detach();
     test_mixed_sizes_keep_order();
     test_fill_in_lengths();
     test_periodic_flush_mid_save();
