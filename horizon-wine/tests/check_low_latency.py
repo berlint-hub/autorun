@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Low latency, as NVIDIA's Reflex, across the tree: what feeds it on the
 console (source/low_latency.c), where the program's thread waits (win32u's
-OpenGL swap), the [LATENCY] line, the program's setting in the launcher, the
-runtime and Carafe's menu, and the queue of frames wined3d and DXVK keep. The
-controller itself is tests/low_latency.c's."""
+OpenGL swap, Direct3D's present in wined3d and Carafe's DXVK), the [LATENCY]
+line, the program's setting in the launcher, the runtime and Carafe's menu,
+and the queue of frames wined3d and DXVK keep. The controller itself is
+tests/low_latency.c's."""
 import re
 from pathlib import Path
 
@@ -21,6 +22,13 @@ gl = (root / 'dlls/win32u/winnx_opengl.c').read_text()
 d3d_main = (root / 'dlls/wined3d/wined3d_main.c').read_text()
 d3d_device = (root / 'dlls/wined3d/device.c').read_text()
 d3d_private = (root / 'dlls/wined3d/wined3d_private.h').read_text()
+d3d_swapchain = (root / 'dlls/wined3d/swapchain.c').read_text()
+d3d_make = (root / 'dlls/wined3d/Makefile.in').read_text()
+ntuser = (root / 'include/ntuser.h').read_text()
+sysparams = (root / 'dlls/win32u/sysparams.c').read_text()
+wow64 = (root / 'dlls/wow64win/user.c').read_text()
+dxvk = (root / 'carafe/dlls/dxvk/0023-dxvk-wine-nx-low-latency-at-the-present.patch').read_text()
+versions = (root / 'carafe/dlls/versions.txt').read_text()
 
 
 def body(text, start):
@@ -63,13 +71,29 @@ assert 'threadCreate( thread, entry, NULL, NULL, 0x4000, 0x24, 2 )' in glue
 
 # The program's thread: nothing unless the setting is on and the frame's swap
 # interval is 1; at most LOW_LATENCY_GPU_WAIT refreshes waiting for the GPU,
-# and at most two refreshes for its turn (low_latency_begin).
+# and at most two refreshes for its turn (low_latency_begin). Frames handed
+# over at Direct3D's present and not yet queued count as the GPU's.
+pace = body(glue, 'static void ll_pace( int64_t handed, int on, int present )')
+assert pace.index('ll_state = 2;') < pace.index('state = ll_start();')  # starting is not failing
+assert 'if (ll_state != 1)' in pace
+assert 'condvarWaitTimeout( &ll_ready_wake, &ll_lock' in pace
+assert 'low_latency_begin( &ll, handed, now, ll_in_flight() )' in pace
+assert pace.index('mutexUnlock( &ll_lock );\n    if (begin > now) svcSleepThread(') > 0
+assert 'll_pending_tail = ll_pending_head;' in pace[:pace.index('if (!ll_state)')]
+assert 'll_pending[ll_pending_head++ % LOW_LATENCY_PENDING] = handed;' in pace
+assert 'if (!present) ll.lag = 0;' in pace  # an OpenGL swap's frames have no hand-over
+assert 'return (ll_head - ll_tail) + (ll_pending_head - ll_pending_tail);' in body(glue, 'static unsigned int ll_in_flight(')
+assert 'low_latency_queued( &ll, ll_pending[ll_pending_tail++ % LOW_LATENCY_PENDING], queued );' in queue
+assert 'int64_t gpu_target = done - ll->cpu - ll->lag - (ll->ms + 2 * ll->cpu_jitter);' in header
 frame = body(glue, 'void wine_nx_low_latency_frame( int interval )')
 assert "__atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1" in frame
-assert frame.index('ll_state = -1;') < frame.index('state = ll_start();')
-assert 'condvarWaitTimeout( &ll_ready_wake, &ll_lock' in frame
-assert 'low_latency_begin( &ll, handed, now, ll_head - ll_tail )' in frame
-assert frame.index('mutexUnlock( &ll_lock );\n    if (begin > now) svcSleepThread(') > 0
+# Under Direct3D's present, wined3d's own swap only says its interval.
+assert frame.index('ll_swap_interval = interval;') < frame.index('handed - ll_present_last <') < frame.index('ll_pace( handed, on, 0 );')
+present = body(glue, 'int wine_nx_low_latency_present( unsigned long interval )')
+assert "__atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1" in present
+assert present.index('if (ll_state < 0)') < present.index('return 0;') < present.index('ll_pace( handed, on, 1 );')
+assert 'll_swap_interval != 1)\n        on = 0;' in present
+assert present.rstrip().endswith('return 1;')
 assert 'if (gpu_target > now + 2 * period) gpu_target = now + 2 * period;' in header
 assert 'if (target - now > 2 * period) target = now + period;' in header
 
@@ -78,6 +102,44 @@ swap = body(gl, 'static BOOL nx_drawable_swap( struct opengl_drawable *base )')
 assert 'interval = nx_fps_lock_frame( base );' in swap
 assert swap.index('nx_screen_fit( base );') < swap.index('wine_nx_low_latency_frame( interval );')
 assert 'extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));' in gl
+
+# Direct3D's present asks for the wait on the program's thread through
+# win32u's NtUserCallOneParam with a code of Wine-NX's own, which wow64win
+# passes on as any other; win32u answers with the code when the runtime took
+# it, and wined3d and DXVK stop asking when it did not.
+assert '    NtUserCallOneParam_WineNxLowLatencyPresent = 0x4e584c4c,\n};' in ntuser
+assert 'extern int wine_nx_low_latency_present( unsigned long interval ) __attribute__((weak));' in sysparams
+call = body(sysparams, 'ULONG_PTR WINAPI NtUserCallOneParam( ULONG_PTR arg, ULONG code )')
+assert ('case NtUserCallOneParam_WineNxLowLatencyPresent:\n        return wine_nx_low_latency_present && '
+        'wine_nx_low_latency_present( arg ) ? code : 0;') in call
+assert 'return NtUserCallOneParam( arg, code );' in body(wow64, 'NTSTATUS WINAPI wow64_NtUserCallOneParam( UINT *args )')
+asked = body(d3d_swapchain, 'static void swapchain_low_latency_present(unsigned int swap_interval)')
+assert 'if (NtUserCallOneParam(swap_interval, NtUserCallOneParam_WineNxLowLatencyPresent)\n            != NtUserCallOneParam_WineNxLowLatencyPresent)\n        unavailable = TRUE;' in asked
+d3d_present = body(d3d_swapchain, 'HRESULT CDECL wined3d_swapchain_present(')
+assert d3d_present.index('wined3d_cs_emit_present(') < d3d_present.rindex('wined3d_mutex_unlock();') < d3d_present.index('swapchain_low_latency_present(swap_interval);')
+assert '#include "ntuser.h"' in d3d_swapchain
+assert re.search(r'^IMPORTS\s*=.*\bwin32u\b', d3d_make, re.M)
+# Carafe's DXVK: the same code, after SyncFrameLatency in D3D9's and DXGI's
+# present, unless DXVK's own latency control waits; with D3D9's front end the
+# front end the program feeds waits and its workers' presents do not.
+assert 'constexpr uint32_t LowLatencyPresentCall = 0x4e584c4cu;' in dxvk
+assert '+    if (s_call(syncInterval, LowLatencyPresentCall) != LowLatencyPresentCall)\n+      s_off.store(true' in dxvk
+assert '::GetProcAddress(ntdll, "wine_nx_user_shared_data")' in dxvk
+def hunk(patch, path):
+    part = patch[patch.index('diff -ruN a/' + path + ' '):]
+    end = part.find('\ndiff -ruN ', 1)
+    return part if end < 0 else part[:end]
+d9 = hunk(dxvk, 'src/d3d9/d3d9_swapchain.cpp')
+assert d9.index(' SyncFrameLatency();') < d9.index('+    if (!m_latencyTracker && status == VK_SUCCESS && !m_parent->OnFrontEndWorker())\n+      nx::lowLatencyPresent(SyncInterval);')
+assert '+    nx::lowLatencyInterval().store(m_latencyTracker ? -1 : int32_t(SyncInterval)' in d9
+front = hunk(dxvk, 'src/d3d9/d3d9_front_end.cpp')
+wait = front.index('+    if (HRESULT(m_lastPresent.load()) == D3D_OK && !m_device->OnFrontEndWorker()) {')
+assert front.index('\n     if (++m_statFrames >= ReportFrames)\n       Report();', wait) > wait  # Present's end
+assert '+        nx::lowLatencyPresent(uint32_t(interval));' in front
+assert '+    bool OnFrontEndWorker() const {' in hunk(dxvk, 'src/d3d9/d3d9_device.h')
+d11 = hunk(dxvk, 'src/d3d11/d3d11_swapchain.cpp')
+assert d11.index(' SyncFrameLatency();') < d11.index('+    if (hr == S_OK && !m_latency)\n+      nx::lowLatencyPresent(SyncInterval);')
+assert re.search(r'^dxvk=3\.1\.1-(\d+)$', versions, re.M) and int(re.search(r'^dxvk=3\.1\.1-(\d+)$', versions, re.M)[1]) >= 2
 
 # The [LATENCY] line follows [FRAMES] every report.
 report = body(diag, 'static void reportFramePacing(void)')
@@ -120,5 +182,5 @@ d3d = re.findall(r'"WINE_D3D_CONFIG=([^"\\]*)\\0"', block)
 assert len(d3d) == 1 and 'max_frame_latency' not in d3d[0], d3d
 
 print('low latency: libnx\'s display and queue wrapped, fences and refreshes on their own threads, the program\'s '
-      'thread after its OpenGL swap, [LATENCY] after [FRAMES], the setting in the launcher, the runtime and '
-      'Carafe\'s menu, one frame queued for wined3d and DXVK')
+      'thread after its OpenGL swap and at Direct3D\'s present (wined3d, Carafe\'s DXVK), [LATENCY] after '
+      '[FRAMES], the setting in the launcher, the runtime and Carafe\'s menu, one frame queued for wined3d and DXVK')

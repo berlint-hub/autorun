@@ -39,6 +39,11 @@
  *   frame misses. A frame queued behind another that was shown at a refresh
  *   before it was ready waited for nothing: a GPU that takes most of a refresh
  *   queues so every frame.
+ * - Direct3D (wined3d, DXVK) hands a frame over at its present on the
+ *   program's thread, and a thread of its own takes it to the screen's queue
+ *   a while later. The program's thread waits at its present then, which is
+ *   before it reads its input, as Reflex has it (low_latency_queued says how
+ *   long frames take from there to the queue, the GPU's turn counts it).
  *
  * Times are in the clock's units, ms of them a millisecond (the system tick
  * on the console, 19200 a millisecond).
@@ -90,6 +95,8 @@ struct low_latency
     /* The program's thread. */
     int64_t began;            /* when the latest frame began */
     int64_t cpu, cpu_jitter;  /* from a frame's beginning to its hand-over, and how much that varies */
+    int64_t lag;              /* from a hand-over at Direct3D's present to the frame queued; 0 none */
+    unsigned int presents;    /* counted: turns taken at Direct3D's present */
 };
 
 /* Frames in a row that kept the GPU busy, one queued before the one before
@@ -257,14 +264,28 @@ static inline int low_latency_ready( struct low_latency *ll, int64_t queued, int
     return behind;
 }
 
+/* A frame Direct3D handed over at its present, at handed, was queued for the
+ * screen at queued: the time between, Direct3D's own threads at it, comes
+ * before the GPU has it. One that took longer than four refreshes was not
+ * that frame's. */
+static inline void low_latency_queued( struct low_latency *ll, int64_t handed, int64_t queued )
+{
+    int64_t sample = queued - handed;
+
+    if (!ll->period || sample < 0 || sample >= 4 * ll->period) return;
+    ll->lag = ll->lag ? ll->lag + (sample - ll->lag) / 8 : sample;
+}
+
 /* The program's thread handed a frame over at handed and, past any wait for
  * the GPU, may go on at now, when the GPU has in_flight frames queued for the
  * screen still to do. Returns when the frame after it may begin, now when at
  * once:
  * - its turn, a refresh after the one before it, moved by the correction;
  * - while the GPU is slower than the program (frames keep it busy one after
- *   another), late enough too that the frame is handed over just before the
- *   GPU is done with those, as it would otherwise wait for it in a queue. */
+ *   another), late enough too that the frame is queued just before the GPU
+ *   is done with those (handed over the lag before), as it would otherwise
+ *   wait for it in a queue. in_flight then counts frames handed over and not
+ *   yet queued too, where there are such (Direct3D). */
 static inline int64_t low_latency_begin( struct low_latency *ll, int64_t handed, int64_t now,
                                          unsigned int in_flight )
 {
@@ -318,7 +339,7 @@ static inline int64_t low_latency_begin( struct low_latency *ll, int64_t handed,
     if (ll->back_to_back >= LOW_LATENCY_GPU_BOUND && ll->gpu_frame && in_flight)
     {
         int64_t done = ll->last_ready + (int64_t)in_flight * ll->gpu_frame;
-        int64_t gpu_target = done - ll->cpu - (ll->ms + 2 * ll->cpu_jitter);
+        int64_t gpu_target = done - ll->cpu - ll->lag - (ll->ms + 2 * ll->cpu_jitter);
 
         if (gpu_target > now + 2 * period) gpu_target = now + 2 * period;
         if (gpu_target > result)
@@ -338,7 +359,8 @@ static inline int64_t low_latency_begin( struct low_latency *ll, int64_t handed,
 }
 
 /* The line for the frames since the last one, which it starts counting
- * again; 0 when there were none. queued: frames queued to the screen in that
+ * again; 0 when there were none. It ends with how many turns Direct3D took
+ * at its present, where it did. queued: frames queued to the screen in that
  * time, of them behind queued behind another, whether or not low latency is
  * on. on: whether it is; then what counts is the frames that waited behind
  * another for a refresh (low_latency_ready). */
@@ -363,6 +385,15 @@ static inline int low_latency_report( struct low_latency *ll, int on, unsigned i
                            ll->readies ? (double)ll->slack_total / ll->readies / ms : 0.0,
                            (double)low_latency_margin( ll ) / ms, (double)ll->jitter / ms,
                            ll->behind, queued, ll->drains, ll->misses, (double)ll->period / ms );
+    if (on && ll->frames && ll->presents && length > 0 && (size_t)length < size)
+    {
+        /* Direct3D took the turns at its present on the program's thread. */
+        int more = snprintf( line + length, size - length, "; %u at Direct3D's present, queued %.1f ms after it",
+                             ll->presents, (double)ll->lag / ms );
+
+        if (more > 0) length += more;
+    }
+    ll->presents = 0;
     ll->frames = ll->slept = ll->late = ll->readies = ll->behind = ll->drains = ll->misses = ll->held = 0;
     ll->slept_total = ll->slack_total = 0;
     return length > 0;

@@ -7837,6 +7837,10 @@ ULONG_PTR WINAPI NtUserCallNoParam( ULONG code )
     }
 }
 
+/* Wine-NX: the runtime's low latency, at Direct3D's present on the program's
+ * thread (low_latency.c); 0 when it cannot be had. */
+extern int wine_nx_low_latency_present( unsigned long interval ) __attribute__((weak));
+
 /***********************************************************************
  *	     NtUserCallOneParam    (win32u.@)
  */
@@ -7891,6 +7895,9 @@ ULONG_PTR WINAPI NtUserCallOneParam( ULONG_PTR arg, ULONG code )
     /* temporary exports */
     case NtUserGetDeskPattern:
         return get_entry( &entry_DESKPATTERN, 256, (WCHAR *)arg );
+
+    case NtUserCallOneParam_WineNxLowLatencyPresent:
+        return wine_nx_low_latency_present && wine_nx_low_latency_present( arg ) ? code : 0;
 
     default:
         FIXME( "invalid code %u\n", code );

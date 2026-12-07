@@ -42,6 +42,7 @@ struct program
 {
     int64_t cpu, lag, gpu, noise, hitch, latch, wake, period, period2, change_at;
     int hitch_every, images, on;
+    int present;   /* handed over at Direct3D's present: frames on their way to the queue count as in flight */
 };
 
 /* What a run came to, over the frames past the first SKIP. */
@@ -58,19 +59,21 @@ struct run
 };
 
 static int64_t refreshes[8000];
-static int64_t begin[FRAMES], queued[FRAMES], ready[FRAMES], shown[FRAMES];
+static int64_t begin[FRAMES], handed_at[FRAMES], queued[FRAMES], ready[FRAMES], shown[FRAMES];
 static int behind[FRAMES];
 
 /* Frames up to the i-th queued for the screen by t and not ready, and the
  * first of them. */
-static unsigned int in_flight( int i, int64_t t, int *first )
+/* Frames the GPU has yet to finish at t, of those up to i: queued, and with
+ * pending also those handed over and on their way to the queue. */
+static unsigned int in_flight( int i, int64_t t, int *first, int pending )
 {
     unsigned int count = 0;
 
     *first = -1;
     for (; i >= 0 && ready[i] > t; i--)
     {
-        if (queued[i] > t) continue;
+        if ((pending ? handed_at[i] : queued[i]) > t) continue;
         count++;
         *first = i;
     }
@@ -80,7 +83,7 @@ static unsigned int in_flight( int i, int64_t t, int *first )
 static void simulate( const struct program *prog, struct low_latency *ll, struct run *out )
 {
     int64_t now = 0, total = 0, period, handed, t;
-    unsigned int vsyncs_fed = 0, readies_fed = 0, late = 0, slept = 0, held = 0, k, count = 0, gpu_frames;
+    unsigned int vsyncs_fed = 0, readies_fed = 0, lags_fed = 0, late = 0, slept = 0, held = 0, k, count = 0, gpu_frames;
     int i, first_in_flight;
 
     memset( out, 0, sizeof(*out) );
@@ -104,6 +107,7 @@ static void simulate( const struct program *prog, struct low_latency *ll, struct
          * on the screen. */
         if (prog->images && i >= prog->images - 1 && handed < shown[i - prog->images + 1])
             handed = shown[i - prog->images + 1];
+        handed_at[i] = handed;
         queued[i] = handed + prog->lag;
         ready[i] = (i && ready[i - 1] > queued[i] ? ready[i - 1] : queued[i]) + gpu;
         /* At each refresh the compositor takes the oldest frame ready by its
@@ -138,8 +142,15 @@ static void simulate( const struct program *prog, struct low_latency *ll, struct
         /* With low latency the program's thread waits, after handing a frame
          * over, while the GPU has two to do (source/low_latency.c). */
         t = handed;
-        while (prog->on && (gpu_frames = in_flight( i, t, &first_in_flight )) >= 2) t = ready[first_in_flight];
-        gpu_frames = in_flight( i, t, &first_in_flight );
+        while (prog->on && (gpu_frames = in_flight( i, t, &first_in_flight, prog->present )) >= 2)
+            t = ready[first_in_flight];
+        gpu_frames = in_flight( i, t, &first_in_flight, prog->present );
+        /* Direct3D's frames, as the console hears of them queued. */
+        while (prog->present && lags_fed <= (unsigned int)i && queued[lags_fed] <= t)
+        {
+            low_latency_queued( ll, handed_at[lags_fed], queued[lags_fed] );
+            lags_fed++;
+        }
         /* What the console's threads hear of by then, in order: the
          * refreshes, a little after them, and the frames' readiness. */
         for (;;)
@@ -563,6 +574,40 @@ static void test_latch(void)
     assert( on.repeats <= off.repeats + on.frames / 50 );
 }
 
+/* Direct3D: the program's thread hands frames over at its present, and
+ * wined3d's command stream or DXVK's threads take them on to the screen's
+ * queue some milliseconds later. */
+static void test_d3d(void)
+{
+    struct program prog = { .cpu = 5 * MS, .lag = 6 * MS, .gpu = 8 * MS, .noise = 2 * MS, .wake = MS / 5,
+                            .period = P60, .images = 3, .present = 1 };
+    struct low_latency ll;
+    struct run off, on;
+
+    compare( "Direct3D, queued 6 ms on", prog, &off, &on, &ll );
+    assert( on.latency < off.latency - 20 && on.latency < 27 );
+    assert( on.repeats <= off.repeats + on.frames / 100 );
+    assert( on.waited <= on.frames / 50 );
+    assert( ll.lag > 5 * MS && ll.lag < 7 * MS );
+}
+
+/* The same with the GPU slower than the screen: the frames on their way to
+ * the queue count as the GPU's, and the turn makes up for the way. */
+static void test_d3d_gpu_bound(void)
+{
+    struct program prog = { .cpu = 4 * MS, .lag = 5 * MS, .gpu = 22 * MS, .noise = MS, .wake = MS / 5,
+                            .period = P60, .images = 3, .present = 1 };
+    struct low_latency ll;
+    struct run off, on;
+
+    compare( "Direct3D, GPU slower", prog, &off, &on, &ll );
+    assert( on.latency < off.latency - 20 && on.latency < 43 );
+    assert( on.repeats <= off.repeats + on.frames / 100 );
+    assert( on.held >= on.frames / 2 );
+    /* Handed over the way to the queue before the GPU is free: none late. */
+    assert( on.late <= on.frames / 50 );
+}
+
 /* The panel goes from 60 to 50 Hz (display sync) half way. */
 static void test_rate_change(void)
 {
@@ -580,7 +625,8 @@ static void test_rate_change(void)
 static void test_report(void)
 {
     struct low_latency ll;
-    char line[512];
+    char line[512], *part;
+    size_t cut;
     int64_t base = 100 * (int64_t)P60;
 
     low_latency_init( &ll, MS );
@@ -608,6 +654,48 @@ static void test_report(void)
     /* Cut short, not over the end. */
     assert( low_latency_report( &ll, 0, 10, 0, line, 16 ) );
     assert( strlen( line ) == 15 );
+    /* Turns taken at Direct3D's present: said at the end, and counted again. */
+    assert( low_latency_begin( &ll, base + 6 * P60, base + 6 * P60, 0 ) );
+    ll.presents = 1;
+    low_latency_queued( &ll, base + 6 * P60, base + 6 * P60 + 6 * MS );
+    assert( low_latency_report( &ll, 1, 1, 0, line, sizeof(line) ) );
+    assert( strstr( line, "; refresh 16.67 ms; 1 at Direct3D's present, queued 6.0 ms after it" ) );
+    assert( !ll.presents && ll.lag == 6 * MS );
+    /* None at it: the line as it was. */
+    assert( low_latency_begin( &ll, base + 7 * P60, base + 7 * P60, 0 ) );
+    assert( low_latency_report( &ll, 1, 1, 0, line, sizeof(line) ) );
+    assert( strstr( line, "; refresh 16.67 ms" ) && !strstr( line, "Direct3D" ) );
+    /* Cut short in the part for Direct3D, not over the end. */
+    assert( low_latency_begin( &ll, base + 8 * P60, base + 8 * P60, 0 ) );
+    ll.presents = 1;
+    assert( low_latency_report( &ll, 1, 1, 0, line, sizeof(line) ) );
+    assert( (part = strstr( line, "; 1 at Direct3D" )) );
+    cut = part - line + 6;
+    assert( low_latency_begin( &ll, base + 9 * P60, base + 9 * P60, 0 ) );
+    ll.presents = 1;
+    assert( low_latency_report( &ll, 1, 1, 0, line, cut ) );
+    assert( strlen( line ) == cut - 1 && !strcmp( line + cut - 6, "; 1 a" ) );
+}
+
+/* How long Direct3D's frames take from its present to the queue. */
+static void test_queued(void)
+{
+    struct low_latency ll;
+
+    low_latency_init( &ll, MS );
+    /* No refresh known yet. */
+    low_latency_queued( &ll, 0, 5 * MS );
+    assert( !ll.lag );
+    ll.period = P60;
+    /* Queued before it was handed over, or four refreshes after: not that
+     * frame's. */
+    low_latency_queued( &ll, 10 * MS, 9 * MS );
+    low_latency_queued( &ll, 0, 4 * P60 );
+    assert( !ll.lag );
+    low_latency_queued( &ll, 0, 6 * MS );
+    assert( ll.lag == 6 * MS );
+    low_latency_queued( &ll, 0, 14 * MS );
+    assert( ll.lag == 7 * MS );
 }
 
 int main( void )
@@ -620,6 +708,7 @@ int main( void )
     test_gpu();
     test_turn_limit();
     test_report();
+    test_queued();
     puts( "low_latency: frames' latency, from beginning to the refresh that shows them:" );
     test_fast();
     test_fast_lag();
@@ -629,6 +718,8 @@ int main( void )
     test_hitches();
     test_latch();
     test_rate_change();
+    test_d3d();
+    test_d3d_gpu_bound();
     puts( "low_latency: ok" );
     return 0;
 }

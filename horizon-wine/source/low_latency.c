@@ -10,6 +10,14 @@
  *   a swap interval of 1 (win32u's winnx_opengl.c), which waits there while
  *   the GPU has two frames to do and then for its turn
  *   (wine_nx_low_latency_frame).
+ * - Or the program's thread at Direct3D's present, before it reads its input
+ *   for the next frame: wined3d and Carafe's DXVK ask win32u for its turn
+ *   (NtUserCallOneParam_WineNxLowLatencyPresent, wine_nx_low_latency_present).
+ *   Their own threads take the frame on to the screen's queue, so it counts
+ *   as the GPU's from the present on (low_latency_queued). While Direct3D
+ *   takes the turns, the OpenGL swap wined3d's command stream makes under it
+ *   only says its swap interval, which counts for the present: FPSLocker
+ *   pacing that swap, or another interval, turns low latency off.
  * Frames are counted in any case, for the [LATENCY] line of the reports
  * (carafe_diag.c): how many were queued behind another, which is what low
  * latency takes away.
@@ -34,6 +42,10 @@ extern Result __real_nwindowQueueBuffer( NWindow *nw, s32 slot, const NvMultiFen
 #define LOW_LATENCY_RING 8u
 /* How long the program's thread waits at most for the GPU, in refreshes. */
 #define LOW_LATENCY_GPU_WAIT 3
+/* Frames handed over at Direct3D's present and not yet queued, at most; one
+ * not queued in four refreshes never will be (a present that showed nothing). */
+#define LOW_LATENCY_PENDING 4u
+#define LOW_LATENCY_PENDING_REFRESHES 4
 
 struct low_latency_frame
 {
@@ -54,8 +66,15 @@ static struct low_latency ll;    /* all under ll_lock */
 static struct low_latency_frame ll_ring[LOW_LATENCY_RING];
 static unsigned int ll_head, ll_tail;  /* frames queued; seen ready */
 static unsigned int ll_queued, ll_behind;  /* counted for the report */
-static int ll_state;   /* 0 not started, 1 running, -1 not to be had */
+static int ll_state;   /* 0 not started, 2 starting, 1 running, -1 not to be had */
 static int ll_active;  /* frames go through it */
+/* Direct3D's frames, handed over at its present and not yet queued: when. */
+static int64_t ll_pending[LOW_LATENCY_PENDING];
+static unsigned int ll_pending_head, ll_pending_tail;
+static int64_t ll_present_last;  /* Direct3D's latest present; 0 none */
+static int64_t ll_swap_last;     /* the latest OpenGL swap; 0 none */
+static int ll_swap_interval;     /* its swap interval */
+static int ll_present_traced;
 
 /* libnx opens its default display once, for the default window
  * (__nx_win_init): the display whose refreshes are the screen's. */
@@ -69,6 +88,23 @@ Result __wrap_viOpenDisplay( const char *name, ViDisplay *display )
         ll_display_open = 1;
     }
     return rc;
+}
+
+/* Of Direct3D's frames on their way to the queue, those handed over longer
+ * than LOW_LATENCY_PENDING_REFRESHES before t: never to be queued. */
+static void ll_pending_drop( int64_t t )
+{
+    int64_t limit = LOW_LATENCY_PENDING_REFRESHES * (ll.period ? ll.period : 20 * ll.ms);
+
+    while (ll_pending_head != ll_pending_tail && t - ll_pending[ll_pending_tail % LOW_LATENCY_PENDING] > limit)
+        ll_pending_tail++;
+}
+
+/* Frames the GPU has yet to finish: queued and not seen ready, and Direct3D's
+ * on their way to the queue. */
+static unsigned int ll_in_flight(void)
+{
+    return (ll_head - ll_tail) + (ll_pending_head - ll_pending_tail);
 }
 
 Result __wrap_nwindowQueueBuffer( NWindow *nw, s32 slot, const NvMultiFence *fence )
@@ -93,6 +129,10 @@ Result __wrap_nwindowQueueBuffer( NWindow *nw, s32 slot, const NvMultiFence *fen
         if (fence) frame->fence = *fence;
         else frame->fence.num_fences = 0;
         condvarWakeOne( &ll_fence_wake );
+        /* The oldest of Direct3D's frames on their way is this one. */
+        ll_pending_drop( queued );
+        if (ll_pending_head != ll_pending_tail)
+            low_latency_queued( &ll, ll_pending[ll_pending_tail++ % LOW_LATENCY_PENDING], queued );
     }
     mutexUnlock( &ll_lock );
     return rc;
@@ -198,21 +238,21 @@ static int ll_start(void)
     return 1;
 }
 
-/* After the program's thread swapped a frame to the screen, at a swap
- * interval of interval (0 when FPSLocker paces it otherwise). */
-void wine_nx_low_latency_frame( int interval )
+/* The program's thread handed a frame over at handed: when on, it waits for
+ * the GPU and for its turn. present: at Direct3D's present, its frame on its
+ * way to the queue. Called with ll_lock held, and leaves it unlocked. */
+static void ll_pace( int64_t handed, int on, int present )
 {
-    int64_t handed = (int64_t)armGetSystemTick(), now, begin;
-    int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1;
+    int64_t now, begin;
     int state;
 
-    mutexLock( &ll_lock );
     if (!on)
     {
         if (ll_active)
         {
             ll_active = 0;
             ll_tail = ll_head;
+            ll_pending_tail = ll_pending_head;
             low_latency_restart( &ll );
         }
         mutexUnlock( &ll_lock );
@@ -223,24 +263,34 @@ void wine_nx_low_latency_frame( int interval )
         /* Started once, outside the lock (it asks vi for the event); another
          * thread's frames go as they are until then. */
         low_latency_init( &ll, (int64_t)(armGetSystemTickFreq() / 1000) );
-        ll_state = -1;
+        ll_state = 2;
         mutexUnlock( &ll_lock );
         state = ll_start();
         mutexLock( &ll_lock );
         ll_state = state;
     }
-    if (ll_state < 0)
+    if (ll_state != 1)
     {
         mutexUnlock( &ll_lock );
         return;
     }
     ll_active = 1;
+    /* The time from a hand-over to the queue is Direct3D's: an OpenGL swap
+     * queues its frame itself. */
+    if (!present) ll.lag = 0;
+    if (present)
+    {
+        ll_pending_drop( handed );
+        if (ll_pending_head - ll_pending_tail >= LOW_LATENCY_PENDING) ll_pending_tail++;
+        ll_pending[ll_pending_head++ % LOW_LATENCY_PENDING] = handed;
+        if (ll.period) ll.presents++;
+    }
     /* The GPU: one frame to do after the one it is on, at most. */
-    if (ll_head - ll_tail >= 2)
+    if (ll_in_flight() >= 2)
     {
         int64_t limit = handed + LOW_LATENCY_GPU_WAIT * (ll.period ? ll.period : 20 * ll.ms);
 
-        while (ll_head - ll_tail >= 2)
+        while (ll_in_flight() >= 2)
         {
             int64_t left = limit - (int64_t)armGetSystemTick();
 
@@ -249,9 +299,54 @@ void wine_nx_low_latency_frame( int interval )
         }
     }
     now = (int64_t)armGetSystemTick();
-    begin = low_latency_begin( &ll, handed, now, ll_head - ll_tail );
+    begin = low_latency_begin( &ll, handed, now, ll_in_flight() );
     mutexUnlock( &ll_lock );
     if (begin > now) svcSleepThread( (s64)armTicksToNs( (u64)(begin - now) ) );
+}
+
+/* After the program's thread swapped a frame to the screen, at a swap
+ * interval of interval (0 when FPSLocker paces it otherwise). */
+void wine_nx_low_latency_frame( int interval )
+{
+    int64_t handed = (int64_t)armGetSystemTick();
+    int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1;
+
+    mutexLock( &ll_lock );
+    ll_swap_last = handed;
+    ll_swap_interval = interval;
+    if (ll_present_last && handed - ll_present_last < (int64_t)(armGetSystemTickFreq() / 4))
+    {
+        /* Direct3D takes the turns at its present: this is wined3d's command
+         * stream swapping the frame it handed over. */
+        mutexUnlock( &ll_lock );
+        return;
+    }
+    ll_pace( handed, on, 0 );
+}
+
+/* At Direct3D's present on the program's thread (wined3d, Carafe's DXVK,
+ * through win32u), at a swap interval of interval: waits for the next
+ * frame's turn. Returns 0 when low latency cannot be had at all, which the
+ * callers take as not to ask again. */
+int wine_nx_low_latency_present( unsigned long interval )
+{
+    int64_t handed = (int64_t)armGetSystemTick();
+    int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1, first = 0;
+
+    mutexLock( &ll_lock );
+    if (ll_state < 0)
+    {
+        mutexUnlock( &ll_lock );
+        return 0;
+    }
+    ll_present_last = handed;
+    /* wined3d's swap under it: its interval is what reaches the screen. */
+    if (ll_swap_last && handed - ll_swap_last < (int64_t)(armGetSystemTickFreq() / 4) && ll_swap_interval != 1)
+        on = 0;
+    if (on && ll_state == 1 && !ll_present_traced) ll_present_traced = first = 1;
+    ll_pace( handed, on, 1 );
+    if (first) ll_trace( "[LATENCY] low latency: Direct3D's present takes the frames' turns, on the program's thread" );
+    return 1;
 }
 
 /* The [LATENCY] line since the last, into line; 0 when no frame was queued. */
@@ -261,7 +356,7 @@ int wine_nx_low_latency_report( char *line, size_t size )
 
     mutexLock( &ll_lock );
     if (!ll.ms) low_latency_init( &ll, (int64_t)(armGetSystemTickFreq() / 1000) );
-    written = low_latency_report( &ll, ll_state > 0 && __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ),
+    written = low_latency_report( &ll, ll_state == 1 && __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ),
                                   ll_queued, ll_behind, line, size );
     ll_queued = ll_behind = 0;
     mutexUnlock( &ll_lock );

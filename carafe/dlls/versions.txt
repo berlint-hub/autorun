@@ -6,4 +6,4 @@ fex=2611-4
 # releases of its own (fex-experimental-<version>), so raising it never touches
 # the Carafe build.
 fex-experimental=2611-4
-dxvk=3.1.1-1
+dxvk=3.1.1-2

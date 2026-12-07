@@ -23,6 +23,7 @@
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
 #include "wined3d_vk.h"
+#include "ntuser.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
@@ -213,6 +214,23 @@ void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWN
         WARN("Failed to retrieve device context, trying swapchain backup.\n");
 }
 
+/* Wine-NX: low latency, as NVIDIA's Reflex has it. Once the program's thread
+ * has handed its frame over, it waits here, before it reads its input for the
+ * next, until that next frame can still be shown at the refresh it is made
+ * for (the runtime's low_latency.c, through win32u). The command stream's
+ * swap under it then leaves the waiting to this. A runtime that says it
+ * cannot do it (an older one, or another system) is not asked again. */
+static void swapchain_low_latency_present(unsigned int swap_interval)
+{
+    static BOOL unavailable;
+
+    if (unavailable)
+        return;
+    if (NtUserCallOneParam(swap_interval, NtUserCallOneParam_WineNxLowLatencyPresent)
+            != NtUserCallOneParam_WineNxLowLatencyPresent)
+        unavailable = TRUE;
+}
+
 HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect, HWND dst_window_override,
         unsigned int swap_interval, uint32_t flags)
@@ -263,6 +281,8 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
             dst_rect, dst_window_override, swap_interval, flags);
 
     wined3d_mutex_unlock();
+
+    swapchain_low_latency_present(swap_interval);
 
     return WINED3D_OK;
 }
