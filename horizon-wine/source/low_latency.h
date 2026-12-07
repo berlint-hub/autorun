@@ -39,6 +39,13 @@
  *   frame misses. A frame queued behind another that was shown at a refresh
  *   before it was ready waited for nothing: a GPU that takes most of a refresh
  *   queues so every frame.
+ * - A program about as slow as the screen, and uneven, has frames now and
+ *   then that take longer than their turn: held back, each has only the
+ *   refresh to be made in, and every one that does not fit leaves the
+ *   screen without a new frame at a refresh, where without low latency a
+ *   frame queued ahead would have filled it. More than six such over about
+ *   four seconds, and frames are not held back for five seconds, twice as
+ *   long each time that comes back within a minute, up to half a minute.
  * - Direct3D (wined3d, DXVK) hands a frame over at its present on the
  *   program's thread, and a thread of its own takes it to the screen's queue
  *   a while later. The program's thread waits at its present then, which is
@@ -67,6 +74,16 @@
 #define LOW_LATENCY_BEHIND 2u
 /* Frames after a drain before another may be asked for. */
 #define LOW_LATENCY_COOLDOWN 4u
+/* Refreshes that showed no new frame while frames were held back, more of
+ * them than this over about the last 256 frames (four seconds at 60 frames a
+ * second), and frames stop being held back for a while. */
+#define LOW_LATENCY_REPEATS 6
+/* Frames not held back then, at first (five seconds at 60 frames a second),
+ * twice as many each time the turns came back too soon, up to half a
+ * minute; after a minute of turns without, at first again. */
+#define LOW_LATENCY_RELAX 300u
+#define LOW_LATENCY_RELAX_MOST 1800u
+#define LOW_LATENCY_RELAX_FORGET 3600u
 
 struct low_latency
 {
@@ -84,8 +101,18 @@ struct low_latency
     int64_t jitter;           /* how much that varies */
     int64_t margin_base;      /* what frames missing their refresh taught */
     unsigned int behind_run, cooldown, clean, settle, late_recent;
+    /* A program whose frames now and then take longer than their turn (its
+     * thread about as slow as the screen, and uneven): held back, each frame
+     * has only the refresh to be made in, and every one that does not fit
+     * leaves the screen without a new frame, where without low latency a
+     * queued one would have filled it. */
+    int64_t shown;            /* the refresh that shows the latest frame; 0 none */
+    int repeats;              /* refreshes that showed no new frame, 256ths, fading over about 256 frames */
+    unsigned int relax;       /* frames still not held back */
+    unsigned int relax_next;  /* how many the next time; 0 the first */
+    unsigned int turns_run;   /* frames under the turns since they came back */
     /* Counted since the last report. */
-    unsigned int frames, slept, late, readies, behind, drains, misses;
+    unsigned int frames, slept, late, readies, behind, drains, misses, relaxed, relaxes;
     int64_t slept_total, slack_total;
     /* The GPU, while frames keep it busy one after another. */
     int64_t last_ready;       /* when the latest frame was ready */
@@ -115,6 +142,12 @@ static inline int64_t low_latency_mod( int64_t a, int64_t p )
 {
     a %= p;
     return a < 0 ? a + p : a;
+}
+
+/* a divided by p, rounded down. */
+static inline int64_t low_latency_floor( int64_t a, int64_t p )
+{
+    return a >= 0 ? a / p : -((-a + p - 1) / p);
 }
 
 /* a modulo p, in (-p/2, p/2]. */
@@ -149,6 +182,8 @@ static inline void low_latency_restart( struct low_latency *ll )
     ll->behind_run = 0;
     ll->settle = 0;
     ll->late_recent = 0;
+    ll->repeats = 0;
+    ll->relax = 0;
 }
 
 /* The screen refreshed at t, as the thread that waits for its refreshes heard.
@@ -201,7 +236,7 @@ static inline void low_latency_vsync( struct low_latency *ll, int64_t t )
  * show the other, before it was ready. */
 static inline int low_latency_ready( struct low_latency *ll, int64_t queued, int64_t t, int behind )
 {
-    int64_t period = ll->period, slack, error, deviation, step, limit;
+    int64_t period = ll->period, slack, error, deviation, step, limit, at;
 
     if (!period || !ll->vsync) return 0;
     ll->readies++;
@@ -215,9 +250,47 @@ static inline int low_latency_ready( struct low_latency *ll, int64_t queued, int
         if (ll->back_to_back < 1000) ll->back_to_back++;
     }
     else ll->back_to_back = 0;
+    /* The refresh that shows this frame: the next after it was ready, or the
+     * one after the frame before it, which it waits behind. Before it, the
+     * screen showed no new frame at refreshes since that one's, counted while
+     * frames are held back to their turns, once they found their place; not
+     * for the GPU, nor across a pause (a load, which no queue would fill).
+     * One far behind that (the screen's refreshes measured again, frames
+     * faster than them at another swap interval) starts from this frame. */
+    at = ll->vsync + (low_latency_floor( t - ll->vsync, period ) + 1) * period;
+    if (ll->shown && at <= ll->shown + period / 2 && at > ll->shown - 4 * period) at = ll->shown + period;
+    if (ll->shown && at > ll->shown && at - ll->shown <= 4 * period && !ll->relax &&
+        ll->settle >= LOW_LATENCY_SETTLED && ll->back_to_back < LOW_LATENCY_GPU_BOUND)
+    {
+        int64_t refreshes = (at - ll->shown + period / 2) / period;
+
+        ll->repeats -= ll->repeats / 256;
+        if (refreshes >= 2) ll->repeats += (int)(refreshes - 1) * 256;
+        if (ll->repeats > LOW_LATENCY_REPEATS * 256)
+        {
+            /* Not held back for a while: the program runs ahead, as without
+             * low latency, and frames queue to fill such refreshes. */
+            unsigned int frames = ll->relax_next && ll->turns_run < LOW_LATENCY_RELAX_FORGET ? ll->relax_next
+                                                                                             : LOW_LATENCY_RELAX;
+
+            ll->relax = frames;
+            ll->relax_next = frames * 2 < LOW_LATENCY_RELAX_MOST ? frames * 2 : LOW_LATENCY_RELAX_MOST;
+            ll->repeats = 0;
+            ll->turns_run = 0;
+            ll->relaxes++;
+        }
+    }
+    ll->shown = at;
     if (t > ll->last_ready) ll->last_ready = t;
     if (behind && queued < t &&
         low_latency_mod( queued - ll->vsync, period ) + (t - queued) >= period) behind = 0;
+    if (ll->relax)
+    {
+        /* Not held back: frames queue as without low latency, which says
+         * nothing of the turns or their margin. */
+        if (behind) ll->behind++;
+        return behind;
+    }
     /* Until the refresh after it. */
     slack = period - low_latency_mod( t - ll->vsync, period );
     ll->slack_total += slack;
@@ -304,6 +377,19 @@ static inline int64_t low_latency_begin( struct low_latency *ll, int64_t handed,
         ll->cpu += (cpu - ll->cpu) / 8;
         ll->cpu_jitter += (deviation - ll->cpu_jitter) / 8;
     }
+    if (ll->relax)
+    {
+        /* Too many refreshes showed no new frame: not held back for a while,
+         * as without low latency, and then the turns start again from the
+         * next. */
+        ll->relaxed++;
+        if (--ll->relax)
+        {
+            ll->began = now;
+            return now;
+        }
+        low_latency_restart( ll );
+    }
     if (!ll->next || now - ll->next > 250 * ll->ms)
     {
         /* The first frame, or one after a pause: begins at once, and the
@@ -349,6 +435,7 @@ static inline int64_t low_latency_begin( struct low_latency *ll, int64_t handed,
         }
     }
     if (late && result == now) ll->late++;
+    if (ll->turns_run < LOW_LATENCY_RELAX_FORGET) ll->turns_run++;
     if (result > now)
     {
         ll->slept++;
@@ -385,6 +472,18 @@ static inline int low_latency_report( struct low_latency *ll, int on, unsigned i
                            ll->readies ? (double)ll->slack_total / ll->readies / ms : 0.0,
                            (double)low_latency_margin( ll ) / ms, (double)ll->jitter / ms,
                            ll->behind, queued, ll->drains, ll->misses, (double)ll->period / ms );
+    if (on && ll->frames && ll->relaxed && length > 0 && (size_t)length < size)
+    {
+        /* Frames that went as without low latency, as too many refreshes
+         * showed no new frame; how many times that began since the last. */
+        int more = ll->relaxes ? snprintf( line + length, size - length, "; %u not held back, too many refreshes "
+                                           "showed no new frame (%u time%s)", ll->relaxed, ll->relaxes,
+                                           ll->relaxes == 1 ? "" : "s" )
+                               : snprintf( line + length, size - length, "; %u not held back, too many refreshes "
+                                           "showed no new frame", ll->relaxed );
+
+        if (more > 0) length += more;
+    }
     if (on && ll->frames && ll->presents && length > 0 && (size_t)length < size)
     {
         /* Direct3D took the turns at its present on the program's thread. */
@@ -395,6 +494,7 @@ static inline int low_latency_report( struct low_latency *ll, int on, unsigned i
     }
     ll->presents = 0;
     ll->frames = ll->slept = ll->late = ll->readies = ll->behind = ll->drains = ll->misses = ll->held = 0;
+    ll->relaxed = ll->relaxes = 0;
     ll->slept_total = ll->slack_total = 0;
     return length > 0;
 }
