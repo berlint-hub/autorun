@@ -1125,6 +1125,12 @@ enum
     NtUserCallOneParam_GetAsyncKeyboardState,
     /* temporary exports */
     NtUserGetDeskPattern,
+    /* Wine-NX: Direct3D's present on the program's thread (wined3d, Carafe's
+     * DXVK) waits there for the next frame's turn, low latency's (the
+     * runtime's low_latency.c); arg is the swap interval. Returns the code
+     * when the runtime took it, 0 when it never will. A fixed value: DXVK,
+     * built apart from Wine, passes the same. */
+    NtUserCallOneParam_WineNxLowLatencyPresent = 0x4e584c4c,
 };
 
 static inline HICON NtUserCreateCursorIcon( BOOL is_icon )

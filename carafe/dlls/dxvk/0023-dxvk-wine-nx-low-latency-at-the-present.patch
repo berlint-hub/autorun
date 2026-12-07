@@ -1,0 +1,178 @@
+Carafe: Wine-NX's low latency, as NVIDIA's Reflex: after D3D9's and DXGI's present the program's thread waits
+until its next frame can still be shown at the refresh it is made for, and only then reads its input. Wine-NX's
+runtime does the waiting; win32u's NtUserCallOneParam asks for it with the code Wine-NX's include/ntuser.h has as
+NtUserCallOneParam_WineNxLowLatencyPresent (0x4e584c4c), and the runtime returns it when it took the call. With
+D3D9's front end the worker presents and the front end waits on the program's thread, at the interval the
+worker's last present went with. DXVK's own latency control (dxvk.latencySleep) waits instead where it is on;
+anywhere but Wine-NX, or on a runtime that does not take the call, nothing waits.
+Zlib, as the files it changes.
+
+diff -ruN a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -5,6 +5,7 @@
+ #include "../dxvk/dxvk_latency_builtin.h"
+ #include "../dxvk/dxvk_shader_spirv.h"
+ 
++#include "../util/util_nx_latency.h"
+ #include "../util/util_win32_compat.h"
+ 
+ #include <d3d11_composition_vert.h>
+@@ -288,6 +289,11 @@
+     // we do not increment the frame ID in those situations.
+     SyncFrameLatency();
+ 
++    // Wine-NX's low latency, on the program's thread, unless DXVK's own
++    // latency control waits.
++    if (hr == S_OK && !m_latency)
++      nx::lowLatencyPresent(SyncInterval);
++
+     // Ignore latency stuff if presentation failed
+     DxvkLatencyStats latencyStats = { };
+ 
+diff -ruN a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -1086,6 +1086,12 @@
+       return m_effectFrontEnd.Active() ? &m_effectFrontEnd : nullptr;
+     }
+ 
++    bool OnFrontEndWorker() const {
++      uint32_t self = D3D9FrontEnd::CurrentThread();
++      return (m_frontEnd.Active() && self == m_frontEnd.Worker())
++          || (m_effectFrontEnd.Active() && self == m_effectFrontEnd.Worker());
++    }
++
+     D3D9FrontEnd::DirectScope Direct() {
+       D3D9FrontEnd* frontEnd = Queuing();
+       return frontEnd != nullptr ? frontEnd->Direct() : m_frontEnd.Direct();
+diff -ruN a/src/d3d9/d3d9_front_end.cpp b/src/d3d9/d3d9_front_end.cpp
+--- a/src/d3d9/d3d9_front_end.cpp
++++ b/src/d3d9/d3d9_front_end.cpp
+@@ -11,6 +11,7 @@
+ #include "d3d9_effect_hooks.h"
+ 
+ #include "../util/util_env.h"
++#include "../util/util_nx_latency.h"
+ #include "../util/util_time.h"
+ 
+ #include <algorithm>
+@@ -870,6 +871,16 @@
+       }
+     }
+ 
++    // Wine-NX's low latency waits here, on the program's thread, at the
++    // interval the worker's last present went with. A front end fed by
++    // another one's worker leaves it to the one the program feeds.
++    if (HRESULT(m_lastPresent.load()) == D3D_OK && !m_device->OnFrontEndWorker()) {
++      int32_t interval = nx::lowLatencyInterval().load(std::memory_order_relaxed);
++
++      if (interval >= 0)
++        nx::lowLatencyPresent(uint32_t(interval));
++    }
++
+     if (++m_statFrames >= ReportFrames)
+       Report();
+ 
+diff -ruN a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -5,6 +5,8 @@
+ #include "d3d9_hud.h"
+ #include "d3d9_window.h"
+ 
++#include "../util/util_nx_latency.h"
++
+ namespace dxvk {
+ 
+   static uint16_t MapGammaControlPoint(float x) {
+@@ -929,6 +931,14 @@
+ 
+     SyncFrameLatency();
+ 
++    // Wine-NX's low latency, on the program's thread. A front end's worker
++    // presents for that thread, and the front end waits there instead, at
++    // the interval noted here.
++    nx::lowLatencyInterval().store(m_latencyTracker ? -1 : int32_t(SyncInterval), std::memory_order_relaxed);
++
++    if (!m_latencyTracker && status == VK_SUCCESS && !m_parent->OnFrontEndWorker())
++      nx::lowLatencyPresent(SyncInterval);
++
+     DxvkLatencyStats latencyStats = { };
+ 
+     if (m_latencyTracker && status == VK_SUCCESS) {
+diff -ruN a/src/util/util_nx_latency.h b/src/util/util_nx_latency.h
+--- a/src/util/util_nx_latency.h
++++ b/src/util/util_nx_latency.h
+@@ -0,0 +1,71 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++namespace dxvk::nx {
++
++  /**
++   * \brief Low latency on Wine-NX
++   *
++   * Autorun's runtime for the Nintendo Switch (Wine-NX) keeps a program's
++   * frames in step with the screen's refreshes, as NVIDIA's Reflex does:
++   * after a present, the program's thread waits until its next frame can
++   * still be shown at the refresh it is made for, and only then reads its
++   * input. Present asks for that wait on the program's thread through
++   * win32u's NtUserCallOneParam, with the code Wine-NX's include/ntuser.h
++   * has as NtUserCallOneParam_WineNxLowLatencyPresent; the runtime returns
++   * the code when it took the call. Anywhere but Wine-NX nothing is called,
++   * and a runtime that does not take it is not asked again.
++   */
++  constexpr uint32_t LowLatencyPresentCall = 0x4e584c4cu;
++
++  /**
++   * \brief Sync interval of the latest present that went to the screen
++   *
++   * For a thread that hands its presents to another (D3D9's front end):
++   * the interval they went with, -1 while DXVK's own latency control
++   * waits instead or before the first.
++   */
++  inline std::atomic<int32_t>& lowLatencyInterval() {
++    static std::atomic<int32_t> s_interval = { -1 };
++    return s_interval;
++  }
++
++  /**
++   * \brief Waits for the next frame's turn, after a present
++   * \param [in] syncInterval The present's sync interval
++   */
++  inline void lowLatencyPresent(uint32_t syncInterval) {
++#ifdef _WIN32
++    using Proc = ULONG_PTR (WINAPI *) (ULONG_PTR, ULONG);
++
++    static const Proc s_call = [] () -> Proc {
++      // Wine-NX's ntdll says it is Wine-NX; user32 loaded win32u.
++      HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
++      HMODULE win32u = ::GetModuleHandleW(L"win32u.dll");
++
++      if (!ntdll || !win32u || !::GetProcAddress(ntdll, "wine_nx_user_shared_data"))
++        return nullptr;
++
++      return reinterpret_cast<Proc>(reinterpret_cast<void*>(
++        ::GetProcAddress(win32u, "NtUserCallOneParam")));
++    } ();
++
++    static std::atomic<bool> s_off = { false };
++
++    if (!s_call || s_off.load(std::memory_order_relaxed))
++      return;
++
++    if (s_call(syncInterval, LowLatencyPresentCall) != LowLatencyPresentCall)
++      s_off.store(true, std::memory_order_relaxed);
++#else
++    (void) syncInterval;
++#endif
++  }
++
++}
