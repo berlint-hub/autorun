@@ -201,14 +201,32 @@ static void nx_drawable_destroy( struct opengl_drawable *base )
  * the one FPSLocker's target asks for (nx_fps_lock_frame); -1 for a new surface. */
 static EGLint nx_swap_interval_set = -1;
 
+/* The program's VSync setting (runtime.c): 1 on, 0 off; none, the game's. */
+extern int wine_nx_vsync __attribute__((weak));
+
+/* The swap interval the screen has for the game's own (-1 when it never set
+ * one: EGL's 1): with VSync on, at least one refresh, a game asking for every
+ * second keeping it; with VSync off, none. wined3d's interval is the game's
+ * Direct3D one, so its frames have it too. */
+static EGLint nx_vsync_interval( EGLint game )
+{
+    int vsync = &wine_nx_vsync ? __atomic_load_n( &wine_nx_vsync, __ATOMIC_RELAXED ) : -1;
+
+    if (!vsync) return 0;
+    if (vsync > 0 && game < 1) return 1;
+    return game;
+}
+
 static void nx_drawable_flush( struct opengl_drawable *base, UINT flags )
 {
     TRACE( "drawable %s, flags %#x\n", debugstr_opengl_drawable( base ), flags );
 
     if (impl_from_opengl_drawable( base )->screen && (flags & GL_FLUSH_INTERVAL))
     {
-        funcs->p_eglSwapInterval( egl->display, abs( base->interval ) );
-        nx_swap_interval_set = abs( base->interval );
+        EGLint interval = nx_vsync_interval( abs( base->interval ) );
+
+        funcs->p_eglSwapInterval( egl->display, interval );
+        nx_swap_interval_set = interval;
     }
     if (flags & GL_FLUSH_UPDATED)
     {
@@ -875,9 +893,9 @@ static void nx_screen_clear( void )
  * the panel at the target or a multiple of it (display sync puts it there),
  * the swap interval that many refreshes; otherwise the frame waits for its
  * time. With no target the program's own interval is back (INT_MIN until Wine
- * first set one: the surface's is left as it is). Returns the frame's swap
- * interval, 1 when it was never set (EGL's own), or 0 when FPSLocker made it
- * wait for its time. */
+ * first set one: the surface's is left as it is), as the VSync setting has it
+ * (nx_vsync_interval). Returns the frame's swap interval, 1 when it was never
+ * set (EGL's own), or 0 when FPSLocker made it wait for its time. */
 static uint64_t nx_fps_lock_due;  /* 100 ns */
 
 static int nx_fps_lock_frame( struct opengl_drawable *base )
@@ -885,7 +903,8 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     int target = &wine_nx_fps_lock_target ? __atomic_load_n( &wine_nx_fps_lock_target, __ATOMIC_ACQUIRE ) : 0;
     int panel = &wine_nx_fps_lock_panel ? __atomic_load_n( &wine_nx_fps_lock_panel, __ATOMIC_RELAXED ) : 0;
     int multiple = fpslocker_swap_interval( target, panel );
-    EGLint interval = multiple ? multiple : base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set;
+    EGLint interval = multiple ? multiple
+                    : nx_vsync_interval( base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set );
     unsigned long long wait;
 
     if (interval >= 0 && interval != nx_swap_interval_set)

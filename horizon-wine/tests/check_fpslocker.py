@@ -293,6 +293,8 @@ static int mock_clock_gettime( clockid_t clock, struct timespec *time )
 #define clock_gettime mock_clock_gettime
 static uint64_t nx_frame_interval;
 ''' + line(gl, 'static EGLint nx_swap_interval_set') + line(gl, 'static uint64_t nx_fps_lock_due;') + \
+    line(gl, 'extern int wine_nx_vsync __attribute__((weak));') + \
+    body(gl, 'static EGLint nx_vsync_interval( EGLint game )') + '\n}\n' + \
     body(gl, 'static int nx_fps_lock_frame( struct opengl_drawable *base )') + '\n}\n' + \
     body(vk, 'static void nx_pace_present( uint64_t *previous, VkPresentModeKHR mode )') + '\n}\n' + r'''
 static void lock( int target, int panel )
@@ -369,6 +371,29 @@ int main(void)
     now_ns += 1000000;
     nx_fps_lock_frame( &base );
     assert( sleeps == 3 && interval_calls == 4 && !nx_fps_lock_due );
+    /* The VSync setting over the game's interval. On: a game's 0 is 1, its
+     * every second refresh stays, a new surface Wine set nothing for has 1. */
+    wine_nx_vsync = 1;
+    base.interval = 0;
+    assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == 4 );
+    base.interval = 2;
+    assert( nx_fps_lock_frame( &base ) == 2 && interval_calls == 5 && last_interval == 2 );
+    nx_swap_interval_set = -1;
+    base.interval = INT_MIN;
+    assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == 6 && last_interval == 1 );
+    /* Off: every frame goes at once, whatever the game asked. */
+    wine_nx_vsync = 0;
+    base.interval = 1;
+    assert( nx_fps_lock_frame( &base ) == 0 && interval_calls == 7 && last_interval == 0 );
+    base.interval = INT_MIN;
+    assert( nx_fps_lock_frame( &base ) == 0 && interval_calls == 7 );
+    /* FPSLocker's target at a multiple of the panel wins over either. */
+    lock( 30, 60 );
+    assert( nx_fps_lock_frame( &base ) == 2 && interval_calls == 8 && last_interval == 2 && sleeps == 3 );
+    lock( 0, 60 );
+    wine_nx_vsync = -1;
+    base.interval = -1;
+    assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == 9 && last_interval == 1 );
 
     /* Vulkan: a FIFO swapchain on a panel at the target waits for nothing;
      * any other present mode waits for each frame. */
@@ -407,7 +432,9 @@ int main(void)
 with tempfile.TemporaryDirectory(prefix='autorun-fpslocker-paths-') as tmp:
     c, bridge_c = Path(tmp) / 'paths.c', Path(tmp) / 'bridge.c'
     c.write_text(paths)
-    bridge_c.write_text('int wine_nx_fps_lock_target, wine_nx_fps_lock_panel;\n')
+    # VSync as the runtime defines it (runtime.c), -1 to start with: as without
+    # the runtime, the game's own interval.
+    bridge_c.write_text('int wine_nx_fps_lock_target, wine_nx_fps_lock_panel, wine_nx_vsync = -1;\n')
     for name, extra in (('paths', [str(bridge_c)]), ('alone', [])):
         exe = Path(tmp) / name
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
@@ -512,9 +539,25 @@ assert swap.index('ret = funcs->p_eglSwapBuffers( egl->display, base->surface );
 assert 'extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));' in gl
 frame = body(gl, 'static int nx_fps_lock_frame( struct opengl_drawable *base )')
 assert 'int multiple = fpslocker_swap_interval( target, panel );' in frame
-assert 'base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set' in frame
+assert ('multiple ? multiple\n                    : nx_vsync_interval( base->interval != INT_MIN ? '
+        'abs( base->interval ) : nx_swap_interval_set );') in frame
 assert 'fpslocker_pace( &nx_fps_lock_due, horizon_interrupt_time(), 10000000ull / target )' in frame
-assert 'nx_swap_interval_set = abs( base->interval );' in body(gl, 'static void nx_drawable_flush(')
+# The VSync setting forces Wine's own interval as it comes too: wined3d's.
+flush = body(gl, 'static void nx_drawable_flush(')
+assert 'EGLint interval = nx_vsync_interval( abs( base->interval ) );' in flush
+assert flush.index('funcs->p_eglSwapInterval( egl->display, interval );') < flush.index('nx_swap_interval_set = interval;')
+assert 'abs( base->interval ) );\n        nx_swap_interval_set' not in flush
+assert 'extern int wine_nx_vsync __attribute__((weak));' in gl
+# The runtime's setting, read with the program's settings; 1 for any program
+# without them.
+runtime = (source / 'runtime.c').read_text()
+assert 'int wine_nx_vsync = 1;' in runtime
+assert runtime.index('wine_nx_low_latency = 1;\n        wine_nx_vsync = 1;') < runtime.index('wine_nx_vsync = settings.vsync;')
+assert runtime.index('launcher_settings_read( &kv, &settings );') < runtime.index('wine_nx_vsync = settings.vsync;')
+# Not under the Vulkan runtime's #ifdef: OpenGL has it in every runtime.
+setting = runtime[:runtime.index('wine_nx_vsync = settings.vsync;')]
+assert setting.rindex('launcher_settings_read( &kv, &settings );') > setting.rindex('#ifdef WINE_NX_MESA_SWITCH')
+assert '[INIT] VSync %s (vsync)' in runtime
 assert 'nx_swap_interval_set = -1;' in body(gl, 'static BOOL nx_surface_create(')
 
 # Vulkan: the swapchain's own present mode decides; FIFO with display sync at

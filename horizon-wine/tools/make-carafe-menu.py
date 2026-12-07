@@ -471,7 +471,8 @@ def build_menu(horizon_wine: Path) -> str:
     emit_setting(
         lines, "vsync", "program", "vsync", "restart", 0, "-", "-",
         "Vertical sync",
-        "Synchronizes Vulkan presentation with the display refresh to prevent tearing.",
+        "Synchronizes OpenGL, wined3d and Vulkan presentation with the display refresh to prevent tearing, "
+        "whatever the game's own setting says.",
         [("-", "Enabled"), ("0", "Disabled")],
         unset="1",
     )
