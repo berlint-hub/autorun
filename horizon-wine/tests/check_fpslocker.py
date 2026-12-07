@@ -468,6 +468,14 @@ assert '#define SYNC_FLAG        "sdmc:/SaltySD/flags/displaysync.flag"' in brid
 assert '#define SYNC_FLAG_DOCKED "sdmc:/SaltySD/flags/displaysyncdocked.flag"' in bridge
 assert re.search(r'if \(!\(looks\+\+ % 10\)\)\s*\{\s*sync_flags\[0\] = file_exists\( SYNC_FLAG \);\s*'
                  r'sync_flags\[1\] = file_exists\( SYNC_FLAG_DOCKED \);', main)
+# The flags are looked for through the FS service, not fopen: the SD cache
+# keeps a handle opened to read for a while after its close, and a check every
+# second kept the flag open for good, which the card refuses to delete.
+exists = bridge[bridge.index('static int file_exists( const char *path )'):]
+exists = exists[:exists.index('\n}\n')]
+assert 'fsdevGetDeviceFileSystem( "sdmc" )' in exists
+assert 'fsFsGetEntryType( fs, path + 5, &type )' in exists and 'FsDirEntryType_File' in exists
+assert exists.index('fsFsGetEntryType') < exists.index('fopen')
 assert 'sync = sync_flags[docked];' in main
 assert 'want = fpslocker_sync_rate( block, docked, sync );' in main
 assert 'if (docked != last_docked || !want) asked = 0;' in main
