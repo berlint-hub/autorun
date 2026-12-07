@@ -608,6 +608,118 @@ static void test_d3d_gpu_bound(void)
     assert( on.late <= on.frames / 50 );
 }
 
+/* About as slow as the screen, and uneven (the program's thread 12 ms, up to
+ * 8 more): held back, frames that take longer than their turn leave the
+ * screen without a new one at a refresh, where without low latency the queue
+ * would fill it. Not held back for a while then. */
+static void test_uneven(void)
+{
+    struct program prog = { .cpu = 12 * MS, .lag = MS, .gpu = 5 * MS, .noise = 8 * MS, .wake = MS / 5,
+                            .period = P60, .images = 3 };
+    struct low_latency ll;
+    struct run off, on;
+
+    compare( "uneven, near the screen", prog, &off, &on, &ll );
+    assert( ll.relaxes >= 1 );
+    assert( on.repeats <= off.repeats + on.frames / 50 );
+    assert( on.latency <= off.latency + 1 );
+}
+
+/* Refreshes that showed no new frame, from when frames were ready. */
+static void test_relax(void)
+{
+    struct low_latency ll;
+    int64_t base = 100 * (int64_t)P60, t;
+    unsigned int i;
+
+    low_latency_init( &ll, MS );
+    low_latency_vsync( &ll, base );
+    low_latency_vsync( &ll, base + P60 );
+    ll.settle = LOW_LATENCY_SETTLED;
+    /* Each ready 3 ms before a refresh, one a refresh: none missed. */
+    t = base + 2 * P60 - 3 * MS;
+    for (i = 0; i < 4; i++, t += P60) low_latency_ready( &ll, t - 5 * MS, t, 0 );
+    assert( !ll.repeats && ll.shown == base + 5 * P60 );
+    /* Ready just past its refresh: the screen showed none at that one. */
+    t += 4 * MS;
+    low_latency_ready( &ll, t - 9 * MS, t, 0 );
+    assert( ll.repeats == 256 && ll.shown == base + 7 * P60 );
+    /* The next ready before the same refresh waits behind it: shown at the
+     * one after, none missed. */
+    t += P60 - 7 * MS;
+    low_latency_ready( &ll, t - 5 * MS, t, 0 );
+    assert( ll.repeats == 255 && ll.shown == base + 8 * P60 );
+    /* Two refreshes without, and then a pause (a load): not counted. */
+    t = base + 11 * P60 - 3 * MS;
+    low_latency_ready( &ll, t - 5 * MS, t, 0 );
+    assert( ll.repeats == 255 + 2 * 256 && ll.shown == base + 11 * P60 );
+    t += 10 * P60;
+    low_latency_ready( &ll, t - 5 * MS, t, 0 );
+    assert( ll.repeats == 255 + 2 * 256 && ll.shown == base + 21 * P60 );
+    /* One far ahead of when frames are ready (the refreshes measured again,
+     * or frames faster than them): from this frame, not counted. */
+    ll.shown = base + 40 * P60;
+    low_latency_ready( &ll, t - 5 * MS, t, 0 );
+    assert( ll.repeats == 255 + 2 * 256 && ll.shown == base + 21 * P60 );
+    /* More than six: not held back for 300 frames. */
+    for (i = 0; i < 4; i++)
+    {
+        t += 2 * P60;
+        low_latency_ready( &ll, t - 5 * MS, t, 0 );
+    }
+    assert( ll.relax == LOW_LATENCY_RELAX && ll.relaxes == 1 && !ll.repeats );
+    assert( ll.relax_next == 2 * LOW_LATENCY_RELAX );
+    /* Not counted meanwhile. */
+    t += 3 * P60;
+    low_latency_ready( &ll, t - 5 * MS, t, 0 );
+    assert( !ll.repeats );
+    /* Each frame begins at once, then the turns start again. */
+    t += MS;
+    for (i = 1; i < LOW_LATENCY_RELAX; i++) assert( low_latency_begin( &ll, t + i, t + i, 0 ) == t + i );
+    assert( ll.relax == 1 && ll.relaxed == LOW_LATENCY_RELAX - 1 && !ll.slept );
+    t += 5 * P60;
+    assert( low_latency_begin( &ll, t, t, 0 ) == t );
+    assert( !ll.relax && ll.relaxed == LOW_LATENCY_RELAX && ll.next == t + P60 && !ll.settle );
+    assert( low_latency_begin( &ll, t + MS, t + MS, 0 ) == t + P60 );
+    /* Back within a minute: twice as long, up to half a minute. */
+    ll.settle = LOW_LATENCY_SETTLED;
+    ll.repeats = LOW_LATENCY_REPEATS * 256;
+    t = ll.shown;
+    low_latency_ready( &ll, t + P60, t + 2 * P60 - 3 * MS, 0 );
+    assert( ll.relax == 2 * LOW_LATENCY_RELAX && ll.relax_next == 4 * LOW_LATENCY_RELAX && ll.relaxes == 2 );
+    ll.relax = 0;
+    ll.relax_next = LOW_LATENCY_RELAX_MOST;
+    ll.repeats = LOW_LATENCY_REPEATS * 256;
+    t = ll.shown;
+    low_latency_ready( &ll, t + P60, t + 2 * P60 - 3 * MS, 0 );
+    assert( ll.relax == LOW_LATENCY_RELAX_MOST && ll.relax_next == LOW_LATENCY_RELAX_MOST );
+    /* After a minute of turns, at first again. */
+    ll.relax = 0;
+    ll.turns_run = LOW_LATENCY_RELAX_FORGET;
+    ll.repeats = LOW_LATENCY_REPEATS * 256;
+    t = ll.shown;
+    low_latency_ready( &ll, t + P60, t + 2 * P60 - 3 * MS, 0 );
+    assert( ll.relax == LOW_LATENCY_RELAX && ll.relax_next == 2 * LOW_LATENCY_RELAX );
+    /* Not while the GPU is the slower: it fills the refreshes it can. */
+    ll.relax = 0;
+    ll.relaxes = 0;
+    ll.repeats = LOW_LATENCY_REPEATS * 256;
+    ll.back_to_back = LOW_LATENCY_GPU_BOUND;
+    t = ll.shown;
+    low_latency_ready( &ll, ll.last_ready - MS, t + 2 * P60 - 3 * MS, 0 );
+    assert( !ll.relax && !ll.relaxes && ll.repeats == LOW_LATENCY_REPEATS * 256 );
+    /* Nor before the turns found their place. */
+    ll.back_to_back = 0;
+    ll.settle = 0;
+    t = ll.shown;
+    low_latency_ready( &ll, t + P60, t + 2 * P60 - 3 * MS, 0 );
+    assert( !ll.relax && !ll.relaxes );
+    /* Low latency off: forgotten, the turns from the next frame. */
+    ll.relax = 5;
+    low_latency_restart( &ll );
+    assert( !ll.relax );
+}
+
 /* The panel goes from 60 to 50 Hz (display sync) half way. */
 static void test_rate_change(void)
 {
@@ -675,6 +787,18 @@ static void test_report(void)
     ll.presents = 1;
     assert( low_latency_report( &ll, 1, 1, 0, line, cut ) );
     assert( strlen( line ) == cut - 1 && !strcmp( line + cut - 6, "; 1 a" ) );
+    /* Frames not held back, as too many refreshes showed no new frame. */
+    assert( low_latency_begin( &ll, base + 10 * P60, base + 10 * P60, 0 ) );
+    ll.relaxed = 240;
+    ll.relaxes = 1;
+    assert( low_latency_report( &ll, 1, 1, 0, line, sizeof(line) ) );
+    assert( strstr( line, "; refresh 16.67 ms; 240 not held back, too many refreshes showed no new frame (1 time)" ) );
+    assert( !ll.relaxed && !ll.relaxes );
+    /* Still, since the last line. */
+    assert( low_latency_begin( &ll, base + 11 * P60, base + 11 * P60, 0 ) );
+    ll.relaxed = 60;
+    assert( low_latency_report( &ll, 1, 1, 0, line, sizeof(line) ) );
+    assert( strstr( line, "; 60 not held back, too many refreshes showed no new frame" ) && !strstr( line, "time" ) );
 }
 
 /* How long Direct3D's frames take from its present to the queue. */
@@ -716,6 +840,8 @@ int main( void )
     test_gpu_heavy();
     test_gpu_bound();
     test_hitches();
+    test_uneven();
+    test_relax();
     test_latch();
     test_rate_change();
     test_d3d();
