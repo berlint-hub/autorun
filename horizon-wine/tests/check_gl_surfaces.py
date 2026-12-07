@@ -184,7 +184,7 @@ static const char *mock_string(void *display, int name) { return "mock"; }
 static void nx_osk_draw(struct opengl_drawable *base) { overlays++; }
 /* FPSLocker's target (tests/check_fpslocker.py runs the real one). */
 static EGLint nx_swap_interval_set = -1;
-static void nx_fps_lock_frame(struct opengl_drawable *base) { (void)base; }
+static int nx_fps_lock_frame(struct opengl_drawable *base) { (void)base; return 1; }
 #define NX_SCREEN_CLEARS 8
 static BOOL nx_osk_shown;
 static unsigned int nx_screen_clears;
@@ -200,6 +200,8 @@ static unsigned int wine_nx_gl_swaps;
 static unsigned long long wine_nx_gl_swap_time;
 /* The runtime's [FRAMES] line, not linked here. */
 static void (*wine_nx_frame_presented)(unsigned int, unsigned long long);
+/* Low latency (the runtime's low_latency.c, check_low_latency.py), not linked here. */
+static void (*wine_nx_low_latency_frame)(int);
 static unsigned int GetCurrentThreadId(void) { return 1; }
 struct egl_platform { void *display; EGLConfig configs[2]; unsigned int config_count; };
 struct opengl_funcs {
