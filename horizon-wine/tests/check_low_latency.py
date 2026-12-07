@@ -5,6 +5,8 @@ OpenGL swap, Direct3D's present in wined3d and Carafe's DXVK), the [LATENCY]
 line, the program's setting in the launcher, the runtime and Carafe's menu,
 and the queue of frames wined3d and DXVK keep. The controller itself is
 tests/low_latency.c's."""
+import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -111,7 +113,24 @@ assert 'extern void wine_nx_low_latency_frame( int interval ) __attribute__((wea
 # win32u's NtUserCallOneParam with a code of Wine-NX's own, which wow64win
 # passes on as any other; win32u answers with the code when the runtime took
 # it, and wined3d and DXVK stop asking when it did not.
-assert '    NtUserCallOneParam_WineNxLowLatencyPresent = 0x4e584c4c,\n};' in ntuser
+# The code is kept out of ntuser.h, whose hash the DLL pack pairs win32u.dll
+# with a runtime by (runtime-interfaces.json): in it, the runtime asked for a
+# win32u.dll the pack does not have and refused the card's DLLs. win32u.dll
+# passes any code on, so it changes nothing there.
+assert 'WineNx' not in ntuser and '0x4e584c4c' not in ntuser
+nx_ntuser = (root / 'include/wine/nx_ntuser.h').read_text()
+assert '#define NtUserCallOneParam_WineNxLowLatencyPresent 0x4e584c4c\n' in nx_ntuser
+assert '\twine/nx_ntuser.h \\\n' in (root / 'include/Makefile.in').read_text()
+for text in (sysparams, d3d_swapchain):
+    assert '#include "wine/nx_ntuser.h"' in text
+interfaces = json.loads((wine / 'runtime-interfaces.json').read_text())
+assert 'include/wine/nx_ntuser.h' not in sum((v for k, v in interfaces.items() if not k.startswith('_')), [])
+# win32u.dll's interface as the DLL pack's win32u.dll was built against it: a
+# change here needs a pack built anew (horizon-dlls/tools/build-dlls.py).
+digest = hashlib.sha256()
+for path in interfaces['win32u.dll']:
+    digest.update((root / path).read_bytes().replace(b'\r\n', b'\n'))
+assert digest.hexdigest()[:12] == '3feb44be32f5', digest.hexdigest()[:12]
 assert 'extern int wine_nx_low_latency_present( unsigned long interval ) __attribute__((weak));' in sysparams
 call = body(sysparams, 'ULONG_PTR WINAPI NtUserCallOneParam( ULONG_PTR arg, ULONG code )')
 assert ('case NtUserCallOneParam_WineNxLowLatencyPresent:\n        return wine_nx_low_latency_present && '
