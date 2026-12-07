@@ -62,6 +62,8 @@ extern int wine_nx_swkbd_auto_enabled;
 extern void wine_nx_input_profile_set(const struct input_profile* profile) __attribute__((weak));
 extern void wine_nx_graphics_configure(int frame_limit, int vsync) __attribute__((weak));
 extern void wine_nx_audio_profile_choose(const char* value) __attribute__((weak));
+/* Low latency (low_latency.c): read at each OpenGL frame. */
+extern int wine_nx_low_latency __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
 
 static pthread_mutex_t g_tick_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1102,7 +1104,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
     } else if (strcasecmp(key, "upscaling-sharpness") == 0 && strcmp(text, "40%") == 0) {
         return "-";
     } else if ((strcasecmp(key, "vsync") == 0 || strcasecmp(key, "four-cores") == 0
-                   || strcasecmp(key, "lsfg-performance") == 0)
+                   || strcasecmp(key, "lsfg-performance") == 0 || strcasecmp(key, "low-latency") == 0)
         && (strcmp(text, "1") == 0 || strcasecmp(text, "on") == 0)) {
         return "-";
     } else if ((strcasecmp(key, "lsfg") == 0 || strcasecmp(key, "lazy-file-views") == 0
@@ -1849,6 +1851,18 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
             wine_nx_audio_profile_choose(val);
         }
         note("[CARAFE] settings menu: audio profile %s while the game runs", val);
+    } else if (strcasecmp(setting->key, "low-latency") == 0) {
+        /* The next OpenGL frame follows it; "-" is on. wined3d's and DXVK's
+         * queue of frames is set as the game starts. */
+        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
+        int on = strcmp(val, "0") != 0;
+        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
+        removeChange(CarafeFileProgram, setting->key);
+        carafeSaveChanges();
+        if (&wine_nx_low_latency != NULL) {
+            __atomic_store_n(&wine_nx_low_latency, on, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: low latency %s while the game runs", on ? "on" : "off");
     }
 }
 

@@ -236,7 +236,7 @@ jobs:
 
       - name: Reports, thread waits and the orchestrator
         # Carafe's diagnostics (PORTING.md, stages 2 and 3): what the [WAITS],
-        # [FEX] and [FRAMES] lines say, what a thread creation at the limit counts, the
+        # [FEX], [FRAMES] and [LATENCY] lines say, what a thread creation at the limit counts, the
         # fd queue's report, and the profiler's parts that need no kernel.
         run: |
           flags="-std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -244,9 +244,13 @@ jobs:
           cc $flags -I tests/carafe-shims -I source tests/carafe_reports.c -o "$RUNNER_TEMP/carafe_reports"
           cc $flags -I tests/carafe-shims -I source tests/frame_pacing.c -o "$RUNNER_TEMP/frame_pacing"
           cc $flags -I source tests/thread_profile.c -o "$RUNNER_TEMP/thread_profile"
+          # Low latency, as NVIDIA's Reflex, against a screen in memory, and
+          # the [LATENCY] line (source/low_latency.h).
+          cc $flags -I source tests/low_latency.c -o "$RUNNER_TEMP/low_latency"
           "$RUNNER_TEMP/carafe_reports"
           "$RUNNER_TEMP/frame_pacing"
           "$RUNNER_TEMP/thread_profile"
+          "$RUNNER_TEMP/low_latency"
           # Stage 4: what the orchestrator decides (Carafe's own test), that it
           # does nothing behind its switch, and how the two settings reach it.
           cc -std=c11 -O2 -Wall -Wextra -Werror -I source tests/orchestrator.c source/orchestrator_policy.c \
@@ -265,7 +269,7 @@ jobs:
                        check_shader_affinity check_futex_exit check_orchestrator_setting check_server_pool \
                        check_horizon_suspend check_core_affinity check_yield_backoff check_fps_counter \
                        check_fpslocker check_wine_mono check_gl_postfx check_screen_fit \
-                       check_own_size_windows check_text_edit check_texture_filtering; do
+                       check_own_size_windows check_text_edit check_texture_filtering check_low_latency; do
             python3 tests/$check.py > "$RUNNER_TEMP/$check.log" 2>&1 || {
               echo "::error::horizon-wine/tests/$check.py failed: $(grep -m 4 -E 'error|Assertion|Error|never true|data race|failed' "$RUNNER_TEMP/$check.log" | tr '\n' ' ' | cut -c1-900)"
               exit 1

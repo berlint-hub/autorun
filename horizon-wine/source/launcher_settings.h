@@ -253,6 +253,10 @@ struct launcher_settings
     int dxvk_hud;
     int frame_limit;
     int vsync;
+    /* Low latency, as NVIDIA's Reflex: an OpenGL program's thread waits after
+     * a frame for the next to be shown just in time (source/low_latency.c),
+     * and wined3d and DXVK queue one frame ahead, not three. */
+    int low_latency;
     int lsfg_enabled;
     int lsfg_performance;
     int lsfg_flow;
@@ -316,6 +320,15 @@ static inline int launcher_dxvk_config( const struct launcher_settings *settings
     length = snprintf( out, size, "dxgi.syncInterval = %d\nd3d9.presentInterval = %d\n",
                        !!settings->vsync, !!settings->vsync );
     if (length < 0 || (size_t)length >= size) return 0;
+    /* Low latency: one frame queued ahead of the GPU, not the three D3D lets
+     * a game have. A maxFrameLatency among the game's DXVK options comes later
+     * and wins. */
+    if (settings->low_latency)
+    {
+        int extra = snprintf( out + length, size - length, "dxgi.maxFrameLatency = 1\nd3d9.maxFrameLatency = 1\n" );
+        if (extra < 0 || (size_t)extra >= size - length) return 0;
+        length += extra;
+    }
     if (settings->dxvk_hud)
     {
         int extra = snprintf( out + length, size - length, "dxvk.enableDescriptorBuffer = False\n" );
@@ -590,6 +603,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         for (int i = 1; i < LAUNCHER_FRAME_LIMIT_COUNT; i++)
             if (!strcasecmp( value, launcher_frame_limit_labels[i] )) settings->frame_limit = i;
     settings->vsync = launcher_setting_state( kv, "vsync" ) != 0;
+    settings->low_latency = launcher_setting_state( kv, "low-latency" ) != 0;
     settings->lsfg_enabled = launcher_setting_state( kv, "lsfg" ) == 1;
     settings->lsfg_performance = launcher_setting_state( kv, "lsfg-performance" ) != 0;
     settings->lsfg_flow = 1;
@@ -694,6 +708,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "frame-limit", settings->frame_limit ?
                             launcher_frame_limit_labels[settings->frame_limit] : NULL ) &&
            launcher_kv_set( kv, "vsync", settings->vsync ? NULL : "0" ) &&
+           launcher_kv_set( kv, "low-latency", settings->low_latency ? NULL : "0" ) &&
            launcher_kv_set( kv, "lsfg", settings->lsfg_enabled ? "1" : NULL ) &&
            launcher_kv_set( kv, "lsfg-performance", settings->lsfg_performance ? NULL : "0" ) &&
            launcher_kv_set( kv, "lsfg-flow", settings->lsfg_flow == 1 ? NULL :

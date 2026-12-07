@@ -293,7 +293,7 @@ static int mock_clock_gettime( clockid_t clock, struct timespec *time )
 #define clock_gettime mock_clock_gettime
 static uint64_t nx_frame_interval;
 ''' + line(gl, 'static EGLint nx_swap_interval_set') + line(gl, 'static uint64_t nx_fps_lock_due;') + \
-    body(gl, 'static void nx_fps_lock_frame( struct opengl_drawable *base )') + '\n}\n' + \
+    body(gl, 'static int nx_fps_lock_frame( struct opengl_drawable *base )') + '\n}\n' + \
     body(vk, 'static void nx_pace_present( uint64_t *previous, VkPresentModeKHR mode )') + '\n}\n' + r'''
 static void lock( int target, int panel )
 {
@@ -317,30 +317,36 @@ int main(void)
         return 0;
     }
 
-    /* OpenGL, no target: the program's interval, set once, and no waiting. */
-    nx_fps_lock_frame( &base );
+    /* OpenGL, no target: the program's interval, set once, and no waiting.
+     * What it returns is the frame's interval, which low latency follows. */
+    assert( nx_fps_lock_frame( &base ) == 1 );
     assert( interval_calls == 1 && last_interval == 1 && !sleeps );
-    nx_fps_lock_frame( &base );
+    assert( nx_fps_lock_frame( &base ) == 1 );
     assert( interval_calls == 1 && !sleeps );
-    /* A new surface before Wine set an interval is left alone; Wine's -1
-     * (adaptive) is 1. */
+    /* A new surface before Wine set an interval is left alone, at EGL's 1;
+     * Wine's -1 (adaptive) is 1. */
     nx_swap_interval_set = -1;
     base.interval = INT_MIN;
-    nx_fps_lock_frame( &base );
+    assert( nx_fps_lock_frame( &base ) == 1 );
     assert( interval_calls == 1 );
     base.interval = -1;
-    nx_fps_lock_frame( &base );
+    assert( nx_fps_lock_frame( &base ) == 1 );
     assert( interval_calls == 2 && last_interval == 1 );
+    base.interval = 0;
+    assert( nx_fps_lock_frame( &base ) == 0 && last_interval == 0 );
+    base.interval = -1;
+    assert( nx_fps_lock_frame( &base ) == 1 );
+    interval_calls -= 2;
     /* The panel at twice the target: interval 2, no waiting. */
     lock( 30, 60 );
-    nx_fps_lock_frame( &base );
+    assert( nx_fps_lock_frame( &base ) == 2 );
     nx_fps_lock_frame( &base );
     assert( interval_calls == 3 && last_interval == 2 && !sleeps );
     /* 40 on a 60 Hz panel: the program's interval back, and each frame waits
-     * for its 25 ms. */
+     * for its 25 ms: no interval for low latency to follow. */
     lock( 40, 60 );
     now_ns = 1000000000ull;
-    nx_fps_lock_frame( &base );
+    assert( nx_fps_lock_frame( &base ) == 0 );
     assert( interval_calls == 4 && last_interval == 1 && !sleeps );
     now_ns += 10000000;
     nx_fps_lock_frame( &base );
@@ -497,7 +503,14 @@ assert 'wine_nx_fps_lock_sync' not in gl + vk
 swap = body(gl, 'static BOOL nx_drawable_swap( struct opengl_drawable *base )')
 assert swap.index('nx_osk_draw( base );') < swap.index('nx_fps_lock_frame( base );') < \
     swap.index('ret = funcs->p_eglSwapBuffers( egl->display, base->surface );')
-frame = body(gl, 'static void nx_fps_lock_frame( struct opengl_drawable *base )')
+# Low latency (low_latency.c) after the frame went and the surface took its
+# size, at the frame's interval.
+assert 'interval = nx_fps_lock_frame( base );' in swap
+assert swap.index('ret = funcs->p_eglSwapBuffers( egl->display, base->surface );') < \
+    swap.index('if (ret) nx_screen_fit( base );') < \
+    swap.index('if (ret && wine_nx_low_latency_frame) wine_nx_low_latency_frame( interval );')
+assert 'extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));' in gl
+frame = body(gl, 'static int nx_fps_lock_frame( struct opengl_drawable *base )')
 assert 'int multiple = fpslocker_swap_interval( target, panel );' in frame
 assert 'base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set' in frame
 assert 'fpslocker_pace( &nx_fps_lock_due, horizon_interrupt_time(), 10000000ull / target )' in frame
