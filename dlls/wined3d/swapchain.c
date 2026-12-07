@@ -24,6 +24,7 @@
 #include "wined3d_gl.h"
 #include "wined3d_vk.h"
 #include "ntuser.h"
+#include "wine/nx_ntuser.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);

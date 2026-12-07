@@ -35,6 +35,7 @@
 #include "d3dkmdt.h"
 #include "wine/wingdi16.h"
 #include "wine/server.h"
+#include "wine/nx_ntuser.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(system);
 
