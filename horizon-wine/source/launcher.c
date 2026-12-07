@@ -2842,7 +2842,10 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             row->choices = LAUNCHER_FRAME_LIMIT_COUNT;
 
             ADD_ROW( ROW_VSYNC, SECTION_GRAPHICS, "VSync",
-                     "Synchronizes Vulkan, DXVK and VKD3D presentation to the display. LSFG-VK always uses synchronized presentation." );
+                     "Synchronizes OpenGL, Wine's Direct3D (wined3d), Vulkan, DXVK and VKD3D presentation to the "
+                     "display, whatever the game's own setting says; a game that asks for every second refresh keeps "
+                     "it. Disabled shows each frame at once. FPSLocker's target still sets the rate. LSFG-VK always "
+                     "uses synchronized presentation." );
             row->kind = UI_ROW_SWITCH;
             row->on = p->settings.vsync;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.vsync ? "Enabled" : "Disabled" );
@@ -2850,8 +2853,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             ADD_ROW( ROW_LOW_LATENCY, SECTION_GRAPHICS, "Low latency",
                      "Like NVIDIA Reflex: an OpenGL game begins each frame as late as it can still be shown at the "
                      "next refresh, so what you press reaches the screen a frame or more sooner, and wined3d and "
-                     "DXVK queue one frame ahead, not three. With VSync at the display's rate; a game slower than "
-                     "the screen is never held back." );
+                     "DXVK queue one frame ahead, not three. Needs VSync above, at the display's rate; a game slower "
+                     "than the screen is never held back." );
             row->kind = UI_ROW_SWITCH;
             row->on = p->settings.low_latency;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.low_latency ? "Enabled" : "Disabled" );

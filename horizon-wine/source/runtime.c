@@ -800,6 +800,12 @@ int wine_nx_fps_counter;
 int wine_nx_fpslocker = 1;
 /* Low latency (low_latency.c), the program's setting. */
 extern int wine_nx_low_latency;
+/* The program's VSync setting, over the game's own: 1, a frame of OpenGL and
+ * wined3d waits for the display's refresh whatever interval the game asked
+ * for (one asking for every second refresh keeps it); 0, frames go out at
+ * once (dlls/win32u/winnx_opengl.c). DXVK and Vulkan have it from dxvk.conf
+ * and wine_nx_graphics_configure. */
+int wine_nx_vsync = 1;
 
 /* The DXVK payload a program runs with has a ddraw.dll of its own (DXVK-Sarek's
  * D3D7 over D3D9): that one passes DirectDraw on to Wine's, whose wined3d then
@@ -5805,6 +5811,7 @@ int main( int argc, char **argv )
         runtime_gl_thread = 0;
         runtime_gl_batch_off = 0;
         wine_nx_low_latency = 1;
+        wine_nx_vsync = 1;
         runtime_video_memory_mb = runtime_memory_mb = 0;
         if (target[1] != ':' &&
             launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
@@ -5816,6 +5823,7 @@ int main( int argc, char **argv )
             wine_nx_lazy_file_views = settings.lazy_file_views;
             wine_nx_large_address_aware = settings.large_address_aware;
             wine_nx_gl_old_extensions = settings.gl_old_extensions;
+            wine_nx_vsync = settings.vsync;
             runtime_gl_thread = settings.gl_thread;
             runtime_gl_batch_off = launcher_setting_state( &kv, "gl-batch" ) == 0;
             runtime_video_memory_mb = settings.video_memory_mb;
@@ -6066,6 +6074,9 @@ int main( int argc, char **argv )
     log_wine_mono();
     log_line( "[INIT] FPSLocker %s (fpslocker)%s", wine_nx_fpslocker ? "on" : "off",
               wine_nx_fpslocker ? ": the frame rate goes to it, its target and display sync come back" : "" );
+    log_line( "[INIT] VSync %s (vsync): %s", wine_nx_vsync ? "on" : "off",
+              wine_nx_vsync ? "OpenGL and wined3d frames wait for the display's refresh, whatever the game asks"
+                            : "OpenGL and wined3d frames go out at once, whatever the game asks" );
     log_line( "[INIT] low latency %s (low-latency)%s", wine_nx_low_latency ? "on" : "off",
               wine_nx_low_latency ? ": an OpenGL frame begins as late as it can still be shown at the next "
               "refresh, one frame queued ahead of the GPU for wined3d and DXVK" : "" );

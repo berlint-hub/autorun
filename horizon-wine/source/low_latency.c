@@ -16,8 +16,10 @@
  *   Their own threads take the frame on to the screen's queue, so it counts
  *   as the GPU's from the present on (low_latency_queued). While Direct3D
  *   takes the turns, the OpenGL swap wined3d's command stream makes under it
- *   only says its swap interval, which counts for the present: FPSLocker
- *   pacing that swap, or another interval, turns low latency off.
+ *   only says its swap interval, which counts for the present, not the one
+ *   the game asked for (the VSync setting forces it: winnx_opengl.c's
+ *   nx_vsync_interval): FPSLocker pacing that swap, or another interval,
+ *   turns low latency off.
  * Frames are counted in any case, for the [LATENCY] line of the reports
  * (carafe_diag.c): how many were queued behind another, which is what low
  * latency takes away.
@@ -331,7 +333,7 @@ void wine_nx_low_latency_frame( int interval )
 int wine_nx_low_latency_present( unsigned long interval )
 {
     int64_t handed = (int64_t)armGetSystemTick();
-    int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1, first = 0;
+    int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ), first = 0;
 
     mutexLock( &ll_lock );
     if (ll_state < 0)
@@ -340,9 +342,12 @@ int wine_nx_low_latency_present( unsigned long interval )
         return 0;
     }
     ll_present_last = handed;
-    /* wined3d's swap under it: its interval is what reaches the screen. */
-    if (ll_swap_last && handed - ll_swap_last < (int64_t)(armGetSystemTickFreq() / 4) && ll_swap_interval != 1)
-        on = 0;
+    /* wined3d's swap under it: its interval, as the VSync setting and
+     * FPSLocker made it, is what reaches the screen, not the game's. */
+    if (ll_swap_last && handed - ll_swap_last < (int64_t)(armGetSystemTickFreq() / 4))
+        on = on && ll_swap_interval == 1;
+    else
+        on = on && interval == 1;
     if (on && ll_state == 1 && !ll_present_traced) ll_present_traced = first = 1;
     ll_pace( handed, on, 1 );
     if (first) ll_trace( "[LATENCY] low latency: Direct3D's present takes the frames' turns, on the program's thread" );

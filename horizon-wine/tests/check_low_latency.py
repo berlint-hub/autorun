@@ -90,9 +90,13 @@ assert "__atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval ==
 # Under Direct3D's present, wined3d's own swap only says its interval.
 assert frame.index('ll_swap_interval = interval;') < frame.index('handed - ll_present_last <') < frame.index('ll_pace( handed, on, 0 );')
 present = body(glue, 'int wine_nx_low_latency_present( unsigned long interval )')
-assert "__atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1" in present
+assert "int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ), first = 0;" in present
 assert present.index('if (ll_state < 0)') < present.index('return 0;') < present.index('ll_pace( handed, on, 1 );')
-assert 'll_swap_interval != 1)\n        on = 0;' in present
+# wined3d's swap under the present: its interval, as the VSync setting forced
+# it, decides; with none (DXVK) the present's own, dxvk.conf's.
+assert ('handed - ll_swap_last < (int64_t)(armGetSystemTickFreq() / 4))\n'
+        '        on = on && ll_swap_interval == 1;\n    else\n        on = on && interval == 1;') in present
+assert present.index('on = on && interval == 1;') < present.index('ll_pace( handed, on, 1 );')
 assert present.rstrip().endswith('return 1;')
 assert 'if (gpu_target > now + 2 * period) gpu_target = now + 2 * period;' in header
 assert 'if (target - now > 2 * period) target = now + period;' in header
