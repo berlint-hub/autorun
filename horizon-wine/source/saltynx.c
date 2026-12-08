@@ -188,11 +188,20 @@ static int console_docked( void )
     return appletGetOperationMode() == AppletOperationMode_Console;
 }
 
+/* Whether a file is on the card, asked of the FS service itself. fopen goes
+ * through the SD cache, which keeps a handle opened to read for two seconds
+ * after its close: asked every second, FPSLocker's flag stayed open for good,
+ * and the card refuses to delete an open file, so turning display sync off
+ * in FPSLocker did not take while a game ran. */
 static int file_exists( const char *path )
 {
-    FILE *file = fopen( path, "rb" );
+    FsFileSystem *fs = fsdevGetDeviceFileSystem( "sdmc" );
+    FsDirEntryType type;
+    FILE *file;
 
-    if (!file) return 0;
+    if (fs && !strncmp( path, "sdmc:/", 6 ))
+        return R_SUCCEEDED( fsFsGetEntryType( fs, path + 5, &type ) ) && type == FsDirEntryType_File;
+    if (!(file = fopen( path, "rb" ))) return 0;
     fclose( file );
     return 1;
 }
