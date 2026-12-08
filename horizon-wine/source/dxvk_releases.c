@@ -646,8 +646,11 @@ static int discard_archive( struct archive_reader *archive, unsigned long long s
     return 1;
 }
 
+/* 1 when every entry was read and the DLLs approved were written. 0 when the
+ * archive is not a whole one, or the card did not take a DLL: *io_error is
+ * its errno then. */
 static int extract_archive( const struct release_backend *backend, const char *archive_path, const char *x32, const char *x64,
-                            int *x32_files, int *x64_files )
+                            int *x32_files, int *x64_files, int *io_error )
 {
     unsigned char header[512], buffer[65536];
     struct archive_reader reader = {0}, *archive = &reader;
@@ -701,18 +704,23 @@ static int extract_archive( const struct release_backend *backend, const char *a
             char output_path[896];
 
             if ((size_t)snprintf( output_path, sizeof(output_path), "%s/%s", destination, slash + 1 ) >=
-                sizeof(output_path) || !(output = fopen( output_path, "wb" ))) { ok = 0; break; }
+                sizeof(output_path)) { ok = 0; break; }
+            if (!(output = fopen( output_path, "wb" ))) { *io_error = errno ? errno : EIO; ok = 0; break; }
         }
         left = size;
         while (left)
         {
             size_t part = left < sizeof(buffer) ? (size_t)left : sizeof(buffer);
 
-            if (!read_archive( archive, buffer, part ) || (output && fwrite( buffer, 1, part, output ) != part))
-            { ok = 0; break; }
+            if (!read_archive( archive, buffer, part )) { ok = 0; break; }
+            if (output && fwrite( buffer, 1, part, output ) != part) { *io_error = errno ? errno : EIO; ok = 0; break; }
             left -= part;
         }
-        if (output && fclose( output )) ok = 0;
+        if (output && fclose( output ))
+        {
+            if (ok) *io_error = errno ? errno : EIO;
+            ok = 0;
+        }
         if (!ok) break;
         if (destination)
         {
@@ -815,6 +823,18 @@ static int verify_digest( const struct buffer *body, const char *expected )
     return !strcasecmp( hex, expected );
 }
 
+/* Why an install failed, in the log: the message on the screen names no step
+ * and no file. */
+static void install_trace( const struct release_backend *backend, const struct dxvk_release *release,
+                           const char *why, int error )
+{
+    char message[320];
+
+    snprintf( message, sizeof(message), "[Graphics] %s %s not installed: %s (errno %d)",
+              backend->id, release->version, why, error );
+    wine_nx_runtime_trace( message );
+}
+
 static enum dxvk_result backend_install_release( const struct release_backend *backend, const char *runtime_dir, const struct dxvk_release *release,
                                        dxvk_progress_callback progress, void *opaque )
 {
@@ -822,7 +842,7 @@ static enum dxvk_result backend_install_release( const struct release_backend *b
     char x32_new[896], x64_new[896], x32_final[896], x64_final[896];
     struct buffer body;
     enum dxvk_result result;
-    int x32_files = 0, x64_files = 0;
+    int x32_files = 0, x64_files = 0, io_error = 0;
     const int both = backend->x64 != NULL;
 
     if (!runtime_dir || !release || !launcher_dxvk_version_valid( release->version ) ||
@@ -850,16 +870,43 @@ static enum dxvk_result backend_install_release( const struct release_backend *b
     if (body.size < 4 || (strcmp( backend->extension, "zst" ) ?
         (body.data[0] != 0x1f || body.data[1] != 0x8b) : memcmp( body.data, "\x28\xb5\x2f\xfd", 4 )))
     { result = DXVK_INVALID_ARCHIVE; goto free_failed; }
-    if (!verify_digest( &body, release->digest )) { result = DXVK_HASH_MISMATCH; goto free_failed; }
-    if (!write_atomic( archive_path, body.data, body.size )) { result = DXVK_IO_ERROR; goto free_failed; }
+    if (!verify_digest( &body, release->digest ))
+    {
+        install_trace( backend, release, "the download's SHA-256 is not the release's", 0 );
+        result = DXVK_HASH_MISMATCH;
+        goto free_failed;
+    }
+    if (!write_atomic( archive_path, body.data, body.size ))
+    {
+        install_trace( backend, release, "the download could not be written to the card", errno );
+        result = DXVK_IO_ERROR;
+        goto free_failed;
+    }
     free( body.data );
     memset( &body, 0, sizeof(body) );
     if (progress && progress( opaque, DXVK_PROGRESS_INSTALL, 0, 0 ))
     { result = DXVK_CANCELLED; goto failed; }
-    if (!extract_archive( backend, archive_path, x32_new, both ? x64_new : NULL, &x32_files, &x64_files ) ||
-        !x32_files || !validate_payload( backend, x32_new, 0x014c, release->version ) ||
-        (both && (!x64_files || !validate_payload( backend, x64_new, 0x8664, release->version ))))
-    { result = DXVK_INVALID_ARCHIVE; goto failed; }
+    /* A DLL the card did not take is the card's failure, not the archive's. */
+    if (!extract_archive( backend, archive_path, x32_new, both ? x64_new : NULL, &x32_files, &x64_files, &io_error ))
+    {
+        install_trace( backend, release, io_error ? "a DLL it holds could not be written to the card" :
+                       "the archive is not a whole tar", io_error );
+        result = io_error ? DXVK_IO_ERROR : DXVK_INVALID_ARCHIVE;
+        goto failed;
+    }
+    if (!x32_files || (both && !x64_files))
+    {
+        install_trace( backend, release, "the archive holds none of the DLLs", 0 );
+        result = DXVK_INVALID_ARCHIVE;
+        goto failed;
+    }
+    if (!validate_payload( backend, x32_new, 0x014c, release->version ) ||
+        (both && !validate_payload( backend, x64_new, 0x8664, release->version )))
+    {
+        install_trace( backend, release, "a DLL it unpacked is missing or not a module for this machine", errno );
+        result = DXVK_INVALID_ARCHIVE;
+        goto failed;
+    }
     if (!write_release_info( x32_new, release ) || (both && !write_release_info( x64_new, release )))
     { result = DXVK_IO_ERROR; goto failed; }
     remove_tree( x32_final );

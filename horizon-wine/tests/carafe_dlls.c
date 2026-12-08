@@ -323,8 +323,8 @@ static void test_installed( const char *root )
 static void test_archive( const char *root )
 {
     static unsigned char pe[4096];
-    char archive[1024], x32[1024], x64[1024];
-    int x32_files = 0, x64_files = 0;
+    char archive[1024], x32[1024], x64[1024], missing[1024];
+    int x32_files = 0, x64_files = 0, io_error = 0;
     gzFile out;
 
     snprintf( archive, sizeof(archive), "%s/fex-carafe-9999-1.tar.gz", root );
@@ -340,10 +340,22 @@ static void test_archive( const char *root )
 
     snprintf( x32, sizeof(x32), "%s/fex-x32", root );
     assert( make_directory( x32 ) );
-    assert( extract_archive( &fex_carafe_backend, archive, x32, NULL, &x32_files, &x64_files ) );
-    assert( x32_files == 1 && !x64_files );
+    assert( extract_archive( &fex_carafe_backend, archive, x32, NULL, &x32_files, &x64_files, &io_error ) );
+    assert( x32_files == 1 && !x64_files && !io_error );
     assert( is_dll( x32, "libwow64fex.dll", 3000, 'f' ) && !exists( x32, "d3d9.dll" ) );
     assert( validate_payload( &fex_carafe_backend, x32, 0x014c, "9999-1" ) );
+    /* A DLL the card does not take is the card's failure, said with its errno. */
+    snprintf( missing, sizeof(missing), "%s/missing/x32", root );
+    x32_files = 0;
+    assert( !extract_archive( &fex_carafe_backend, archive, missing, NULL, &x32_files, &x64_files, &io_error ) );
+    assert( io_error == ENOENT && !x32_files );
+    /* An archive cut short is the archive's. */
+    snprintf( archive, sizeof(archive), "%s/fex-carafe-9999-2.tar.gz", root );
+    assert( (out = gzopen( archive, "wb" )) );
+    tar_file( out, "fex-carafe-9999-2/x32/libwow64fex.dll", pe, pe_image( pe, 3000, 0xaa64, 'f' ) );
+    assert( gzclose( out ) == Z_OK );
+    io_error = 0;
+    assert( !extract_archive( &fex_carafe_backend, archive, x32, NULL, &x32_files, &x64_files, &io_error ) && !io_error );
 
     snprintf( archive, sizeof(archive), "%s/dxvk-carafe-9.9.9-1.tar.gz", root );
     assert( (out = gzopen( archive, "wb" )) );
@@ -357,7 +369,7 @@ static void test_archive( const char *root )
     snprintf( x64, sizeof(x64), "%s/dxvk-x64", root );
     assert( make_directory( x32 ) && make_directory( x64 ) );
     x32_files = x64_files = 0;
-    assert( extract_archive( &carafe_backend, archive, x32, x64, &x32_files, &x64_files ) );
+    assert( extract_archive( &carafe_backend, archive, x32, x64, &x32_files, &x64_files, &io_error ) );
     assert( x32_files == 2 && x64_files == 1 );
     assert( validate_payload( &carafe_backend, x32, 0x014c, "9.9.9-1" ) );
     assert( validate_payload( &carafe_backend, x64, 0x8664, "9.9.9-1" ) );

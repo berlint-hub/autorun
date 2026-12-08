@@ -613,7 +613,7 @@ struct sd_parked
 {
     char *path;
     int flags;                   /* the open's */
-    int busy;                    /* a thread is sending it, or taking it, without the lock */
+    int busy;                    /* a thread is sending it, taking it or asking its size, without the lock */
     struct sd_write_buffer *wb;  /* its key is data */
     long long data[SD_KEPT_BYTES / sizeof(long long)];  /* the device's per-open data */
     struct sd_parked *next;
@@ -1367,6 +1367,53 @@ static void sd_cache_held_size_path( const char *path, struct stat *st )
     pthread_mutex_unlock( &sd_cache_mutex );
 }
 
+/* What stat says of a path a close is parked for, from the parked handle:
+ * libnx's stat opens the file to read its size, which the card refuses with
+ * EIO while another handle has it open for writing. The launcher found the
+ * FEX module it had just unpacked missing that way, and called the download
+ * invalid. One request, where a stat is five. 1 when it answered; 0 when no
+ * close of the path is parked, once any being sent has gone. Called without
+ * the lock. */
+static int sd_parked_stat( struct _reent *r, const char *path, struct stat *st )
+{
+    struct sd_parked *park;
+    int answered = 0, err = r->_errno;
+
+    if (!__atomic_load_n( &sd_parked_count, __ATOMIC_RELAXED )) return 0;
+    pthread_mutex_lock( &sd_cache_mutex );
+    for (;;)
+    {
+        int waiting = 0;
+
+        for (park = sd_parked; park; park = park->next)
+        {
+            if (!sd_cache_same_path( park->path, path )) continue;
+            if (!park->busy) break;
+            waiting = 1;
+        }
+        if (park || !waiting) break;
+        pthread_cond_wait( &sd_parked_sent, &sd_cache_mutex );
+    }
+    if (!park)
+    {
+        pthread_mutex_unlock( &sd_cache_mutex );
+        return 0;
+    }
+    /* Busy, it stays on the list with its handle open while the lock is let go. */
+    park->busy = 1;
+    pthread_mutex_unlock( &sd_cache_mutex );
+    answered = !sd_cache_base->fstat_r( r, park->data, st );
+    r->_errno = err;
+    pthread_mutex_lock( &sd_cache_mutex );
+    park->busy = 0;
+    pthread_cond_broadcast( &sd_parked_sent );
+    if (answered) sd_cache_held_size_path_locked( path, st );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    /* Or it goes out, and the card is asked. */
+    if (!answered) sd_parked_finish( r, path );
+    return answered;
+}
+
 /* Every 500th path stat-ed is named: the card answers each with up to five
  * requests, and a program that asks about the same files again and again is
  * worth a cache of its own. */
@@ -1405,6 +1452,10 @@ static int sd_cache_stat_path( struct _reent *r, const char *path, struct stat *
     generation = sd_stat_generation;
     pthread_mutex_unlock( &sd_cache_mutex );
 
+    /* Not the card for a file a parked close holds open (sd_parked_stat). A
+     * relative path could name any of them, which go out first. */
+    if (!sd_stat_cacheable( path )) sd_parked_finish( r, path );
+    else if (sd_parked_stat( r, path, st )) return 0;
     sd_cache_count_stat( path );
     ret = base( r, path, st );
     pthread_mutex_lock( &sd_cache_mutex );
