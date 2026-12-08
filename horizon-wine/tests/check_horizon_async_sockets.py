@@ -60,6 +60,20 @@ for code in ('LISTEN', 'WINE_ACCEPT', 'WINE_ACCEPT_INTO', 'WINE_SET_SO_REUSEADDR
 for direction in ('RCV', 'SND'):
     for operation in ('GET', 'SET'):
         assert f'case HORIZON_IOCTL_AFD_WINE_{operation}_SO_{direction}TIMEO:' in ioctl
+# The poller walks every handle for WSAEventSelect sockets only while one is
+# watched or may have become so: each place a socket gets an event mask or a
+# descriptor tells it, and a walk that found none is not repeated until then.
+poller = definition('horizon_sock_poller_thread')
+assert 'walked_generation == horizon_sock_watch_generation' in poller and 'watched = 1;' in poller
+assert poller.rindex('watched = 1;') > poller.index('!o->sock_event_mask')
+for name in ('horizon_server_accepted_sock_locked', 'horizon_sock_accept_async_locked', 'horizon_sock_ioctl_create'):
+    assert 'horizon_sock_watch_generation++' in definition(name), name
+event_select = source[source.index('object->sock_event_mask = mask;'):][:200]
+assert 'horizon_sock_watch_generation++' in event_select
+# Only the accept kinds go to the accept handler.
+assert 'async->kind != HORIZON_ASYNC_ACCEPT && async->kind != HORIZON_ASYNC_ACCEPT_INTO' in \
+    definition('horizon_sock_poll_asyncs_locked')
+
 # Ports can be tied to sockets.
 assert 'HORIZON_SERVER_OBJECT_SOCK' in definition('horizon_server_find_io_object_locked')
 assert 'horizon_server_find_io_object_locked' in definition('horizon_server_handle_set_completion_info')
@@ -140,6 +154,7 @@ static struct horizon_server_object *horizon_server_threads;
 static struct horizon_server_object objects[32];
 static struct horizon_server_handle_entry entries[32];
 static unsigned int next_handle = 1;
+static unsigned int horizon_sock_watch_generation;
 static unsigned long long fake_now = 1000000;
 static int woken, freed, forgotten[8], nforgotten;
 static struct { void *port; unsigned long long key, value; unsigned int status; unsigned long long info; } posts[16];
@@ -433,6 +448,20 @@ int main( void )
     assert( nposts == 3 && nuser_apcs == 1 && user_apcs[0].tid == owner.tid );
     assert( u32( user_apcs[0].call ) == HORIZON_APC_USER && u64( user_apcs[0].call + 8 ) == 0x5000 );
     assert( u64( user_apcs[0].call + 16 ) == 0x6000 && u64( user_apcs[0].call + 24 ) == 0x7000 );
+    recv( entries[target_h].object->file_fd, buffer, sizeof(buffer), 0 );
+
+    /* An operation of another kind (a device read) waiting on a socket that is
+     * ready is never taken for an accept: it stays for its own handler. */
+    data.user = 0xc2; data.apc = 0; data.apc_context = 0; data.iosb = 0;
+    async = horizon_server_async_create_locked( &owner, &data, HORIZON_ASYNC_READ, HORIZON_ASYNC_DEVICE_READ );
+    async->state = HORIZON_ASYNC_QUEUED;
+    async->pending = 1;
+    assert( send( client, "dev", 3, 0 ) == 3 );
+    usleep( 20000 );
+    assert( !horizon_sock_poll_asyncs_locked( target_h, entries[target_h].object ) );
+    assert( async->state == HORIZON_ASYNC_QUEUED && !async->out );
+    horizon_async_remove( &horizon_asyncs, async );
+    horizon_server_async_free_locked( async );
     recv( entries[target_h].object->file_fd, buffer, sizeof(buffer), 0 );
 
     /* Closing the socket: what waits ends, through the client, as wineserver ends it. */
@@ -770,8 +799,11 @@ int main( void )
         result.handle = reply->wait;
         assert( !horizon_server_handle_set_async_direct_result( &owner, (unsigned char *)&result ) );
         {
+            unsigned int generation = horizon_sock_watch_generation;
             struct horizon_server_handle_entry *accepted = horizon_server_accepted_sock_locked( sock, dup(sock->file_fd) );
             assert( accepted && accepted->object->sock_rcvtimeo == 0xffffffff && accepted->object->sock_sndtimeo == 25 );
+            /* It may have the listener's WSAEventSelect: the poller walks again. */
+            assert( horizon_sock_watch_generation != generation );
             close( accepted->object->file_fd );
         }
 

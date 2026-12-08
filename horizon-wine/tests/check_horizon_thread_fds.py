@@ -44,6 +44,7 @@ struct horizon_server_object {
     int type, file_fd, file_peer_fd;
     struct horizon_thread_state thread;
     struct horizon_server_object *thread_next, *wait_port, *file_completion, *mapping_shared_file;
+    struct horizon_server_object *shared_file_next, **shared_file_pprev;
     struct horizon_user_apc *apc_first, *apc_last;
     struct horizon_completion_queue completion;
     void *reg_key, *frozen_context, *held_contexts, *mapping_version, *device_file;

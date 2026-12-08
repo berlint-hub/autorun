@@ -42,6 +42,7 @@ struct horizon_server_object {
 };
 static struct horizon_server_object test_object;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int horizon_sock_watch_generation;
 static unsigned int horizon_server_get_sock_fd(unsigned int handle, int *fd, void *unused)
 {
     (void)unused;
@@ -126,10 +127,13 @@ int main(void)
         flags = HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_WRITE;
         memcpy(data + stride - 8, &flags, 4);
         int starts = poller_starts;
+        unsigned int generation = horizon_sock_watch_generation;
         assert(event_select(data, stride - 5) == HORIZON_STATUS_INVALID_PARAMETER);
-        assert(poller_starts == starts);
+        assert(poller_starts == starts && horizon_sock_watch_generation == generation);
         assert(!event_select(data, stride - 4));
         assert(test_object.sock_event_handle == (unsigned int)handle && test_object.sock_event_mask == flags);
+        /* The poller walks the handles again: a socket may be watched now. */
+        assert(horizon_sock_watch_generation != generation);
         assert(test_object.sock_nonblocking && poller_starts == starts + 1);
         flags = 0; memcpy(data + stride - 8, &flags, 4);
         assert(!event_select(data, stride - 4) && !test_object.sock_event_mask);

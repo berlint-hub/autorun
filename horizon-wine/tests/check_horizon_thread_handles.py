@@ -50,7 +50,7 @@ fixture = r'''
 #define TRACE(...) ((void)0)
 ''' + definitions + '\n' + block(source, 'enum horizon_server_object_type\n') + ';\n' + r'''
 struct horizon_server_object {
-    unsigned refs, id, mapping_access;
+    unsigned refs, id, mapping_access, handle_count;
     int type, file_fd, file_peer_fd, completion_closed;
     struct horizon_server_object *thread_next;
     struct horizon_thread_state thread;

@@ -582,6 +582,8 @@ stopped:
         free( keyboard->pixels );
         free( keyboard );
     }
+    free( quads );
+    free( drawn );
     compositor_gl_destroy( &gl );
     if (attached) backend->detach();
     if (backend->quit) backend->quit();

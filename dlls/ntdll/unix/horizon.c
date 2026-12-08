@@ -3415,6 +3415,10 @@ struct horizon_server_object
     int file_delete;                /* FileDispositionInformation asked for deletion at last close */
     unsigned int file_sharing;      /* FILE_SHARE_* it was opened with, when file_shared */
     int file_shared;                /* opened by create_file, whose sharing mode is known */
+    unsigned int handle_count;      /* handles that are this object's */
+    /* horizon_server_shared_files: the objects create_file opened, which the
+     * next one's sharing check looks at instead of every handle there is. */
+    struct horizon_server_object *shared_file_next, **shared_file_pprev;
     int file_is_dir;
     unsigned int pipe_flags;
     unsigned int dir_enum_index;
@@ -3861,6 +3865,7 @@ static void horizon_server_quit_check_locked( void )
 }
 
 static struct horizon_server_handle_entry *horizon_server_handles;
+static struct horizon_server_object *horizon_server_shared_files;
 static struct horizon_server_object *horizon_server_timers;
 /* The same entries by handle value, which only grows. Requests look their
  * handles up, and walking every open handle made each lookup slower as the
@@ -5290,6 +5295,7 @@ static void horizon_server_link_handle_locked( struct horizon_server_handle_entr
     horizon_server_handles = entry;
     entry->hash_next = *bucket;
     *bucket = entry;
+    if (entry->object) entry->object->handle_count++;
 }
 
 static void horizon_server_unlink_handle_locked( struct horizon_server_handle_entry *entry )
@@ -5299,6 +5305,7 @@ static void horizon_server_unlink_handle_locked( struct horizon_server_handle_en
     if ((*entry->pprev = entry->next)) entry->next->pprev = entry->pprev;
     while (*ptr != entry) ptr = &(*ptr)->hash_next;
     *ptr = entry->hash_next;
+    if (entry->object) entry->object->handle_count--;
 }
 
 static struct horizon_server_handle_entry *horizon_server_create_handle_locked( int type )
@@ -5472,6 +5479,12 @@ static void horizon_server_free_object( struct horizon_server_object *object )
 {
     if (!object) return;
     if (object->type == HORIZON_SERVER_OBJECT_FILE) horizon_file_locks_release_locked( object );
+    if (object->shared_file_pprev)
+    {
+        if ((*object->shared_file_pprev = object->shared_file_next))
+            object->shared_file_next->shared_file_pprev = object->shared_file_pprev;
+        object->shared_file_pprev = NULL;
+    }
     if (object->type == HORIZON_SERVER_OBJECT_TIMER) horizon_server_unlink_timer_locked( object );
     if (object->type == HORIZON_SERVER_OBJECT_DEVICE && carafeHidClose) carafeHidClose( object->device_file );
     if (object->type == HORIZON_SERVER_OBJECT_THREAD)
@@ -12616,17 +12629,16 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
     else if (!reply.header.error)
     {
         /* Windows refuses what the handles already open on the file do not
-         * share, before the file system is asked. */
+         * share, before the file system is asked. Only the files create_file
+         * opened are looked at, not every handle of the program. */
         unsigned int existing_access = 0, existing_sharing = 7;
-        const struct horizon_server_handle_entry *other;
+        const struct horizon_server_object *object;
 
         pthread_mutex_lock( &horizon_server_objects_mutex );
-        for (other = horizon_server_handles; other; other = other->next)
+        for (object = horizon_server_shared_files; object; object = object->shared_file_next)
         {
-            const struct horizon_server_object *object = other->object;
-
-            if (object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared || object->file_fd == -1 ||
-                !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
+            if (!object->handle_count || object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||
+                object->file_fd == -1 || !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
                 continue;
             existing_access |= object->file_access;
             existing_sharing &= object->file_sharing;
@@ -12677,6 +12689,15 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
             entry->object->file_is_dir = is_dir;
             entry->object->file_sharing = request->sharing;
             entry->object->file_shared = !is_dir;
+            if (entry->object->file_shared)
+            {
+                struct horizon_server_object *object = entry->object;
+
+                if ((object->shared_file_next = horizon_server_shared_files))
+                    horizon_server_shared_files->shared_file_pprev = &object->shared_file_next;
+                object->shared_file_pprev = &horizon_server_shared_files;
+                horizon_server_shared_files = object;
+            }
             reply.handle = entry->handle;
             stored_name = NULL;
             fd = -1;
@@ -14248,6 +14269,12 @@ static void horizon_server_async_free_locked( struct horizon_async *async )
     horizon_async_free( async );
 }
 
+/* Changed, under horizon_server_objects_mutex, whenever a socket may start to
+ * be watched for WSAEventSelect: its event mask set, or a descriptor given to
+ * a socket that has one. The poller skips its walk of every handle while its
+ * last walk found no such socket and this has not changed since. */
+static unsigned int horizon_sock_watch_generation;
+
 /* A socket accept() made, with what the listening one has: its blocking mode
  * and its WSAEventSelect, as server/sock.c's accept_socket gives it. */
 static struct horizon_server_handle_entry *horizon_server_accepted_sock_locked( struct horizon_server_object *listener,
@@ -14271,6 +14298,7 @@ static struct horizon_server_handle_entry *horizon_server_accepted_sock_locked( 
     sock->sock_type = listener->sock_type;
     sock->sock_protocol = listener->sock_protocol;
     sock->sock_v6only = listener->sock_v6only;
+    horizon_sock_watch_generation++;
     return entry;
 }
 
@@ -14382,6 +14410,7 @@ static int horizon_sock_accept_async_locked( struct horizon_server_object *liste
         target->file_fd = fd;
         target->sock_bound = 1;
         target->sock_pending_events = 0;
+        horizon_sock_watch_generation++;
         horizon_client_forget_fd( async->accept_into );
         async->accepted = 1;
     }
@@ -14441,7 +14470,10 @@ static int horizon_sock_poll_asyncs_locked( unsigned int handle, struct horizon_
         }
         if (async->kind == HORIZON_ASYNC_IO)
             horizon_async_ready( &horizon_asyncs, async, HORIZON_STATUS_ALERTED, horizon_async_now() );
-        else if (!horizon_sock_accept_async_locked( sock, async ))
+        /* Only the accepts are done here: any other kind (a device read) has
+         * no socket to accept on and is completed by its own handler. */
+        else if ((async->kind != HORIZON_ASYNC_ACCEPT && async->kind != HORIZON_ASYNC_ACCEPT_INTO) ||
+                 !horizon_sock_accept_async_locked( sock, async ))
             continue;
         changed = 1;
     }
@@ -14497,7 +14529,8 @@ static void horizon_sync_notify_async_locked(void)
 
 static void *horizon_sock_poller_thread( void *param )
 {
-    int busy = 1, since_scan = 0;
+    int busy = 1, since_scan = 0, watched = 1;
+    unsigned int walked_generation = 0;
 
     (void)param;
     for (;;)
@@ -14518,6 +14551,16 @@ static void *horizon_sock_poller_thread( void *param )
         since_scan += tick;
         pthread_mutex_lock( &horizon_server_objects_mutex );
         if (horizon_asyncs.head) changed = horizon_sock_poll_all_asyncs_locked();
+        /* Every handle is walked only while a socket is watched, or one may
+         * have become so: once a program's WSAEventSelect sockets are closed,
+         * the walk no longer holds the server's lock 20 times a second. */
+        if (since_scan >= 50000 && !watched && walked_generation == horizon_sock_watch_generation)
+            since_scan = 0;
+        if (since_scan >= 50000)
+        {
+            walked_generation = horizon_sock_watch_generation;
+            watched = 0;
+        }
         for (entry = since_scan >= 50000 ? horizon_server_handles : NULL; entry; entry = entry->next)
         {
             struct horizon_server_object *o = entry->object;
@@ -14526,6 +14569,7 @@ static void *horizon_sock_poller_thread( void *param )
 
             if (o->type != HORIZON_SERVER_OBJECT_SOCK || o->file_fd == -1 || !o->sock_event_mask)
                 continue;
+            watched = 1;
 
             /* Horizon's poll() does not report POLLOUT when a nonblocking
              * connect completes, so probe completion directly: getpeername
@@ -15043,6 +15087,7 @@ static unsigned int horizon_sock_ioctl_create( unsigned int handle, const unsign
         object->sock_family = params[0];
         object->sock_type = params[1];
         object->sock_protocol = params[2];
+        horizon_sock_watch_generation++;
         /* Windows makes an IPv6 socket IPv6 only until told otherwise. */
         object->sock_v6only = params[0] == HORIZON_WS_AF_INET6;
     }
@@ -16065,6 +16110,7 @@ static int horizon_server_handle_ioctl( struct horizon_server_connection *connec
         {
             object->sock_event_handle = (unsigned int)event;
             object->sock_event_mask = mask;
+            horizon_sock_watch_generation++;
             object->sock_pending_events = 0;
             object->sock_connect_status = 0;
             object->sock_nonblocking = 1; /* WSAEventSelect implies nonblocking */

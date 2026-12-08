@@ -20,6 +20,21 @@ def function(name):
         end += 1
     return source[start:end]
 
+# create_file's sharing check looks at the files create_file opened, kept on
+# their own list, not at every handle of the program; a file counts only while
+# it has a handle, as when the check walked the handles. An object leaves the
+# list when it is freed.
+create_file = function('static int horizon_server_handle_create_file(')
+sharing = create_file[create_file.index('Windows refuses what the handles'):create_file.index('horizon_file_sharing_violation(')]
+assert 'horizon_server_shared_files' in sharing and 'horizon_server_handles' not in sharing
+assert '!object->handle_count' in sharing
+assert create_file.index('object->shared_file_pprev = &horizon_server_shared_files;') > \
+    create_file.index('entry->object->file_shared = !is_dir;')
+free_object = function('static void horizon_server_free_object(')
+assert free_object.index('object->shared_file_pprev = NULL;') < free_object.index('free( object );')
+assert 'entry->object->handle_count++' in function('static void horizon_server_link_handle_locked(')
+assert 'entry->object->handle_count--' in function('static void horizon_server_unlink_handle_locked(')
+
 hash_table = '\n'.join(re.findall(r'^(?:#define HORIZON_SERVER_HANDLE_HASH_SIZE .*|static struct horizon_server_handle_entry \*horizon_server_handle_hash\[.*;)$',
                                   source, re.M))
 fixture = r'''
@@ -45,7 +60,7 @@ static unsigned horizon_async_cancel(void *list, unsigned sock, unsigned long lo
                                      unsigned long long now, int closing) {
     (void)list; (void)sock; (void)iosb; (void)tid; (void)now; (void)closing; return 0; }
 #define horizon_trace(...) ((void)0)
-struct horizon_server_object { unsigned refs, type, file_options; char *file_name; int file_is_dir, file_fd, file_delete, completion_closed; void *reg_key; };
+struct horizon_server_object { unsigned refs, type, file_options, handle_count; char *file_name; int file_is_dir, file_fd, file_delete, completion_closed; void *reg_key; };
 struct horizon_server_handle_entry { unsigned handle; struct horizon_server_object *object; struct horizon_server_handle_entry *next, **pprev, *hash_next; };
 static struct horizon_server_handle_entry *horizon_server_handles;
 ''' + hash_table + r'''
@@ -127,10 +142,12 @@ static void stress_table(void)
             live_count++;
         }
         if (i % 50000 == 0) assert(check_table() == live_count);
+        /* The object counts its handles, which the sharing check of create_file reads. */
+        assert(object.handle_count == live_count);
     }
     assert(check_table() == live_count);
     for (i = 0; i < SLOTS; i++) if (live[i]) { horizon_server_unlink_handle_locked(live[i]); free(live[i]); }
-    assert(!horizon_server_handles && check_table() == 0);
+    assert(!horizon_server_handles && check_table() == 0 && !object.handle_count);
 }
 '''
 tests = r'''
