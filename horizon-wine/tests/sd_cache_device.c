@@ -32,7 +32,7 @@ const devoptab_t *devoptab_list[1];
 static unsigned char data[15 * 1024 * 1024 + 17];
 static size_t data_size;
 static unsigned int card_reads, card_writes, card_opens, card_closes, card_fstats, card_truncates;
-static int fail_open, fail_open_kept, fail_truncate, fail_write, card_missing, card_dir, fail_stat;
+static int fail_open, fail_open_kept, fail_truncate, fail_write, card_missing, card_dir, fail_stat, fail_fstat;
 static unsigned int card_stats;
 static void (*during_write)(void), (*during_stat)(void);
 struct test_file { off_t pos; int flags; };
@@ -101,7 +101,11 @@ static ssize_t card_write( struct _reent *r, void *fd, const char *buf, size_t l
     return len;
 }
 
-/* The time moves with every write, as the card's does. */
+static int parked( const char *path );
+
+/* The time moves with every write, as the card's does. libnx's stat opens the
+ * file to read its size, which the card refuses while a handle has it open
+ * for writing, as a parked close's does: EIO. */
 static int card_stat( struct _reent *r, const char *path, struct stat *st )
 {
     (void)r;
@@ -113,6 +117,11 @@ static int card_stat( struct _reent *r, const char *path, struct stat *st )
         if (fail_stat)
         {
             r->_errno = ENOENT;
+            return -1;
+        }
+        if (parked( path ))
+        {
+            r->_errno = EIO;
             return -1;
         }
     }
@@ -127,6 +136,11 @@ static int card_fstat( struct _reent *r, void *fd, struct stat *st )
 {
     (void)fd;
     card_fstats++;
+    if (fail_fstat)
+    {
+        r->_errno = EIO;
+        return -1;
+    }
     return card_stat( r, NULL, st );
 }
 
@@ -201,7 +215,7 @@ static void reset(void)
     card_reads = card_writes = wine_nx_sd_reads = wine_nx_sd_hits = 0;
     card_opens = card_closes = card_fstats = wine_nx_sd_kept_opens = wine_nx_sd_fstat_hits = 0;
     card_truncates = wine_nx_sd_closes_parked = wine_nx_sd_parked_taken = 0;
-    fail_truncate = fail_write = card_missing = card_dir = fail_stat = 0;
+    fail_truncate = fail_write = card_missing = card_dir = fail_stat = fail_fstat = 0;
     card_stats = wine_nx_sd_stat_refills = wine_nx_sd_stats = wine_nx_sd_stat_hits = 0;
     during_stat = NULL;
     for (i = 0; i < SD_PARKED_MAX; i++)
@@ -1009,6 +1023,65 @@ static void test_stat_refill(void)
     assert( sd_cache_stat( &test_reent, cfg, &st ) == -1 && test_reent._errno == ENOENT && card_stats == stats );
 }
 
+/* The launcher unpacks the FEX module, whose last part is held when it closes
+ * it, and asks stat whether it is there before reading its PE header: the
+ * parked handle answers, as the card refuses to open the file to read its
+ * size. The download was called invalid. */
+static void test_stat_parked(void)
+{
+    static const char dll[] = "sdmc:/switch/wine/drive_c/fex-experimental/versions/2611-5.new/libwow64fex.dll";
+    static unsigned char module[SD_WRITE_DIRECT + 40960];
+    unsigned int stats, fstats, writes, closes, i;
+    struct stat st;
+    char byte;
+
+    for (i = 0; i < sizeof(module); i++) module[i] = (unsigned char)(i * 13 + 1);
+    module[0] = 'M';
+    data_size = 10;
+    assert( sd_cache_stat( &test_reent, dll, &st ) == 0 && st.st_size == 10 );
+    assert( !sd_cache_open( &test_reent, &writer, dll, O_WRONLY | O_CREAT | O_TRUNC, 0 ) && !data_size );
+    /* A whole buffer straight to the card, the rest held. */
+    assert( sd_cache_write_file( &test_reent, &writer, (const char *)module, SD_WRITE_DIRECT ) == SD_WRITE_DIRECT );
+    assert( sd_cache_write_file( &test_reent, &writer, (const char *)module + SD_WRITE_DIRECT,
+                                 sizeof(module) - SD_WRITE_DIRECT ) == (ssize_t)(sizeof(module) - SD_WRITE_DIRECT) );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    assert( data_size == SD_WRITE_DIRECT );
+    stats = card_stats;
+    fstats = card_fstats;
+    writes = card_writes;
+    closes = card_closes;
+    memset( &writer, 0xcc, sizeof(writer) );
+    /* The size it will have, from the parked handle, which stays parked. */
+    assert( !sd_cache_stat( &test_reent, dll, &st ) && S_ISREG( st.st_mode ) && st.st_size == sizeof(module) );
+    assert( card_stats == stats && card_fstats == fstats + 1 && sd_parked_count == 1 && !sd_parked->busy );
+    assert( card_writes == writes && card_closes == closes );
+    /* Not kept: the card's answer and what is held may both change. */
+    assert( !sd_cache_stat( &test_reent, dll, &st ) && st.st_size == sizeof(module) && card_fstats == fstats + 2 );
+    /* Opened to read, it goes out first. */
+    assert( !sd_cache_open( &test_reent, &reader, dll, O_RDONLY, 0 ) && !sd_parked_count );
+    assert( card_writes == writes + 1 && card_closes == closes + 1 );
+    assert( sd_cache_read_file( &test_reent, &reader, &byte, 1 ) == 1 && byte == 'M' );
+    assert( !sd_cache_close( &test_reent, &reader ) );
+    assert( data_size == sizeof(module) && !memcmp( data, module, sizeof(module) ) );
+    assert( !sd_cache_stat( &test_reent, dll, &st ) && st.st_size == sizeof(module) && card_stats == stats + 1 );
+
+    /* The handle cannot say: it goes out, and the card is asked. */
+    assert( !sd_cache_open( &test_reent, &writer, dll, O_WRONLY | O_CREAT | O_TRUNC, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "MZ", 2 ) == 2 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    stats = card_stats;
+    fail_fstat = 1;
+    assert( !sd_cache_stat( &test_reent, dll, &st ) && st.st_size == 2 && !sd_parked_count );
+    fail_fstat = 0;
+    assert( card_stats == stats + 1 && data_size == 2 );
+
+    /* A relative path could name it: every close parked goes out first. */
+    assert( !sd_cache_open( &test_reent, &writer, dll, O_WRONLY | O_CREAT | O_TRUNC, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "MZ!", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    assert( !sd_cache_stat( &test_reent, "2611-5.new/libwow64fex.dll", &st ) && !sd_parked_count && st.st_size == 3 );
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1019,7 +1092,7 @@ int main( int argc, char **argv )
         { "report-files", test_report_files }, { "reopen", test_reopen },
         { "fex-code-cache", test_fex_code_cache }, { "kept-handles", test_kept_handles },
         { "fstat-known", test_fstat_known }, { "parked-closes", test_parked_closes },
-        { "stat-refill", test_stat_refill },
+        { "stat-refill", test_stat_refill }, { "stat-parked", test_stat_parked },
     };
     unsigned int i;
 

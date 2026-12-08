@@ -137,12 +137,12 @@ int main(void)
         {
             const struct release_backend *backend = i ? &gplasync_backend : &sarek_backend;
             char x32[1024], x64[1024];
-            int x32_files = 0, x64_files = 0;
+            int x32_files = 0, x64_files = 0, io_error = 0;
 
             snprintf( x32, sizeof(x32), "%s/%s-archive-x32", root, backend->id );
             snprintf( x64, sizeof(x64), "%s/%s-archive-x64", root, backend->id );
             assert( make_directory( x32 ) && make_directory( x64 ) );
-            assert( extract_archive( backend, archives[i], x32, x64, &x32_files, &x64_files ) );
+            assert( extract_archive( backend, archives[i], x32, x64, &x32_files, &x64_files, &io_error ) );
             assert( x32_files >= 4 && x64_files >= 4 );
             assert( validate_payload( backend, x32, 0x014c, NULL ) );
             assert( validate_payload( backend, x64, 0x8664, NULL ) );
