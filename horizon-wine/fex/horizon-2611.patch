@@ -643,7 +643,7 @@ index 435afed..9523a71 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
-index 0b23030..46f51d7 100644
+index 0b23030..673f785 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.cpp
 +++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
 @@ -39,7 +39,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
@@ -655,18 +655,26 @@ index 0b23030..46f51d7 100644
  
    // Disable THP on the Lookup cache.
    FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
-@@ -90,6 +90,9 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+@@ -90,6 +90,17 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
    // TODO: Preserve code cache entries?
    // Clear L1 and L2 by clearing the full cache.
    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
 +#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
 +  AllocateOffset = 0;
 +#endif
++#ifdef FEX_HORIZON
++  // A dynamic L1 is as large as this thread's lookups made it, all of it in
++  // use: it is committed again at once rather than fault by fault. A fixed
++  // one is left to fault in, as a thread that runs little code needs little.
++  if (DynamicL1Cache()) {
++    CommitL1();
++  }
++#endif
  
    // TODO: Rename this member to avoid confusion with code caching
    CachedCodePages.clear();
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index 391d485..eed4d88 100644
+index 391d485..06a8a3a 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -1,5 +1,8 @@
@@ -687,7 +695,17 @@ index 391d485..eed4d88 100644
          const auto PageOffset = Address & (0x0FFF);
  
          const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
-@@ -320,12 +323,11 @@ public:
+@@ -250,6 +253,9 @@ public:
+ 
+           CurrentL1Entries <<= 1;
+           L1PointerMask = CurrentL1Entries - 1;
++#ifdef FEX_HORIZON
++          CommitL1();
++#endif
+ 
+           // Update the thread's L1 pointer mask to increase how much cache it uses.
+           // Since we're in C-code, this is safe to update here.
+@@ -320,12 +326,11 @@ public:
  
      if (!DisableL2Cache()) {
        // Do full map
@@ -702,10 +720,24 @@ index 391d485..eed4d88 100644
        if (!LocalPagePointer) {
          // Page for this code didn't even exist, nothing to do
          return;
-@@ -389,6 +391,16 @@ public:
+@@ -389,6 +394,30 @@ public:
    }
  
  private:
++#ifdef FEX_HORIZON
++  // Wine has no overcommit: a page of the cache's reservation is committed
++  // when touching it raises an access violation (OvercommitTracker), 64 KB
++  // at a time, each a trip through the whole exception dispatch. The L1 is
++  // decommitted each time it grows and is read all over at once, by every
++  // indirect branch of translated code: up to 64 such faults to fill it
++  // again, some 40 us apiece on Horizon; the Doom 3 frames that took them
++  // ran 2 ms long. All of what the mask reaches is committed here in one
++  // call; should that fail, the faults still commit it.
++  void CommitL1() {
++    ::VirtualAlloc(reinterpret_cast<void*>(L1Pointer), (L1PointerMask + 1) * sizeof(LookupCacheEntry), MEM_COMMIT, PAGE_READWRITE);
++  }
++#endif
++
 +  uint64_t GetL2PageIndex(uint64_t Address) const {
 +#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
 +    auto Page = Address >> 12;
@@ -719,7 +751,7 @@ index 391d485..eed4d88 100644
    void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
      L1Entry.GuestCode = GuestAddress;
-@@ -406,13 +418,11 @@ private:
+@@ -406,13 +435,11 @@ private:
      if (!DisableL2Cache() && !L1Only) {
        // Do ful map
        auto FullAddress = Address;
@@ -735,7 +767,7 @@ index 391d485..eed4d88 100644
        if (!LocalPagePointer) {
          // We don't have a page pointer for this address
          // Allocate one now if we can
-@@ -423,7 +433,7 @@ private:
+@@ -423,7 +450,7 @@ private:
            CacheBlockMapping(FullAddress, Entry, false, lk);
            return;
          }
@@ -744,7 +776,7 @@ index 391d485..eed4d88 100644
          LocalPagePointer = NewPageBacking;
        }
  
-@@ -460,14 +470,20 @@ private:
+@@ -460,14 +487,20 @@ private:
  
    size_t TotalCacheSize;
  
