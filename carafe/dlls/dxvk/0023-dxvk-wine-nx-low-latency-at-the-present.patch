@@ -1,6 +1,6 @@
 Carafe: Wine-NX's low latency, as NVIDIA's Reflex: after D3D9's and DXGI's present the program's thread waits
 until its next frame can still be shown at the refresh it is made for, and only then reads its input. Wine-NX's
-runtime does the waiting; win32u's NtUserCallOneParam asks for it with the code Wine-NX's include/ntuser.h has as
+runtime does the waiting; win32u's NtUserCallOneParam asks for it with the code Wine-NX's include/wine/nx_ntuser.h has as
 NtUserCallOneParam_WineNxLowLatencyPresent (0x4e584c4c), and the runtime returns it when it took the call. With
 D3D9's front end the worker presents and the front end waits on the program's thread, at the interval the
 worker's last present went with. DXVK's own latency control (dxvk.latencySleep) waits instead where it is on;
@@ -104,7 +104,7 @@ diff -ruN a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
 diff -ruN a/src/util/util_nx_latency.h b/src/util/util_nx_latency.h
 --- a/src/util/util_nx_latency.h
 +++ b/src/util/util_nx_latency.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,72 @@
 +#pragma once
 +
 +#include <atomic>
@@ -124,8 +124,9 @@ diff -ruN a/src/util/util_nx_latency.h b/src/util/util_nx_latency.h
 +   * after a present, the program's thread waits until its next frame can
 +   * still be shown at the refresh it is made for, and only then reads its
 +   * input. Present asks for that wait on the program's thread through
-+   * win32u's NtUserCallOneParam, with the code Wine-NX's include/ntuser.h
-+   * has as NtUserCallOneParam_WineNxLowLatencyPresent; the runtime returns
++   * win32u's NtUserCallOneParam, with the code Wine-NX's
++   * include/wine/nx_ntuser.h has as
++   * NtUserCallOneParam_WineNxLowLatencyPresent; the runtime returns
 +   * the code when it took the call. Anywhere but Wine-NX nothing is called,
 +   * and a runtime that does not take it is not asked again.
 +   */
