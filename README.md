@@ -237,14 +237,20 @@ builds its own has to name itself in `WINE_NX_CARAFE_DLLS_REPO`
 Two more switches under **Emulation** in a game's options come from Carafe, and
 both are off until you turn them on:
 
-- **Thread orchestrator** watches how busy each core is. When one core is full
-  it gives the busiest thread a core to itself and spreads the other busy
-  threads by their load; the rest of the time Autorun's own balancer places
-  threads, as it does with the switch off.
+- **Thread orchestrator** watches how busy each core is. When one core is over
+  85% busy it gives the busiest thread a core to itself and spreads the other
+  busy threads by their load; the rest of the time Autorun's own balancer
+  places threads, as it does with the switch off.
 - **Lock wait boost** lets a game thread that waits for one of the runtime's
   locks wait one priority higher.
 
-Neither has been measured on a console in this fork yet, so try them per game
+Both are for games that are short of CPU, and they change nothing in games that
+are not. In Doom 3 at 60 frames a second the busiest core was about 28% busy,
+78% at most, so the orchestrator would only watch, and the main thread spent
+0.06% of its time waiting for the runtime's locks, about 180 waits of about 30
+microseconds every ten seconds, which leaves the boost nothing to win. Try them
+in a game whose `[CORES]` lines show a core near 100%, or whose `[WAITS]` lines
+show a game thread waiting for locks (`lock`) a noticeable share of its time,
 and compare. The log says what the orchestrator did in lines that start with
 `[ORCHESTRATOR]`.
 
