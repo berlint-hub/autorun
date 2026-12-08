@@ -40,6 +40,13 @@ assert 'if (down & OSK_X) {\n            g_shortcuts = true;' in pad
 items = menu_c[menu_c.index('static int buildItems(Item* items) {'):]
 items = items[:items.index('\n}\n')]
 assert '"vibration-button", "vibration-type"' in items and 'ItemShortcut, i, 0' in items
+# The controller page's strip of settings can lose its rows while it has the
+# focus: the focus is put right before any button acts, so with no rows left A
+# and Y go to the columns, never to strip[] past its last row.
+press = menu_c[menu_c.index('static void pressPad(unsigned int down) {'):]
+press = press[:press.index('\n}\n')]
+clamp = press.index('if (g_pad_focus < STRIP_MAX && g_pad_focus >= strips) {')
+assert clamp < press.index('if (g_pad_focus < STRIP_MAX) {') < press.index('stepSetting(strip[g_pad_focus], 1)')
 # Every language has the page's texts.
 strings = menu_c[menu_c.index('static const Strings STRINGS[] = {'):menu_c.index('_Static_assert(sizeof(STRINGS)')]
 assert strings.count('%d",') >= 15 and strings.count('↑ ↑') == 15

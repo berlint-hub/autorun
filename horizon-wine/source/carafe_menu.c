@@ -1997,10 +1997,13 @@ static CarafeMenuAction pressPicker(unsigned int down) {
 static void pressPad(unsigned int down) {
     int strip[4];
     int strips = stripItems(strip);
+    /* The strip can lose rows while it has the focus (a setting hidden by
+     * another); with none left the focus goes to the columns, so A and Y
+     * never act on a row past the strip's end. */
+    if (g_pad_focus < STRIP_MAX && g_pad_focus >= strips) {
+        g_pad_focus = strips > 0 ? strips - 1 : STRIP_MAX;
+    }
     if (g_pad_focus < STRIP_MAX) {
-        if (g_pad_focus >= strips) {
-            g_pad_focus = strips > 0 ? strips - 1 : STRIP_MAX;
-        }
         if (down & OSK_LEFT && g_pad_focus > 0) {
             g_pad_focus--;
         } else if (down & OSK_RIGHT && g_pad_focus < strips - 1) {
