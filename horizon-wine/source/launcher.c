@@ -2625,8 +2625,9 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s", p->settings.four_cores ? "Enabled" : "Disabled" );
 
         ADD_ROW( ROW_ORCHESTRATOR, SECTION_EMULATION, "Thread orchestrator",
-                 "Carafe's thread placement. When one core is full it gives the busiest thread a core "
-                 "of its own and spreads the others by their load; otherwise Autorun's balancer places threads." );
+                 "Carafe's thread placement. It acts only while one core is over 85% busy: it then gives the "
+                 "busiest thread a core of its own and spreads the others by their load. Otherwise Autorun's "
+                 "balancer places threads, as when this is off." );
         row->kind = UI_ROW_SWITCH;
         row->on = p->settings.orchestrator;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.orchestrator ? "Enabled" : "Disabled" );
@@ -2634,15 +2635,18 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 #ifndef WINE_NX_SWAP_POC  /* that build takes the lock call for itself (CMakeLists.txt) */
         ADD_ROW( ROW_LOCK_BOOST, SECTION_EMULATION, "Lock wait boost",
                  "Carafe's lock waits. A game thread that waits for one of the runtime's locks waits one "
-                 "priority higher, so it runs as soon as the lock is free." );
+                 "priority higher, so it runs as soon as the lock is free. It helps only a game whose threads "
+                 "often wait for those locks; in most games it changes nothing." );
         row->kind = UI_ROW_SWITCH;
         row->on = p->settings.lock_boost;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.lock_boost ? "Enabled" : "Disabled" );
 #endif
 
         ADD_ROW( ROW_LAZY_FILE_VIEWS, SECTION_EMULATION, "Fast file loading",
-                 "Reads only the parts of the game's files it uses. Faster loading for games with large "
-                 "data files; turn it off if the game misbehaves." );
+                 "For files a game maps into memory: only the parts it touches are read from the card, when "
+                 "it first touches them, not each file whole. Faster loading for games that map large archives "
+                 "and use little of them; files read the usual way load as before. Those parts are then read "
+                 "during play, so turn it off if the game stutters or misbehaves." );
         row->kind = UI_ROW_SWITCH;
         row->on = p->settings.lazy_file_views;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.lazy_file_views ? "Enabled" : "Disabled" );

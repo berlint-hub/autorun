@@ -637,21 +637,26 @@ def build_menu(horizon_wine: Path) -> str:
     emit_setting(
         lines, "orchestrator", "program", "orchestrator", "restart", 0, "-", "-",
         "Thread orchestrator",
-        "Carafe's thread placement. When one core is full it gives the busiest thread a core of its own and "
-        "spreads the others by their load; otherwise Autorun's balancer places threads.",
+        "Carafe's thread placement. It acts only while one core is over 85% busy: it then gives the busiest "
+        "thread a core of its own and spreads the others by their load. Otherwise Autorun's balancer places "
+        "threads, as when this is off.",
         [("-", "Disabled"), ("1", "Enabled")],
     )
     emit_setting(
         lines, "lock-boost", "program", "lock-boost", "restart", 0, "-", "-",
         "Lock wait boost",
         "Carafe's lock waits. A game thread that waits for one of the runtime's locks waits one priority higher, "
-        "so it runs as soon as the lock is free.",
+        "so it runs as soon as the lock is free. It helps only a game whose threads often wait for those locks; "
+        "in most games it changes nothing.",
         [("-", "Disabled"), ("1", "Enabled")],
     )
     emit_setting(
         lines, "lazy-file-views", "program", "lazy-file-views", "restart", 0, "-", "-",
         "Lazy file views",
-        "Reads file-backed memory views on demand instead of preloading entire mapped files from SD.",
+        "For files a game maps into memory: only the parts it touches are read from the card, when it first "
+        "touches them, not each file whole. Faster loading for games that map large archives and use little of "
+        "them; files read the usual way load as before. Those parts are then read during play, so turn it off "
+        "if the game stutters or misbehaves.",
         [("-", "Disabled"), ("1", "Enabled")],
     )
     emit_setting(
@@ -759,7 +764,7 @@ def build_menu(horizon_wine: Path) -> str:
         ("crash", "d3d", 1,
          "Fall back to WineD3D if the crash happens inside DXVK."),
         ("memory", "lazy-file-views", 1,
-         "Load file-backed DLLs and archives lazily to reduce committed memory."),
+         "Read the parts of memory-mapped archives a game touches, not each whole, to use less memory."),
         ("memory", "large-pages", 0,
          "Disable 2 MB view alignment to avoid fragmentation on tight address spaces."),
         ("memory", "dxvk-d3d9-maxavailablememory", 3,
