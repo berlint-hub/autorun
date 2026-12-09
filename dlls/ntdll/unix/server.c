@@ -1267,6 +1267,12 @@ C_ASSERT( sizeof(union fd_cache_entry) == sizeof(LONG64) );
 
 #define FD_CACHE_BLOCK_SIZE  (65536 / sizeof(union fd_cache_entry))
 #define FD_CACHE_ENTRIES     128
+#ifdef __SWITCH__
+/* In fd+1 of the in-process server's own descriptor of a file, which it lends
+ * the cache (HORIZON_FD_LENT): the file object closes it, never the cache.
+ * newlib's descriptors are all below 1024. */
+#define FD_CACHE_LENT        0x40000000
+#endif
 
 static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
 static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
@@ -1336,7 +1342,11 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
     /* if fd type is invalid, fd stores an error value */
     if (cache.s.type == FD_TYPE_INVALID) return cache.s.fd - 1;
 
+#ifdef __SWITCH__
+    *fd = (cache.s.fd & ~FD_CACHE_LENT) - 1;
+#else
     *fd = cache.s.fd - 1;
+#endif
     if (type) *type = cache.s.type;
     if (access) *access = cache.s.access;
     if (options) *options = cache.s.options;
@@ -1356,7 +1366,12 @@ static int remove_fd_from_cache( HANDLE handle )
     {
         union fd_cache_entry cache;
         cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
+#ifdef __SWITCH__
+        /* A lent descriptor is not the caller's to close. */
+        if (cache.s.type != FD_TYPE_INVALID && !(cache.s.fd & FD_CACHE_LENT)) fd = cache.s.fd - 1;
+#else
         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
+#endif
     }
 
     return fd;
@@ -1366,9 +1381,10 @@ static int remove_fd_from_cache( HANDLE handle )
 /***********************************************************************
  *           horizon_client_forget_fd
  *
- * The in-process server put another connection into this socket (AcceptEx):
- * the copy of its old descriptor cached here is closed, and the next use
- * fetches the new one.
+ * The in-process server put another connection into this socket (AcceptEx),
+ * or is about to reopen this file under a new name: the copy of the socket's
+ * old descriptor cached here is closed, the file's lent one only forgotten,
+ * and the next use fetches the new one.
  */
 void horizon_client_forget_fd( unsigned int handle )
 {
@@ -1414,6 +1430,14 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                 if ((fd = wine_server_receive_fd( &fd_handle )) != -1)
                 {
                     assert( wine_server_ptr_handle(fd_handle) == handle );
+#ifdef __SWITCH__
+                    /* The server's own descriptor, kept for the handle and
+                     * never closed here, even when the cache has no room. */
+                    if (reply->cacheable == HORIZON_FD_LENT)
+                        add_fd_to_cache( handle, fd | FD_CACHE_LENT, reply->type,
+                                         reply->access, reply->options );
+                    else
+#endif
                     *needs_close = (!reply->cacheable ||
                                     !add_fd_to_cache( handle, fd, reply->type,
                                                       reply->access, reply->options ));

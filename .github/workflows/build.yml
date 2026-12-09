@@ -174,7 +174,7 @@ jobs:
                        check_horizon_mappings check_horizon_native_view check_horizon_pipe_descriptors \
                        check_horizon_pipe_reads check_horizon_queue_wakes check_horizon_sockaddr \
                        check_horizon_thread_fds check_horizon_thread_handles check_horizon_topology \
-                       check_kernel_context check_kernel_hold check_key_names check_mouse_filter \
+                       check_kernel_context check_kernel_hold check_key_names check_lent_file_fds check_mouse_filter \
                        check_native_heap check_native_stack check_pe_release check_pointer_events \
                        check_popup_restore check_positioned_io check_prince_resolution check_profiler_startup check_qpc_base \
                        check_quartz_empty_categories check_raw_mouse check_render_overhead \
