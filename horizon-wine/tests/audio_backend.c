@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <pthread.h>
+#include <unistd.h>
 #include "../source/audio_unix.c"
 
 static AudioOutBuffer *queued[NX_BUFFERS];
@@ -55,8 +57,9 @@ NTSTATUS WINAPI NtSetEvent(HANDLE event, LONG *state) { (void)event; (void)state
 NTSTATUS WINAPI NtWaitForSingleObject(HANDLE h, BOOLEAN alert, const LARGE_INTEGER *time)
 { (void)h; (void)alert; (void)time; return 0; }
 NTSTATUS WINAPI NtClose(HANDLE h) { (void)h; return 0; }
+static unsigned int timer_delays;
 NTSTATUS WINAPI NtDelayExecution(BOOLEAN alert, const LARGE_INTEGER *time)
-{ (void)alert; (void)time; return 0; }
+{ (void)alert; (void)time; __atomic_add_fetch(&timer_delays, 1, __ATOMIC_RELAXED); usleep(100); return 0; }
 NTSTATUS WINAPI NtQueryPerformanceCounter(LARGE_INTEGER *n, LARGE_INTEGER *f)
 { n->QuadPart = 10000000; if (f) f->QuadPart = 10000000; return 0; }
 NTSTATUS WINAPI PsCreateSystemThread(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attrs,
@@ -487,6 +490,133 @@ static void test_automatic_audio_profile(void)
     automatic_audio_profile = FALSE;
 }
 
+static void make_stream(WAVEFORMATEX *fmt, stream_handle *handle)
+{
+    UINT32 channels;
+    struct create_stream_params create = {.flow=eRender, .share=AUDCLNT_SHAREMODE_SHARED,
+        .duration=2000000, .fmt=fmt, .channel_count=&channels, .stream=handle};
+    nx_create_stream(&create); assert(create.result == S_OK && *handle);
+}
+
+static void write_frames(stream_handle handle, const BYTE *frames, unsigned int count, unsigned int frame_bytes)
+{
+    BYTE *data;
+    struct get_render_buffer_params get = {.stream=handle, .frames=count, .data=&data};
+    struct release_render_buffer_params put = {.stream=handle, .written_frames=count};
+    nx_get_render_buffer(&get); assert(get.result == S_OK);
+    memcpy(data, frames, count * frame_bytes);
+    nx_release_render_buffer(&put); assert(put.result == S_OK);
+}
+
+/* 44.1 kHz is interpolated, not picked from the nearest frame: a 1 kHz tone
+ * comes out within a few steps of the true curve one source frame late, the
+ * same however the client splits its writes. */
+static void test_resampling(void)
+{
+    static short tone[4410];
+    static const unsigned int splits[] = {441, 1, 37, 100, 441, 3, 882, 2505};
+    WAVEFORMATEX fmt = {WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0};
+    WAVEFORMATEX wide = {WAVE_FORMAT_PCM, 2, 96000, 384000, 4, 16, 0};
+    struct release_stream_params release;
+    stream_handle whole = 0, pieces = 0, fast = 0;
+    struct nx_audio_stream *a, *b, *c;
+    unsigned int i, done, worst = 0;
+    short frames[8][2];
+
+    for (i = 0; i < 4410; i++) tone[i] = (short)lrint(16000 * sin(2 * M_PI * 1000 * i / 44100.0));
+    make_stream(&fmt, &whole);
+    make_stream(&fmt, &pieces);
+    a = nx_stream(whole); b = nx_stream(pieces);
+    write_frames(whole, (BYTE *)tone, 4410, 2);
+    for (i = done = 0; i < sizeof(splits) / sizeof(splits[0]); done += splits[i++])
+        write_frames(pieces, (BYTE *)(tone + done), splits[i], 2);
+    assert(done == 4410 && a->held == 4800 && b->held == 4800 && a->converted == b->converted);
+    assert(!memcmp(a->ring, b->ring, 4800 * 2 * sizeof(short)));
+    for (i = 0; i < 4800; i++)
+    {
+        const short *out = (const short *)a->ring + i * 2;
+        double at = i * 44100.0 / NX_RATE - 1;
+        int want = at < 0 ? 0 : (int)lrint(16000 * sin(2 * M_PI * 1000 * at / 44100.0));
+        unsigned int error = abs(out[0] - want);
+        assert(out[0] == out[1]);
+        if (at >= 0 && error > worst) worst = error;
+    }
+    assert(worst < 50);  /* the nearest frame was up to ~1100 off */
+    release.stream = whole; nx_release_stream(&release); assert(release.result == S_OK);
+    release.stream = pieces; nx_release_stream(&release); assert(release.result == S_OK);
+
+    /* Faster sources keep every second frame, the history carried across writes. */
+    for (i = 0; i < 8; i++) frames[i][0] = frames[i][1] = (short)(i * 100 + 100);
+    make_stream(&wide, &fast);
+    c = nx_stream(fast);
+    write_frames(fast, (BYTE *)frames, 3, 4);
+    write_frames(fast, (BYTE *)frames[3], 5, 4);
+    assert(c->held == 4);
+    assert(((short *)c->ring)[0] == 0 && ((short *)c->ring)[2] == 200 &&
+           ((short *)c->ring)[4] == 400 && ((short *)c->ring)[6] == 600);
+    release.stream = fast; nx_release_stream(&release); assert(release.result == S_OK && !active);
+}
+
+/* The client is woken once a period or when frames were taken, not on every
+ * pump; every pump while nothing of it is queued. */
+static void test_event_cadence(void)
+{
+    struct nx_audio_stream s = {0};
+    unsigned int i, wakes;
+
+    for (i = 0; i < 4; i++) assert(nx_stream_wants_event(&s));
+    s.submitted = NX_CHUNK;
+    for (i = wakes = 0; i < 20; i++) wakes += nx_stream_wants_event(&s);
+    assert(wakes == 20 / NX_EVENT_PUMPS);
+    s.released = TRUE;
+    assert(nx_stream_wants_event(&s) && !s.released);
+    assert(!nx_stream_wants_event(&s));
+    s.released = TRUE;
+    assert(nx_stream_wants_event(&s));
+    assert(!nx_stream_wants_event(&s) && nx_stream_wants_event(&s));
+}
+
+static void *run_timer(void *arg) { nx_timer_loop(arg); return NULL; }
+
+/* Nothing playing, the timer sleeps instead of pumping 200 times a second; a
+ * start wakes it, and so does the end. */
+static void test_timer_idle(void)
+{
+    WAVEFORMATEX fmt = {WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
+    short frames[NX_CHUNK][2] = {{0}};
+    struct release_stream_params release;
+    struct start_params start;
+    struct stop_params stop;
+    stream_handle handle = 0;
+    pthread_t timer;
+    unsigned int before;
+
+    make_stream(&fmt, &handle);
+    assert(!output_running);
+    __atomic_store_n(&timer_delays, 0, __ATOMIC_RELAXED);
+    assert(!pthread_create(&timer, NULL, run_timer, NULL));
+    usleep(20000);
+    assert(!__atomic_load_n(&timer_delays, __ATOMIC_RELAXED));
+    write_frames(handle, (BYTE *)frames, NX_CHUNK, 4);
+    start.stream = handle; nx_start(&start); assert(start.result == S_OK && output_running);
+    for (before = 0; before < 2000 && __atomic_load_n(&timer_delays, __ATOMIC_RELAXED) < 3; before++) usleep(1000);
+    assert(__atomic_load_n(&timer_delays, __ATOMIC_RELAXED) >= 3);
+    stop.stream = handle; nx_stop(&stop); assert(stop.result == S_OK && !output_running);
+    usleep(5000);
+    before = __atomic_load_n(&timer_delays, __ATOMIC_RELAXED);
+    usleep(20000);
+    assert(__atomic_load_n(&timer_delays, __ATOMIC_RELAXED) <= before + 1);
+    pthread_mutex_lock(&audio_lock);
+    audio_quit = TRUE;
+    pthread_cond_broadcast(&audio_cond);
+    pthread_mutex_unlock(&audio_lock);
+    assert(!pthread_join(timer, NULL));
+    pthread_mutex_lock(&audio_lock);
+    audio_quit = FALSE;
+    pthread_mutex_unlock(&audio_lock);
+    release.stream = handle; nx_release_stream(&release); assert(release.result == S_OK && !active);
+}
+
 int main(void)
 {
     struct test_connect_params connect = {0};
@@ -685,6 +815,9 @@ int main(void)
         assert(release.result == S_OK && !active && !host_started && !queued_count);
     }
     test_multichannel();
+    test_resampling();
+    test_event_cadence();
+    test_timer_idle();
     test_pcm_channels();
     test_headphone_crossfeed();
     test_crossfeed_response();
@@ -699,6 +832,6 @@ int main(void)
     wine_nx_audio_unix_funcs[test_connect](&connect);
     assert(connect.priority == Priority_Preferred && !headphone_crossfeed && !handheld_speaker_clarity && automatic_audio_profile);
     test_automatic_audio_profile();
-    puts("Audio backend: playback, automatic speaker/wired/Bluetooth headphone profiles, manual voicing, channel volumes and formats passed");
+    puts("Audio backend: playback, automatic speaker/wired/Bluetooth headphone profiles, manual voicing, channel volumes, formats, interpolated resampling, period events and an idle timer passed");
     return 0;
 }

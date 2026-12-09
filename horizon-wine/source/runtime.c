@@ -411,6 +411,14 @@ static int log_lock_bounded( void )
 {
     int i;
 
+    /* Another thread's line takes microseconds to write: yield for it
+     * first, and sleep a millisecond at a time only while the flusher is
+     * busy with the card. */
+    for (i = 0; i < 16; i++)
+    {
+        if (!pthread_mutex_trylock( &log_mutex )) return 1;
+        svcSleepThread( 0 );
+    }
     for (i = 0; i < 50; i++)
     {
         if (!pthread_mutex_trylock( &log_mutex )) return 1;

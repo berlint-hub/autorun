@@ -730,7 +730,7 @@ fork has it in its own form, which the last column names.
 | 0010 | vulkan take screen at swapchain | 3 | 33 % | in the fork, with the call made weak |
 | 0011 | winnx opengl first frame | 22 | 50 % | in the fork's own form: the frame is drawn with the program's current context instead of one made and destroyed for it, so that no context that drew is destroyed while a program runs, every context of the screen sharing its one nvc0 pushbuffer (it was suspected of Vampire's freeze on "corrupt or oversized bufctx list", which was display mode emulation's); skipped when the thread has no context |
 | 0012 | winnx flush mouse motion | 4 | 75 % | in the fork; the flush is made only after a move or a button was sent, and an empty flush sends nothing, so the server sees the same |
-| 0013 | audio source rate frames | 30 | 100 % | in the fork |
+| 0013 | audio source rate frames | 30 | 96 % | in the fork; each output frame is interpolated between two source frames instead of taking the nearest (`nx_release_render_buffer`) |
 | 0014 | winnx opengl clear after loading screen | 29 | 82 % | in the fork, with atomic loads and stores |
 | 0015 | win32u screen size of a window | 15 | 100 % | in the fork |
 | 0016 | opengl present at window position | 31 | 100 % | in the fork |
