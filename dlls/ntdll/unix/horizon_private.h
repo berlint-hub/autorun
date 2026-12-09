@@ -71,6 +71,9 @@ extern unsigned int horizon_server_protocol_version(void);
 extern int horizon_server_connect(void);
 extern void horizon_server_send_fd( int fd );
 extern int horizon_server_receive_fd( unsigned int *handle );
+/* get_handle_fd's cacheable for the in-process server's own descriptor of a
+ * file, which the client keeps for the handle and never closes. */
+#define HORIZON_FD_LENT 2
 extern int horizon_fast_sync_enabled;
 extern int horizon_server_pool_wanted;
 extern int horizon_server_profile_enabled;

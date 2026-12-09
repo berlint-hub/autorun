@@ -1718,8 +1718,8 @@ static void horizon_async_finish_locked( struct horizon_async *async, unsigned i
 static unsigned long long horizon_async_now(void);
 static void horizon_report_async( const char *what, const struct horizon_async *async, unsigned int status );
 static void horizon_sock_poller_start(void);
-/* The client's cached copy of a socket's fd, which accepting into the socket
- * replaces (server.c). */
+/* The client's cached copy of a socket's fd, or a file's lent fd, which
+ * accepting into the socket or renaming the file replaces (server.c). */
 extern void horizon_client_forget_fd( unsigned int handle );
 
 struct horizon_ioctl_reply
@@ -5174,6 +5174,12 @@ static int horizon_fd_queue_pop( struct horizon_fd_queue *queue, const struct ho
 void horizon_server_queue_fd( int fd, unsigned int handle )
 {
     horizon_fd_queue_push_dup( &horizon_server_to_client_fds, fd, handle, horizon_fd_server_owner() );
+}
+
+/* This server's own descriptor, which the client must not close (get_handle_fd). */
+static void horizon_server_lend_fd( int fd, unsigned int handle )
+{
+    horizon_fd_queue_push( &horizon_server_to_client_fds, fd, handle, horizon_fd_server_owner() );
 }
 
 int horizon_server_take_client_fd( unsigned int *handle )
@@ -12880,6 +12886,11 @@ static int horizon_server_handle_set_fd_name_info( struct horizon_server_connect
         if (reopen)
         {
             position = lseek( object->file_fd, 0, SEEK_CUR );
+            /* The client may hold this very descriptor for any handle of the
+             * object (get_handle_fd lends it): it forgets it first, and asks
+             * for the reopened one next time. */
+            for (entry = horizon_server_handles; entry; entry = entry->next)
+                if (entry->object == object) horizon_client_forget_fd( entry->handle );
             close( object->file_fd );
             object->file_fd = -1;
         }
@@ -12975,6 +12986,21 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
         reply.access = entry->object->file_access;
         reply.options = entry->object->file_options;
         horizon_server_queue_fd( entry->object->file_fd, request->handle );
+    }
+    else if (entry->object->type == HORIZON_SERVER_OBJECT_FILE)
+    {
+        /* A regular file's descriptor is lent, not copied, and the client
+         * keeps it for the handle's life (server.c's FD_CACHE_LENT) instead
+         * of asking again for every read, write, seek and query: Doom 3 asked
+         * 125,000 times while a level loaded. A copy for each handle would
+         * take from the 1024 descriptors newlib has for the whole program.
+         * The object holds it open while it has handles; renaming the file
+         * replaces it, and has the client forget it first. */
+        reply.type = HORIZON_FD_TYPE_FILE;
+        reply.cacheable = HORIZON_FD_LENT;
+        reply.access = entry->object->file_access;
+        reply.options = entry->object->file_options;
+        horizon_server_lend_fd( entry->object->file_fd, request->handle );
     }
     else
     {

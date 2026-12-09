@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""A regular file's descriptor is lent to the client, not copied: the actual
+get_handle_fd handler answers HORIZON_FD_LENT with the file object's own
+descriptor, the actual fd cache of server.c keeps it for the handle without
+ever closing it, so reads and writes after the first ask the server nothing,
+and the actual rename handler has the client forget it for every handle of the
+object before it closes and reopens the file. Mappings still get a copy each
+time, sockets a cached copy that is the cache's to close. Host files."""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+server = (root / 'dlls/ntdll/unix/server.c').read_text()
+horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
+private = (root / 'dlls/ntdll/unix/horizon_private.h').read_text()
+
+def function(source, name):
+    start = source.index(name)
+    brace = source.index('{', start)
+    depth, end = 1, brace + 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[start:end]
+
+def struct(source, name):
+    return function(source, 'struct ' + name + '\n{') + ';\n'
+
+# The client's fd cache, union fd_cache_entry through horizon_client_forget_fd.
+cache = server[server.index('union fd_cache_entry\n'):
+               server.index('/***********************************************************************\n *           server_get_unix_fd')]
+lent = re.search(r'^#define HORIZON_FD_LENT .*$', private, re.M).group(0)
+fd_types = '\n'.join(re.findall(r'^#define HORIZON_FD_TYPE_\w+ .*$', horizon, re.M))
+rename = function(horizon, 'static int horizon_server_handle_set_fd_name_info(')
+# Forgotten before the descriptor goes, for every handle of the object.
+assert rename.index('horizon_client_forget_fd( entry->handle )') < rename.index('close( object->file_fd );')
+
+fixture = r'''
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "horizon_file_access.h"
+
+typedef int64_t LONG64;
+typedef int BOOL;
+typedef int NTSTATUS;
+typedef void *HANDLE;
+typedef unsigned int obj_handle_t;
+#define TRUE 1
+#define FALSE 0
+#define C_ASSERT(e) _Static_assert(e, #e)
+#define STATUS_SUCCESS 0
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008)
+#define STATUS_ACCESS_DENIED ((NTSTATUS)0xc0000022)
+#define STATUS_TOO_MANY_OPENED_FILES ((NTSTATUS)0xc000011f)
+#define FILE_READ_DATA 1
+#define FILE_WRITE_DATA 2
+#define FILE_APPEND_DATA 4
+enum server_fd_type { FD_TYPE_INVALID, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_SERIAL,
+                      FD_TYPE_PIPE, FD_TYPE_MAILSLOT, FD_TYPE_CHAR, FD_TYPE_DEVICE, FD_TYPE_NB_TYPES };
+#define wine_server_obj_handle(h) ((obj_handle_t)(uintptr_t)(h))
+#define wine_server_ptr_handle(h) ((HANDLE)(uintptr_t)(h))
+#define ULongToHandle(h) ((HANDLE)(uintptr_t)(h))
+#define H(h) ULongToHandle(h)
+static LONG64 interlocked_xchg64( LONG64 *dest, LONG64 value )
+{
+    return __atomic_exchange_n( dest, value, __ATOMIC_SEQ_CST );
+}
+static LONG64 InterlockedCompareExchange64( LONG64 *dest, LONG64 xchg, LONG64 compare )
+{
+    __atomic_compare_exchange_n( dest, &compare, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
+    return compare;
+}
+static void *anon_mmap_alloc( size_t size, int prot )
+{
+    return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+}
+#define FIXME(...) ((void)0)
+static pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+{
+    (void)sigset;
+    pthread_mutex_lock( mutex );
+}
+static void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+{
+    (void)sigset;
+    pthread_mutex_unlock( mutex );
+}
+''' + lent + '\n' + fd_types + r'''
+
+/* The in-process server, as far as these handlers see it. */
+#define HORIZON_STATUS_SUCCESS 0
+#define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
+#define HORIZON_STATUS_INVALID_PARAMETER 0xc000000du
+#define HORIZON_STATUS_NO_MEMORY 0xc0000017u
+#define HORIZON_STATUS_OBJECT_TYPE_MISMATCH 0xc0000024u
+#define HORIZON_STATUS_OBJECT_PATH_SYNTAX_BAD 0xc000003bu
+#define HORIZON_STATUS_SHARING_VIOLATION 0xc0000043u
+#define HORIZON_STATUS_NOT_SUPPORTED 0xc00000bbu
+#define HORIZON_STATUS_BAD_DEVICE_TYPE 0xc00000cbu
+enum { HORIZON_SERVER_OBJECT_FILE = 1, HORIZON_SERVER_OBJECT_MAPPING, HORIZON_SERVER_OBJECT_SOCK,
+       HORIZON_SERVER_OBJECT_NAMED_PIPE, HORIZON_SERVER_OBJECT_DEVICE };
+#define horizon_trace(...) ((void)0)
+''' + struct(horizon, 'horizon_server_request_header') + struct(horizon, 'horizon_server_reply_header') + \
+    struct(horizon, 'horizon_get_handle_fd_request') + struct(horizon, 'horizon_get_handle_fd_reply') + \
+    struct(horizon, 'horizon_set_fd_name_info_request') + r'''
+struct horizon_server_object { int type, file_fd, file_is_dir; unsigned int file_access, file_options; char *file_name; };
+struct horizon_server_handle_entry { unsigned int handle; struct horizon_server_object *object;
+                                     struct horizon_server_handle_entry *next; };
+static struct horizon_server_handle_entry *horizon_server_handles;
+static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
+{
+    struct horizon_server_handle_entry *entry;
+
+    for (entry = horizon_server_handles; entry; entry = entry->next)
+        if (entry->handle == handle) return entry;
+    return NULL;
+}
+struct horizon_server_connection { struct horizon_get_handle_fd_reply *direct_reply; int reply_fd; };
+static void horizon_server_sync_lock( const struct horizon_server_connection *connection )
+{
+    (void)connection;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+}
+static int horizon_server_sync_reply( struct horizon_server_connection *connection, const void *reply,
+                                      size_t reply_size, const void *data, size_t data_size )
+{
+    assert( reply_size == sizeof(*connection->direct_reply) && !data && !data_size );
+    memcpy( connection->direct_reply, reply, reply_size );
+    return 0;
+}
+static unsigned int written_status;
+static int horizon_server_write_status( int fd, unsigned int status )
+{
+    (void)fd;
+    written_status = status;
+    return 0;
+}
+static unsigned int fsdevGetLastResult( void ) { return 0; }
+static unsigned int horizon_server_errno_status( int error ) { return 0xc0000000u | error; }
+
+/* The queue to the client: one descriptor in flight at a time. */
+struct horizon_pipe;
+static struct horizon_fd_queue { int unused; } horizon_server_to_client_fds;
+static const struct horizon_pipe *horizon_fd_server_owner( void ) { return NULL; }
+static int queued_fd = -1;
+static unsigned int queued_handle;
+static void horizon_fd_queue_push( struct horizon_fd_queue *queue, int fd, unsigned int handle,
+                                   const struct horizon_pipe *owner )
+{
+    assert( queue == &horizon_server_to_client_fds && !owner && queued_fd == -1 );
+    queued_fd = fd;
+    queued_handle = handle;
+}
+
+/* The client's way to the server: the direct get_handle_fd call. */
+static int horizon_server_handle_get_handle_fd( struct horizon_server_connection *connection,
+                                                const unsigned char *message );
+struct get_handle_fd_request { obj_handle_t handle; };
+struct get_handle_fd_reply { int type; int cacheable; unsigned int access; unsigned int options; };
+static struct get_handle_fd_reply last_reply;
+static int server_calls;
+#define SERVER_START_REQ(type) do { struct type##_request req_storage = { 0 }, *req = &req_storage; \
+                                    struct type##_reply *reply = &last_reply;
+#define SERVER_END_REQ } while (0)
+static NTSTATUS wine_server_call( struct get_handle_fd_request *req )
+{
+    struct horizon_get_handle_fd_request request = { .handle = req->handle };
+    struct horizon_get_handle_fd_reply reply;
+    struct horizon_server_connection connection = { &reply, -1 };
+
+    server_calls++;
+    assert( !horizon_server_handle_get_handle_fd( &connection, (const unsigned char *)&request ) );
+    last_reply.type = reply.type;
+    last_reply.cacheable = reply.cacheable;
+    last_reply.access = reply.access;
+    last_reply.options = reply.options;
+    return reply.header.error;
+}
+static int wine_server_receive_fd( obj_handle_t *handle )
+{
+    int fd = queued_fd;
+
+    assert( fd != -1 );
+    *handle = queued_handle;
+    queued_fd = -1;
+    return fd;
+}
+'''
+
+tests = r'''
+static struct horizon_server_handle_entry entries[16];
+static unsigned int nentries;
+static void add_handle( unsigned int handle, struct horizon_server_object *object )
+{
+    struct horizon_server_handle_entry *entry = &entries[nentries++];
+
+    entry->handle = handle;
+    entry->object = object;
+    entry->next = horizon_server_handles;
+    horizon_server_handles = entry;
+}
+static int is_open( int fd ) { return fcntl( fd, F_GETFD ) != -1; }
+static ino_t inode( int fd ) { struct stat st; assert( !fstat( fd, &st ) ); return st.st_ino; }
+
+int main( void )
+{
+    char dir[] = "/tmp/wine-nx-lent-XXXXXX", a[64], b[64], ro[64], buf[16];
+    struct horizon_server_object file = { .type = HORIZON_SERVER_OBJECT_FILE }, other = { .type = HORIZON_SERVER_OBJECT_FILE };
+    struct horizon_server_object readonly = { .type = HORIZON_SERVER_OBJECT_FILE }, mapping = { .type = HORIZON_SERVER_OBJECT_MAPPING };
+    struct horizon_server_object sock = { .type = HORIZON_SERVER_OBJECT_SOCK };
+    struct { struct horizon_set_fd_name_info_request request; char target[64]; } rename_message;
+    struct horizon_server_connection connection = { NULL, -1 };
+    enum server_fd_type type;
+    unsigned int options, cached_access, far = (unsigned int)(FD_CACHE_ENTRIES * FD_CACHE_BLOCK_SIZE + 1) << 2;
+    int fd, needs_close, sockets[2], high, old_fd, calls;
+
+    assert( mkdtemp( dir ) );
+    snprintf( a, sizeof(a), "%s/a.txt", dir );
+    snprintf( b, sizeof(b), "%s/b.txt", dir );
+    snprintf( ro, sizeof(ro), "%s/ro.txt", dir );
+    fd = open( a, O_RDWR | O_CREAT, 0600 );
+    assert( fd != -1 && write( fd, "hello world", 11 ) == 11 && lseek( fd, 5, SEEK_SET ) == 5 );
+    file.file_fd = fd;
+    file.file_name = strdup( a );
+    file.file_access = horizon_file_map_access( 0xc0000000u ); /* GENERIC_READ | GENERIC_WRITE */
+    file.file_options = 0x20;
+    other.file_fd = open( ro, O_RDWR | O_CREAT, 0600 );
+    other.file_name = strdup( ro );
+    other.file_access = file.file_access;
+    readonly.file_fd = open( ro, O_RDONLY );
+    readonly.file_name = strdup( ro );
+    readonly.file_access = horizon_file_map_access( 0x80000000u ); /* GENERIC_READ */
+    mapping.file_fd = open( a, O_RDONLY );
+    mapping.file_access = FILE_READ_DATA;
+    assert( !socketpair( AF_UNIX, SOCK_STREAM, 0, sockets ) );
+    sock.file_fd = sockets[0];
+    add_handle( 0x104, &file );
+    add_handle( 0x108, &file );     /* a duplicate of it */
+    add_handle( 0x10c, &other );
+    add_handle( 0x110, &readonly );
+    add_handle( 0x114, &mapping );
+    add_handle( 0x118, &sock );
+    add_handle( far, &file );       /* past what the cache holds */
+
+    /* The first use asks the server, and is given the object's own descriptor. */
+    assert( !server_get_unix_fd( H(0x104), FILE_READ_DATA, &fd, &needs_close, &type, &options ) );
+    assert( fd == file.file_fd && !needs_close && type == FD_TYPE_FILE && options == 0x20 && server_calls == 1 );
+    assert( last_reply.cacheable == HORIZON_FD_LENT );
+    /* Every later one is served by the cache: reads and writes ask nothing. */
+    for (calls = 0; calls < 1000; calls++)
+    {
+        assert( !server_get_unix_fd( H(0x104), FILE_WRITE_DATA, &fd, &needs_close, NULL, NULL ) );
+        assert( fd == file.file_fd && !needs_close );
+    }
+    assert( server_calls == 1 );
+    assert( pread( fd, buf, 5, 0 ) == 5 && !memcmp( buf, "hello", 5 ) );
+    /* The duplicate handle is given the same descriptor, and cached apart. */
+    assert( !server_get_unix_fd( H(0x108), 0, &fd, &needs_close, NULL, NULL ) );
+    assert( fd == file.file_fd && !needs_close && server_calls == 2 );
+
+    /* Access the handle lacks is refused, and nothing is closed for it. */
+    assert( server_get_unix_fd( H(0x110), FILE_WRITE_DATA, &fd, &needs_close, NULL, NULL ) == STATUS_ACCESS_DENIED );
+    assert( fd == -1 && !needs_close && is_open( readonly.file_fd ) );
+    assert( !server_get_unix_fd( H(0x110), FILE_READ_DATA, &fd, &needs_close, NULL, NULL ) );
+    assert( fd == readonly.file_fd && !needs_close && server_calls == 3 );
+
+    /* NtClose and DUPLICATE_CLOSE_SOURCE: the lent descriptor is not theirs to close. */
+    assert( remove_fd_from_cache( H(0x110) ) == -1 && is_open( readonly.file_fd ) );
+    assert( get_cached_fd( H(0x110), &fd, NULL, NULL, NULL ) == STATUS_INVALID_HANDLE );
+
+    /* A mapping's descriptor is a copy for each use, which the caller closes. */
+    assert( !server_get_unix_fd( H(0x114), 0, &fd, &needs_close, NULL, NULL ) );
+    assert( needs_close && fd != mapping.file_fd && inode( fd ) == inode( mapping.file_fd ) && !last_reply.cacheable );
+    close( fd );
+    assert( !server_get_unix_fd( H(0x114), 0, &fd, &needs_close, NULL, NULL ) && needs_close && server_calls == 5 );
+    close( fd );
+
+    /* A socket's is a copy the cache keeps, and closes when told to forget it. */
+    assert( !server_get_unix_fd( H(0x118), 0, &fd, &needs_close, &type, NULL ) );
+    assert( !needs_close && fd != sock.file_fd && type == FD_TYPE_SOCKET && last_reply.cacheable == 1 );
+    horizon_client_forget_fd( 0x118 );
+    assert( !is_open( fd ) && is_open( sock.file_fd ) );
+
+    /* No room in the cache: the descriptor is still lent, and asked for each time. */
+    assert( !server_get_unix_fd( H(far), 0, &fd, &needs_close, NULL, NULL ) );
+    assert( fd == file.file_fd && !needs_close && server_calls == 7 );
+    assert( !server_get_unix_fd( H(far), 0, &fd, &needs_close, NULL, NULL ) && !needs_close && server_calls == 8 );
+
+    /* Renaming the file: both of its handles forget the descriptor first, the
+     * other file's stays, and the reopened one is lent next, at the position. */
+    assert( !server_get_unix_fd( H(0x10c), 0, &fd, &needs_close, NULL, NULL ) && fd == other.file_fd );
+    old_fd = file.file_fd;
+    memset( &rename_message, 0, sizeof(rename_message) );
+    rename_message.request.handle = 0x104;
+    strcpy( rename_message.target, b );
+    written_status = 1;
+    assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
+                                                     (const unsigned char *)rename_message.target, strlen( b ) ) );
+    assert( written_status == HORIZON_STATUS_SUCCESS );
+    assert( access( a, F_OK ) == -1 && access( b, F_OK ) == 0 && !strcmp( file.file_name, b ) );
+    assert( get_cached_fd( H(0x104), &fd, NULL, NULL, NULL ) == STATUS_INVALID_HANDLE );
+    assert( get_cached_fd( H(0x108), &fd, NULL, NULL, NULL ) == STATUS_INVALID_HANDLE );
+    assert( !get_cached_fd( H(0x10c), &fd, NULL, NULL, NULL ) && fd == other.file_fd );
+    assert( file.file_fd != -1 && lseek( file.file_fd, 0, SEEK_CUR ) == 5 );
+    calls = server_calls;
+    assert( !server_get_unix_fd( H(0x108), FILE_READ_DATA, &fd, &needs_close, NULL, NULL ) );
+    assert( fd == file.file_fd && !needs_close && server_calls == calls + 1 );
+    assert( read( fd, buf, 6 ) == 6 && !memcmp( buf, " world", 6 ) );
+    (void)old_fd;
+
+    /* The flag stays out of what the cache gives back, up to newlib's last descriptor. */
+    high = dup2( other.file_fd, 1023 );
+    assert( high == 1023 );
+    assert( add_fd_to_cache( H(0x200), high | FD_CACHE_LENT, FD_TYPE_FILE, 7, 0xffffff ) );
+    assert( !get_cached_fd( H(0x200), &fd, &type, &cached_access, &options ) );
+    assert( fd == 1023 && type == FD_TYPE_FILE && cached_access == 7 && options == 0xffffff );
+    assert( remove_fd_from_cache( H(0x200) ) == -1 && is_open( 1023 ) );
+    close( high );
+    /* An error the server let the cache keep is still given back as one. */
+    assert( add_fd_to_cache( H(0x204), STATUS_ACCESS_DENIED, FD_TYPE_INVALID, 0, 0 ) );
+    assert( get_cached_fd( H(0x204), &fd, NULL, NULL, NULL ) == STATUS_ACCESS_DENIED );
+    assert( remove_fd_from_cache( H(0x204) ) == -1 );
+
+    unlink( b );
+    unlink( ro );
+    rmdir( dir );
+    free( file.file_name );
+    free( other.file_name );
+    free( readonly.file_name );
+    puts( "Lent file descriptors: one server call per handle, never closed by the client, "
+          "forgotten on rename for every handle; mapping and socket copies as before" );
+    return 0;
+}
+'''
+
+with tempfile.TemporaryDirectory(prefix='wine-nx-lent-fds-') as tmp:
+    c, exe = Path(tmp) / 'test.c', Path(tmp) / 'test'
+    c.write_text(fixture + cache + '\n' + function(server, 'int server_get_unix_fd(') + '\n' +
+                 function(horizon, 'static void horizon_fd_queue_push_dup(') + '\n' +
+                 function(horizon, 'void horizon_server_queue_fd(') + '\n' +
+                 function(horizon, 'static void horizon_server_lend_fd(') + '\n' +
+                 function(horizon, 'static int horizon_server_handle_get_handle_fd(') + '\n' +
+                 function(horizon, 'static unsigned int horizon_server_rename_errno_status(') + '\n' +
+                 rename + '\n' + tests)
+    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-D__SWITCH__', '-fsanitize=address,undefined',
+                    '-I' + str(root / 'dlls/ntdll/unix'), str(c), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=60)
