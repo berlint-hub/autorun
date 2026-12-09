@@ -187,6 +187,7 @@ struct sd_cache_file
     int plain_read;    /* opened only to read: sd_cache.c keeps its handle and knows its stat */
     int shared;        /* the path was open more than once at some point */
     int flags;         /* the open's flags (sd_cache.c, for an open that takes its handle back) */
+    int trunc_pending; /* sd_cache.c: the open's O_TRUNC has not reached the card yet (sd_trunc_*) */
     unsigned int direct_writes;  /* writes that went straight to the card */
     int cacheable;
     unsigned int window;     /* the size of the last fill, 0 before the first */
