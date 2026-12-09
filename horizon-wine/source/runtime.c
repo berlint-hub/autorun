@@ -2168,6 +2168,7 @@ static void runtime_report_interpreter(void)
                             wine_nx_sd_flush_end, wine_nx_sd_flush_close, wine_nx_sd_flush_timer;
         extern unsigned int wine_nx_sd_kept_opens, wine_nx_sd_fstat_hits;
         extern unsigned int wine_nx_sd_closes_parked, wine_nx_sd_parked_taken, wine_nx_sd_stat_refills;
+        extern unsigned int wine_nx_sd_truncs_later;
         extern unsigned long long wine_nx_file_read_bytes __attribute__((weak));
         extern unsigned int wine_nx_sd_cache_mb( void );
         extern unsigned int wine_nx_usb_reads __attribute__((weak));
@@ -2370,7 +2371,7 @@ static void runtime_report_interpreter(void)
          * the cache holds, which follows the heap the game leaves free. */
         log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
                   "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u stat_refills=%u kept_opens=%u fstat_hits=%u "
-                  "flushes=%u/%u/%u/%u/%u closes_later=%u/%u "
+                  "flushes=%u/%u/%u/%u/%u closes_later=%u/%u truncs_later=%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
                   "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s",
                   (unsigned long long)(armTicksToNs( now - start ) / 1000000000ull), reads, read_ms,
@@ -2391,6 +2392,7 @@ static void runtime_report_interpreter(void)
                   wine_nx_sd_flush_close, wine_nx_sd_flush_timer,
                   __atomic_load_n( &wine_nx_sd_closes_parked, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_parked_taken, __ATOMIC_RELAXED ),
+                  __atomic_load_n( &wine_nx_sd_truncs_later, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
                   (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, yields, native, gl, audio, usb );
         {

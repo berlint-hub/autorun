@@ -201,7 +201,7 @@ static void reset(void)
 
     while (sd_cache_files) sd_cache_close( &test_reent, sd_cache_files->key );
     sd_parked_finish( &test_reent, NULL );
-    assert( !sd_parked_count && !sd_parked );
+    assert( !sd_parked_count && !sd_parked && !sd_trunc_count );
     sd_kept_close( &test_reent, NULL );
     assert( !sd_kept_count );
     /* What closed readers left for the next open of their paths. */
@@ -214,7 +214,8 @@ static void reset(void)
     sd_cache_off = fail_open = fail_open_kept = 0;
     card_reads = card_writes = wine_nx_sd_reads = wine_nx_sd_hits = 0;
     card_opens = card_closes = card_fstats = wine_nx_sd_kept_opens = wine_nx_sd_fstat_hits = 0;
-    card_truncates = wine_nx_sd_closes_parked = wine_nx_sd_parked_taken = 0;
+    card_truncates = wine_nx_sd_closes_parked = wine_nx_sd_parked_taken = wine_nx_sd_truncs_later = 0;
+    sd_cache_noted = 0;
     fail_truncate = fail_write = card_missing = card_dir = fail_stat = fail_fstat = 0;
     card_stats = wine_nx_sd_stat_refills = wine_nx_sd_stats = wine_nx_sd_stat_hits = 0;
     during_stat = NULL;
@@ -729,6 +730,7 @@ static void start_waiter(void)
 static void test_parked_closes(void)
 {
     static const char cfg[] = "sdmc:/Roms/Windows/Doom 3/base/DoomConfig.cfg";
+    static const char foz[] = "sdmc:/switch/fex/DiskCache/RWCacheDB_abcdef.foz";
     static const int others[] = { O_WRONLY | O_CREAT | O_TRUNC, O_RDWR | O_APPEND, O_RDONLY, O_RDWR | O_CREAT | O_TRUNC | O_EXCL };
     static unsigned char big[8192];
     unsigned int opens, closes, writes, truncates, i;
@@ -736,47 +738,55 @@ static void test_parked_closes(void)
     struct stat st;
 
     data_size = 10;
-    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) && !data_size );
+    /* The truncation waits for the bytes (sd_trunc_*), and goes with them. */
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) && data_size == 10 );
     assert( sd_cache_write_file( &test_reent, &writer, "hello", 5 ) == 5 );
     assert( !sd_cache_close( &test_reent, &writer ) );
-    assert( !card_writes && !card_closes && sd_parked_count == 1 && wine_nx_sd_closes_parked == 1 );
+    assert( !card_writes && !card_closes && !card_truncates && sd_parked_count == 1 && wine_nx_sd_closes_parked == 1 );
     /* stat says the size it will have; the program's per-open data is free. */
     assert( !sd_cache_stat( &test_reent, "/roms/windows/doom 3/base//doomconfig.cfg", &st ) && st.st_size == 5 );
     memset( &writer, 0xcc, sizeof(writer) );
     wine_nx_sd_cache_flush();
-    assert( card_writes == 1 && card_closes == 1 && !sd_parked_count );
+    assert( card_truncates == 1 && card_writes == 1 && card_closes == 1 && !sd_parked_count );
     assert( data_size == 5 && !memcmp( data, "hello", 5 ) );
     assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 5 && st.st_mtime == 1001 );
 
-    /* Truncated again the same way: the handle is taken back, and the card
-     * only truncates. */
-    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) );
+    /* Truncated again the same way: the handle is taken back, and nothing
+     * reaches the card, the truncation either, until the bytes do. A file
+     * stat knows is not created again either. */
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) && writer.flags == O_RDWR );
     assert( sd_cache_write_file( &test_reent, &writer, "first", 5 ) == 5 );
     assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
     opens = card_opens;
     closes = card_closes;
     writes = card_writes;
+    truncates = card_truncates;
     memset( &writer, 0xcc, sizeof(writer) );
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/ROMS/Windows/Doom 3/base/DoomConfig.cfg",
                             O_RDWR | O_CREAT | O_TRUNC, 0 ) );
-    assert( card_opens == opens && card_closes == closes && card_writes == writes && card_truncates == 1 );
-    assert( !sd_parked_count && wine_nx_sd_parked_taken == 1 && !data_size );
-    assert( writer.flags == (O_RDWR | O_CREAT | O_TRUNC) && !writer.pos );
+    assert( card_opens == opens && card_closes == closes && card_writes == writes && card_truncates == truncates );
+    assert( !sd_parked_count && wine_nx_sd_parked_taken == 1 && data_size == 5 && sd_trunc_count == 1 );
+    assert( writer.flags == O_RDWR && !writer.pos );
     assert( !sd_cache_stat( &test_reent, cfg, &st ) && !st.st_size );
     assert( sd_cache_write_file( &test_reent, &writer, "second!", 7 ) == 7 );
     assert( !sd_cache_close( &test_reent, &writer ) );
     wine_nx_sd_cache_flush();
     assert( data_size == 7 && !memcmp( data, "second!", 7 ) && card_closes == closes + 1 );
+    assert( card_truncates == truncates + 1 && card_writes == writes + 1 );
 
-    /* A truncation the card refuses: the bytes and the close go out, and the
-     * open goes on as it would have. */
-    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) );
+    /* A truncation that cannot wait, of FEX's code cache (every chunk of it
+     * kept, sd_cache_keeps_whole), is the card's as the handle is taken back.
+     * One the card refuses: the bytes and the close go out, and the open goes
+     * on as it would have. */
+    data_size = 10;
+    assert( !sd_cache_open( &test_reent, &writer, foz, O_RDWR | O_TRUNC, 0 ) && writer.flags == (O_RDWR | O_TRUNC) );
+    assert( !data_size && !sd_trunc_count );
     assert( sd_cache_write_file( &test_reent, &writer, "kept", 4 ) == 4 );
     assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
     fail_truncate = 1;
     opens = card_opens;
     closes = card_closes;
-    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) );
+    assert( !sd_cache_open( &test_reent, &writer, foz, O_RDWR | O_TRUNC, 0 ) );
     assert( card_opens == opens + 1 && card_closes == closes + 1 && !sd_parked_count && wine_nx_sd_parked_taken == 1 );
     assert( !memcmp( data, "kept", 4 ) && !data_size );
     fail_truncate = 0;
@@ -980,9 +990,10 @@ static void test_stat_refill(void)
     assert( !sd_cache_close( &test_reent, &writer ) );
 
     /* Truncating, exclusive, a directory, or a path stat knows nothing of:
-     * as asked, and a truncation has stat ask again. */
+     * as asked, but for a truncation, which waits (sd_trunc_*) and has stat
+     * ask again. */
     assert( !sd_cache_stat( &test_reent, cfg, &st ) );
-    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) && writer.flags == (O_RDWR | O_TRUNC) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) && writer.flags == O_RDWR );
     stats = card_stats;
     assert( !sd_cache_stat( &test_reent, cfg, &st ) && !st.st_size && card_stats == stats + 1 );
     assert( !sd_cache_close( &test_reent, &writer ) );
@@ -992,7 +1003,7 @@ static void test_stat_refill(void)
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/Roms/dir", O_RDWR | O_CREAT, 0 ) );
     assert( writer.flags == (O_RDWR | O_CREAT) && !sd_cache_close( &test_reent, &writer ) );
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) );
-    assert( writer.flags == (O_RDWR | O_CREAT | O_TRUNC) && !sd_cache_close( &test_reent, &writer ) );
+    assert( writer.flags == (O_RDWR | O_CREAT) && !sd_cache_close( &test_reent, &writer ) );
     assert( !sd_cache_stat( &test_reent, cfg, &st ) );
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_EXCL, 0 ) );
     assert( writer.flags == (O_RDWR | O_CREAT | O_EXCL) && !sd_cache_close( &test_reent, &writer ) );
@@ -1039,8 +1050,9 @@ static void test_stat_parked(void)
     module[0] = 'M';
     data_size = 10;
     assert( sd_cache_stat( &test_reent, dll, &st ) == 0 && st.st_size == 10 );
-    assert( !sd_cache_open( &test_reent, &writer, dll, O_WRONLY | O_CREAT | O_TRUNC, 0 ) && !data_size );
-    /* A whole buffer straight to the card, the rest held. */
+    assert( !sd_cache_open( &test_reent, &writer, dll, O_WRONLY | O_CREAT | O_TRUNC, 0 ) && data_size == 10 );
+    assert( writer.flags == O_WRONLY );
+    /* A whole buffer straight to the card, after the truncation, the rest held. */
     assert( sd_cache_write_file( &test_reent, &writer, (const char *)module, SD_WRITE_DIRECT ) == SD_WRITE_DIRECT );
     assert( sd_cache_write_file( &test_reent, &writer, (const char *)module + SD_WRITE_DIRECT,
                                  sizeof(module) - SD_WRITE_DIRECT ) == (ssize_t)(sizeof(module) - SD_WRITE_DIRECT) );
@@ -1082,6 +1094,159 @@ static void test_stat_parked(void)
     assert( !sd_cache_stat( &test_reent, "2611-5.new/libwow64fex.dll", &st ) && !sd_parked_count && st.st_size == 3 );
 }
 
+/* An open that truncates a file leaves the truncation to whatever lets the
+ * file be seen next: Doom 3 rewrites its config and key files every few
+ * seconds while it plays, and the card took 5 ms to truncate each, on the
+ * server's thread the game waited for. */
+static void test_deferred_truncation(void)
+{
+    static const char cfg[] = "sdmc:/Roms/Windows/Doom 3/base/DoomConfig.cfg";
+    static unsigned char big[SD_WRITE_DIRECT];
+    unsigned int writes, truncates, closes, later;
+    struct stat st;
+    char byte;
+
+    memset( big, 'b', sizeof(big) );
+    /* A file stat knows, rewritten: opened as it is, with one request. */
+    data_size = 10;
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 10 );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_CREAT | O_TRUNC, 0 ) );
+    assert( card_opens == 1 && writer.flags == O_WRONLY && !card_truncates && data_size == 10 );
+    assert( sd_trunc_count == 1 && wine_nx_sd_truncs_later == 1 );
+    /* stat and fstat say what the program wrote. */
+    assert( !sd_cache_fstat( &test_reent, &writer, &st ) && !st.st_size );
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && !st.st_size );
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( !sd_cache_fstat( &test_reent, &writer, &st ) && st.st_size == 3 );
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 3 );
+    assert( !card_truncates && !card_writes && data_size == 10 );
+    /* Closed with the bytes held, the truncation goes with them, first. */
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 && sd_trunc_count == 1 );
+    assert( !sd_cache_stat( &test_reent, cfg, &st ) && st.st_size == 3 );
+    wine_nx_sd_cache_flush();
+    assert( card_truncates == 1 && card_writes == 1 && data_size == 3 && !memcmp( data, "abc", 3 ) );
+    assert( !sd_trunc_count && !sd_parked_count );
+
+    /* Closed with nothing written, it is truncated as it closes. */
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_CREAT | O_TRUNC, 0 ) && data_size == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && !sd_parked_count && !data_size && card_truncates == 2 );
+    assert( !sd_trunc_count );
+
+    /* Bytes too many to hold go straight to the card, after the truncation. */
+    data_size = 100;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_CREAT | O_TRUNC, 0 ) && data_size == 100 );
+    assert( sd_cache_write_file( &test_reent, &writer, (const char *)big, sizeof(big) ) == (ssize_t)sizeof(big) );
+    assert( card_truncates == 3 && data_size == sizeof(big) && !sd_trunc_count );
+    assert( !sd_cache_close( &test_reent, &writer ) && card_truncates == 3 );
+
+    /* A read through the open, or a seek from the end: the truncation first. */
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) && data_size == 50 );
+    assert( !sd_cache_read_file( &test_reent, &writer, &byte, 1 ) && !data_size && !sd_trunc_count );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "xy", 2 ) == 2 && data_size == 50 );
+    assert( read_byte( &writer ) == 'x' && data_size == 2 && !sd_trunc_count );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) );
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_END ) && !data_size && !sd_trunc_count );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+
+    /* Another open of the path, a rename, fsync, the program's own ftruncate,
+     * or the flusher at the latest. */
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    assert( !sd_cache_open( &test_reent, &reader, cfg, O_RDONLY, 0 ) && !data_size && !sd_trunc_count );
+    assert( !sd_cache_read_file( &test_reent, &reader, &byte, 1 ) );
+    assert( !sd_cache_close( &test_reent, &reader ) && !sd_cache_close( &test_reent, &writer ) );
+    sd_kept_close( &test_reent, NULL );
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    assert( !sd_cache_rename( &test_reent, cfg, "sdmc:/Roms/Windows/Doom 3/base/DoomConfig.bak" ) && !data_size );
+    assert( !sd_trunc_count && !sd_cache_close( &test_reent, &writer ) );
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    assert( !sd_cache_flush_fd( &test_reent, &writer ) && !data_size && !sd_trunc_count );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    data_size = 50;
+    truncates = card_truncates;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 20 ) && data_size == 20 && card_truncates == truncates + 2 );
+    assert( !sd_trunc_count && !sd_cache_close( &test_reent, &writer ) );
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    wine_nx_sd_cache_flush();
+    assert( !data_size && !sd_trunc_count && !sd_cache_close( &test_reent, &writer ) );
+
+    /* A close taken back by an open that does not truncate: the truncation the
+     * first open owed is the new one's, before the bytes that came back. */
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT | O_TRUNC, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_CREAT, 0 ) && wine_nx_sd_parked_taken == 1 );
+    assert( sd_trunc_count == 1 && data_size == 50 );
+    assert( !sd_cache_fstat( &test_reent, &writer, &st ) && st.st_size == 3 );
+    assert( sd_cache_write_file( &test_reent, &writer, "Z", 1 ) == 1 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    wine_nx_sd_cache_flush();
+    assert( data_size == 3 && !memcmp( data, "Zbc", 3 ) && !sd_trunc_count );
+
+    /* A truncation the card refuses fails what was to follow it, and the
+     * flusher says so. */
+    data_size = 50;
+    writes = card_writes;
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    fail_truncate = 1;
+    test_reent._errno = 0;
+    assert( sd_cache_write_file( &test_reent, &writer, (const char *)big, sizeof(big) ) == -1 && test_reent._errno == EIO );
+    fail_truncate = 0;
+    assert( card_writes == writes && data_size == 50 && !sd_trunc_count );
+    last_trace[0] = 0;
+    wine_nx_sd_cache_flush();
+    assert( !strcmp( last_trace, "[FS] truncating sdmc:/Roms/Windows/Doom 3/base/DoomConfig.cfg failed after it was opened" ) );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    fail_truncate = 1;
+    assert( sd_cache_close( &test_reent, &writer ) == -1 && data_size == 50 );
+    fail_truncate = 0;
+    last_trace[0] = 0;
+    wine_nx_sd_cache_flush();
+    assert( strstr( last_trace, "DoomConfig.cfg failed after it was opened" ) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    fail_truncate = 1;
+    last_trace[0] = 0;
+    wine_nx_sd_cache_flush();
+    fail_truncate = 0;
+    assert( !strcmp( last_trace, "[FS] truncating sdmc:/Roms/Windows/Doom 3/base/DoomConfig.cfg failed after it was closed" ) );
+    assert( card_writes == writes && data_size == 50 && !sd_parked_count && !sd_trunc_count );
+    /* With another open of the path, it goes as the file opens, which fails. */
+    assert( !sd_cache_open( &test_reent, &reader, cfg, O_RDONLY, 0 ) );
+    fail_truncate = 1;
+    closes = card_closes;
+    test_reent._errno = 0;
+    assert( sd_cache_open( &test_reent, &writer, cfg, O_RDWR | O_TRUNC, 0 ) == -1 && test_reent._errno == EIO );
+    fail_truncate = 0;
+    assert( card_closes == closes + 1 && !sd_cache_find( sd_cache_files, &writer ) && data_size == 50 );
+    assert( !sd_trunc_count && !sd_cache_close( &test_reent, &reader ) );
+    sd_kept_close( &test_reent, NULL );
+
+    /* What cannot wait: a relative path, O_EXCL, O_APPEND. */
+    later = wine_nx_sd_truncs_later;
+    data_size = 50;
+    assert( !sd_cache_open( &test_reent, &writer, "base/DoomConfig.cfg", O_WRONLY | O_TRUNC, 0 ) );
+    assert( writer.flags == (O_WRONLY | O_TRUNC) && !data_size && !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0 ) );
+    assert( writer.flags == (O_WRONLY | O_CREAT | O_EXCL | O_TRUNC) && !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_APPEND | O_TRUNC, 0 ) );
+    assert( writer.flags == (O_WRONLY | O_APPEND | O_TRUNC) && !sd_cache_close( &test_reent, &writer ) );
+    assert( wine_nx_sd_truncs_later == later && !sd_trunc_count );
+}
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -1093,6 +1258,7 @@ int main( int argc, char **argv )
         { "fex-code-cache", test_fex_code_cache }, { "kept-handles", test_kept_handles },
         { "fstat-known", test_fstat_known }, { "parked-closes", test_parked_closes },
         { "stat-refill", test_stat_refill }, { "stat-parked", test_stat_parked },
+        { "deferred-truncation", test_deferred_truncation },
     };
     unsigned int i;
 
