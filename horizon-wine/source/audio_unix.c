@@ -50,6 +50,10 @@
  * not open is asked again after about two seconds, not every 100 ms. */
 #define NX_TARGET_POLL_PUMPS 20
 #define NX_TARGET_RETRY_PUMPS 400
+/* A client's event is set once a device period (10 ms, two pumps) as on
+ * Windows, and at the pump that freed some of its frames: a wake between
+ * finds the same padding and nothing to write. */
+#define NX_EVENT_PUMPS 2
 struct nx_audio_stream
 {
     struct nx_audio_stream *next;
@@ -61,8 +65,9 @@ struct nx_audio_stream
     HANDLE event;
     DWORD flags;
     unsigned int source_rate, source_channels, source_bits, source_tag, source_frame_bytes;
-    unsigned int scratch_bytes, ring_channels;
-    BOOL running, failed, direct_stereo;
+    unsigned int scratch_bytes, ring_channels, quiet_pumps;
+    short history[NX_MAX_CHANNELS];  /* the last source frame written, for resampling */
+    BOOL running, failed, direct_stereo, released;
 };
 static pthread_mutex_t audio_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t audio_cond = PTHREAD_COND_INITIALIZER;
@@ -538,6 +543,7 @@ static void nx_pump(void)
                 s->played += frames;
                 s->read = (s->read + frames) % s->capacity;
                 s->frames[i] = 0;
+                s->released = TRUE;
             }
             break;
         }
@@ -608,6 +614,17 @@ static void nx_pump(void)
 failed:
     for (s = active; s; s = s->next) s->failed = TRUE;
 }
+/* Whether a stream's client is woken after this pump: when the device took
+ * some of its frames, at least once a period, and every pump while none of
+ * its frames are queued (it has not written yet, or ran dry), since no
+ * release will then come to wake it. */
+static BOOL nx_stream_wants_event(struct nx_audio_stream *s)
+{
+    BOOL wake = s->released || !s->submitted || s->quiet_pumps + 1 >= NX_EVENT_PUMPS;
+    s->released = FALSE;
+    s->quiet_pumps = wake ? 0 : s->quiet_pumps + 1;
+    return wake;
+}
 static void nx_timer_loop(void *args)
 {
     struct nx_audio_stream *s;
@@ -619,12 +636,12 @@ static void nx_timer_loop(void *args)
     for (;;)
     {
         pthread_mutex_lock(&audio_lock);
+        /* Nothing plays: sleep until a stream starts, not 200 times a second. */
+        while (!output_running && !audio_quit) pthread_cond_wait(&audio_cond, &audio_lock);
         if (audio_quit) { pthread_mutex_unlock(&audio_lock); break; }
-        if (output_running)
-        {
-            nx_pump();
-            for (s = active; s; s = s->next) if (s->running && s->event) NtSetEvent(s->event, NULL);
-        }
+        nx_pump();
+        for (s = active; s; s = s->next)
+            if (nx_stream_wants_event(s) && s->running && s->event) NtSetEvent(s->event, NULL);
         pthread_mutex_unlock(&audio_lock);
         NtDelayExecution(FALSE, &delay);
     }
@@ -646,6 +663,7 @@ static NTSTATUS nx_release_stream(void *args)
     {
         audio_closing = audio_quit = TRUE;
         thread = audio_thread;
+        pthread_cond_broadcast(&audio_cond);  /* the timer may be waiting for a start */
     }
     else
     {
@@ -688,7 +706,11 @@ static NTSTATUS nx_start(void *args)
         nx_pump();
         if (!output_running)
         {
-            if (!s->failed && R_SUCCEEDED(audoutStartAudioOut())) output_running = TRUE;
+            if (!s->failed && R_SUCCEEDED(audoutStartAudioOut()))
+            {
+                output_running = TRUE;
+                pthread_cond_broadcast(&audio_cond);
+            }
             else s->failed = TRUE;
         }
         p->result = s->failed ? AUDCLNT_E_DEVICE_INVALIDATED : S_OK;
@@ -721,6 +743,7 @@ static NTSTATUS nx_reset(void *args)
         {
             s->read = s->held = s->submitted = 0;
             memset(s->frames, 0, sizeof(s->frames));
+            memset(s->history, 0, sizeof(s->history));
             s->played = s->written = s->converted = 0;
             p->result = initialized ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
         }
@@ -764,6 +787,30 @@ static NTSTATUS nx_get_render_buffer(void *args)
     pthread_mutex_unlock(&audio_lock);
     return STATUS_SUCCESS;
 }
+/* One frame of the client's format as the ring's signed 16-bit samples;
+ * mono is doubled into the right channel. */
+static void nx_decode_frame(const struct nx_audio_stream *s, const BYTE *src, short *dst)
+{
+    unsigned int c;
+    for (c = 0; c < s->source_channels; c++)
+    {
+        int sample;
+        if (s->source_tag == WAVE_FORMAT_IEEE_FLOAT)
+        {
+            float value; memcpy(&value, src + c * (s->source_bits / 8), sizeof(value));
+            if (value != value) value = 0;
+            if (value > 1.0f) value = 1.0f;
+            if (value < -1.0f) value = -1.0f;
+            sample = (int)(value * 32767.0f);
+        }
+        else if (s->source_bits == 8) sample = ((int)src[c] - 128) * 256;
+        else if (s->source_bits == 16) { short value; memcpy(&value, src + c * 2, 2); sample = value; }
+        else if (s->source_bits == 24) { sample = (short)(src[c*3+1] | (src[c*3+2] << 8)); }
+        else { int value; memcpy(&value, src + c * 4, 4); sample = value >> 16; }
+        dst[c] = sample;
+    }
+    if (s->source_channels == 1) dst[1] = dst[0];
+}
 static NTSTATUS nx_release_render_buffer(void *args)
 {
     struct release_render_buffer_params *p = args;
@@ -783,34 +830,50 @@ static NTSTATUS nx_release_render_buffer(void *args)
             p->result = AUDCLNT_E_BUFFER_TOO_LARGE;
             goto release_done;
         }
-        for (i = 0; i < out_frames; i++)
+        if (p->flags & AUDCLNT_BUFFERFLAGS_SILENT)
         {
-            short *dst = (short *)s->ring + ((s->read + s->held + i) % s->capacity) * s->ring_channels;
-            unsigned int src_frame = (s->converted + i) * s->source_rate / NX_RATE - s->written;
-            const BYTE *src = s->scratch + src_frame * s->source_frame_bytes;
-            unsigned int c;
-            if (!(p->flags & AUDCLNT_BUFFERFLAGS_SILENT))
+            for (i = 0; i < out_frames; i++)
+                memset((short *)s->ring + ((s->read + s->held + i) % s->capacity) * s->ring_channels,
+                       0, s->ring_channels * sizeof(short));
+            memset(s->history, 0, sizeof(s->history));
+        }
+        else if (s->source_rate == NX_RATE)
+        {
+            for (i = 0; i < out_frames; i++)
+                nx_decode_frame(s, s->scratch + i * s->source_frame_bytes,
+                                (short *)s->ring + ((s->read + s->held + i) % s->capacity) * s->ring_channels);
+        }
+        else
+        {
+            /* Linear interpolation, one source frame behind so a frame never
+             * waits for the next buffer: out frame k sits at k * rate / 48000
+             * source frames, between frames p - 1 and p. Picking the nearest
+             * frame instead put audible grit on 44.1 and 22.05 kHz sound. */
+            short prev[NX_MAX_CHANNELS], cur[NX_MAX_CHANNELS];
+            unsigned int have = ~0u, c;
+            for (i = 0; i < out_frames; i++)
             {
-                for (c = 0; c < s->source_channels; c++)
+                short *dst = (short *)s->ring + ((s->read + s->held + i) % s->capacity) * s->ring_channels;
+                UINT64 pos = (s->converted + i) * s->source_rate;
+                unsigned int frame = pos / NX_RATE - s->written, frac = pos % NX_RATE;
+                if (frame != have)
                 {
-                    int sample;
-                    if (s->source_tag == WAVE_FORMAT_IEEE_FLOAT)
-                    {
-                        float value; memcpy(&value, src + c * (s->source_bits / 8), sizeof(value));
-                        if (value != value) value = 0;
-                        if (value > 1.0f) value = 1.0f;
-                        if (value < -1.0f) value = -1.0f;
-                        sample = (int)(value * 32767.0f);
-                    }
-                    else if (s->source_bits == 8) sample = ((int)src[c] - 128) * 256;
-                    else if (s->source_bits == 16) { short value; memcpy(&value, src + c * 2, 2); sample = value; }
-                    else if (s->source_bits == 24) { sample = (short)(src[c*3+1] | (src[c*3+2] << 8)); }
-                    else { int value; memcpy(&value, src + c * 4, 4); sample = value >> 16; }
-                    dst[c] = sample;
+                    if (have != ~0u && frame == have + 1) memcpy(prev, cur, sizeof(prev));
+                    else if (frame) nx_decode_frame(s, s->scratch + (frame - 1) * s->source_frame_bytes, prev);
+                    else memcpy(prev, s->history, sizeof(prev));
+                    nx_decode_frame(s, s->scratch + frame * s->source_frame_bytes, cur);
+                    have = frame;
                 }
+                for (c = 0; c < s->source_channels; c++)
+                    dst[c] = prev[c] + (int)((INT64)(cur[c] - prev[c]) * frac / NX_RATE);
                 if (s->source_channels == 1) dst[1] = dst[0];
             }
-            else memset(dst, 0, s->ring_channels * sizeof(*dst));
+        }
+        if (p->written_frames && !(p->flags & AUDCLNT_BUFFERFLAGS_SILENT))
+        {
+            short last[NX_MAX_CHANNELS];
+            nx_decode_frame(s, s->scratch + (p->written_frames - 1) * s->source_frame_bytes, last);
+            memcpy(s->history, last, s->source_channels * sizeof(short));
         }
         s->held += out_frames;
         s->written += p->written_frames;
