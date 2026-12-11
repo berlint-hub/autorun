@@ -1141,8 +1141,7 @@ BOOL render_scale_copy_whole( TEB *teb, GLenum target, GLint level, GLenum inter
     const struct opengl_funcs *funcs = teb->glTable;
     struct opengl_drawable *read;
     struct opengl_context *ctx;
-    GLint read_fbo, draw_fbo, texture, renderbuffer = 0, scissor[4];
-    GLboolean scissor_on;
+    GLint renderbuffer = 0, rect[4];
     SIZE from, to;
 
     if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return FALSE;
@@ -1150,15 +1149,9 @@ BOOL render_scale_copy_whole( TEB *teb, GLenum target, GLint level, GLenum inter
     /* Only the whole picture, at a level and border glCopyTexImage2D takes. */
     if (level != 0 || border != 0) return FALSE;
     if (!gl_render_scale_grab_full( from.cx, from.cy, x, y, width, height )) return FALSE;
-    /* The texture the copy would go into is the one bound; keep it (this runs
-     * before the call, so the binding is the program's). */
     if (!funcs->p_glBlitFramebuffer || !funcs->p_glGenFramebuffers || !funcs->p_glGenRenderbuffers ||
         !funcs->p_glRenderbufferStorage || !funcs->p_glFramebufferRenderbuffer || !funcs->p_glBindRenderbuffer)
         return FALSE;
-
-    funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &read_fbo );
-    funcs->p_glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo );
-    funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &texture );
 
     if (!ctx->scale_fbo)
     {
@@ -1169,6 +1162,7 @@ BOOL render_scale_copy_whole( TEB *teb, GLenum target, GLint level, GLenum inter
     funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->scale_fbo );
     if (ctx->scale_rb_size.cx < width || ctx->scale_rb_size.cy < height)
     {
+        /* Only when it grows: the program's renderbuffer binding asked once. */
         funcs->p_glGetIntegerv( GL_RENDERBUFFER_BINDING, &renderbuffer );
         funcs->p_glBindRenderbuffer( GL_RENDERBUFFER, ctx->scale_rb );
         funcs->p_glRenderbufferStorage( GL_RENDERBUFFER, GL_RGBA8, width, height );
@@ -1178,21 +1172,21 @@ BOOL render_scale_copy_whole( TEB *teb, GLenum target, GLint level, GLenum inter
         ctx->scale_rb_size.cy = height;
     }
     /* The smaller picture, up to the size the program asked for. The scissor
-     * test applies to a blit: it is put back as the program had it. */
-    scissor_on = funcs->p_glIsEnabled( GL_SCISSOR_TEST );
-    funcs->p_glGetIntegerv( GL_SCISSOR_BOX, scissor );
-    funcs->p_glDisable( GL_SCISSOR_TEST );
+     * test applies to a blit: the box over the whole target, whether the test
+     * is on or not, so that nothing is asked of the driver. A whole-picture
+     * copy is made every frame by a fullscreen effect, and with Mesa's GL
+     * thread every question is a wait for it. */
+    funcs->p_glScissor( 0, 0, width, height );
     funcs->p_glBlitFramebuffer( 0, 0, to.cx, to.cy, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR );
-    /* Into the texture: the program's texture is not bound after this, so it
-     * is bound by name and the program's put back. */
-    funcs->p_glBindTexture( target, texture );
+    /* Into the texture the program has bound, which nothing here changed. */
     funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, ctx->scale_fbo );
     funcs->p_glCopyTexImage2D( target, level, internalformat, 0, 0, width, height, border );
 
-    if (scissor_on) funcs->p_glEnable( GL_SCISSOR_TEST );
-    funcs->p_glScissor( scissor[0], scissor[1], scissor[2], scissor[3] );
-    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read_fbo );
-    funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, draw_fbo );
+    /* The program's bindings and scissor box, as this context knows them. */
+    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read->read_fbo );
+    funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->draw_fbo ? ctx->draw_fbo : ctx->draw->draw_fbo );
+    program_rect_in_effect( ctx, ctx->scissor, rect );
+    funcs->p_glScissor( rect[0], rect[1], rect[2], rect[3] );
     return TRUE;
 }
 
