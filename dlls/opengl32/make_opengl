@@ -396,7 +396,9 @@ sub resolve_default_fbo($)
 sub render_scale_hook($$)
 {
     my ($name, $teb) = @_;
-    return "    render_scale_copy_origin( $teb, &params->x, &params->y, &params->width, &params->height );\n" if $name =~ /^glCopyTexImage2D$/;
+    return "    if (render_scale_copy_whole( $teb, params->target, params->level, params->internalformat," .
+           " params->x, params->y, params->width, params->height, params->border )) return STATUS_SUCCESS;\n" .
+           "    render_scale_copy_origin( $teb, &params->x, &params->y, &params->width, &params->height );\n" if $name =~ /^glCopyTexImage2D$/;
     return "    render_scale_copy_rect( $teb, &params->xoffset, &params->yoffset, &params->x, &params->y, &params->width, &params->height );\n" if $name =~ /^glCopyTexSubImage2D$/;
     return "    render_scale_blit( $teb, &params->srcX0, &params->srcY0, &params->srcX1, &params->srcY1, &params->dstX0, &params->dstY0, &params->dstX1, &params->dstY1 );\n" if $name =~ /^glBlitFramebuffer(EXT)?$/;
     return "";
