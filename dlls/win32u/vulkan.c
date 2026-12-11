@@ -70,9 +70,10 @@ extern int wine_nx_render_height __attribute__((weak));
  * A smaller swapchain than the screen's already takes the fullscreen hack's
  * path (nx_scaled_host_extent): the host images are the screen's, and the
  * game's images are scaled into them by the compute blit, EASU when the
- * Upscaling setting says FSR. A game that asks for the screen's own size
- * takes that path too when this says a smaller one: it draws fewer pixels,
- * and the screen gets all of them. */
+ * Upscaling setting says FSR. The surface's capabilities give the program
+ * this smaller size (its current, smallest and largest extent), so that it
+ * makes its swapchain at it and draws all of its picture into it; its
+ * swapchain then fits the window (extents_equals). */
 static BOOL nx_forced_render_extent( UINT width, UINT height, VkExtent2D *extent )
 {
     int w, h;
@@ -2220,6 +2221,22 @@ static void adjust_surface_capabilities( struct vulkan_instance *instance, struc
     /* Never more than the device can make, whatever the rect said. */
     if (host_max.width && width > host_max.width) width = host_max.width;
     if (host_max.height && height > host_max.height) height = host_max.height;
+#ifdef __SWITCH__
+    {
+        VkExtent2D forced;
+
+        /* A render resolution forced on the program: it is told the smaller
+         * size, makes its swapchain at it and draws all of its picture into
+         * it, which is enlarged into the screen's images like any swapchain
+         * below the screen's (nx_scaled_host_extent). Told the window's size
+         * and given smaller images, it would draw past their edges. */
+        if (nx_forced_render_extent( width, height, &forced ))
+        {
+            width = forced.width;
+            height = forced.height;
+        }
+    }
+#endif
     capabilities->minImageExtent.width = width;
     capabilities->minImageExtent.height = height;
     capabilities->maxImageExtent.width = width;
@@ -2433,6 +2450,16 @@ static VkBool32 win32u_vkGetPhysicalDeviceWin32PresentationSupportKHR( VkPhysica
 
 static BOOL extents_equals( const VkExtent2D *extents, const RECT *rect )
 {
+#ifdef __SWITCH__
+    VkExtent2D forced;
+
+    /* Under a render resolution the swapchain is the size the surface's
+     * capabilities gave, the smaller one (nx_forced_render_extent): it fits
+     * the window as well as one of the window's size. */
+    if (nx_forced_render_extent( rect->right - rect->left, rect->bottom - rect->top, &forced ) &&
+        extents->width == forced.width && extents->height == forced.height)
+        return TRUE;
+#endif
     return extents->width == rect->right - rect->left && extents->height == rect->bottom - rect->top;
 }
 
@@ -3121,7 +3148,6 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 #endif
     RECT client_rect;
     VkResult res;
-    BOOL forced_extent = FALSE;
 
     if (!NtUserIsWindow( surface->hwnd ))
     {
@@ -3156,23 +3182,6 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
 #ifdef __SWITCH__
-    /* A render resolution forced on the program: the swapchain the program
-     * sees is the smaller one, and the screen's images are what it is scaled
-     * into, as a swapchain below the screen's is (nx_forced_render_extent). */
-    {
-        VkExtent2D forced;
-
-        if (nx_forced_render_extent( create_info_host.imageExtent.width, create_info_host.imageExtent.height, &forced ))
-        {
-            nx_vk_trace( "[NXVK] render resolution %ux%u: the program's %ux%u swapchain is drawn smaller", forced.width,
-                         forced.height, create_info_host.imageExtent.width, create_info_host.imageExtent.height );
-            create_info_host.imageExtent = forced;
-            /* The size the program's swapchain has, as acquired and presented
-             * below: the smaller one, not the size the window asks for (that
-             * check would call every present out of date). */
-            forced_extent = TRUE;
-        }
-    }
     if (nx_scaled_host_extent( &capabilities, &create_info_host.imageExtent, &swapchain->host_extents ))
     {
         swapchain->fshack_dpi = 1;
@@ -3276,7 +3285,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;
-    swapchain->extents = forced_extent ? create_info_host.imageExtent : create_info->imageExtent;
+    swapchain->extents = create_info->imageExtent;
     instance->p_insert_object( instance, &swapchain->obj.obj );
 
     if (swapchain->fshack_dpi)

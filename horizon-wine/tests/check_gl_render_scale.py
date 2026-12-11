@@ -111,14 +111,21 @@ assert 'render_scale_copy_whole' in generator
 assert 'render_scale_copy_whole' in private and 'render_scale_copy_whole' not in header
 assert 'gl_render_scale_grab_full' in read('horizon-wine/source/gl_render_scale.h')
 
-# The Vulkan side: a swapchain of the screen's own size takes the smaller one
-# under a render resolution, and the fullscreen hack's FSR enlarges it.
+# The Vulkan side: the surface's capabilities tell the program the smaller
+# size, so its swapchain is made at it and holds all of its picture (never
+# images smaller than it asked for, which it would draw past); such a
+# swapchain fits the window, and the fullscreen hack's FSR enlarges it.
 vulkan = read('dlls/win32u/vulkan.c')
 forced = vulkan[vulkan.index('static BOOL nx_forced_render_extent('):]
 forced = forced[:forced.index('\n}\n')]
 assert 'gl_render_size( wine_nx_render_width, wine_nx_render_height' in forced
-assert 'nx_forced_render_extent( create_info_host.imageExtent.width' in vulkan
-assert vulkan.count('nx_forced_render_extent(') >= 2
+caps = vulkan[vulkan.index('    capabilities->minImageExtent.width = width;') - 1500:
+              vulkan.index('    capabilities->minImageExtent.width = width;')]
+assert 'nx_forced_render_extent( width, height, &forced )' in caps
+equal = vulkan[vulkan.index('static BOOL extents_equals('):]
+assert 'nx_forced_render_extent(' in equal[:equal.index('\n}\n')]
+assert 'create_info_host.imageExtent = forced' not in vulkan
+assert 'swapchain->extents = create_info->imageExtent;' in vulkan
 # Every glCopyTexImage2D thunk passes the copy's size: 64-bit and WoW64.
 for call in ('render_scale_copy_origin( params->teb, &params->x, &params->y, &params->width, &params->height );',
              'render_scale_copy_origin( teb, &params->x, &params->y, &params->width, &params->height );'):
