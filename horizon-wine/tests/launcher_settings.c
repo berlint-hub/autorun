@@ -358,6 +358,26 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.anti_aliasing = 0;
 
+    /* A render resolution forced on an OpenGL program: the program's own
+     * unless the file names one of the sizes; written as the runtime reads it
+     * (gl_render_resolution_parse), and left out for the program's own. */
+    load_text( &kv, "render-resolution=960x540\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.render_resolution == 3 );
+    load_text( &kv, "render-resolution=1000x500\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.render_resolution == 0 );
+    settings.render_resolution = 2;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "render-resolution=854x480" ) );
+    load_text( &kv, "render-resolution=640X360\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.render_resolution == 1 );
+    settings.render_resolution = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "render-resolution=" ) );
+    settings.render_resolution = LAUNCHER_RENDER_RESOLUTION_COUNT;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.render_resolution = 0;
+
     /* Texture filtering: the program's own anisotropy and the drivers'
      * trilinear optimization unless the file says otherwise. */
     load_text( &kv, "" );

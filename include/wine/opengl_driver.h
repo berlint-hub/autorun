@@ -143,6 +143,14 @@ struct opengl_context
     GLuint                      draw_buffer_count;  /* number of draw buffers set */
     BOOLEAN                     extensions[GL_EXTENSION_COUNT]; /* available extensions */
     BOOL                        initialized;        /* extensions have been initialized */
+    /* A render resolution forced on the program (horizon-wine/source/gl_render_scale.h). */
+    GLint                       viewport[4];        /* the viewport as the program set it */
+    GLint                       scissor[4];         /* the scissor box as the program set it */
+    SIZE                        scaled_from;        /* the sizes the viewport and scissor box in effect */
+    SIZE                        scaled_to;          /* were scaled between; 0x0 as the program set them */
+    GLuint                      scale_fbo;          /* glReadPixels' enlargement of a scaled picture */
+    GLuint                      scale_rb;           /* its colour */
+    SIZE                        scale_rb_size;      /* the colour's size */
 };
 
 static inline struct opengl_context *opengl_context_from_handle( HGLRC client_context )
@@ -258,6 +266,9 @@ struct opengl_drawable
     GLuint                              read_fbo;       /* default read FBO name when emulating framebuffer */
     GLuint                              draw_fbo;       /* default draw FBO name when emulating framebuffer */
     GLenum                              buffer_map[GL_AUX3 - GL_FRONT_LEFT + 1]; /* buffer constants mapping */
+    SIZE                                render_size;    /* the smaller size its default framebuffer is drawn at, a
+                                                           render resolution forced on the program
+                                                           (horizon-wine/source/gl_render_scale.h); 0x0 none */
 };
 
 static inline const char *debugstr_opengl_drawable( struct opengl_drawable *drawable )

@@ -263,6 +263,9 @@ struct launcher_settings
     int upscaling;
     int upscaling_sharpness;
     int anti_aliasing;  /* drawn over an OpenGL program's frame at its swap (gl_postfx.h) */
+    /* A render resolution forced on an OpenGL program, whatever its own menu
+     * says (gl_render_scale.h): launcher_render_resolution_values', 0 its own. */
+    int render_resolution;
     /* Texture filtering the drivers give the program's samplers, through
      * NOUVEAU_SWITCH_TEX_ANISO and NOUVEAU_SWITCH_TEX_HQ, which mesa-switch's
      * and nxvk's nvc0 and NVK read (source/runtime.c): the anisotropic
@@ -285,6 +288,7 @@ enum {
     LAUNCHER_HUD_COUNT = 4,
     LAUNCHER_UPSCALING_COUNT = 3,
     LAUNCHER_ANTI_ALIASING_COUNT = 3,
+    LAUNCHER_RENDER_RESOLUTION_COUNT = 5,
     LAUNCHER_ANISOTROPY_COUNT = 6,
     LAUNCHER_AUDIO_PROFILE_COUNT = 5,
     LAUNCHER_SHARPNESS_COUNT = 6
@@ -302,6 +306,9 @@ static const char *const launcher_upscaling_values[] = { "off", "fsr", "integer"
 static const char *const launcher_sharpness_labels[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
 static const char *const launcher_anti_aliasing_labels[] = { "Off", "FXAA", "CMAA2" };
 static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };
+static const char *const launcher_render_resolution_labels[] =
+    { "Program's own", "640 x 360", "854 x 480", "960 x 540", "1024 x 576" };
+static const char *const launcher_render_resolution_values[] = { NULL, "640x360", "854x480", "960x540", "1024x576" };
 static const char *const launcher_anisotropy_labels[] = { "Application", "Off", "2x", "4x", "8x", "16x" };
 static const char *const launcher_anisotropy_values[] = { NULL, "off", "2x", "4x", "8x", "16x" };
 /* NOUVEAU_SWITCH_TEX_ANISO's value for each: N:1, 1 for none. */
@@ -630,6 +637,10 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "anti-aliasing", value, sizeof(value) ))
         for (int i = 0; i < LAUNCHER_ANTI_ALIASING_COUNT; i++)
             if (!strcasecmp( value, launcher_anti_aliasing_values[i] )) settings->anti_aliasing = i;
+    settings->render_resolution = 0;
+    if (launcher_kv_get( kv, "render-resolution", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_RENDER_RESOLUTION_COUNT; i++)
+            if (!strcasecmp( value, launcher_render_resolution_values[i] )) settings->render_resolution = i;
     settings->anisotropy = 0;
     if (launcher_kv_get( kv, "anisotropic-filtering", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_ANISOTROPY_COUNT; i++)
@@ -662,6 +673,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
         settings->anti_aliasing < 0 || settings->anti_aliasing >= LAUNCHER_ANTI_ALIASING_COUNT ||
+        settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
         settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
         settings->audio_profile < 0 || settings->audio_profile >= LAUNCHER_AUDIO_PROFILE_COUNT ||
         settings->picture_mode < -1 || settings->picture_mode > 3 ||
@@ -719,6 +731,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                             launcher_sharpness_labels[settings->upscaling_sharpness] : NULL ) &&
            launcher_kv_set( kv, "anti-aliasing", settings->anti_aliasing ?
                             launcher_anti_aliasing_values[settings->anti_aliasing] : NULL ) &&
+           launcher_kv_set( kv, "render-resolution", launcher_render_resolution_values[settings->render_resolution] ) &&
            launcher_kv_set( kv, "anisotropic-filtering", launcher_anisotropy_values[settings->anisotropy] ) &&
            launcher_kv_set( kv, "texture-optimizations", settings->texture_hq ? "0" : NULL ) &&
            launcher_kv_set( kv, "audio-profile", settings->audio_profile ?

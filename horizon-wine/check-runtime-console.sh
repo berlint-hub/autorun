@@ -99,6 +99,7 @@ else
 fi
 python3 "$root/horizon-wine/tests/check_lazy_file_views.py"
 python3 "$root/horizon-wine/tests/check_gl_old_extensions.py"
+python3 "$root/horizon-wine/tests/check_gl_render_scale.py"
 python3 "$root/horizon-wine/tests/check_screen_fit.py"
 python3 "$root/horizon-wine/tests/check_horizon_sock_bind.py"
 python3 "$root/horizon-wine/tests/check_afd_layouts.py"

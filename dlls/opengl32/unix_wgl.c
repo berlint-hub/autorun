@@ -43,6 +43,13 @@
 #include "wine/debug.h"
 #include "wine/rbtree.h"
 #include "wine/vulkan_driver.h"
+#include "../../horizon-wine/source/gl_render_scale.h"
+
+static BOOL update_program_rects( TEB *teb, struct opengl_context *ctx );
+static void program_rect_in_effect( const struct opengl_context *ctx, const GLint *rect, GLint *out );
+static BOOL read_scaled_pixels( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format,
+                                GLenum type, void *pixels, PFN_glReadPixels p_glReadPixels );
+static BOOL get_program_rect( TEB *teb, GLenum pname, GLint *rect );
 
 WINE_DEFAULT_DEBUG_CHANNEL(opengl);
 
@@ -853,12 +860,29 @@ void wrap_glDrawPixels( TEB *teb, GLsizei width, GLsizei height, GLenum format, 
 void wrap_glReadPixels( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels, PFN_glReadPixels p_glReadPixels )
 {
     flush_context( teb, NULL );
+    if (read_scaled_pixels( teb, x, y, width, height, format, type, pixels, p_glReadPixels )) return;
     p_glReadPixels( x, y, width, height, format, type, pixels );
 }
 
 void wrap_glViewport( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei height, PFN_glViewport p_glViewport )
 {
+    struct opengl_context *ctx;
+    GLint rect[4];
+
     flush_context( teb, NULL );
+    if ((ctx = get_current_context( teb, NULL, NULL, NULL )))
+    {
+        ctx->viewport[0] = x;
+        ctx->viewport[1] = y;
+        ctx->viewport[2] = width;
+        ctx->viewport[3] = height;
+        if (update_program_rects( teb, ctx )) return;
+        program_rect_in_effect( ctx, ctx->viewport, rect );
+        x = rect[0];
+        y = rect[1];
+        width = rect[2];
+        height = rect[3];
+    }
     p_glViewport( x, y, width, height );
 }
 
@@ -878,6 +902,13 @@ BOOL wrap_wglSwapBuffers( TEB *teb, HDC hdc )
     }
 
     pop_default_fbo_buffers( teb );
+    {
+        /* The swap may have given the drawable another size to be drawn at
+         * (a resize, a render resolution taking effect): the next frame's. */
+        struct opengl_context *ctx;
+
+        if ((ctx = get_current_context( teb, NULL, NULL, NULL ))) update_program_rects( teb, ctx );
+    }
     return ret;
 }
 
@@ -917,8 +948,17 @@ BOOL wrap_wglMakeContextCurrentARB( TEB *teb, HDC draw_hdc, HDC read_hdc, HGLRC 
         teb->glReserved1[0] = draw_hdc;
         teb->glReserved1[1] = read_hdc;
         teb->glTable = (void *)funcs;
-        if (!client->major_version) init_client_context( teb, client, ctx );
+        if (!client->major_version)
+        {
+            init_client_context( teb, client, ctx );
+            /* What init_client_context put, as the program's own. */
+            ctx->viewport[0] = ctx->scissor[0] = ctx->viewport[1] = ctx->scissor[1] = 0;
+            ctx->viewport[2] = ctx->scissor[2] = ctx->draw->virtual_size.cx;
+            ctx->viewport[3] = ctx->scissor[3] = ctx->draw->virtual_size.cy;
+            ctx->scaled_from.cx = ctx->scaled_from.cy = ctx->scaled_to.cx = ctx->scaled_to.cy = 0;
+        }
         pop_default_fbo_buffers( teb );
+        update_program_rects( teb, ctx );
     }
     else
     {
@@ -991,6 +1031,202 @@ void wrap_glDebugMessageCallbackAMD( TEB *teb, GLDEBUGPROCAMD callback, void *us
     p_glDebugMessageCallbackAMD( gl_debug_message_callback, client );
 }
 
+/* A render resolution forced on the program (horizon-wine/source/gl_render_scale.h).
+ * win32u gives a window's drawable the smaller size it is drawn at
+ * (render_size) and enlarges it when it is shown; here what the program draws
+ * to its default framebuffer, and what it copies, blits and reads from it, is
+ * scaled into the framebuffer's bottom-left corner, and what it asks back is
+ * what it set. Nothing changes for a drawable without one. */
+
+/* Whether the program's drawing to drawable's default framebuffer is scaled,
+ * and from which size to which. */
+static BOOL drawable_scale( const struct opengl_drawable *drawable, SIZE *from, SIZE *to )
+{
+    if (!drawable || drawable->render_size.cx <= 0 || drawable->render_size.cy <= 0 ||
+        drawable->virtual_size.cx <= 0 || drawable->virtual_size.cy <= 0)
+        return FALSE;
+    *from = drawable->virtual_size;
+    *to = drawable->render_size;
+    return TRUE;
+}
+
+/* The scale of what the program draws now: its drawable's while the default
+ * framebuffer is bound to draw to, none while one of its own is. */
+static void context_draw_scale( const struct opengl_context *ctx, SIZE *from, SIZE *to )
+{
+    if (ctx->draw_fbo || !drawable_scale( ctx->draw, from, to )) from->cx = from->cy = to->cx = to->cy = 0;
+}
+
+/* One of the program's rectangles as it is in effect: scaled as the
+ * viewport and scissor box last put were. */
+static void program_rect_in_effect( const struct opengl_context *ctx, const GLint *rect, GLint *out )
+{
+    memcpy( out, rect, 4 * sizeof(*out) );
+    if (!ctx->scaled_to.cx) return;
+    gl_render_scale_rect( ctx->scaled_from.cx, ctx->scaled_from.cy, ctx->scaled_to.cx, ctx->scaled_to.cy,
+                          &out[0], &out[1], &out[2], &out[3] );
+}
+
+/* Puts the program's viewport and scissor box into effect again when the
+ * scale of what it draws changed since they were put (a framebuffer of its
+ * own bound or the default again, another drawable, a resize); TRUE when it
+ * did. Without a render resolution nothing ever changes, and nothing is put. */
+static BOOL update_program_rects( TEB *teb, struct opengl_context *ctx )
+{
+    const struct opengl_funcs *funcs = teb->glTable;
+    SIZE from, to;
+    GLint rect[4];
+
+    context_draw_scale( ctx, &from, &to );
+    if (from.cx == ctx->scaled_from.cx && from.cy == ctx->scaled_from.cy &&
+        to.cx == ctx->scaled_to.cx && to.cy == ctx->scaled_to.cy)
+        return FALSE;
+    ctx->scaled_from = from;
+    ctx->scaled_to = to;
+    program_rect_in_effect( ctx, ctx->viewport, rect );
+    funcs->p_glViewport( rect[0], rect[1], rect[2], rect[3] );
+    program_rect_in_effect( ctx, ctx->scissor, rect );
+    funcs->p_glScissor( rect[0], rect[1], rect[2], rect[3] );
+    return TRUE;
+}
+
+void set_program_scissor( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei height, PFN_glScissor p_glScissor )
+{
+    struct opengl_context *ctx;
+    GLint rect[4];
+
+    if ((ctx = get_current_context( teb, NULL, NULL, NULL )))
+    {
+        ctx->scissor[0] = x;
+        ctx->scissor[1] = y;
+        ctx->scissor[2] = width;
+        ctx->scissor[3] = height;
+        if (update_program_rects( teb, ctx )) return;
+        program_rect_in_effect( ctx, ctx->scissor, rect );
+        x = rect[0];
+        y = rect[1];
+        width = rect[2];
+        height = rect[3];
+    }
+    p_glScissor( x, y, width, height );
+}
+
+/* The viewport or scissor box the program asks for, as it set them, while
+ * they are in effect scaled. */
+static BOOL get_program_rect( TEB *teb, GLenum pname, GLint *rect )
+{
+    struct opengl_context *ctx;
+
+    if (pname != GL_VIEWPORT && pname != GL_SCISSOR_BOX) return FALSE;
+    if (!(ctx = get_current_context( teb, NULL, NULL, NULL )) || !ctx->scaled_to.cx) return FALSE;
+    memcpy( rect, pname == GL_VIEWPORT ? ctx->viewport : ctx->scissor, 4 * sizeof(*rect) );
+    return TRUE;
+}
+
+/* A copy from the default framebuffer into a texture keeps a texel a pixel:
+ * the smaller picture at the smaller place, as effects that look it up by
+ * the fragment's window position need (gl_render_scale.h). glCopyTexImage2D
+ * makes the texture the size the program asked for, from the scaled origin. */
+void render_scale_copy_origin( TEB *teb, GLint *x, GLint *y )
+{
+    struct opengl_drawable *read;
+    struct opengl_context *ctx;
+    SIZE from, to;
+
+    if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return;
+    if (!drawable_scale( read, &from, &to )) return;
+    *x = gl_render_scale_at( *x, from.cx, to.cx );
+    *y = gl_render_scale_at( *y, from.cy, to.cy );
+}
+
+void render_scale_copy_rect( TEB *teb, GLint *xoffset, GLint *yoffset, GLint *x, GLint *y,
+                             GLsizei *width, GLsizei *height )
+{
+    struct opengl_drawable *read;
+    struct opengl_context *ctx;
+    SIZE from, to;
+
+    if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return;
+    if (!drawable_scale( read, &from, &to )) return;
+    *xoffset = gl_render_scale_at( *xoffset, from.cx, to.cx );
+    *yoffset = gl_render_scale_at( *yoffset, from.cy, to.cy );
+    gl_render_scale_rect( from.cx, from.cy, to.cx, to.cy, x, y, width, height );
+}
+
+/* A blit from the default framebuffer reads the smaller picture, and one to
+ * it draws the smaller picture. */
+void render_scale_blit( TEB *teb, GLint *src_x0, GLint *src_y0, GLint *src_x1, GLint *src_y1,
+                        GLint *dst_x0, GLint *dst_y0, GLint *dst_x1, GLint *dst_y1 )
+{
+    struct opengl_drawable *draw, *read;
+    struct opengl_context *ctx;
+    SIZE from, to;
+
+    if (!(ctx = get_current_context( teb, &draw, &read, NULL ))) return;
+    if (!ctx->read_fbo && drawable_scale( read, &from, &to ))
+        gl_render_scale_corners( from.cx, from.cy, to.cx, to.cy, src_x0, src_y0, src_x1, src_y1 );
+    if (!ctx->draw_fbo && drawable_scale( draw, &from, &to ))
+        gl_render_scale_corners( from.cx, from.cy, to.cx, to.cy, dst_x0, dst_y0, dst_x1, dst_y1 );
+}
+
+/* glReadPixels of colours from the default framebuffer: the smaller picture
+ * enlarged to the size the program asked for, through a renderbuffer of the
+ * context's own; the program's bindings are put back. A read waits for the
+ * GPU anyway, so the bindings asked of the driver here cost nothing more.
+ * Depth and stencil are read as they are, from the scaled place. */
+static BOOL read_scaled_pixels( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format,
+                                GLenum type, void *pixels, PFN_glReadPixels p_glReadPixels )
+{
+    const struct opengl_funcs *funcs = teb->glTable;
+    struct opengl_drawable *read;
+    struct opengl_context *ctx;
+    GLint x0 = x, y0 = y, x1, y1, rect[4], renderbuffer = 0;
+    SIZE from, to;
+
+    if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return FALSE;
+    if (!drawable_scale( read, &from, &to )) return FALSE;
+    if (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || format == GL_DEPTH_STENCIL ||
+        format == GL_COLOR_INDEX || width <= 0 || height <= 0)
+    {
+        gl_render_scale_rect( from.cx, from.cy, to.cx, to.cy, &x, &y, &width, &height );
+        p_glReadPixels( x, y, width, height, format, type, pixels );
+        return TRUE;
+    }
+    if (!funcs->p_glBlitFramebuffer || !funcs->p_glGenFramebuffers || !funcs->p_glGenRenderbuffers ||
+        !funcs->p_glRenderbufferStorage || !funcs->p_glFramebufferRenderbuffer || !funcs->p_glBindRenderbuffer)
+        return FALSE;
+    if (!ctx->scale_fbo)
+    {
+        funcs->p_glGenFramebuffers( 1, &ctx->scale_fbo );
+        funcs->p_glGenRenderbuffers( 1, &ctx->scale_rb );
+        ctx->scale_rb_size.cx = ctx->scale_rb_size.cy = 0;
+    }
+    funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->scale_fbo );
+    if (ctx->scale_rb_size.cx < width || ctx->scale_rb_size.cy < height)
+    {
+        funcs->p_glGetIntegerv( GL_RENDERBUFFER_BINDING, &renderbuffer );
+        funcs->p_glBindRenderbuffer( GL_RENDERBUFFER, ctx->scale_rb );
+        funcs->p_glRenderbufferStorage( GL_RENDERBUFFER, GL_RGBA8, width, height );
+        funcs->p_glFramebufferRenderbuffer( GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, ctx->scale_rb );
+        funcs->p_glBindRenderbuffer( GL_RENDERBUFFER, renderbuffer );
+        ctx->scale_rb_size.cx = width;
+        ctx->scale_rb_size.cy = height;
+    }
+    x1 = x + width;
+    y1 = y + height;
+    gl_render_scale_corners( from.cx, from.cy, to.cx, to.cy, &x0, &y0, &x1, &y1 );
+    /* The scissor test applies to a blit: the box over the whole target. */
+    funcs->p_glScissor( 0, 0, width, height );
+    funcs->p_glBlitFramebuffer( x0, y0, x1, y1, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR );
+    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, ctx->scale_fbo );
+    p_glReadPixels( 0, 0, width, height, format, type, pixels );
+    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read->read_fbo );
+    funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->draw_fbo ? ctx->draw_fbo : ctx->draw->draw_fbo );
+    program_rect_in_effect( ctx, ctx->scissor, rect );
+    funcs->p_glScissor( rect[0], rect[1], rect[2], rect[3] );
+    return TRUE;
+}
+
 void set_current_fbo( TEB *teb, GLenum target, GLuint fbo )
 {
     struct opengl_context *ctx;
@@ -999,6 +1235,7 @@ void set_current_fbo( TEB *teb, GLenum target, GLuint fbo )
     if (target == GL_FRAMEBUFFER) ctx->draw_fbo = ctx->read_fbo = fbo;
     if (target == GL_DRAW_FRAMEBUFFER) ctx->draw_fbo = fbo;
     if (target == GL_READ_FRAMEBUFFER) ctx->read_fbo = fbo;
+    update_program_rects( teb, ctx );
 }
 
 GLuint get_default_fbo( TEB *teb, GLenum target )
@@ -1251,35 +1488,40 @@ void wrap_glNamedFramebufferReadBuffer( TEB *teb, GLuint fbo, GLenum src, PFN_gl
 
 void wrap_glGetIntegerv( TEB *teb, GLenum pname, GLint *data, PFN_glGetIntegerv p_glGetIntegerv )
 {
+    if (get_program_rect( teb, pname, data )) return;
     if (get_integer( teb, pname, data )) return;
     else p_glGetIntegerv( pname, data );
 }
 
 void wrap_glGetBooleanv( TEB *teb, GLenum pname, GLboolean *data, PFN_glGetBooleanv p_glGetBooleanv )
 {
-    GLint value;
-    if (get_integer( teb, pname, &value )) *data = !!value;
+    GLint value, rect[4];
+    if (get_program_rect( teb, pname, rect )) for (int i = 0; i < 4; i++) data[i] = !!rect[i];
+    else if (get_integer( teb, pname, &value )) *data = !!value;
     else p_glGetBooleanv( pname, data );
 }
 
 void wrap_glGetDoublev( TEB *teb, GLenum pname, GLdouble *data, PFN_glGetDoublev p_glGetDoublev )
 {
-    GLint value;
-    if (get_integer( teb, pname, &value )) *data = value;
+    GLint value, rect[4];
+    if (get_program_rect( teb, pname, rect )) for (int i = 0; i < 4; i++) data[i] = rect[i];
+    else if (get_integer( teb, pname, &value )) *data = value;
     else p_glGetDoublev( pname, data );
 }
 
 void wrap_glGetFloatv( TEB *teb, GLenum pname, GLfloat *data, PFN_glGetFloatv p_glGetFloatv )
 {
-    GLint value;
-    if (get_integer( teb, pname, &value )) *data = value;
+    GLint value, rect[4];
+    if (get_program_rect( teb, pname, rect )) for (int i = 0; i < 4; i++) data[i] = rect[i];
+    else if (get_integer( teb, pname, &value )) *data = value;
     else p_glGetFloatv( pname, data );
 }
 
 void wrap_glGetInteger64v( TEB *teb, GLenum pname, GLint64 *data, PFN_glGetInteger64v p_glGetInteger64v )
 {
-    GLint value;
-    if (get_integer( teb, pname, &value )) *data = value;
+    GLint value, rect[4];
+    if (get_program_rect( teb, pname, rect )) for (int i = 0; i < 4; i++) data[i] = rect[i];
+    else if (get_integer( teb, pname, &value )) *data = value;
     else p_glGetInteger64v( pname, data );
 }
 
