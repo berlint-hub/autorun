@@ -73,6 +73,34 @@ for get in ('wrap_glGetIntegerv', 'wrap_glGetBooleanv', 'wrap_glGetDoublev', 'wr
 pixels = wgl[wgl.index('void wrap_glReadPixels('):]
 assert 'read_scaled_pixels(' in pixels[:pixels.index('\n}\n')]
 
+# A copy of the whole picture (a fullscreen effect's pass) is scaled whole:
+# the texture holds all of the picture at the smaller size, and the thunk
+# gives it the picture's size in the render resolution, so the effect draws it
+# over the whole screen instead of showing a corner of it (Doom 3's heart).
+copy = wgl[wgl.index('void render_scale_copy_origin('):]
+copy = copy[:copy.index('\n}\n')]
+assert 'gl_render_scale_grab_full(' in copy and '*width = to.cx;' in copy and '*height = to.cy;' in copy
+sub = wgl[wgl.index('void render_scale_copy_rect('):]
+sub = sub[:sub.index('\n}\n')]
+assert 'gl_render_scale_grab_full(' in sub and '*width = to.cx;' in sub
+# A copy of a part of the picture keeps one texel a pixel.
+assert 'gl_render_scale_rect( from.cx, from.cy, to.cx, to.cy, x, y, width, height )' in sub
+assert 'gl_render_scale_grab_full' in read('horizon-wine/source/gl_render_scale.h')
+
+# The Vulkan side: a swapchain of the screen's own size takes the smaller one
+# under a render resolution, and the fullscreen hack's FSR enlarges it.
+vulkan = read('dlls/win32u/vulkan.c')
+forced = vulkan[vulkan.index('static BOOL nx_forced_render_extent('):]
+forced = forced[:forced.index('\n}\n')]
+assert 'gl_render_size( wine_nx_render_width, wine_nx_render_height' in forced
+assert 'nx_forced_render_extent( create_info_host.imageExtent.width' in vulkan
+assert vulkan.count('nx_forced_render_extent(') >= 2
+# Every glCopyTexImage2D thunk passes the copy's size: 64-bit and WoW64.
+for call in ('render_scale_copy_origin( params->teb, &params->x, &params->y, &params->width, &params->height );',
+             'render_scale_copy_origin( teb, &params->x, &params->y, &params->width, &params->height );'):
+    assert thunks.count(call) == 1, (call, thunks.count(call))
+assert '&params->width, &params->height )' in generator.split('sub render_scale_hook')[1].split('sub map_default_fbo')[0]
+
 # win32u: the render size given and the picture enlarged.
 opengl = read('dlls/win32u/opengl.c')
 nx = read('dlls/win32u/winnx_opengl.c')

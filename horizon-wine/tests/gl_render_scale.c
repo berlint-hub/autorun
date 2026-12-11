@@ -82,6 +82,24 @@ int main( void )
     assert( gl_render_scale_at( -2, 4, 3 ) == -1 );      /* -1.5 */
     assert( gl_render_scale_at( -3, 4, 3 ) == -2 );      /* -2.25 */
 
+    /* A copy that takes the whole picture: a fullscreen effect's pass, which
+     * scales it into a texture it then draws over the whole screen. */
+    assert( gl_render_scale_grab_full( 1280, 720, 0, 0, 1280, 720 ) == 1 );
+    assert( gl_render_scale_grab_full( 1280, 720, 1, 1, 1280, 720 ) == 1 );
+    /* A pixel or two short, as a program with an odd client size copies it. */
+    assert( gl_render_scale_grab_full( 1280, 720, 0, 0, 1279, 719 ) == 1 );
+    assert( gl_render_scale_grab_full( 1280, 720, 0, 0, 1120, 630 ) == 1 );   /* 7/8 */
+    /* A copy of a part of the picture (Doom 3's heat haze and glass): one
+     * texel a pixel, where it is looked up by the window position. */
+    assert( gl_render_scale_grab_full( 1280, 720, 0, 0, 1119, 630 ) == 0 );
+    assert( gl_render_scale_grab_full( 1280, 720, 0, 0, 512, 512 ) == 0 );
+    assert( gl_render_scale_grab_full( 1280, 720, 640, 360, 640, 360 ) == 0 );
+    /* A copy that starts before the picture, as a program that over-scans. */
+    assert( gl_render_scale_grab_full( 1280, 720, -8, -8, 1296, 736 ) == 1 );
+    /* Nothing to take. */
+    assert( gl_render_scale_grab_full( 1280, 720, 0, 0, 0, 0 ) == 0 );
+    assert( gl_render_scale_grab_full( 0, 0, 0, 0, 1280, 720 ) == 0 );
+
     /* The settings' text. */
     assert( gl_render_resolution_parse( "960x540", &width, &height ) == 1 && width == 960 && height == 540 );
     assert( gl_render_resolution_parse( "854X480", &width, &height ) == 1 && width == 854 && height == 480 );

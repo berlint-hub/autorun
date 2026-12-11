@@ -2873,12 +2873,15 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", launcher_anti_aliasing_labels[p->settings.anti_aliasing] );
             row->choices = LAUNCHER_ANTI_ALIASING_COUNT;
 
-            ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_GRAPHICS, "Render resolution (OpenGL)",
-                     "Draws an OpenGL game's picture at most this large, whatever resolution its own menu is set "
-                     "to, and FSR 1.0 enlarges it over the screen: fewer pixels for the GPU to draw. The game keeps "
-                     "its own resolution in its menu. Effects that copy the picture (heat haze, glass, distortion) "
-                     "may come out shifted in some games. Vulkan and DXVK games are not changed; a Direct3D game on Wine's "
-                     "own Direct3D (wined3d) would only be shown blurrier, so leave it at the program's own there." );
+            ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_GRAPHICS, "Render resolution",
+                     "Draws a game's picture at most this large, whatever resolution its own menu is set to, and "
+                     "FSR 1.0 enlarges it over the screen: fewer pixels for the GPU to draw. The game keeps its own "
+                     "resolution in its menu. For an OpenGL game the picture is drawn smaller and enlarged at its "
+                     "swap; for a Direct3D game on DXVK or VKD3D its swapchain is the smaller one and enlarged into "
+                     "the screen's. Effects that copy the picture (heat haze, glass, distortion) may come out "
+                     "shifted in some games, and a game whose own copy of the picture expects the full size may "
+                     "show it smaller. A Direct3D game on Wine's own Direct3D (wined3d) would only be shown "
+                     "blurrier, so leave it at the program's own there." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s",
                       launcher_render_resolution_labels[p->settings.render_resolution] );

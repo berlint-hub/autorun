@@ -545,7 +545,7 @@ static NTSTATUS gl_glCopyTexImage2D( void *args )
     const struct opengl_funcs *funcs = params->teb->glTable;
     if (!funcs->p_glCopyTexImage2D) return STATUS_NOT_IMPLEMENTED;
     resolve_default_fbo( params->teb, TRUE );
-    render_scale_copy_origin( params->teb, &params->x, &params->y );
+    render_scale_copy_origin( params->teb, &params->x, &params->y, &params->width, &params->height );
     funcs->p_glCopyTexImage2D( params->target, params->level, params->internalformat, params->x, params->y, params->width, params->height, params->border );
     return STATUS_SUCCESS;
 }
@@ -31948,7 +31948,7 @@ static NTSTATUS wow64_gl_glCopyTexImage2D( void *args )
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glCopyTexImage2D) return STATUS_NOT_IMPLEMENTED;
     resolve_default_fbo( teb, TRUE );
-    render_scale_copy_origin( teb, &params->x, &params->y );
+    render_scale_copy_origin( teb, &params->x, &params->y, &params->width, &params->height );
     funcs->p_glCopyTexImage2D( params->target, params->level, params->internalformat, params->x, params->y, params->width, params->height, params->border );
     return STATUS_SUCCESS;
 }
