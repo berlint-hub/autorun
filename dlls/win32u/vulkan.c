@@ -57,6 +57,33 @@ static pthread_mutex_t present_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __SWITCH__
 #include "../../horizon-wine/source/osk.h"
 #include "../../horizon-wine/source/fpslocker.h"
+#include "../../horizon-wine/source/gl_render_scale.h"
+
+extern int wine_nx_render_width __attribute__((weak));
+extern int wine_nx_render_height __attribute__((weak));
+
+/* The size a swapchain of width x height (a game's, in its own client
+ * coordinates) is made at under the render resolution forced on the program:
+ * the pattern's largest shape that fits inside the setting, at least 320x200,
+ * never larger than the client. 1 with the size, 0 for the game's own.
+ *
+ * A smaller swapchain than the screen's already takes the fullscreen hack's
+ * path (nx_scaled_host_extent): the host images are the screen's, and the
+ * game's images are scaled into them by the compute blit, EASU when the
+ * Upscaling setting says FSR. A game that asks for the screen's own size
+ * takes that path too when this says a smaller one: it draws fewer pixels,
+ * and the screen gets all of them. */
+static BOOL nx_forced_render_extent( UINT width, UINT height, VkExtent2D *extent )
+{
+    int w, h;
+
+    if (!&wine_nx_render_width || !&wine_nx_render_height) return FALSE;
+    if (!gl_render_size( wine_nx_render_width, wine_nx_render_height, width, height, &w, &h )) return FALSE;
+    if (w < 320 || h < 200) return FALSE;
+    extent->width = w;
+    extent->height = h;
+    return TRUE;
+}
 #endif
 
 /* The Upscaling setting a scaled swapchain is made with: 0 bilinear, 1 FSR 1.0
@@ -3094,6 +3121,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 #endif
     RECT client_rect;
     VkResult res;
+    BOOL forced_extent = FALSE;
 
     if (!NtUserIsWindow( surface->hwnd ))
     {
@@ -3128,6 +3156,23 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
 #ifdef __SWITCH__
+    /* A render resolution forced on the program: the swapchain the program
+     * sees is the smaller one, and the screen's images are what it is scaled
+     * into, as a swapchain below the screen's is (nx_forced_render_extent). */
+    {
+        VkExtent2D forced;
+
+        if (nx_forced_render_extent( create_info_host.imageExtent.width, create_info_host.imageExtent.height, &forced ))
+        {
+            nx_vk_trace( "[NXVK] render resolution %ux%u: the program's %ux%u swapchain is drawn smaller", forced.width,
+                         forced.height, create_info_host.imageExtent.width, create_info_host.imageExtent.height );
+            create_info_host.imageExtent = forced;
+            /* The size the program's swapchain has, as acquired and presented
+             * below: the smaller one, not the size the window asks for (that
+             * check would call every present out of date). */
+            forced_extent = TRUE;
+        }
+    }
     if (nx_scaled_host_extent( &capabilities, &create_info_host.imageExtent, &swapchain->host_extents ))
     {
         swapchain->fshack_dpi = 1;
@@ -3231,7 +3276,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;
-    swapchain->extents = create_info->imageExtent;
+    swapchain->extents = forced_extent ? create_info_host.imageExtent : create_info->imageExtent;
     instance->p_insert_object( instance, &swapchain->obj.obj );
 
     if (swapchain->fshack_dpi)

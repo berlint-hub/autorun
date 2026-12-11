@@ -102,6 +102,38 @@ static inline void gl_render_scale_corners( int from_width, int from_height, int
     *y1 = gl_render_scale_at( *y1, from_height, to_height );
 }
 
+/* Whether a copy of width x height at x, y out of the program's
+ * width x height picture grabs (nearly) all of it, as a fullscreen effect's
+ * pass does before it draws the copy back over the screen. 1 when it does.
+ *
+ * Such a copy is of the whole picture, and whoever reads it back samples the
+ * whole of the texture it went into with 0..1. Left one texel a pixel it
+ * would hold the smaller picture in the texture's corner and the rest of the
+ * texture what was there before, which a fullscreen quad shows as a smaller
+ * picture surrounded by that: Doom 3's artifact (the heart) did exactly that.
+ * Its copies are scaled whole instead (render_scale_copy_image), so the
+ * texture holds all of the picture at the smaller size, which the effect then
+ * shows over the whole screen. Copies of a part of the picture (Doom 3's heat
+ * haze and glass) keep one texel a pixel, where they look a copy up by the
+ * fragment's window position. */
+static inline int gl_render_scale_grab_full( int width, int height, int x, int y, int copy_width, int copy_height )
+{
+    long long x0, x1, y0, y1;
+
+    if (width <= 0 || height <= 0 || copy_width <= 0 || copy_height <= 0) return 0;
+    /* What of the picture the copy takes: its rectangle, cut to the
+     * picture's own edges. */
+    x0 = x > 0 ? x : 0;
+    y0 = y > 0 ? y : 0;
+    x1 = (long long)x + copy_width;
+    y1 = (long long)y + copy_height;
+    if (x1 > width) x1 = width;
+    if (y1 > height) y1 = height;
+    /* Seven eighths each way: a copy of a picture a pixel or two smaller, as
+     * a program with an odd client size makes, still counts. */
+    return (x1 - x0) * 8 >= (long long)width * 7 && (y1 - y0) * 8 >= (long long)height * 7;
+}
+
 /* The resolution a program's settings name: "960x540" and the like, or off,
  * 0, empty for its own. 1 with the size, 0 for its own, -1 for anything
  * else (a typing error to report). */

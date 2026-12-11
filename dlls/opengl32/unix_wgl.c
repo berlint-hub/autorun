@@ -1126,8 +1126,14 @@ static BOOL get_program_rect( TEB *teb, GLenum pname, GLint *rect )
 /* A copy from the default framebuffer into a texture keeps a texel a pixel:
  * the smaller picture at the smaller place, as effects that look it up by
  * the fragment's window position need (gl_render_scale.h). glCopyTexImage2D
- * makes the texture the size the program asked for, from the scaled origin. */
-void render_scale_copy_origin( TEB *teb, GLint *x, GLint *y )
+ * makes the texture the size the program asked for, from the scaled origin.
+ *
+ * A copy of the whole picture, as a fullscreen effect's pass into a texture
+ * it then draws over the screen, is taken from the whole smaller picture
+ * instead: the texture the program asked for holds all of it, of the smaller
+ * size, so the effect shows the picture and not a corner of it
+ * (gl_render_scale_grab_full). */
+void render_scale_copy_origin( TEB *teb, GLint *x, GLint *y, GLsizei *width, GLsizei *height )
 {
     struct opengl_drawable *read;
     struct opengl_context *ctx;
@@ -1135,6 +1141,19 @@ void render_scale_copy_origin( TEB *teb, GLint *x, GLint *y )
 
     if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return;
     if (!drawable_scale( read, &from, &to )) return;
+    /* The whole picture, as a fullscreen effect's pass takes it: the texture
+     * the program asked for holds all of the smaller picture, of the whole
+     * smaller size, so that the quad it is drawn on with 0..1 shows the
+     * picture and not a corner of it (gl_render_scale_grab_full). The copy is
+     * of the smaller picture, which starts where the picture does. */
+    if (gl_render_scale_grab_full( from.cx, from.cy, *x, *y, *width, *height ))
+    {
+        *x = 0;
+        *y = 0;
+        *width = to.cx;
+        *height = to.cy;
+        return;
+    }
     *x = gl_render_scale_at( *x, from.cx, to.cx );
     *y = gl_render_scale_at( *y, from.cy, to.cy );
 }
@@ -1148,6 +1167,18 @@ void render_scale_copy_rect( TEB *teb, GLint *xoffset, GLint *yoffset, GLint *x,
 
     if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return;
     if (!drawable_scale( read, &from, &to )) return;
+    /* The whole picture into the corner of a texture at 0,0, where a
+     * fullscreen effect draws it over the screen: the texture holds all of
+     * the smaller picture, of the smaller size, so that the quad it is drawn
+     * on with 0..1 shows the picture and not a corner of it
+     * (gl_render_scale_grab_full). */
+    if (!*xoffset && !*yoffset && gl_render_scale_grab_full( from.cx, from.cy, *x, *y, *width, *height ))
+    {
+        *x = *y = 0;
+        *width = to.cx;
+        *height = to.cy;
+        return;
+    }
     *xoffset = gl_render_scale_at( *xoffset, from.cx, to.cx );
     *yoffset = gl_render_scale_at( *yoffset, from.cy, to.cy );
     gl_render_scale_rect( from.cx, from.cy, to.cx, to.cy, x, y, width, height );

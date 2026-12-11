@@ -330,6 +330,36 @@ this runs on Mesa's GL thread, in the swap's hook. `[NXGL] post-processing
 over the frame at its swap` says which passes run, from what size to what.
 `tests/gl_postfx.c` runs the passes over Mesa's llvmpipe on the host.
 
+A game's Render resolution setting forces it to draw fewer pixels whatever its
+own menu says, and FSR 1.0 enlarges them over the screen
+(`horizon-wine/source/gl_render_scale.h`). Two ways reach it:
+
+- An OpenGL game (`dlls/opengl32/unix_wgl.c`, `dlls/win32u/winnx_opengl.c`):
+  win32u gives the window's drawable the smaller size it is drawn at
+  (`opengl_drawable.render_size`), opengl32 scales the game's viewport and
+  scissor box into the framebuffer's corner, and EASU enlarges that corner at
+  the swap. Copies the game makes out of the framebuffer are scaled with it.
+  A copy of the **whole** picture, as a fullscreen effect's pass into a texture
+  it then draws over the screen, is taken from the whole smaller picture
+  instead (`gl_render_scale_grab_full`): the texture holds all of it at the
+  smaller size, so the effect shows the picture and not a corner of it. Doom 3
+  and Resurrection of Evil copy the frame that way for their full-screen
+  effects (the artifact's heart), and before this a copy of the whole picture
+  left it in the texture's corner, which their quad drew as a smaller picture
+  surrounded by what the texture held before. Copies of a **part** of the
+  picture (heat haze, glass, distortion) keep one texel a pixel, where they
+  look the copy up by the fragment's window position.
+- A Direct3D game on DXVK or VKD3D (`dlls/win32u/vulkan.c`,
+  `nx_forced_render_extent`): the swapchain the game makes is the smaller one,
+  and its images are the screen's, scaled into them by the fullscreen hack's
+  compute blit, EASU with the Upscaling setting on FSR 1.0. That path already
+  existed for a game whose own mode is below the screen's; the render
+  resolution makes a game asking for the screen's own size take it too.
+  `[NXVK] render resolution WxH` in the log says what was forced.
+
+`tests/check_gl_render_scale.py` runs the arithmetic on a computer and holds
+the wiring of both ways.
+
 A game's texture filtering is the drivers' to change, so it reaches OpenGL
 (nvc0 or Zink), Wine's Direct3D, DXVK, VKD3D and Vulkan alike. Its
 Anisotropic filtering setting sets `NOUVEAU_SWITCH_TEX_ANISO` (1 for Off, 2
