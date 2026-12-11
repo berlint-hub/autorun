@@ -52,6 +52,7 @@ typedef enum { PlServiceType_User } PlServiceType;
 typedef struct { void *address; size_t size; } PlFontData;
 static inline Result plInitialize( PlServiceType t ) { (void)t; return 1; }
 static inline Result plGetSharedFontByType( PlFontData *d, PlSharedFontType t ) { (void)d; (void)t; return 1; }
+static inline void plExit( void ) {}
 
 typedef enum {
     SetLanguage_ENUS = 1, SetLanguage_FR = 2, SetLanguage_DE = 3, SetLanguage_IT = 4,
