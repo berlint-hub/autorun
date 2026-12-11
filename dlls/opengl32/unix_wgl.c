@@ -1123,16 +1123,92 @@ static BOOL get_program_rect( TEB *teb, GLenum pname, GLint *rect )
     return TRUE;
 }
 
+/* The whole picture into a texture the program made, at the size it asked
+ * for: the smaller picture blitted up to that size through a renderbuffer of
+ * the context's own, and the renderbuffer copied into the texture. The
+ * program samples the texture with 0..1 across the quad it draws, so the
+ * texture must keep the size it gave and hold all of the picture: shrinking
+ * it would move every 0..1 it computes, which is what made Doom 3's artifact
+ * show a smaller picture. TRUE when the copy was made: the thunk has nothing
+ * left to do.
+ *
+ * The renderbuffer is the one glReadPixels' enlargement uses when it can be
+ * (its size is a maximum, so it is reused and grown); the texture's own
+ * binding and the framebuffer bindings are put back. */
+BOOL render_scale_copy_whole( TEB *teb, GLenum target, GLint level, GLenum internalformat,
+                              GLint x, GLint y, GLsizei width, GLsizei height, GLint border )
+{
+    const struct opengl_funcs *funcs = teb->glTable;
+    struct opengl_drawable *read;
+    struct opengl_context *ctx;
+    GLint read_fbo, draw_fbo, texture, renderbuffer = 0, scissor[4];
+    GLboolean scissor_on;
+    SIZE from, to;
+
+    if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return FALSE;
+    if (!drawable_scale( read, &from, &to )) return FALSE;
+    /* Only the whole picture, at a level and border glCopyTexImage2D takes. */
+    if (level != 0 || border != 0) return FALSE;
+    if (!gl_render_scale_grab_full( from.cx, from.cy, x, y, width, height )) return FALSE;
+    /* The texture the copy would go into is the one bound; keep it (this runs
+     * before the call, so the binding is the program's). */
+    if (!funcs->p_glBlitFramebuffer || !funcs->p_glGenFramebuffers || !funcs->p_glGenRenderbuffers ||
+        !funcs->p_glRenderbufferStorage || !funcs->p_glFramebufferRenderbuffer || !funcs->p_glBindRenderbuffer)
+        return FALSE;
+
+    funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &read_fbo );
+    funcs->p_glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo );
+    funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &texture );
+
+    if (!ctx->scale_fbo)
+    {
+        funcs->p_glGenFramebuffers( 1, &ctx->scale_fbo );
+        funcs->p_glGenRenderbuffers( 1, &ctx->scale_rb );
+        ctx->scale_rb_size.cx = ctx->scale_rb_size.cy = 0;
+    }
+    funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->scale_fbo );
+    if (ctx->scale_rb_size.cx < width || ctx->scale_rb_size.cy < height)
+    {
+        funcs->p_glGetIntegerv( GL_RENDERBUFFER_BINDING, &renderbuffer );
+        funcs->p_glBindRenderbuffer( GL_RENDERBUFFER, ctx->scale_rb );
+        funcs->p_glRenderbufferStorage( GL_RENDERBUFFER, GL_RGBA8, width, height );
+        funcs->p_glFramebufferRenderbuffer( GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, ctx->scale_rb );
+        funcs->p_glBindRenderbuffer( GL_RENDERBUFFER, renderbuffer );
+        ctx->scale_rb_size.cx = width;
+        ctx->scale_rb_size.cy = height;
+    }
+    /* The smaller picture, up to the size the program asked for. The scissor
+     * test applies to a blit: it is put back as the program had it. */
+    scissor_on = funcs->p_glIsEnabled( GL_SCISSOR_TEST );
+    funcs->p_glGetIntegerv( GL_SCISSOR_BOX, scissor );
+    funcs->p_glDisable( GL_SCISSOR_TEST );
+    funcs->p_glBlitFramebuffer( 0, 0, to.cx, to.cy, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR );
+    /* Into the texture: the program's texture is not bound after this, so it
+     * is bound by name and the program's put back. */
+    funcs->p_glBindTexture( target, texture );
+    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, ctx->scale_fbo );
+    funcs->p_glCopyTexImage2D( target, level, internalformat, 0, 0, width, height, border );
+
+    if (scissor_on) funcs->p_glEnable( GL_SCISSOR_TEST );
+    funcs->p_glScissor( scissor[0], scissor[1], scissor[2], scissor[3] );
+    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read_fbo );
+    funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, draw_fbo );
+    return TRUE;
+}
+
 /* A copy from the default framebuffer into a texture keeps a texel a pixel:
  * the smaller picture at the smaller place, as effects that look it up by
  * the fragment's window position need (gl_render_scale.h). glCopyTexImage2D
  * makes the texture the size the program asked for, from the scaled origin.
  *
  * A copy of the whole picture, as a fullscreen effect's pass into a texture
- * it then draws over the screen, is taken from the whole smaller picture
- * instead: the texture the program asked for holds all of it, of the smaller
- * size, so the effect shows the picture and not a corner of it
- * (gl_render_scale_grab_full). */
+ * it then draws over the screen, is different: the program samples that
+ * texture with 0..1 across the quad it draws, so the texture has to hold the
+ * whole picture, enlarged over the whole of it. The copy is made into a
+ * renderbuffer of the size the program asked for (the smaller picture blitted
+ * up to it), and from there into the texture at the whole of its size
+ * (render_scale_copy_image, gl_render_scale_grab_full). The texture keeps the
+ * size the program gave it: shrinking it would move every 0..1 it computes. */
 void render_scale_copy_origin( TEB *teb, GLint *x, GLint *y, GLsizei *width, GLsizei *height )
 {
     struct opengl_drawable *read;
@@ -1141,17 +1217,10 @@ void render_scale_copy_origin( TEB *teb, GLint *x, GLint *y, GLsizei *width, GLs
 
     if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return;
     if (!drawable_scale( read, &from, &to )) return;
-    /* The whole picture, as a fullscreen effect's pass takes it: the texture
-     * the program asked for holds all of the smaller picture, of the whole
-     * smaller size, so that the quad it is drawn on with 0..1 shows the
-     * picture and not a corner of it (gl_render_scale_grab_full). The copy is
-     * of the smaller picture, which starts where the picture does. */
     if (gl_render_scale_grab_full( from.cx, from.cy, *x, *y, *width, *height ))
     {
         *x = 0;
         *y = 0;
-        *width = to.cx;
-        *height = to.cy;
         return;
     }
     *x = gl_render_scale_at( *x, from.cx, to.cx );
@@ -1167,18 +1236,6 @@ void render_scale_copy_rect( TEB *teb, GLint *xoffset, GLint *yoffset, GLint *x,
 
     if (!(ctx = get_current_context( teb, NULL, &read, NULL )) || ctx->read_fbo) return;
     if (!drawable_scale( read, &from, &to )) return;
-    /* The whole picture into the corner of a texture at 0,0, where a
-     * fullscreen effect draws it over the screen: the texture holds all of
-     * the smaller picture, of the smaller size, so that the quad it is drawn
-     * on with 0..1 shows the picture and not a corner of it
-     * (gl_render_scale_grab_full). */
-    if (!*xoffset && !*yoffset && gl_render_scale_grab_full( from.cx, from.cy, *x, *y, *width, *height ))
-    {
-        *x = *y = 0;
-        *width = to.cx;
-        *height = to.cy;
-        return;
-    }
     *xoffset = gl_render_scale_at( *xoffset, from.cx, to.cx );
     *yoffset = gl_render_scale_at( *yoffset, from.cy, to.cy );
     gl_render_scale_rect( from.cx, from.cy, to.cx, to.cy, x, y, width, height );

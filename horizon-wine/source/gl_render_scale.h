@@ -106,16 +106,15 @@ static inline void gl_render_scale_corners( int from_width, int from_height, int
  * width x height picture grabs (nearly) all of it, as a fullscreen effect's
  * pass does before it draws the copy back over the screen. 1 when it does.
  *
- * Such a copy is of the whole picture, and whoever reads it back samples the
- * whole of the texture it went into with 0..1. Left one texel a pixel it
- * would hold the smaller picture in the texture's corner and the rest of the
- * texture what was there before, which a fullscreen quad shows as a smaller
- * picture surrounded by that: Doom 3's artifact (the heart) did exactly that.
- * Its copies are scaled whole instead (render_scale_copy_image), so the
- * texture holds all of the picture at the smaller size, which the effect then
- * shows over the whole screen. Copies of a part of the picture (Doom 3's heat
- * haze and glass) keep one texel a pixel, where they look a copy up by the
- * fragment's window position. */
+ * Such a copy is of the whole picture, and the effect draws the texture it
+ * went into on a quad sampled with 0..1. Left one texel a pixel that texture
+ * would hold the smaller picture in its corner and whatever it held before
+ * everywhere else, which the quad shows as a smaller picture surrounded by
+ * that: Doom 3's artifact (the heart) did exactly that. Such a copy is
+ * stretched over the whole of the texture instead, at the size the program
+ * asked for (render_scale_copy_image), so the quad shows the picture. Copies
+ * of a part of the picture (Doom 3's heat haze, glass) keep one texel a
+ * pixel, where they look a copy up by the fragment's window position. */
 static inline int gl_render_scale_grab_full( int width, int height, int x, int y, int copy_width, int copy_height )
 {
     long long x0, x1, y0, y1;
@@ -132,6 +131,25 @@ static inline int gl_render_scale_grab_full( int width, int height, int x, int y
     /* Seven eighths each way: a copy of a picture a pixel or two smaller, as
      * a program with an odd client size makes, still counts. */
     return (x1 - x0) * 8 >= (long long)width * 7 && (y1 - y0) * 8 >= (long long)height * 7;
+}
+
+/* Where the smaller picture of a whole-picture copy goes when it is stretched
+ * over a texture of width x height (the size the program asked for): the
+ * whole of it, from its corner. The smaller picture is what the program's
+ * viewport and scissor box were scaled into, so it is at 0,0 of the
+ * framebuffer and as large as the render resolution has it. Nothing to
+ * compute for a copy that is not the whole picture: render_scale_copy_rect's
+ * own rectangle, one texel a pixel, stands. 1 when the whole of the texture
+ * is taken, 0 when the copy keeps what it has. */
+static inline int gl_render_scale_copy_whole( int width, int height, int *dx, int *dy,
+                                             int *dwidth, int *dheight )
+{
+    if (width <= 0 || height <= 0) return 0;
+    *dx = 0;
+    *dy = 0;
+    *dwidth = width;
+    *dheight = height;
+    return 1;
 }
 
 /* The resolution a program's settings name: "960x540" and the like, or off,

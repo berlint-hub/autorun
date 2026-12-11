@@ -73,18 +73,42 @@ for get in ('wrap_glGetIntegerv', 'wrap_glGetBooleanv', 'wrap_glGetDoublev', 'wr
 pixels = wgl[wgl.index('void wrap_glReadPixels('):]
 assert 'read_scaled_pixels(' in pixels[:pixels.index('\n}\n')]
 
-# A copy of the whole picture (a fullscreen effect's pass) is scaled whole:
-# the texture holds all of the picture at the smaller size, and the thunk
-# gives it the picture's size in the render resolution, so the effect draws it
-# over the whole screen instead of showing a corner of it (Doom 3's heart).
+# A copy of the whole picture (a fullscreen effect's pass) is stretched over
+# the WHOLE of the texture, at the size the program asked for. The texture's
+# size is the program's, never the render resolution's: every 0..1 the effect
+# computes is relative to it, so shrinking it showed a smaller picture
+# (Doom 3's heart).
+whole = wgl[wgl.index('BOOL render_scale_copy_whole('):]
+whole = whole[:whole.index('\n}\n')]
+assert 'gl_render_scale_grab_full(' in whole
+# It blits the smaller picture up to the program's size, then copies the whole
+# of that into the texture.
+assert 'funcs->p_glBlitFramebuffer( 0, 0, to.cx, to.cy, 0, 0, width, height' in whole
+assert 'funcs->p_glCopyTexImage2D( target, level, internalformat, 0, 0, width, height, border )' in whole
+# No size is ever replaced by the render resolution's.
+assert 'width = to.cx' not in whole and 'height = to.cy' not in whole
+assert 'params->width = ' not in whole and 'params->height = ' not in whole
+
+# render_scale_copy_origin keeps the program's size too: it only moves the
+# origin of a one-texel-a-pixel copy.
 copy = wgl[wgl.index('void render_scale_copy_origin('):]
 copy = copy[:copy.index('\n}\n')]
-assert 'gl_render_scale_grab_full(' in copy and '*width = to.cx;' in copy and '*height = to.cy;' in copy
+assert 'gl_render_scale_grab_full(' in copy
+assert '*width = to.cx' not in copy and '*height = to.cy' not in copy
+
+# A partial copy (glCopyTexSubImage2D) is NOT touched: it keeps one texel a
+# pixel, where the effect reads it back by the fragment's window position.
 sub = wgl[wgl.index('void render_scale_copy_rect('):]
 sub = sub[:sub.index('\n}\n')]
-assert 'gl_render_scale_grab_full(' in sub and '*width = to.cx;' in sub
-# A copy of a part of the picture keeps one texel a pixel.
+assert 'gl_render_scale_grab_full' not in sub
 assert 'gl_render_scale_rect( from.cx, from.cy, to.cx, to.cy, x, y, width, height )' in sub
+
+# The thunk asks render_scale_copy_whole first, in both the 64-bit and the
+# WoW64 thunk, and returns before the driver's call when it did the copy.
+assert thunks.count('if (render_scale_copy_whole( params->teb, params->target, params->level,') == 1
+assert thunks.count('if (render_scale_copy_whole( teb, params->target, params->level,') == 1
+assert 'render_scale_copy_whole' in generator
+assert 'render_scale_copy_whole' in private and 'render_scale_copy_whole' not in header
 assert 'gl_render_scale_grab_full' in read('horizon-wine/source/gl_render_scale.h')
 
 # The Vulkan side: a swapchain of the screen's own size takes the smaller one

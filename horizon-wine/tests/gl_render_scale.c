@@ -100,6 +100,19 @@ int main( void )
     assert( gl_render_scale_grab_full( 1280, 720, 0, 0, 0, 0 ) == 0 );
     assert( gl_render_scale_grab_full( 0, 0, 0, 0, 1280, 720 ) == 0 );
 
+    /* A whole-picture copy goes over the whole of the texture, at the size
+     * the program asked for: its size is never the render resolution's. */
+    {
+        int dx = -1, dy = -1, dw = -1, dh = -1;
+
+        assert( gl_render_scale_copy_whole( 1280, 720, &dx, &dy, &dw, &dh ) == 1 );
+        assert( dx == 0 && dy == 0 && dw == 1280 && dh == 720 );
+        assert( gl_render_scale_copy_whole( 960, 540, &dx, &dy, &dw, &dh ) == 1 );
+        assert( dx == 0 && dy == 0 && dw == 960 && dh == 540 );
+        assert( gl_render_scale_copy_whole( 0, 720, &dx, &dy, &dw, &dh ) == 0 );
+        assert( gl_render_scale_copy_whole( 1280, 0, &dx, &dy, &dw, &dh ) == 0 );
+    }
+
     /* The settings' text. */
     assert( gl_render_resolution_parse( "960x540", &width, &height ) == 1 && width == 960 && height == 540 );
     assert( gl_render_resolution_parse( "854X480", &width, &height ) == 1 && width == 854 && height == 480 );
