@@ -131,6 +131,53 @@ static void blendPixel(CarafeImage* picture, int x, int y, uint32_t color, unsig
     *pixel = over(*pixel, color, alpha);
 }
 
+/* over() for the pixels of a row from `from` to `to`, all at one alpha. What
+ * lies under them is mostly of one alpha too (the background's, a card's), so
+ * its share is worked out once for each alpha met, not once a pixel. The menu
+ * is drawn on the thread that shows the game's frames (the GL thread, at the
+ * swap): every millisecond here is one the game's frame waits. */
+static void blendRun(uint32_t* row, int from, int to, uint32_t color, unsigned int alpha) {
+    if (alpha == 0 || from >= to) {
+        return;
+    }
+    if (alpha >= 255) {
+        const uint32_t solid = 0xFF000000u | (color & 0xFFFFFFu);
+        for (int x = from; x < to; x++) {
+            row[x] = solid;
+        }
+        return;
+    }
+    const uint32_t bare = (uint32_t)alpha << 24 | (color & 0xFFFFFFu);
+    const uint32_t red = (color >> 16 & 0xFF) * alpha;
+    const uint32_t green = (color >> 8 & 0xFF) * alpha;
+    const uint32_t blue = (color & 0xFF) * alpha;
+    unsigned int last = 0;
+    unsigned int rest = 0;
+    unsigned int out = alpha;
+    /* A division by out, three a pixel, is a multiplication by its
+     * reciprocal: out is 1 to 510 and each numerator at most 255 * out, for
+     * which (n * reciprocal) >> 32 is n / out exactly (every case checked). */
+    uint64_t reciprocal = 0;
+    for (int x = from; x < to; x++) {
+        uint32_t under = row[x];
+        unsigned int below = under >> 24;
+        if (below == 0) {
+            row[x] = bare;
+            continue;
+        }
+        if (below != last) {
+            last = below;
+            rest = below * (255 - alpha) / 255;
+            out = alpha + rest;
+            reciprocal = (uint64_t)(0xFFFFFFFFu / out) + 1;
+        }
+        uint32_t r = (uint32_t)(((red + (under >> 16 & 0xFF) * rest) * reciprocal) >> 32);
+        uint32_t g = (uint32_t)(((green + (under >> 8 & 0xFF) * rest) * reciprocal) >> 32);
+        uint32_t b = (uint32_t)(((blue + (under & 0xFF) * rest) * reciprocal) >> 32);
+        row[x] = (uint32_t)out << 24 | r << 16 | g << 8 | b;
+    }
+}
+
 static uint32_t mix(uint32_t from, uint32_t to, unsigned int amount) {
     uint32_t r = ((from >> 16 & 0xFF) * (255 - amount) + (to >> 16 & 0xFF) * amount) / 255;
     uint32_t g = ((from >> 8 & 0xFF) * (255 - amount) + (to >> 8 & 0xFF) * amount) / 255;
@@ -177,30 +224,112 @@ static float roundCoverage(float px, float py, int x, int y, int w, int h, int r
     return coverage <= 0.0f ? 0.0f : coverage >= 1.0f ? 1.0f : coverage;
 }
 
+static int clampInt(int value, int low, int high) {
+    return value < low ? low : value > high ? high : value;
+}
+
+/* Where a rounded rectangle covers row py fully, pixels from *from to *to:
+ * between its corners every pixel's centre is within radius of the edge's
+ * straight part, so roundCoverage is exactly 1 there (radius at least 1).
+ * Rows between the corners are covered from x to x + w. */
+static void roundFull(int py, int x, int y, int w, int h, int radius, int* from, int* to) {
+    if (py >= y + radius && py < y + h - radius) {
+        *from = x;
+        *to = x + w;
+    } else {
+        *from = x + radius;
+        *to = x + w - radius;
+    }
+}
+
 void carafeDrawRound(CarafeImage* picture, int x, int y, int w, int h, int radius, uint32_t color, unsigned int alpha) {
+    if (picture->pixels == NULL || alpha == 0) {
+        return;
+    }
     int y0 = y < 0 ? 0 : y;
     int y1 = y + h > picture->height ? picture->height : y + h;
     int x0 = x < 0 ? 0 : x;
     int x1 = x + w > picture->width ? picture->width : x + w;
+    if (x0 >= x1) {
+        return;
+    }
     for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            float coverage = radius > 0 ? roundCoverage(px + 0.5f, py + 0.5f, x, y, w, h, radius) : 1.0f;
-            blendPixel(picture, px, py, color, (unsigned int)(coverage * alpha));
+        uint32_t* row = picture->pixels + (size_t)py * picture->width;
+        if (radius <= 0) {
+            blendRun(row, x0, x1, color, alpha);
+            continue;
+        }
+        /* Only the corners' pixels are worked out one by one; the same
+         * coverage as before, pixel for pixel. */
+        int from = 0;
+        int to = 0;
+        roundFull(py, x, y, w, h, radius, &from, &to);
+        int a = clampInt(from, x0, x1);
+        int b = clampInt(to, a, x1);
+        for (int px = x0; px < a; px++) {
+            unsigned int at = (unsigned int)(roundCoverage(px + 0.5f, py + 0.5f, x, y, w, h, radius) * alpha);
+            if (at != 0) {
+                row[px] = over(row[px], color, at);
+            }
+        }
+        blendRun(row, a, b, color, alpha);
+        for (int px = b; px < x1; px++) {
+            unsigned int at = (unsigned int)(roundCoverage(px + 0.5f, py + 0.5f, x, y, w, h, radius) * alpha);
+            if (at != 0) {
+                row[px] = over(row[px], color, at);
+            }
         }
     }
 }
 
 void carafeDrawRoundStroke(CarafeImage* picture, int x, int y, int w, int h, int radius, int thickness, uint32_t color,
     unsigned int alpha) {
+    if (picture->pixels == NULL || alpha == 0) {
+        return;
+    }
     int inner = radius > thickness ? radius - thickness : 0;
-    for (int py = y; py < y + h; py++) {
-        for (int px = x; px < x + w; px++) {
-            float outer = roundCoverage(px + 0.5f, py + 0.5f, x, y, w, h, radius);
-            float hole = roundCoverage(px + 0.5f, py + 0.5f, x + thickness, y + thickness, w - 2 * thickness,
-                h - 2 * thickness, inner);
-            float coverage = outer - hole;
-            if (coverage > 0.0f) {
-                blendPixel(picture, px, py, color, (unsigned int)(coverage * alpha));
+    int hx = x + thickness;
+    int hy = y + thickness;
+    int hw = w - 2 * thickness;
+    int hh = h - 2 * thickness;
+    /* Where both the outline and its hole cover a pixel fully, the stroke
+     * there is 1 - 1 = 0: the inside is passed over, not worked out pixel by
+     * pixel. With a radius of 0 either coverage is a half inside (a pixel's
+     * centre is half a pixel from a square edge): nothing is passed over. */
+    bool hollow = radius >= 1 && inner >= 1 && hw > 0 && hh > 0;
+    int y0 = y < 0 ? 0 : y;
+    int y1 = y + h > picture->height ? picture->height : y + h;
+    int x0 = x < 0 ? 0 : x;
+    int x1 = x + w > picture->width ? picture->width : x + w;
+    for (int py = y0; py < y1; py++) {
+        uint32_t* row = picture->pixels + (size_t)py * picture->width;
+        int skip_from = x1;
+        int skip_to = x1;
+        if (hollow && py >= hy && py < hy + hh) {
+            int from = 0;
+            int to = 0;
+            int outer_from = 0;
+            int outer_to = 0;
+            roundFull(py, hx, hy, hw, hh, inner, &from, &to);
+            roundFull(py, x, y, w, h, radius, &outer_from, &outer_to);
+            from = from > outer_from ? from : outer_from;
+            to = to < outer_to ? to : outer_to;
+            skip_from = clampInt(from, x0, x1);
+            skip_to = clampInt(to, skip_from, x1);
+        }
+        for (int part = 0; part < 2; part++) {
+            int from = part == 0 ? x0 : skip_to;
+            int to = part == 0 ? skip_from : x1;
+            for (int px = from; px < to; px++) {
+                float outer = roundCoverage(px + 0.5f, py + 0.5f, x, y, w, h, radius);
+                float hole = roundCoverage(px + 0.5f, py + 0.5f, hx, hy, hw, hh, inner);
+                float coverage = outer - hole;
+                if (coverage > 0.0f) {
+                    unsigned int at = (unsigned int)(coverage * alpha);
+                    if (at != 0) {
+                        row[px] = over(row[px], color, at);
+                    }
+                }
             }
         }
     }
@@ -238,10 +367,19 @@ void carafeDrawText(CarafeImage* picture, const char* text, int size, CarafeWeig
     if (surface == NULL) {
         return;
     }
-    for (int y = 0; y < surface->h; y++) {
+    /* The rows and columns inside the picture, found once. */
+    int first_y = top < 0 ? -top : 0;
+    int last_y = top + surface->h > picture->height ? picture->height - top : surface->h;
+    int first_x = x0 < 0 ? -x0 : 0;
+    int last_x = x0 + surface->w > picture->width ? picture->width - x0 : surface->w;
+    for (int y = first_y; y < last_y; y++) {
         const uint32_t* row = (const uint32_t*)((const uint8_t*)surface->pixels + y * surface->pitch);
-        for (int x = 0; x < surface->w; x++) {
-            blendPixel(picture, x0 + x, top + y, color, row[x] >> 24);
+        uint32_t* out = picture->pixels + (size_t)(top + y) * picture->width;
+        for (int x = first_x; x < last_x; x++) {
+            unsigned int alpha = row[x] >> 24;
+            if (alpha != 0) {
+                out[x0 + x] = over(out[x0 + x], color, alpha);
+            }
         }
     }
     SDL_FreeSurface(surface);

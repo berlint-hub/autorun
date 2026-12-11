@@ -3778,6 +3778,11 @@ static bool prepareLocked(int width, int height, unsigned int* generation) {
     return ok;
 }
 
+/* A pixel's bytes 0 and 2, and 1 and 3, each pair 32 bits apart. */
+#define SPREAD_LOW(p) ((uint64_t)((p) & 0xFFu) | (uint64_t)((p) & 0xFF0000u) << 16)
+#define SPREAD_HIGH(p) ((uint64_t)((p) >> 8 & 0xFFu) | (uint64_t)((p) >> 24 & 0xFFu) << 32)
+#define HALF_BOTH (32768ull | 32768ull << 32)
+
 static void scaleMenuPicture(const CarafeImage* src, int dst_w, int dst_h, void* pixels, int stride, int rgba) {
     int stack_map[2048 * 3];
     int* map = dst_w <= 2048 ? stack_map : malloc((size_t)dst_w * 3 * sizeof(int));
@@ -3822,24 +3827,25 @@ static void scaleMenuPicture(const CarafeImage* src, int dst_w, int dst_h, void*
             uint32_t p10 = row0[ix1[x]];
             uint32_t p01 = row1[ix0[x]];
             uint32_t p11 = row1[ix1[x]];
-            int fxx = fx[x];
-            int wx0 = 256 - fxx;
-            int w00 = wx0 * wy0;
-            int w10 = fxx * wy0;
-            int w01 = wx0 * fy;
-            int w11 = fxx * fy;
-            uint32_t c0 = (uint32_t)(((p00 & 0xFF) * w00 + (p10 & 0xFF) * w10 + (p01 & 0xFF) * w01
-                                         + (p11 & 0xFF) * w11 + 32768)
-                >> 16);
-            uint32_t g = (uint32_t)((((p00 >> 8) & 0xFF) * w00 + ((p10 >> 8) & 0xFF) * w10
-                                        + ((p01 >> 8) & 0xFF) * w01 + ((p11 >> 8) & 0xFF) * w11 + 32768)
-                >> 16);
-            uint32_t c2 = (uint32_t)((((p00 >> 16) & 0xFF) * w00 + ((p10 >> 16) & 0xFF) * w10
-                                         + ((p01 >> 16) & 0xFF) * w01 + ((p11 >> 16) & 0xFF) * w11 + 32768)
-                >> 16);
-            uint32_t a = (uint32_t)((((p00 >> 24) & 0xFF) * w00 + ((p10 >> 24) & 0xFF) * w10
-                                        + ((p01 >> 24) & 0xFF) * w01 + ((p11 >> 24) & 0xFF) * w11 + 32768)
-                >> 16);
+            uint64_t fxx = (uint64_t)fx[x];
+            uint64_t wx0 = 256 - fxx;
+            uint64_t w00 = wx0 * (uint64_t)wy0;
+            uint64_t w10 = fxx * (uint64_t)wy0;
+            uint64_t w01 = wx0 * (uint64_t)fy;
+            uint64_t w11 = fxx * (uint64_t)fy;
+            /* Two channels at once, 32 bits apart: a channel's weighted sum
+             * is at most 255 * 65536 + 32768, under 2^32, so neither spills
+             * into the other and each comes out as it did one at a time. On
+             * the console this picture is made at the swap of the game's
+             * frame, docked at 1920x1080: half the multiplications. */
+            uint64_t low = SPREAD_LOW(p00) * w00 + SPREAD_LOW(p10) * w10 + SPREAD_LOW(p01) * w01
+                + SPREAD_LOW(p11) * w11 + HALF_BOTH;
+            uint64_t high = SPREAD_HIGH(p00) * w00 + SPREAD_HIGH(p10) * w10 + SPREAD_HIGH(p01) * w01
+                + SPREAD_HIGH(p11) * w11 + HALF_BOTH;
+            uint32_t c0 = (uint32_t)(low >> 16) & 0xFFu;
+            uint32_t c2 = (uint32_t)(low >> 48) & 0xFFu;
+            uint32_t g = (uint32_t)(high >> 16) & 0xFFu;
+            uint32_t a = (uint32_t)(high >> 48) & 0xFFu;
             out[x] = rgba ? (a << 24) | (c0 << 16) | (g << 8) | c2 : (a << 24) | (c2 << 16) | (g << 8) | c0;
         }
     }

@@ -290,6 +290,9 @@ jobs:
           # The controller shortcuts the menu sets, in the game's keys file
           # and the running game (tests/carafe_shortcuts.c).
           python3 horizon-wine/tests/check_carafe_shortcuts.py
+          # The menu's panels and outlines, a row at a time, against how they
+          # were drawn a pixel at a time (tests/carafe_draw.c).
+          python3 horizon-wine/tests/check_carafe_draw.py
           commit=$(python3 -c "import json; print(json.load(open('horizon-wine/tools/carafe-menu-texts.json'))['commit'])")
           git init -q "$RUNNER_TEMP/carafe-source"
           git -C "$RUNNER_TEMP/carafe-source" fetch -q --depth 1 https://github.com/carafe-nx/carafe.git "$commit"
