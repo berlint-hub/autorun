@@ -545,6 +545,7 @@ static NTSTATUS gl_glCopyTexImage2D( void *args )
     const struct opengl_funcs *funcs = params->teb->glTable;
     if (!funcs->p_glCopyTexImage2D) return STATUS_NOT_IMPLEMENTED;
     resolve_default_fbo( params->teb, TRUE );
+    render_scale_copy_origin( params->teb, &params->x, &params->y );
     funcs->p_glCopyTexImage2D( params->target, params->level, params->internalformat, params->x, params->y, params->width, params->height, params->border );
     return STATUS_SUCCESS;
 }
@@ -565,6 +566,7 @@ static NTSTATUS gl_glCopyTexSubImage2D( void *args )
     const struct opengl_funcs *funcs = params->teb->glTable;
     if (!funcs->p_glCopyTexSubImage2D) return STATUS_NOT_IMPLEMENTED;
     resolve_default_fbo( params->teb, TRUE );
+    render_scale_copy_rect( params->teb, &params->xoffset, &params->yoffset, &params->x, &params->y, &params->width, &params->height );
     funcs->p_glCopyTexSubImage2D( params->target, params->level, params->xoffset, params->yoffset, params->x, params->y, params->width, params->height );
     return STATUS_SUCCESS;
 }
@@ -2321,7 +2323,7 @@ static NTSTATUS gl_glScissor( void *args )
     struct glScissor_params *params = args;
     const struct opengl_funcs *funcs = params->teb->glTable;
     if (!funcs->p_glScissor) return STATUS_NOT_IMPLEMENTED;
-    funcs->p_glScissor( params->x, params->y, params->width, params->height );
+    set_program_scissor( params->teb, params->x, params->y, params->width, params->height, funcs->p_glScissor );
     return STATUS_SUCCESS;
 }
 
@@ -4235,6 +4237,7 @@ static NTSTATUS ext_glBlitFramebuffer( void *args )
     struct glBlitFramebuffer_params *params = args;
     const struct opengl_funcs *funcs = params->teb->glTable;
     if (!funcs->p_glBlitFramebuffer) return STATUS_NOT_IMPLEMENTED;
+    render_scale_blit( params->teb, &params->srcX0, &params->srcY0, &params->srcX1, &params->srcY1, &params->dstX0, &params->dstY0, &params->dstX1, &params->dstY1 );
     funcs->p_glBlitFramebuffer( params->srcX0, params->srcY0, params->srcX1, params->srcY1, params->dstX0, params->dstY0, params->dstX1, params->dstY1, params->mask, params->filter );
     return STATUS_SUCCESS;
 }
@@ -4244,6 +4247,7 @@ static NTSTATUS ext_glBlitFramebufferEXT( void *args )
     struct glBlitFramebufferEXT_params *params = args;
     const struct opengl_funcs *funcs = params->teb->glTable;
     if (!funcs->p_glBlitFramebufferEXT) return STATUS_NOT_IMPLEMENTED;
+    render_scale_blit( params->teb, &params->srcX0, &params->srcY0, &params->srcX1, &params->srcY1, &params->dstX0, &params->dstY0, &params->dstX1, &params->dstY1 );
     funcs->p_glBlitFramebufferEXT( params->srcX0, params->srcY0, params->srcX1, params->srcY1, params->dstX0, params->dstY0, params->dstX1, params->dstY1, params->mask, params->filter );
     return STATUS_SUCCESS;
 }
@@ -31944,6 +31948,7 @@ static NTSTATUS wow64_gl_glCopyTexImage2D( void *args )
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glCopyTexImage2D) return STATUS_NOT_IMPLEMENTED;
     resolve_default_fbo( teb, TRUE );
+    render_scale_copy_origin( teb, &params->x, &params->y );
     funcs->p_glCopyTexImage2D( params->target, params->level, params->internalformat, params->x, params->y, params->width, params->height, params->border );
     return STATUS_SUCCESS;
 }
@@ -31986,6 +31991,7 @@ static NTSTATUS wow64_gl_glCopyTexSubImage2D( void *args )
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glCopyTexSubImage2D) return STATUS_NOT_IMPLEMENTED;
     resolve_default_fbo( teb, TRUE );
+    render_scale_copy_rect( teb, &params->xoffset, &params->yoffset, &params->x, &params->y, &params->width, &params->height );
     funcs->p_glCopyTexSubImage2D( params->target, params->level, params->xoffset, params->yoffset, params->x, params->y, params->width, params->height );
     return STATUS_SUCCESS;
 }
@@ -34956,7 +34962,7 @@ static NTSTATUS wow64_gl_glScissor( void *args )
     TEB *teb = get_teb64( params->teb );
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glScissor) return STATUS_NOT_IMPLEMENTED;
-    funcs->p_glScissor( params->x, params->y, params->width, params->height );
+    set_program_scissor( teb, params->x, params->y, params->width, params->height, funcs->p_glScissor );
     return STATUS_SUCCESS;
 }
 
@@ -38318,6 +38324,7 @@ static NTSTATUS wow64_ext_glBlitFramebuffer( void *args )
     TEB *teb = get_teb64( params->teb );
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glBlitFramebuffer) return STATUS_NOT_IMPLEMENTED;
+    render_scale_blit( teb, &params->srcX0, &params->srcY0, &params->srcX1, &params->srcY1, &params->dstX0, &params->dstY0, &params->dstX1, &params->dstY1 );
     funcs->p_glBlitFramebuffer( params->srcX0, params->srcY0, params->srcX1, params->srcY1, params->dstX0, params->dstY0, params->dstX1, params->dstY1, params->mask, params->filter );
     return STATUS_SUCCESS;
 }
@@ -38341,6 +38348,7 @@ static NTSTATUS wow64_ext_glBlitFramebufferEXT( void *args )
     TEB *teb = get_teb64( params->teb );
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glBlitFramebufferEXT) return STATUS_NOT_IMPLEMENTED;
+    render_scale_blit( teb, &params->srcX0, &params->srcY0, &params->srcX1, &params->srcY1, &params->dstX0, &params->dstY0, &params->dstX1, &params->dstY1 );
     funcs->p_glBlitFramebufferEXT( params->srcX0, params->srcY0, params->srcX1, params->srcY1, params->dstX0, params->dstY0, params->dstX1, params->dstY1, params->mask, params->filter );
     return STATUS_SUCCESS;
 }

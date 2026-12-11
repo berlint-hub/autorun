@@ -33,7 +33,7 @@ assert 'nx_postfx_upscale = upscaling == 1;' in configure
 draw = winnx[winnx.index('static void nx_osk_draw_gl( const struct nx_osk_target *target )\n{'):]
 draw = draw[:draw.index('\n}\n')]
 # Under the lock, in the program's context, before any overlay is drawn.
-at = draw.index('if (postfx_on) nx_postfx_draw( osk, width, height, target->picture );')
+at = draw.index('if (postfx_on) nx_postfx_draw( osk, width, height, target->picture, target->render_scaled );')
 assert draw.index('pthread_mutex_lock( &nx_osk_gl_lock );') < at < draw.index('    if (overlay_visible)\n')
 assert at < draw.index('nx_fps_gl_draw( osk, height );')
 

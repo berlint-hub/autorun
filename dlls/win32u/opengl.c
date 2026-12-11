@@ -473,6 +473,7 @@ static BOOL make_internal_context_current( struct opengl_context *context, struc
 
 static pthread_mutex_t gamma_lock = PTHREAD_MUTEX_INITIALIZER;
 static GLuint framebuffer_program, gamma_ramp;
+static GLint framebuffer_scale = -1;
 static GLsync gamma_sync;
 static LONG gamma_serial;
 
@@ -492,11 +493,12 @@ static const char *framebuffer_vertex_shader =
 "    vec2(1.0, 1.0)\n"
 ");\n"
 "out vec2 uv;\n"
+"uniform vec2 scale;\n"
 "\n"
 "void main(void)\n"
 "{\n"
 "    gl_Position = pos[gl_VertexID];\n"
-"    uv = tex[gl_VertexID];\n"
+"    uv = tex[gl_VertexID] * scale;\n"
 "}\n"
 ;
 
@@ -572,6 +574,10 @@ static void init_framebuffer_program(void)
 
     tex = funcs->p_glGetUniformLocation( program, "tex" );
     funcs->p_glUniform1i( tex, 0 );
+    /* The part of the picture shown: all of it, or the corner a render
+     * resolution forced on the program draws in (blit_framebuffer_surface). */
+    framebuffer_scale = funcs->p_glGetUniformLocation( program, "scale" );
+    funcs->p_glUniform2f( framebuffer_scale, 1.0f, 1.0f );
 
     framebuffer_program = program;
     return;
@@ -605,6 +611,56 @@ struct framebuffer_surface
 };
 
 static const struct opengl_drawable_funcs framebuffer_surface_funcs;
+
+#ifdef __SWITCH__
+#include <stdio.h>
+#include "../../horizon-wine/source/gl_render_scale.h"
+
+/* horizon-wine/source/runtime.c: a render resolution forced on the program
+ * (render-resolution in its settings); 0 for its own. */
+extern int wine_nx_render_width __attribute__((weak));
+extern int wine_nx_render_height __attribute__((weak));
+extern void wine_nx_runtime_trace( const char *line ) __attribute__((weak));
+
+/* The smaller size a window's drawable of size is drawn at, under the render
+ * resolution forced on the program (gl_render_scale.h); 0x0 for its own.
+ * opengl32 scales what the program draws into the corner of that size, and
+ * whoever shows the drawable enlarges it: blit_framebuffer_surface here,
+ * FSR's EASU at the swap of the screen's surface (winnx_opengl.c). */
+SIZE wine_nx_gl_render_size( SIZE size )
+{
+    SIZE render = { 0, 0 };
+    int width, height;
+
+    if (&wine_nx_render_width && &wine_nx_render_height &&
+        gl_render_size( wine_nx_render_width, wine_nx_render_height, size.cx, size.cy, &width, &height ))
+    {
+        render.cx = width;
+        render.cy = height;
+    }
+    return render;
+}
+
+/* Gives drawable the size it is drawn at, and says so when it changes. */
+void wine_nx_gl_set_render_size( struct opengl_drawable *drawable, SIZE render, const char *enlarged )
+{
+    static SIZE said, said_of;
+    char line[256];
+
+    if (render.cx == drawable->render_size.cx && render.cy == drawable->render_size.cy) return;
+    drawable->render_size = render;
+    if (!render.cx || !&wine_nx_runtime_trace) return;
+    if (said.cx == render.cx && said.cy == render.cy && said_of.cx == drawable->virtual_size.cx &&
+        said_of.cy == drawable->virtual_size.cy)
+        return;
+    said = render;
+    said_of = drawable->virtual_size;
+    snprintf( line, sizeof(line), "[NXGL] render resolution %dx%d (render-resolution) for the program's %dx%d: it is "
+              "drawn smaller and enlarged %s", (int)render.cx, (int)render.cy, (int)drawable->virtual_size.cx,
+              (int)drawable->virtual_size.cy, enlarged );
+    wine_nx_runtime_trace( line );
+}
+#endif
 
 static struct framebuffer_surface *framebuffer_from_opengl_drawable( struct opengl_drawable *base )
 {
@@ -901,6 +957,7 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
 
     const struct opengl_funcs *funcs = &display_funcs;
     SIZE src = drawable->virtual_size, dst = drawable->monitor_size;
+    SIZE full = drawable->virtual_size;
     float ramp_data[GAMMA_RAMP_SIZE * 4];
     POINT origin = {0, 0};
     BOOL blit;
@@ -908,6 +965,10 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     struct opengl_drawable *target = framebuffer_from_opengl_drawable( drawable )->target;
     EGLint screen_width = 0, screen_height = 0;
     RECT screen_rect;
+
+    /* A render resolution forced on the program: it drew in the corner, which
+     * is enlarged over the screen's part (wine_nx_gl_render_size). */
+    if (drawable->render_size.cx > 0 && drawable->render_size.cy > 0) src = drawable->render_size;
 #endif
 
     TRACE( "%s src %s dst %s fbo %u\n", debugstr_opengl_drawable( drawable ), wine_dbgstr_point( (POINT *)&src ),
@@ -969,6 +1030,9 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
         pthread_mutex_unlock( &gamma_lock );
 
         funcs->p_glViewport( origin.x, origin.y, dst.cx, dst.cy );
+        if (framebuffer_scale >= 0)
+            funcs->p_glUniform2f( framebuffer_scale, full.cx ? (float)src.cx / full.cx : 1.0f,
+                                  full.cy ? (float)src.cy / full.cy : 1.0f );
 
         /* macOS OpenGL requires a VAO for glDrawArrays */
         funcs->p_glGenVertexArrays( 1, &vao );
@@ -1003,6 +1067,9 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
             TRACE( "Resizing drawable %p/%u to %s\n", drawable, drawable->draw_fbo, wine_dbgstr_point( (POINT *)&size ) );
             resize_framebuffer( drawable, &draw_desc, drawable->draw_fbo, size );
         }
+#ifdef __SWITCH__
+        wine_nx_gl_set_render_size( drawable, wine_nx_gl_render_size( size ), "as it is shown" );
+#endif
     }
 
     if (surface->target)
@@ -1119,6 +1186,9 @@ static struct opengl_drawable *framebuffer_surface_create( int format, struct cl
     if (!draw_desc.sample_buffers) surface->base.draw_fbo = surface->base.read_fbo;
     else surface->base.draw_fbo = create_framebuffer( &surface->base, &draw_desc, surface->base.virtual_size );
     if (!surface->base.draw_fbo) ERR( "Failed to create draw framebuffer object\n" );
+#ifdef __SWITCH__
+    wine_nx_gl_set_render_size( &surface->base, wine_nx_gl_render_size( surface->base.virtual_size ), "as it is shown" );
+#endif
 
     make_client_context_current();
 

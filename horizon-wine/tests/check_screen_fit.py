@@ -27,7 +27,21 @@ typedef void *EGLDisplay, *EGLSurface;
 typedef struct { int cx, cy; } SIZE;
 #define TRUE 1
 #define FALSE 0
-struct opengl_drawable { EGLSurface surface; SIZE virtual_size, monitor_size; };
+struct opengl_drawable { EGLSurface surface; SIZE virtual_size, monitor_size, render_size; };
+/* The render resolution (win32u's opengl.c): forced_* the setting, 0 none. */
+static int forced_w, forced_h;
+static BOOL nx_render_scale_failed;
+static SIZE wine_nx_gl_render_size( SIZE size )
+{
+    SIZE render = { 0, 0 };
+    if (forced_w && (size.cx > forced_w || size.cy > forced_h)) render.cx = forced_w, render.cy = forced_h;
+    return render;
+}
+static void wine_nx_gl_set_render_size( struct opengl_drawable *drawable, SIZE render, const char *enlarged )
+{
+    (void)enlarged;
+    drawable->render_size = render;
+}
 static struct { EGLDisplay display; } egl_data, *egl = &egl_data;
 static int resizes, refuse, have = 1, lookups, width = 1280, height = 720;
 static EGLBoolean mock_resize( EGLDisplay display, EGLSurface surface, EGLint w, EGLint h )
@@ -61,11 +75,28 @@ static int nx_postfx_upscale;
 ''' + fit + r'''
 int main( void )
 {
-    struct opengl_drawable d = { NULL, { 1280, 720 }, { 1280, 720 } };
+    struct opengl_drawable d = { NULL, { 1280, 720 }, { 1280, 720 }, { 0, 0 } };
 
     /* The screen's own size: nothing to do, the driver is not even asked. */
     nx_screen_fit( &d );
     assert( !resizes && !lookups );
+
+    /* A render resolution: the drawable is given it for the next frame, with
+     * emulation off only, and not after EASU failed to enlarge it. */
+    forced_w = 960, forced_h = 540;
+    nx_screen_fit( &d );
+    assert( d.render_size.cx == 960 && d.render_size.cy == 540 && !resizes );
+    emulate_modeset = 1;
+    nx_screen_fit( &d );
+    assert( !d.render_size.cx && !d.render_size.cy );
+    emulate_modeset = 0;
+    nx_render_scale_failed = 1;
+    nx_screen_fit( &d );
+    assert( !d.render_size.cx );
+    nx_render_scale_failed = 0;
+    forced_w = forced_h = 0;
+    nx_screen_fit( &d );
+    assert( !d.render_size.cx && !resizes && !lookups );
 
     /* Emulation on: win32u's framebuffer object does it. */
     d.virtual_size = (SIZE){ 800, 600 };

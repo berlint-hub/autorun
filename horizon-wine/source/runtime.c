@@ -32,6 +32,7 @@
 #include "launcher_catalog.h"
 #include "launcher_list.h"
 #include "launcher_settings.h"
+#include "gl_render_scale.h"
 #include "gears_startup.h"
 #include "fallout_startup.h"
 #include "game_settings.h"
@@ -765,6 +766,12 @@ int wine_nx_emulate_modeset = 1;
  * gives it the short list an old driver had (dlls/opengl32/unix_wgl.c), for a
  * game whose buffer the full list overruns. */
 int wine_nx_gl_old_extensions;
+
+/* render-resolution in a program's settings: the size an OpenGL program draws
+ * its window's picture at, whatever its own menu says, enlarged when shown
+ * (gl_render_scale.h; win32u's opengl.c and winnx_opengl.c, opengl32's
+ * unix_wgl.c). 0 for its own. */
+int wine_nx_render_width, wine_nx_render_height;
 
 /* gl-thread=1 in a program's settings: Mesa's glthread takes the program's
  * OpenGL calls on a thread of its own, so the work of the driver's front end
@@ -5819,6 +5826,7 @@ int main( int argc, char **argv )
         wine_nx_lazy_file_views = 0;
         wine_nx_large_address_aware = 0;
         wine_nx_gl_old_extensions = 0;
+        wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_thread = 0;
         runtime_gl_batch_off = 0;
         wine_nx_low_latency = 1;
@@ -5834,6 +5842,9 @@ int main( int argc, char **argv )
             wine_nx_lazy_file_views = settings.lazy_file_views;
             wine_nx_large_address_aware = settings.large_address_aware;
             wine_nx_gl_old_extensions = settings.gl_old_extensions;
+            if (gl_render_resolution_parse( launcher_render_resolution_values[settings.render_resolution],
+                                            &wine_nx_render_width, &wine_nx_render_height ) < 0)
+                wine_nx_render_width = wine_nx_render_height = 0;
             wine_nx_vsync = settings.vsync;
             runtime_gl_thread = settings.gl_thread;
             runtime_gl_batch_off = launcher_setting_state( &kv, "gl-batch" ) == 0;
@@ -6033,6 +6044,10 @@ int main( int argc, char **argv )
         log_line( "[INIT] views of files read on demand (lazy-file-views): only the parts a program touches come from the card" );
     if (wine_nx_gl_old_extensions)
         log_line( "[INIT] old OpenGL extension list (gl-old-extensions): a program is shown the extensions an old driver had" );
+    if (wine_nx_render_width)
+        log_line( "[INIT] render resolution %dx%d (render-resolution): an OpenGL program's picture is drawn at most "
+                  "this large, whatever its own menu says, and enlarged when shown",
+                  wine_nx_render_width, wine_nx_render_height );
     if (runtime_gl_thread)
     {
 #ifdef WINE_NX_NXVK

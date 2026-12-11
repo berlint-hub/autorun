@@ -1813,7 +1813,8 @@ enum program_row
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_GL_THREAD, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
-    ROW_ANTI_ALIASING, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY, ROW_TEXTURE_OPTIMIZATIONS,
+    ROW_ANTI_ALIASING, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
+    ROW_TEXTURE_OPTIMIZATIONS,
     ROW_AUDIO_PROFILE,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
@@ -2872,6 +2873,17 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", launcher_anti_aliasing_labels[p->settings.anti_aliasing] );
             row->choices = LAUNCHER_ANTI_ALIASING_COUNT;
 
+            ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_GRAPHICS, "Render resolution (OpenGL)",
+                     "Draws an OpenGL game's picture at most this large, whatever resolution its own menu is set "
+                     "to, and FSR 1.0 enlarges it over the screen: fewer pixels for the GPU to draw. The game keeps "
+                     "its own resolution in its menu. Effects that copy the picture (heat haze, glass, distortion) "
+                     "may come out shifted in some games. Vulkan and DXVK games are not changed; a Direct3D game on Wine's "
+                     "own Direct3D (wined3d) would only be shown blurrier, so leave it at the program's own there." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s",
+                      launcher_render_resolution_labels[p->settings.render_resolution] );
+            row->choices = LAUNCHER_RENDER_RESOLUTION_COUNT;
+
             ADD_ROW( ROW_UPSCALING, SECTION_GRAPHICS, "Upscaling",
                      "How a game drawing fewer pixels than the screen is enlarged. FSR 1.0 is AMD's edge-aware "
                      "upscaler with sharpening, also for an OpenGL game set to a lower resolution of its own, "
@@ -3415,6 +3427,24 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                                                  p->settings.anti_aliasing );
                 if (selected < 0) break;
                 p->settings.anti_aliasing = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_RENDER_RESOLUTION:
+            if (action == UI_ACTION_RESET) p->settings.render_resolution = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_RENDER_RESOLUTION_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_RENDER_RESOLUTION_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_render_resolution_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_RENDER_RESOLUTION_COUNT,
+                                                 p->settings.render_resolution );
+                if (selected < 0) break;
+                p->settings.render_resolution = selected;
             }
             else break;
             save_program_settings( l, p );

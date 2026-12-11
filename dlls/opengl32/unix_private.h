@@ -95,5 +95,13 @@ extern GLuint get_default_fbo( TEB *teb, GLenum target );
 extern void push_default_fbo( TEB *teb );
 extern void pop_default_fbo( TEB *teb );
 extern void resolve_default_fbo( TEB *teb, BOOL read );
+/* A render resolution forced on the program (horizon-wine/source/gl_render_scale.h),
+ * called from the generated thunks (make_opengl, render_scale_hook). */
+extern void set_program_scissor( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei height, PFN_glScissor p_glScissor );
+extern void render_scale_copy_origin( TEB *teb, GLint *x, GLint *y );
+extern void render_scale_copy_rect( TEB *teb, GLint *xoffset, GLint *yoffset, GLint *x, GLint *y,
+                                    GLsizei *width, GLsizei *height );
+extern void render_scale_blit( TEB *teb, GLint *src_x0, GLint *src_y0, GLint *src_x1, GLint *src_y1,
+                               GLint *dst_x0, GLint *dst_y0, GLint *dst_x1, GLint *dst_y1 );
 
 #endif /* __WINE_OPENGL32_UNIX_PRIVATE_H */

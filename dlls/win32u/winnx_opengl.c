@@ -587,7 +587,14 @@ struct nx_osk_target
     EGLContext context;
     EGLint width, height;
     SIZE picture;  /* FSR's upscaling: the program's picture in the surface's corner; 0 for all of it */
+    BOOL render_scaled;  /* the picture is drawn smaller under a render resolution: EASU enlarges it anyway */
 };
+
+/* win32u's opengl.c: the render resolution forced on the program (gl_render_scale.h). */
+extern SIZE wine_nx_gl_render_size( SIZE size );
+extern void wine_nx_gl_set_render_size( struct opengl_drawable *drawable, SIZE render, const char *enlarged );
+/* EASU could not enlarge a picture drawn smaller: the program draws at its own size again. */
+static BOOL nx_render_scale_failed;
 
 static void nx_osk_draw_gl( const struct nx_osk_target *target );
 
@@ -623,12 +630,14 @@ static void *nx_postfx_get( const char *name )
     return (void *)funcs->p_eglGetProcAddress( name );
 }
 
-/* With nx_osk_gl_lock held, the program's context current. */
-static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, SIZE picture )
+/* With nx_osk_gl_lock held, the program's context current. render_scaled:
+ * the picture was drawn smaller under a render resolution, and EASU enlarges
+ * it whatever the upscaling setting says. */
+static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, SIZE picture, BOOL render_scaled )
 {
     static SIZE logged;
     static int logged_aa;
-    BOOL easu = nx_postfx_upscale && picture.cx > 0 && picture.cy > 0 && picture.cx <= width &&
+    BOOL easu = (nx_postfx_upscale || render_scaled) && picture.cx > 0 && picture.cy > 0 && picture.cx <= width &&
                 picture.cy <= height && (picture.cx < width || picture.cy < height);
     char error[256];
 
@@ -637,7 +646,12 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
         nx_postfx_loaded = gl_postfx_load( &nx_postfx_funcs, nx_postfx_get ) ? 1 : -1;
         if (nx_postfx_loaded < 0) nx_log( "[NXGL] post-processing off: the OpenGL driver lacks what it needs" );
     }
-    if (nx_postfx_loaded < 0) return;
+    if (nx_postfx_loaded < 0)
+    {
+        if (render_scaled && !__atomic_exchange_n( &nx_render_scale_failed, TRUE, __ATOMIC_RELAXED ))
+            nx_log( "[NXGL] render resolution off: FSR's EASU, which enlarges the smaller picture, is not to be had" );
+        return;
+    }
     if (!easu) picture.cx = width, picture.cy = height;
     if (gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture.cx, picture.cy,
                                 nx_postfx_aa, easu, nx_postfx_rcas, error, sizeof(error) ))
@@ -657,7 +671,14 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
                     (int)width, (int)height );
         }
     }
-    else if (error[0]) nx_log( "[NXGL] post-processing off for this context: %s", error );
+    else
+    {
+        if (error[0]) nx_log( "[NXGL] post-processing off for this context: %s", error );
+        /* Nothing enlarged the smaller picture: the program draws at its own
+         * size from the next frame on (nx_screen_fit). */
+        if (easu && render_scaled && !__atomic_exchange_n( &nx_render_scale_failed, TRUE, __ATOMIC_RELAXED ))
+            nx_log( "[NXGL] render resolution off: FSR's EASU could not enlarge the smaller picture" );
+    }
 }
 
 static void nx_osk_draw_hook( void *data )
@@ -688,12 +709,20 @@ static void nx_osk_draw( struct opengl_drawable *base )
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
 
-    if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted()) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx) return;
     if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &target.width ) ||
         !funcs->p_eglQuerySurface( egl->display, base->surface, EGL_HEIGHT, &target.height ) ||
         !(target.context = funcs->p_eglGetCurrentContext()))
         return;
     target.picture = nx_easu_picture;
+    /* A render resolution forced on the program: this frame was drawn in the
+     * corner of its size (nx_screen_fit gave it, opengl32 scaled the frame
+     * into it), and EASU enlarges that over the surface. */
+    if (base->render_size.cx > 0 && base->render_size.cy > 0)
+    {
+        target.picture = base->render_size;
+        target.render_scaled = TRUE;
+    }
     if (horizon_egl_next_swap_hook)
     {
         struct nx_osk_target *slot = &targets[next_target++ % ARRAY_SIZE(targets)];
@@ -720,7 +749,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
-                     (nx_postfx_upscale && target->picture.cx);
+                     (nx_postfx_upscale && target->picture.cx) || target->render_scaled;
     unsigned int i;
 
     if (!overlay_visible && !cursor_on && !fps_on && !postfx_on) return;
@@ -765,7 +794,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         osk->context = context;
     }
     /* The game's picture first; the overlays go over it untouched. */
-    if (postfx_on) nx_postfx_draw( osk, width, height, target->picture );
+    if (postfx_on) nx_postfx_draw( osk, width, height, target->picture, target->render_scaled );
 
     funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &read_fb );
     funcs->p_glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb );
@@ -993,8 +1022,15 @@ static void nx_screen_fit( struct opengl_drawable *base )
 {
     static PFN_eglResizeSurfaceMESA resize;
     static BOOL looked;
-    SIZE want = { 1280, 720 }, screen = { 1280, 720 }, picture = { 0, 0 };
+    SIZE want = { 1280, 720 }, screen = { 1280, 720 }, picture = { 0, 0 }, render = { 0, 0 };
 
+    /* A render resolution forced on the program, for the next frame: drawn
+     * smaller in the corner (opengl32), enlarged by EASU at its swap
+     * (nx_osk_draw). With display mode emulation on the program draws to a
+     * framebuffer of win32u's, which has its own (opengl.c). */
+    if (!emulate_modeset && !__atomic_load_n( &nx_render_scale_failed, __ATOMIC_RELAXED ))
+        render = wine_nx_gl_render_size( base->virtual_size );
+    wine_nx_gl_set_render_size( base, render, "by FSR's EASU at its swap" );
     nx_easu_picture = picture;
     if (emulate_modeset) return;
     if (&wine_nx_picture_mode && wine_nx_picture_mode == 3) return;

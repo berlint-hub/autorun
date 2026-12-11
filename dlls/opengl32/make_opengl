@@ -389,6 +389,19 @@ sub resolve_default_fbo($)
     return 0;
 }
 
+# The render resolution forced on a program (horizon-wine/source/gl_render_scale.h):
+# its copies and blits from and to the default framebuffer, scaled with it. The
+# helpers are unix_wgl.c's, declared in unix_private.h: not in unix_thunks.h,
+# whose interface the DLL pack's opengl32.dll is checked against.
+sub render_scale_hook($$)
+{
+    my ($name, $teb) = @_;
+    return "    render_scale_copy_origin( $teb, &params->x, &params->y );\n" if $name =~ /^glCopyTexImage2D$/;
+    return "    render_scale_copy_rect( $teb, &params->xoffset, &params->yoffset, &params->x, &params->y, &params->width, &params->height );\n" if $name =~ /^glCopyTexSubImage2D$/;
+    return "    render_scale_blit( $teb, &params->srcX0, &params->srcY0, &params->srcX1, &params->srcY1, &params->dstX0, &params->dstY0, &params->dstX1, &params->dstY1 );\n" if $name =~ /^glBlitFramebuffer(EXT)?$/;
+    return "";
+}
+
 sub map_default_fbo($$)
 {
     my ($name, $pname) = @_;
@@ -712,11 +725,16 @@ sub generate_unix_thunk($$$$)
         $ret .= "    if (!$arg) $arg = get_default_fbo( $teb, $target );\n";
     }
     $ret .= "    resolve_default_fbo( $teb, TRUE );\n" if resolve_default_fbo( $name );
+    $ret .= render_scale_hook( $name, $teb );
     $ret .= "    push_default_fbo( $teb );\n" if hide_default_fbo( $name );
     $ret .= "    $ret_expr";
     if ($wow64_wrap)
     {
         $ret .= "wow64_$wow64_wrap($call_args funcs->p_$name );\n";
+    }
+    elsif ($name =~ /^glScissor$/)
+    {
+        $ret .= "set_program_scissor( $teb,$call_args funcs->p_$name );\n";
     }
     elsif ($wrapper)
     {
