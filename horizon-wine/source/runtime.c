@@ -148,24 +148,8 @@ extern void wine_nx_sd_cache_flush(void);
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
 #endif
 
-/* Which Mesa this runtime is linked with: mesa-switch, the card's own, or
- * nxvk, a second runtime a program can be set to (runtime_switch_graphics_runtime). */
-#ifdef WINE_NX_NXVK
-static const int runtime_is_nxvk = 1;
-extern const char wine_nx_graphics_runtime[];  /* source/nxvk_entry.c */
-#else
-static const int runtime_is_nxvk = 0;
-#endif
-
-/* The runtime's own log, which each start writes afresh. The nxvk runtime's is
- * a file of its own: the card's runtime starts after it for the launcher, and
- * would otherwise write over the run that went wrong on nxvk before anyone
- * could read it off the card. */
-#ifdef WINE_NX_NXVK
-#define RUNTIME_LOG RUNTIME_LOGS "/autorun_runtime_nxvk.log"
-#else
+/* The runtime's own log, which each start writes afresh. */
 #define RUNTIME_LOG RUNTIME_LOGS "/autorun_runtime.log"
-#endif
 
 static FILE *log_file;
 /* A second copy, kept from the moment a program starts. The next run of the
@@ -506,10 +490,10 @@ static void open_game_log( const char *target )
     name[i] = 0;
     if ((len = strlen( name )) > 4 && !strcasecmp( name + len - 4, ".exe" )) name[len - 4] = 0;
     /* Beside the runtime's own log, named after the program, the Mesa and the
-     * diagnostics the run had on, so a run on nxvk, verbose or profiled does not
+     * diagnostics the run had on, so a run verbose or profiled does not
      * replace the plain one it is being compared with: Sims2EP9.log,
-     * Sims2EP9_nxvk.log, Sims2EP9_verbose_profiler.log. */
-    snprintf( path, sizeof(path), "%s/%s%s%s%s.log", RUNTIME_LOGS, name, runtime_is_nxvk ? "_nxvk" : "",
+     * Sims2EP9_verbose_profiler.log. */
+    snprintf( path, sizeof(path), "%s/%s%s%s.log", RUNTIME_LOGS, name,
               wine_nx_runtime_verbose ? "_verbose" : "", runtime_profile ? "_profiler" : "" );
 
     pthread_mutex_lock( &log_mutex );
@@ -782,16 +766,6 @@ int wine_nx_gl_old_extensions;
  * (gl_render_scale.h; win32u's opengl.c and winnx_opengl.c, opengl32's
  * unix_wgl.c). 0 for its own. */
 int wine_nx_render_width, wine_nx_render_height;
-
-/* gl-thread=1 in a program's settings: Mesa's glthread takes the program's
- * OpenGL calls on a thread of its own, so the work of the driver's front end
- * (state, validation, Zink's command recording) leaves the program's thread.
- * An OpenGL game held back by its one busy thread (Doom 3: 98% of a core at
- * 30 FPS while two cores idle) gains what that work took; Mesa's developers
- * measured 35% in Half-Life 2 when they turned it on for Zink. Mesa's own
- * default leaves it off with fewer than four CPUs, and nxvk's Switch EGL did
- * not start it at all (nxvk-patches/0001). nxvk's runtime only. */
-static int runtime_gl_thread;
 
 /* gl-batch=0 in a program's settings: a 32-bit program's OpenGL calls that
  * only set state cross into the unix side one by one, as they did before
@@ -2529,47 +2503,7 @@ static int run_next_pop( char *target, size_t size )
     return target[0] != 0;
 }
 
-/* The other runtime on the card: the one linked with nxvk, or from that one,
- * the card's own. */
-#define RUNTIME_NRO_MESA_SWITCH RUNTIME_DIR "/wine-nx-runtime.nro"
-#define RUNTIME_NRO_NXVK RUNTIME_DIR "/wine-nx-runtime-nxvk.nro"
-/* What return_to_launcher starts for a program queued in run-next.txt, when
- * it is not this runtime again. */
-static char runtime_next_nro[512];
 
-
-/* Queues target for the runtime linked with the Mesa it wants, when that is
- * not this one, and says whether it did: the caller then goes back the way a
- * finished program does, and that runtime starts it. A card without the other
- * runtime runs the program here, and the log says so. */
-static int runtime_switch_graphics_runtime( const char *target, int wants_nxvk )
-{
-    const char *other = wants_nxvk ? RUNTIME_NRO_NXVK : RUNTIME_NRO_MESA_SWITCH;
-
-    if (wants_nxvk == runtime_is_nxvk) return 0;
-    if (access( other, F_OK ))
-    {
-        log_line( "[GRAPHICS] the program is set to %s, but %s is not on the card; it runs on %s",
-                  wants_nxvk ? "nxvk" : "mesa-switch", other, runtime_is_nxvk ? "nxvk" : "mesa-switch" );
-        return 0;
-    }
-    if (!envHasNextLoad())
-    {
-        log_line( "[GRAPHICS] the loader cannot start %s; the program runs on %s",
-                  other, runtime_is_nxvk ? "nxvk" : "mesa-switch" );
-        return 0;
-    }
-    if (!run_next_push( target ))
-    {
-        log_line( "[GRAPHICS] could not write run-next.txt; the program runs on %s",
-                  runtime_is_nxvk ? "nxvk" : "mesa-switch" );
-        return 0;
-    }
-    snprintf( runtime_next_nro, sizeof(runtime_next_nro), "%s", other );
-    log_line( "[GRAPHICS] the program is set to %s: starting %s for it",
-              wants_nxvk ? "nxvk" : "mesa-switch", other );
-    return 1;
-}
 
 static int read_bool_file( const char *path )
 {
@@ -2674,26 +2608,22 @@ static int config_bool( const char *key, int fallback, const char *was, int flip
  * is, the switch-dev image's (build.sh --image-mesa) is not, and its EGL then
  * refuses a display set to Zink: a game set to it drew nothing at all. Its EGL
  * refers to zink_create_screen when it has Zink, which brings it into the
- * link; a weak reference alone does not. nxvk always has. */
+ * link; a weak reference alone does not. */
 static int runtime_mesa_has_zink( void )
 {
-#ifdef WINE_NX_NXVK
-    return 1;
-#else
     extern void zink_create_screen( void ) __attribute__((weak));
 
     return &zink_create_screen != NULL;
-#endif
 }
 
 /* NVK compresses the images a program draws into, each in an allocation of its
  * own, padded to the GPU's big page and holding compression tags, of which the
  * GPU has only so many. Zink makes an image of that kind for every texture: in
- * Doom 3 on nxvk about 2000 were held when allocations began to fail, 35,000
- * "zink: couldn't allocate memory" in mesa-nxvk.log and textures drawn from
+ * Doom 3 on Zink about 2000 were held when allocations began to fail, 35,000
+ * "zink: couldn't allocate memory" in Mesa's log and textures drawn from
  * garbage. Without compression NVK no longer asks for an allocation of their
- * own, and Zink puts small textures together as it does its buffers. For what
- * the nxvk runtime draws, and for Zink on mesa-switch's NVK; nvk-compression in
+ * own, and Zink puts small textures together as it does its buffers. For Zink on
+ * mesa-switch's NVK; nvk-compression in
  * settings.json turns it back on. */
 static void runtime_nvk_compression( const char *what )
 {
@@ -5050,13 +4980,6 @@ static int return_to_launcher( void )
             game_fixes_finish( RUNTIME_DIR, runtime_program, wine_nx_program_exit_code, line, sizeof(line) ))
             log_line( "%s", line );
     }
-    /* The other graphics runtime, for the program it was queued for. */
-    if (!still_lent && runtime_next_nro[0] && !access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK ) &&
-        envHasNextLoad() && R_SUCCEEDED( envSetNextLoad( runtime_next_nro, runtime_next_nro ) ))
-    {
-        log_step( "starting the other graphics runtime for the program" );
-        return 0;
-    }
     {
         extern _Bool carafeRestartRequested( void ) __attribute__((weak));
 
@@ -5090,22 +5013,12 @@ static int return_to_launcher( void )
         carafeErrorRelaunch( own_nro, wine_nx_program_exit_code ))
         return 0;
     /* A program waiting in run-next.txt (after the components setup) is started
-     * by the runtime started again, whether or not the launcher would be. The
-     * nxvk runtime has no launcher, so it starts the card's runtime, which has
-     * one and starts what is queued on whichever runtime it is set to. Starting
-     * itself instead only to hand over ran the graphics test and opened USB for
-     * nothing, and the hand-over left the USB thread running. */
+     * by the runtime started again, whether or not the launcher would be. */
+    if (!still_lent && (runtime_reopen_launcher || !access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) &&
+        envHasNextLoad() && own_nro[0] && R_SUCCEEDED( envSetNextLoad( own_nro, own_nro ) ))
     {
-        const char *next = own_nro;
-
-        if (runtime_is_nxvk && !access( RUNTIME_NRO_MESA_SWITCH, F_OK )) next = RUNTIME_NRO_MESA_SWITCH;
-        if (!still_lent && (runtime_reopen_launcher || !access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) &&
-            envHasNextLoad() && next[0] && R_SUCCEEDED( envSetNextLoad( next, next ) ))
-        {
-            log_step( next == own_nro ? "starting this program again for the launcher"
-                                      : "starting the card's runtime for the launcher" );
-            return 0;
-        }
+        log_step( "starting this program again for the launcher" );
+        return 0;
     }
     __nx_applet_exit_mode = 1;
     if (!runtime_components_run && carafeErrorRestart && carafeErrorRestart( wine_nx_program_exit_code ))
@@ -5361,11 +5274,7 @@ int main( int argc, char **argv )
     log_line( "[BUILD] %s%s%s from %s (address space %d bits)", WINE_NX_RUNTIME_BUILD,
               WINE_NX_BUILD_ID[0] ? " made from " : "", WINE_NX_BUILD_ID, own_nro,
               runtime_address_space_bits() );
-#ifdef WINE_NX_NXVK
-    log_line( "[GRAPHICS] this runtime is linked with nxvk (%s)", wine_nx_graphics_runtime );
-#else
     log_line( "[GRAPHICS] this runtime is linked with mesa-switch" );
-#endif
     /* An update that stopped half way is undone before the symbol file below
      * is opened: the update may have to put that file back, and Horizon
      * deletes or replaces no file that is open. */
@@ -5503,21 +5412,11 @@ int main( int argc, char **argv )
     /* This runtime links mesa-switch (switch-dev image); vulkan-probe.txt
      * reports what its NVK offers, for Vulkan and DXVK (vulkan_probe.c). */
     {
-        /* The nxvk runtime tries Vulkan and OpenGL step by step every time:
-         * it is new, and a black screen says nothing of where it stopped. */
-        int vulkan_probe = config_bool( "vulkan-probe", runtime_is_nxvk, "vulkan-probe.txt", 0 );
-        int graphics_test = config_bool( "graphics-selftest", runtime_is_nxvk, "graphics-selftest.txt", 0 );
+        int vulkan_probe = config_bool( "vulkan-probe", 0, "vulkan-probe.txt", 0 );
+        int graphics_test = config_bool( "graphics-selftest", 0, "graphics-selftest.txt", 0 );
 
-#ifdef WINE_NX_NXVK
-        log_line( "[INIT] Mesa from nxvk: OpenGL through Zink, Vulkan through NVK; Mesa's own log in %s; "
-                  "Vulkan probe %s", getenv( "MESA_LOG_FILE" ) ? getenv( "MESA_LOG_FILE" ) : "none",
-                  vulkan_probe ? "on" : "off" );
-        /* Before anything here makes a Vulkan instance, which reads it. */
-        runtime_nvk_compression( "OpenGL through Zink and Vulkan" );
-#else
         log_line( "[INIT] Mesa from mesa-switch: OpenGL through nvc0, Vulkan through NVK; Vulkan probe %s",
                   vulkan_probe ? "on" : "off" );
-#endif
         if (vulkan_probe)
         {
             extern void wine_nx_vulkan_probe( void );
@@ -5666,42 +5565,6 @@ int main( int argc, char **argv )
         };
         int chosen;
 
-#ifdef WINE_NX_NXVK
-        /* The nxvk runtime runs the programs set to it and nothing else: the
-         * launcher is the card's own runtime's, which a program chosen there
-         * comes back here from (runtime_switch_graphics_runtime). Started on
-         * its own, from the album, a shortcut to this NRO or the error screen,
-         * it hands over, with everything it opened closed first: what it leaves
-         * goes on in this process into the card's runtime, as the USB drives'
-         * watcher did, whose stack the card's runtime then faulted on. */
-        if (envHasNextLoad() && !access( RUNTIME_NRO_MESA_SWITCH, F_OK ))
-        {
-            int mine = 0;
-
-            log_line( "[GRAPHICS] the nxvk runtime has no launcher of its own; handing over to %s",
-                      RUNTIME_NRO_MESA_SWITCH );
-            consoleExit( NULL );
-            wine_nx_console_active = 0;
-            /* The graphics test and the Vulkan probe opened the driver. */
-            release_lent_memory();
-            clear_heap_attributes();
-            leave_cleanly();
-            memory_left_behind_ex( 1, &mine );
-            /* Pages of this program still lent would be a hole in the card's
-             * runtime's heap: Autorun closes instead, and starts afresh. */
-            if (mine)
-            {
-                __nx_applet_exit_mode = 1;
-                log_step( "pages of this program are still lent out; closing Autorun instead of handing over" );
-            }
-            else if (R_FAILED( envSetNextLoad( RUNTIME_NRO_MESA_SWITCH, RUNTIME_NRO_MESA_SWITCH ) ))
-            {
-                __nx_applet_exit_mode = 1;
-                log_step( "the loader would not start the card's runtime; closing Autorun" );
-            }
-            return 0;
-        }
-#endif
         /* Without a program on the command line, let the user choose one;
          * target.txt only preselects the last choice. The launcher draws with
          * SDL, so the console gives up the screen until it returns. */
@@ -5838,7 +5701,6 @@ int main( int argc, char **argv )
         wine_nx_large_address_aware = 0;
         wine_nx_gl_old_extensions = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
-        runtime_gl_thread = 0;
         runtime_gl_batch_off = 0;
         wine_nx_low_latency = 1;
         wine_nx_vsync = 1;
@@ -5857,7 +5719,6 @@ int main( int argc, char **argv )
                                             &wine_nx_render_width, &wine_nx_render_height ) < 0)
                 wine_nx_render_width = wine_nx_render_height = 0;
             wine_nx_vsync = settings.vsync;
-            runtime_gl_thread = settings.gl_thread;
             runtime_gl_batch_off = launcher_setting_state( &kv, "gl-batch" ) == 0;
             runtime_video_memory_mb = settings.video_memory_mb;
             runtime_memory_mb = settings.memory_mb;
@@ -5887,34 +5748,11 @@ int main( int argc, char **argv )
                 log_line( "[INIT] the program's own picture: %s", picture_mode_text( wine_nx_picture_mode ) );
             }
 #ifdef WINE_NX_MESA_SWITCH
-            /* Which Mesa draws the program (settings.graphics_driver). Two
-             * Mesas cannot be linked into one program, so nxvk's is another
-             * runtime on the card: a program set to the other one than this
-             * build has is queued in run-next.txt and that runtime is started
-             * for it, which leaves the launcher out and starts it at once. */
-            {
-                /* Zink is nxvk's wherever this runtime's Mesa has none: nxvk
-                 * is Zink on NVK. The nxvk runtime keeps a program set to Zink,
-                 * so the two never pass one back and forth. */
-                int zink = settings.graphics_driver == LAUNCHER_GRAPHICS_ZINK;
-                int wants_nxvk = settings.graphics_driver == LAUNCHER_GRAPHICS_NXVK ||
-                                 (zink && (runtime_is_nxvk || !runtime_mesa_has_zink()));
-
-                if (zink && wants_nxvk && !runtime_is_nxvk)
-                    log_line( "[GRAPHICS] the program is set to Zink, which this runtime's mesa-switch was built "
-                              "without; nxvk is Zink on NVK" );
-                if (!runtime_components_run && runtime_switch_graphics_runtime( target, wants_nxvk ))
-                {
-                    runtime_program[0] = 0;  /* it has not run: nothing of it to finish */
-                    return return_to_launcher();
-                }
-            }
-#ifndef WINE_NX_NXVK
             /* mesa-switch's EGL takes Zink on NVK instead of nvc0 from this
              * variable when the screen's display is set up, so the compositor
              * and the program's own OpenGL both take it. A Mesa built without
              * Zink refuses the display and nothing is drawn at all, so without
-             * it, and without nxvk on the card, the program has nvc0. */
+             * it the program has nvc0. */
             if (settings.graphics_driver == LAUNCHER_GRAPHICS_ZINK && runtime_mesa_has_zink())
             {
                 setenv( "MESA_SWITCH_GL_DRIVER", "zink", 1 );
@@ -5924,11 +5762,10 @@ int main( int argc, char **argv )
             else
             {
                 if (settings.graphics_driver == LAUNCHER_GRAPHICS_ZINK)
-                    log_line( "[NXGL] the program is set to Zink, which neither this runtime's mesa-switch nor "
-                              "the card has; OpenGL through nvc0" );
+                    log_line( "[NXGL] the program is set to Zink, which this runtime's mesa-switch was built "
+                              "without; OpenGL through nvc0" );
                 unsetenv( "MESA_SWITCH_GL_DRIVER" );
             }
-#endif
             runtime_d3d = settings.d3d;
             runtime_dxvk_source = settings.dxvk_source;
             runtime_dxvk_hud = settings.dxvk_hud;
@@ -5940,8 +5777,7 @@ int main( int argc, char **argv )
                                          launcher_sharpness_values[settings.upscaling_sharpness] );
             wine_nx_gl_framegen_configure( settings.gl_framegen );
             /* The program's texture filtering: nvc0 and NVK read these for
-             * each sampler they make (nv50_state.c, nvk_sampler.c; nxvk's
-             * from nxvk-patches/0006), so the program's OpenGL, Direct3D
+             * each sampler they make (nv50_state.c, nvk_sampler.c), so the program's OpenGL, Direct3D
              * and Vulkan all have them. */
             if (settings.anisotropy)
             {
@@ -6060,17 +5896,6 @@ int main( int argc, char **argv )
         log_line( "[INIT] render resolution %dx%d (render-resolution): an OpenGL program's picture is drawn at most "
                   "this large, whatever its own menu says, and enlarged when shown",
                   wine_nx_render_width, wine_nx_render_height );
-    if (runtime_gl_thread)
-    {
-#ifdef WINE_NX_NXVK
-        /* Read when the program makes an OpenGL context (egl_horizon.c). */
-        setenv( "mesa_glthread", "true", 1 );
-        log_line( "[INIT] OpenGL thread on (gl-thread): Mesa's glthread runs the program's OpenGL calls; "
-                  "its thread is the Mesa queue gl" );
-#else
-        log_line( "[INIT] OpenGL thread (gl-thread) is nxvk's: this runtime leaves it as Mesa has it" );
-#endif
-    }
     /* Read by the 32-bit opengl32 when it loads (dlls/opengl32/wgl.c). */
     if (runtime_gl_batch_off)
     {

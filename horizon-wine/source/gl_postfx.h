@@ -4,7 +4,7 @@
  * (FXAA or CMAA2) and AMD FidelityFX FSR 1, its upscaling (EASU) and its
  * sharpening (RCAS), drawn over the back buffer before it is shown, with the
  * program's own context current. win32u calls it where it draws its overlays
- * (winnx_opengl.c, nx_osk_draw_gl): on nxvk at the swap made on Mesa's GL
+ * (winnx_opengl.c, nx_osk_draw_gl): at the swap made on Mesa's GL
  * thread, after the frame's commands.
  *
  * The program's picture is the back buffer's bottom-left corner: all of it,

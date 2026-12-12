@@ -366,14 +366,11 @@ static void runtime_file( const struct launcher *l, const char *name, char *out,
     snprintf( out, size, "%s/%s", l->options->runtime_dir, name );
 }
 
-/* What a Graphics driver choice comes to on this card, after its label: nxvk
- * missing, or a mesa-switch built without Zink, whose games set to Zink then
- * run on nxvk, which is Zink on NVK (runtime.c). */
-static const char *launcher_graphics_note( const struct launcher *l, int driver, int nxvk_on_card )
+/* What a Graphics driver choice comes to on this card, after its label: a
+ * mesa-switch built without Zink runs a game set to it on nvc0 (runtime.c). */
+static const char *launcher_graphics_note( const struct launcher *l, int driver )
 {
-    if (driver == LAUNCHER_GRAPHICS_NXVK && !nxvk_on_card) return " (not on the card)";
-    if (driver == LAUNCHER_GRAPHICS_ZINK && !l->options->mesa_zink)
-        return nxvk_on_card ? " (not in this build: runs on nxvk)" : " (not in this build: runs on nvc0)";
+    if (driver == LAUNCHER_GRAPHICS_ZINK && !l->options->mesa_zink) return " (not in this build: runs on nvc0)";
     return "";
 }
 
@@ -1811,7 +1808,7 @@ static void draw_home( struct launcher *l )
 enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
-    ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_GL_THREAD, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
+    ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
     ROW_ANTI_ALIASING, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS,
@@ -2754,30 +2751,16 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->adjustable = 1;
         memory_text( p->settings.memory_mb, row->value, sizeof(row->value) );
 
-        ADD_ROW( ROW_GL_THREAD, SECTION_GRAPHICS, "OpenGL thread",
-                 "Runs an OpenGL game's graphics calls on a thread of their own, on a core the game leaves "
-                 "idle, so its own thread has more time for the game. For an OpenGL game that keeps one core "
-                 "busy below 60 FPS (Doom 3). With the nxvk graphics driver only. A game that reads back from "
-                 "the GPU often can be slower with it: turn it off again if so." );
-        row->kind = UI_ROW_SWITCH;
-        row->on = p->settings.gl_thread;
-        snprintf( row->value, sizeof(row->value), "%s", p->settings.gl_thread ? "Enabled" : "Disabled" );
-
         if (l->options->vulkan)
         {
-            char nxvk[512];
-
-            runtime_file( l, "wine-nx-runtime-nxvk.nro", nxvk, sizeof(nxvk) );
             ADD_ROW( ROW_GRAPHICS_DRIVER, SECTION_GRAPHICS, "Graphics driver",
-                     "The Mesa that draws the game. mesa-switch (nvc0) is the default and the fastest for "
-                     "OpenGL. mesa-switch (Zink) draws OpenGL through Vulkan instead, for games nvc0 draws "
-                     "wrong; a mesa-switch built without Zink runs such a game on nxvk. nxvk is another Mesa "
-                     "for the Switch, Vulkan and OpenGL (through Zink): the game starts in a second runtime, "
-                     "wine-nx-runtime-nxvk.nro, without frame generation." );
+                     "How mesa-switch draws the game's OpenGL. nvc0 is the default and the fastest. Zink draws "
+                     "it through Vulkan (NVK) instead, for games nvc0 draws wrong; a mesa-switch built without "
+                     "Zink runs such a game on nvc0." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s%s",
                       launcher_graphics_labels[p->settings.graphics_driver],
-                      launcher_graphics_note( l, p->settings.graphics_driver, file_exists( nxvk ) ) );
+                      launcher_graphics_note( l, p->settings.graphics_driver ) );
         }
 
         if (l->options->vulkan && (x86 || x64))
@@ -2914,7 +2897,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             }
         }
 
-        /* mesa-switch's and nxvk's nvc0 and NVK read these for each sampler
+        /* mesa-switch's nvc0 and NVK read these for each sampler
          * the game makes (source/runtime.c), so OpenGL, Direct3D through Wine
          * or DXVK, and Vulkan all have them. */
         ADD_ROW( ROW_ANISOTROPY, SECTION_GRAPHICS, "Anisotropic filtering",
@@ -3204,16 +3187,14 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         case ROW_GRAPHICS_DRIVER:
         {
             struct ui_row items[LAUNCHER_GRAPHICS_COUNT] = {0};
-            char nxvk[512];
             int selected;
 
             if (action == UI_ACTION_RESET) selected = LAUNCHER_GRAPHICS_NVC0;
             else if (action == UI_ACTION_CHOOSE)
             {
-                runtime_file( l, "wine-nx-runtime-nxvk.nro", nxvk, sizeof(nxvk) );
                 for (i = 0; i < LAUNCHER_GRAPHICS_COUNT; i++)
                     snprintf( items[i].label, sizeof(items[i].label), "%s%s", launcher_graphics_labels[i],
-                              launcher_graphics_note( l, i, file_exists( nxvk ) ) );
+                              launcher_graphics_note( l, i ) );
                 selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_GRAPHICS_COUNT,
                                                  p->settings.graphics_driver );
                 if (selected < 0) break;
@@ -3324,10 +3305,6 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             save_program_settings( l, p );
             break;
 
-        case ROW_GL_THREAD:
-            p->settings.gl_thread = action == UI_ACTION_RESET ? 0 : !p->settings.gl_thread;
-            save_program_settings( l, p );
-            break;
 
         case ROW_VIDEO_MEMORY:
             p->settings.video_memory_mb = action == UI_ACTION_RESET ? 0 :

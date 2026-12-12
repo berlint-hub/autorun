@@ -25,7 +25,7 @@ assert 'settings->texture_hq = launcher_setting_state( kv, "texture-optimization
 assert 'launcher_kv_set( kv, "texture-optimizations", settings->texture_hq ? "0" : NULL )' in settings
 
 # The runtime: both cleared for every program, then set from its settings
-# before it starts, in mesa-switch's runtime and nxvk's alike.
+# before it starts.
 runtime = (hw / 'source/runtime.c').read_text()
 for name in names:
     assert runtime.count(f'unsetenv( "{name}" );') == 1
@@ -34,40 +34,16 @@ assert 'setenv( "NOUVEAU_SWITCH_TEX_ANISO", level, 1 );' in runtime
 assert 'setenv( "NOUVEAU_SWITCH_TEX_HQ", "1", 1 );' in runtime
 before = runtime[:runtime.index('setenv( "NOUVEAU_SWITCH_TEX_HQ", "1", 1 );')]
 assert before.rindex('launcher_settings_read( &kv, &settings );') > before.rindex('unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );')
-# Past mesa-switch's own Zink choice (#ifndef WINE_NX_NXVK ... #endif), in
-# what both runtimes build.
+# Past mesa-switch's own Zink choice, inside the mesa-switch block.
 directives = re.findall(r'^#\s*(.*\S)\s*$', before, re.M)
-assert directives[-3:] == ['ifdef WINE_NX_MESA_SWITCH', 'ifndef WINE_NX_NXVK', 'endif'], directives[-3:]
+assert directives[-1] == 'ifdef WINE_NX_MESA_SWITCH', directives[-3:]
+assert before.rindex('MESA_SWITCH_GL_DRIVER') > before.rindex('#ifdef WINE_NX_MESA_SWITCH')
 
 # The launcher's rows.
 launcher = (hw / 'source/launcher.c').read_text()
 assert 'ADD_ROW( ROW_ANISOTROPY, SECTION_GRAPHICS, "Anisotropic filtering",' in launcher
 assert 'ADD_ROW( ROW_TEXTURE_OPTIMIZATIONS, SECTION_GRAPHICS, "Texture filtering optimizations",' in launcher
 assert 'case ROW_ANISOTROPY:' in launcher and 'case ROW_TEXTURE_OPTIMIZATIONS:' in launcher
-
-# nxvk's patch: only NVK's sampler, reading both names for each sampler.
-patch = (hw / 'nxvk-patches/0006-nvk-texture-filtering.patch').read_text()
-assert re.findall(r'^\+\+\+ b/(\S+)', patch, re.M) == ['src/nouveau/vulkan/nvk_sampler.c']
-added = '\n'.join(line[1:] for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++'))
-assert 'return debug_get_num_option("NOUVEAU_SWITCH_TEX_ANISO", 0);' in added
-assert 'return debug_get_bool_option("NOUVEAU_SWITCH_TEX_HQ", false);' in added
-assert 'DEBUG_GET_ONCE' not in added  # read for each sampler: the runtime sets them late
-assert 'vk_to_9097_trilin_opt(max_anisotropy)' in added and 'if (!switch_tex_hq()) {' in added
-
-# The patch applies to the pinned commit's file when the checkout is there.
-build = (hw / 'build-nxvk.sh').read_text()
-commit = re.search(r'^commit=([0-9a-f]{40})$', build, re.M).group(1)
-nxvk = hw / 'vendor/nxvk'
-if (nxvk / '.git').exists():
-    original = subprocess.run(['git', '-C', str(nxvk), 'show', f'{commit}:src/nouveau/vulkan/nvk_sampler.c'],
-                              capture_output=True, text=True)
-    if original.returncode == 0:
-        with tempfile.TemporaryDirectory() as directory:
-            path = pathlib.Path(directory)
-            (path / 'src/nouveau/vulkan').mkdir(parents=True)
-            (path / 'src/nouveau/vulkan/nvk_sampler.c').write_text(original.stdout)
-            subprocess.run(['git', 'apply', '--check', str(hw / 'nxvk-patches/0006-nvk-texture-filtering.patch')],
-                           cwd=path, check=True)
 
 # mesa-switch's checkout, when it is there at the pinned commit, reads the same.
 mesa = (hw / 'build-mesa-switch.sh').read_text()

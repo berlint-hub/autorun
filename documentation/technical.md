@@ -325,8 +325,8 @@ back buffer, or to EASU and RCAS. It needs OpenGL 4.3 (compute shaders,
 image load and store, storage buffers, texture views), which nvc0 and Zink
 have; a context without it gets FXAA instead, and `[NXGL] CMAA2 off for this
 context, FXAA instead` says why. The storage buffers, image units and
-indirect buffer it binds are put back as the game had them. With nxvk
-this runs on Mesa's GL thread, in the swap's hook. `[NXGL] post-processing
+indirect buffer it binds are put back as the game had them. This runs on
+Mesa's GL thread, in the swap's hook. `[NXGL] post-processing
 over the frame at its swap` says which passes run, from what size to what.
 `tests/gl_postfx.c` runs the passes over Mesa's llvmpipe on the host.
 
@@ -346,8 +346,7 @@ frame made takes the field's motion, the nearest texels', a pixel either way
 or none, whichever ends match, and the plain mean of the two frames where
 none does; a change of scene gives the plain mean throughout. The hook draws
 the overlays over the frame made, presents it with mesa-switch's
-`horizon_egl_present_from_hook` (a present from inside the swap, which nxvk's
-EGL does not have: no frames made there), blits the game's frame back into
+`horizon_egl_present_from_hook` (a present from inside the swap), blits the game's frame back into
 the new back buffer and draws the overlays again. The swap interval is then
 1 whatever VSync says, each game frame takes two refreshes (a game runs at
 most at half the screen's rate; FPSLocker's 30 is kept without waiting, a
@@ -391,8 +390,7 @@ A game's texture filtering is the drivers' to change, so it reaches OpenGL
 Anisotropic filtering setting sets `NOUVEAU_SWITCH_TEX_ANISO` (1 for Off, 2
 to 16) and its Texture filtering optimizations turned off set
 `NOUVEAU_SWITCH_TEX_HQ=1` before the game starts (`source/runtime.c`).
-mesa-switch's nvc0 and NVK (`nv50_state.c`, `nvk_sampler.c`) and nxvk's NVK
-(`horizon-wine/nxvk-patches/0006`) read them for each sampler they make: the
+mesa-switch's nvc0 and NVK (`nv50_state.c`, `nvk_sampler.c`) read them for each sampler they make: the
 anisotropy replaces the game's for every sampler that filters a mipmapped
 texture linearly without depth comparison (2D drawing, fonts and
 post-processing, without mipmaps or nearest-filtered, keep the game's), and
@@ -405,8 +403,7 @@ what the game got.
 stutter: the median frame, the 99th percentile, the frames that took over
 twice the median (and 8 ms more) or over 100 ms, and for the three slowest
 what took the time within them: FEX translating code on the thread that
-presented and on all, the card reading, NAK compiling shaders (the nxvk
-runtime and NVK) and the present itself (`source/frame_pacing.c`). With
+presented and on all, the card reading, NAK compiling shaders (NVK) and the present itself (`source/frame_pacing.c`). With
 Mesa's GL thread it also says how long the program's thread spent handing
 it calls or waiting for it, and how long the GL thread and Zink's driver
 thread behind it (`gl`, `gdrv`) ran within the frame, and how many faults
@@ -494,9 +491,8 @@ fixes after the image's d4a00ea) in the image, with the image's own recipe
 (`/usr/local/share/switch-dev/mesa-build.sh`), and stages the archives and the
 headers that changed. It differs from that recipe in one option: Gallium's Zink
 is built next to nvc0, so mesa-switch's EGL has Zink on NVK, and a game set to
-mesa-switch (Zink) under Graphics driver is drawn by this runtime, with frame
-generation, rather than sent to the nxvk runtime as it is from a build that
-links the image's mesa-switch, which has none. `WINE_NX_MESA_SWITCH_DIR` names
+mesa-switch (Zink) under Graphics driver is drawn through it; a build that
+links the image's mesa-switch, which has none, draws such a game with nvc0. `WINE_NX_MESA_SWITCH_DIR` names
 the folder of archives, as a path in the build container;
 `build.sh --image-mesa` links the image's portlibs instead, as `build.sh` does
 when the newer one cannot be built. A build
@@ -611,46 +607,18 @@ changes, and fails if the pinned text moves.
   jumps to 0x745f6c69, the letters "il_t"). **Old OpenGL extension list** in
   the game's settings (`gl-old-extensions=1`) shows the program the short list
   such a driver had; `[NXGL] old extension list` in the log says how many.
-- An OpenGL game held back by its one busy thread (Doom 3 on nxvk: 98% of a
-  core at 30 FPS, two cores idle) can hand its OpenGL calls to Mesa's
-  glthread: **OpenGL thread** in the game's settings (`gl-thread=1`), nxvk's
-  runtime only. nxvk's Switch EGL did not start glthread at all, and Mesa's
-  own default leaves it off below four CPUs: `nxvk-patches/0001` starts it
-  when the runtime sets `mesa_glthread=true` and has it finish before a
-  swap, a make-current and a context's or surface's end, as Mesa's DRI
-  frontend does. `[INIT] OpenGL thread on` and a `Mesa queue gl` line in the
-  log say it runs. A game that reads back from the GPU often can be slower.
-  The swap itself is the GL thread's (`nxvk-patches/0003`): it runs once the
-  frame's last batch has, and the game's thread goes on with the next frame
-  rather than waiting for the GL and driver threads to finish this one (in
-  Doom 3's heavier scenes some 6 ms of a 22 ms frame, 26% of its main
-  thread). It waits only for the swap before, so the GL thread is at most a
-  frame behind; a swapchain gone out of date is said at the next swap.
-  What win32u draws over the frame (the keyboard, the cursor, the frame rate)
-  is drawn there too, in the swap (`nxvk-patches/0004`,
-  `horizon_egl_next_swap_hook`): it reads and puts back a dozen pieces of the
-  program's state, and from the program's thread the first query waited for
-  the GL thread to run the whole frame, 18-28% of Doom 3's main thread with the
-  frame rate shown. Mesa's glthread also waits for the GL thread to run
-  everything before a glBufferData whose data does not fit in one of its
-  batches (8 KB), or a glBufferSubData at offset 0 with as much: Doom 3's
-  vertex cache gives buffers their data that way every frame, and its main
-  thread spent a quarter of its time there at 60 FPS. `nxvk-patches/0005`
-  puts such data, up to 8 MB, in glthread's upload buffer as Mesa does for
-  glBufferSubData at other offsets, and the GL thread makes the storage
-  without it and copies it in on the GPU, only if glBufferData succeeded, so
-  a call that fails leaves the buffer as it was.
 - mesa-switch's EGL starts glthread for every context by itself (its
-  `MESA_GLTHREAD`, unset, is on), with nvc0 and with Zink, so the **OpenGL
-  thread** setting is not needed in the main runtime. The commit
-  `build-mesa-switch.sh` pins has nxvk's changes too, in its own EGL
+  `MESA_GLTHREAD`, unset, is on), with nvc0 and with Zink: an OpenGL game held
+  back by its one busy thread (Doom 3: 98% of a core at 30 FPS) hands its
+  calls to the GL thread. The commit `build-mesa-switch.sh` pins has, in its
+  own EGL
   (`src/egl/drivers/switch/egl_switch.c`): the GL thread presents the frame
   once it has run the frame's last batch, the game's thread waits only for
   the present before, and what failed in a present is said at the next swap;
   `horizon_egl_next_swap_hook` draws win32u's overlays there; glBufferData
   and glBufferSubData at offset 0 with more than a batch of data go through
   the upload buffer; and Mesa's queues signal a condition only when a thread
-  waits on it, as `nxvk-patches/0002` has nxvk's do. A swap after a glFlush,
+  waits on it. A swap after a glFlush,
   which leaves glthread's batch empty, is the GL thread's as well: an empty
   batch carries the present. `MESA_SWITCH_GLTHREAD_SWAP=false` has the
   program's thread present, as before.

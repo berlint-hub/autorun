@@ -91,7 +91,8 @@ static int managed( const char *path )
     const char *ext;
     char suffix[12];
     /* The card archive's own files, which an update replaces: the runtime
-     * linked with nxvk beside the card's, both runtimes' symbol files (a
+     * linked with nxvk that cards had beside their own (gone: an update
+     * removes it), both runtimes' symbol files (a
      * stale one names the wrong functions; the running runtime's is closed
      * for the update, launcher_update.c), what is read about Autorun and its
      * licenses, the fixes it knows offline and its setup program. A
