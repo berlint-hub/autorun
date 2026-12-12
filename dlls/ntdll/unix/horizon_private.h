@@ -61,6 +61,8 @@ extern BOOL horizon_is_native_stack_range( const void *address, size_t size );
 extern void horizon_lock_session_views( void );
 extern void horizon_unlock_session_views( void );
 extern void horizon_trace( const char *fmt, ... );
+/* Sends the verbose trace file's buffered lines to the card. */
+extern void horizon_trace_flush( void );
 extern void horizon_pin_current_thread( ULONG_PTR requested_mask );
 extern void *horizon_anon_mmap_fixed( void *start, size_t size, int prot, int flags );
 extern void *horizon_anon_mmap_alloc( size_t size, int prot );

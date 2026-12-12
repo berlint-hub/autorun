@@ -9,7 +9,15 @@ and then the 32nd, the 64th, the 128th and so on, and a call that fails (an
 NTSTATUS error from ntdll's table) the same way by its failures. This checks the
 dispatcher does that, runs its counting as signal_arm64.c has it over 200000
 calls, and checks that a verbose run reports progress as any other does, and
-that win32u's font selection from its cache is traced for the first ones only."""
+that win32u's font selection from its cache is traced for the first ones only.
+
+ntdll's trace file (horizon-trace.log) was opened, written and closed again for
+every line, milliseconds on the card under a lock every tracing thread waited
+on; the server thread traces the messages it handles, and in a verbose run of
+Doom 3 a PeekMessage waited 3 ms for its reply and frames took 300 to 900 ms.
+It stays open now, its lines buffered, and the runtime's log flusher sends them
+with the log's every 200 ms; the program's copy of the log has a buffer of its
+own too."""
 import os
 import pathlib
 import re
@@ -21,6 +29,7 @@ root = pathlib.Path(__file__).resolve().parents[2]
 signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
 runtime = (root / 'horizon-wine/source/runtime.c').read_text()
 font = (root / 'dlls/win32u/font.c').read_text()
+horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 
 # --- The dispatcher ----------------------------------------------------------
 dispatch = signal[signal.index('BOOL verbose = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&'):]
@@ -84,4 +93,25 @@ cached = font[font.index('static unsigned int cached_traced;'):]
 cached = cached[:cached.index('#endif')]
 assert '__atomic_add_fetch( &cached_traced, 1, __ATOMIC_RELAXED ) <= 64' in cached
 
-print(f'check_verbose_traces: {traced} of 200000 system calls traced; progress reported in verbose runs')
+# --- ntdll's trace file, and the program's copy of the log ------------------
+trace = horizon[horizon.index('void horizon_trace( const char *fmt, ... )\n{'):]
+trace = trace[:trace.index('\n}\n')]
+# Opened once, with a buffer of its own; never closed or flushed a line at a time.
+assert trace.count('fopen( "sdmc:/switch/wine/logs/horizon-trace.log", "a" )') == 1
+assert 'if (!horizon_trace_file && !horizon_trace_unavailable)' in trace
+assert 'setvbuf( horizon_trace_file, horizon_trace_buffer, _IOFBF, sizeof(horizon_trace_buffer) );' in trace
+assert 'fclose' not in trace and 'fflush' not in trace
+assert 'void horizon_trace_flush( void )\n{\n    pthread_mutex_lock( &horizon_trace_lock );\n' \
+       '    if (horizon_trace_file) fflush( horizon_trace_file );' in horizon
+# The runtime sends it every 200 ms and before it leaves, with both logs.
+flusher = runtime[runtime.index('static void *log_flusher( void *arg )'):]
+flusher = flusher[:flusher.index('\n}\n')]
+assert ('        fflush( log_file );\n        if (game_log_file) fflush( game_log_file );\n'
+        '        pthread_mutex_unlock( &log_mutex );\n        if (&horizon_trace_flush) horizon_trace_flush();') in flusher
+flush = runtime[runtime.index('void wine_nx_runtime_log_flush( void )'):]
+flush = flush[:flush.index('\n}\n')]
+assert 'if (&horizon_trace_flush) horizon_trace_flush();' in flush
+assert 'setvbuf( game_log_file, game_log_file_buffer, _IOFBF, sizeof(game_log_file_buffer) );' in runtime
+
+print(f'check_verbose_traces: {traced} of 200000 system calls traced; progress reported in verbose runs; '
+      'the trace file stays open and buffered')

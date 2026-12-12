@@ -227,7 +227,13 @@ static unsigned int wine_nx_fb_frames; /* frames queued to the display, for [PRO
 
 static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char log_file_buffer[64 * 1024];
+/* The program's copy of the log: the stream's own buffer was the C library's
+ * 1 KB, a write to the card under the log's lock every dozen lines of a
+ * verbose run. The log flusher sends both every 200 ms. */
+static char game_log_file_buffer[64 * 1024];
 static int log_flusher_running;
+/* ntdll's verbose trace file (horizon.c), buffered as the log is. */
+extern void horizon_trace_flush( void ) __attribute__((weak));
 
 /* Lines that must reach the SD card even if the process dies right after. */
 static int log_line_is_urgent( const char *line )
@@ -369,7 +375,9 @@ static void *log_flusher( void *arg )
         runtime_alternate_clean();
         pthread_mutex_lock( &log_mutex );
         fflush( log_file );
+        if (game_log_file) fflush( game_log_file );
         pthread_mutex_unlock( &log_mutex );
+        if (&horizon_trace_flush) horizon_trace_flush();
         /* Writes held back from the card, the log's own among them: they
          * reach it as soon as they did when every write went straight out. */
         wine_nx_sd_cache_flush();
@@ -508,6 +516,7 @@ static void open_game_log( const char *target )
     fflush( log_file );
     if ((game_log_file = fopen( path, "w" )))
     {
+        setvbuf( game_log_file, game_log_file_buffer, _IOFBF, sizeof(game_log_file_buffer) );
         /* What was said before this point, so the file stands on its own. */
         if ((sofar = fopen( RUNTIME_LOG, "r" )))
         {
@@ -584,6 +593,7 @@ void wine_nx_runtime_log_flush( void )
     if (log_file) fflush( log_file );
     if (game_log_file) fflush( game_log_file );
     pthread_mutex_unlock( &log_mutex );
+    if (&horizon_trace_flush) horizon_trace_flush();
     wine_nx_sd_cache_flush();
 }
 

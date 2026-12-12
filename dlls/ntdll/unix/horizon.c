@@ -16370,12 +16370,30 @@ static int horizon_server_handle_cancel_async( struct horizon_server_connection 
 }
 
 #ifdef __SWITCH__
+/* A verbose run's trace file stays open, its lines in the stream's buffer:
+ * each line used to open the file on the SD card, write it and close it again,
+ * milliseconds a line, under a lock every tracing thread waited on. The server
+ * thread traces the messages it handles, so in a verbose run of Doom 3 a
+ * PeekMessage waited 3 ms for its reply (8 us otherwise), a hardware message
+ * 6 ms, and frames of 300 to 900 ms came one after another. The runtime's log
+ * flusher sends what is buffered to the card every 200 ms
+ * (horizon_trace_flush), and so does the runtime before it leaves. */
+static pthread_mutex_t horizon_trace_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *horizon_trace_file;
+static int horizon_trace_unavailable;
+static char horizon_trace_buffer[32 * 1024];
+
+void horizon_trace_flush( void )
+{
+    pthread_mutex_lock( &horizon_trace_lock );
+    if (horizon_trace_file) fflush( horizon_trace_file );
+    pthread_mutex_unlock( &horizon_trace_lock );
+}
+
 void horizon_trace( const char *fmt, ... )
 {
     extern int wine_nx_runtime_verbose __attribute__((weak));
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     __builtin_va_list args;
-    FILE *f;
 
     /* Mapping failures must survive quiet runs. Sample repeated failures so
      * an allocator retry loop cannot flood the SD card or hide the last error. */
@@ -16404,18 +16422,22 @@ void horizon_trace( const char *fmt, ... )
             wine_nx_runtime_trace( message );
         }
     }
-    /* Each verbose line reopens the separate trace file on the SD card. */
     if (!&wine_nx_runtime_verbose || !wine_nx_runtime_verbose) return;
-    pthread_mutex_lock( &lock );
-    if ((f = fopen( "sdmc:/switch/wine/logs/horizon-trace.log", "a" )))
+    pthread_mutex_lock( &horizon_trace_lock );
+    if (!horizon_trace_file && !horizon_trace_unavailable)
+    {
+        if ((horizon_trace_file = fopen( "sdmc:/switch/wine/logs/horizon-trace.log", "a" )))
+            setvbuf( horizon_trace_file, horizon_trace_buffer, _IOFBF, sizeof(horizon_trace_buffer) );
+        else horizon_trace_unavailable = 1;
+    }
+    if (horizon_trace_file)
     {
         __builtin_va_start( args, fmt );
-        vfprintf( f, fmt, args );
+        vfprintf( horizon_trace_file, fmt, args );
         __builtin_va_end( args );
-        fputc( '\n', f );
-        fclose( f );
+        fputc( '\n', horizon_trace_file );
     }
-    pthread_mutex_unlock( &lock );
+    pthread_mutex_unlock( &horizon_trace_lock );
 }
 
 /* Address arbitration (4.0.0+) is Horizon's futex: WaitIfEqual compares and
