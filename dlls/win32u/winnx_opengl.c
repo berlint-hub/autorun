@@ -700,8 +700,7 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
  * screen's rate, 30 frames a second on its 60 Hz, is shown at 60. Drawn in
  * the swap's hook after the post-processing, the overlays over both frames
  * (nx_osk_draw_gl), and presented from the hook (mesa-switch's
- * horizon_egl_present_from_hook, which nxvk's EGL does not have: no frames
- * made there). The swap interval is then 1 whatever VSync says, each frame of
+ * horizon_egl_present_from_hook). The swap interval is then 1 whatever VSync says, each frame of
  * the program's being shown for two refreshes (nx_fps_lock_frame), and low
  * latency gives way: it would count the made frame as one of the program's. */
 int wine_nx_gl_framegen;
@@ -782,8 +781,8 @@ static void nx_osk_draw_hook( void *data )
     nx_osk_draw_gl( data );
 }
 
-/* The Switch EGL's call, in nxvk's (horizon-wine/nxvk-patches/0004) and
- * mesa-switch's (egl_switch.c, the commit build-mesa-switch.sh pins): what to
+/* mesa-switch's EGL call (egl_switch.c, the commit build-mesa-switch.sh
+ * pins): what to
  * draw into the back buffer at the thread's next swap, called where the swap
  * is made. With Mesa's glthread that is the GL thread, after the frame's
  * commands: the program's state the overlays read and put back (a dozen glGet
@@ -1039,13 +1038,35 @@ static void nx_screen_clear( void )
  * the swap interval that many refreshes; otherwise the frame waits for its
  * time. With no target the program's own interval is back (INT_MIN until Wine
  * first set one: the surface's is left as it is), as the VSync setting has it
- * (nx_vsync_interval). With frame generation the swap interval is 1 whatever
+ * (nx_vsync_interval); under Zink, which keeps no interval above 1
+ * (nx_swap_interval_kept), the frame waits for its time. With frame
+ * generation the swap interval is 1 whatever
  * VSync says, and each of the program's frames takes two refreshes, the made
  * frame's and its own: no target, or one of half the panel's rate, is kept
  * by those; a lower one by waiting. Returns the refreshes the frame takes,
  * its swap interval (1 when it was never set: EGL's own) or 2 with frame
  * generation, or 0 when FPSLocker made it wait for its time. */
 static uint64_t nx_fps_lock_due;  /* 100 ns */
+
+/* Whether a swap interval above 1 is kept: nvc0's EGL hands it to the
+ * NWindow, but Zink presents through the Switch's Vulkan WSI, whose FIFO is
+ * an interval of 1 whatever EGL was given (mesa-switch's zink_kopper.c and
+ * wsi_common_switch.c), so a game set to Zink with FPSLocker at 30 on the
+ * 60 Hz panel ran at whatever it could. There the target is kept by waiting
+ * instead. -1 until looked at: the runtime sets MESA_SWITCH_GL_DRIVER before
+ * the first frame. */
+static int nx_swap_interval_multiples = -1;
+
+static BOOL nx_swap_interval_kept( void )
+{
+    if (nx_swap_interval_multiples < 0)
+    {
+        const char *driver = getenv( "MESA_SWITCH_GL_DRIVER" );
+
+        nx_swap_interval_multiples = !driver || strcmp( driver, "zink" );
+    }
+    return nx_swap_interval_multiples;
+}
 
 static int nx_fps_lock_frame( struct opengl_drawable *base )
 {
@@ -1055,6 +1076,7 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     EGLint interval;
     unsigned long long wait;
 
+    if (multiple > 1 && !nx_framegen_frame && !nx_swap_interval_kept()) multiple = 0;
     if (nx_framegen_frame)
     {
         interval = 1;
@@ -1103,7 +1125,7 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
     __atomic_add_fetch( &wine_nx_gl_swap_time, start, __ATOMIC_RELAXED );
     __atomic_add_fetch( &wine_nx_gl_swaps, 1, __ATOMIC_RELAXED );
     if (ret && wine_nx_frame_presented) wine_nx_frame_presented( GetCurrentThreadId(), start );
-    /* Taken, not just read: with nxvk the keyboard is drawn on the GL thread
+    /* Taken, not just read: with glthread the keyboard is drawn on the GL thread
      * (nx_osk_draw), which may say so only after this swap returned. */
     if (__atomic_exchange_n( &nx_osk_shown, FALSE, __ATOMIC_ACQ_REL ))
         __atomic_store_n( &nx_screen_clears, NX_SCREEN_CLEARS, __ATOMIC_RELAXED );

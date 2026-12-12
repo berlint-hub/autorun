@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix='autorun-fps-') as tmp:
 # keyboard is up, through the quad that keeps the program's state.
 winnx = (win32u / 'winnx_opengl.c').read_text()
 assert '#include "winnx_fps.h"' in winnx and 'extern int wine_nx_fps_counter __attribute__((weak));' in winnx
-# With nxvk's EGL the drawing is a hook of the swap (nxvk-patches/0004), run
+# With mesa-switch's EGL the drawing is a hook of the swap (egl_switch.c), run
 # where the swap is made: the program's thread only says where it goes.
 setup = winnx[winnx.index('static void nx_osk_draw( struct opengl_drawable *base )'):]
 setup = setup[:setup.index('\n}\n')]

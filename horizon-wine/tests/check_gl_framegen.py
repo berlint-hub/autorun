@@ -64,7 +64,7 @@ assert '#include "../../horizon-wine/source/gl_framegen.h"' in winnx
 assert 'struct gl_framegen framegen;' in winnx and 'BOOL framegen;' in winnx
 configure = body(winnx, 'void wine_nx_gl_framegen_configure( int enabled )')
 assert '__atomic_store_n( &wine_nx_gl_framegen, enabled != 0, __ATOMIC_RELAXED );' in configure
-# Only where the swap's hook can present: mesa-switch's EGL, not nxvk's.
+# Only where the swap's hook can present: mesa-switch's EGL.
 assert 'extern int horizon_egl_present_from_hook( void ) __attribute__((weak));' in winnx
 wanted = body(winnx, 'static BOOL nx_framegen_wanted( void )')
 assert 'if (horizon_egl_next_swap_hook && horizon_egl_present_from_hook) return TRUE;' in wanted

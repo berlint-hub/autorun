@@ -182,12 +182,11 @@ enum launcher_graphics_driver
 {
     LAUNCHER_GRAPHICS_NVC0,
     LAUNCHER_GRAPHICS_ZINK,
-    LAUNCHER_GRAPHICS_NXVK,
     LAUNCHER_GRAPHICS_COUNT
 };
 static const char *const launcher_graphics_labels[] =
-    { "mesa-switch (nvc0)", "mesa-switch (Zink)", "nxvk (Zink + NVK)" };
-static const char *const launcher_graphics_values[] = { NULL, "zink", "nxvk" };
+    { "mesa-switch (nvc0)", "mesa-switch (Zink)" };
+static const char *const launcher_graphics_values[] = { NULL, "zink" };
 
 struct launcher_settings
 {
@@ -210,8 +209,9 @@ struct launcher_settings
     /* An OpenGL program is shown only the extensions a driver of the Quake 2
      * years had (dlls/opengl32/unix_wgl.c). */
     int gl_old_extensions;
-    /* OpenGL's calls go to a thread of their own, Mesa's glthread, on a core
-     * the program's main thread leaves free (nxvk; source/runtime.c). */
+    /* gl-thread=1, which only nxvk, a runtime that is gone, acted on:
+     * mesa-switch's EGL runs every context on Mesa's glthread. Kept so a
+     * program's file keeps its line. */
     int gl_thread;
     /* What the program is told of memory, in MB, 0 for what it is told
      * without: the video memory its graphics card has (win32u's GPU in the
@@ -242,9 +242,8 @@ struct launcher_settings
      * window): 0 the shared setting, 1 on, -1 off. Zero is the shared setting
      * so that settings nobody filled in leave it alone. */
     int mode_emulation;
-    /* Which Mesa draws: mesa-switch with OpenGL through nvc0 (the default) or
-     * through Zink, or nxvk, Vulkan and OpenGL (through Zink) from another
-     * runtime on the card, wine-nx-runtime-nxvk.nro (source/runtime.c). */
+    /* How mesa-switch draws OpenGL: through nvc0 (the default) or through
+     * Zink on NVK (source/runtime.c). */
     enum launcher_graphics_driver graphics_driver;
     enum launcher_d3d_renderer d3d;
     enum dxvk_source dxvk_source;
@@ -271,7 +270,7 @@ struct launcher_settings
     int render_resolution;
     /* Texture filtering the drivers give the program's samplers, through
      * NOUVEAU_SWITCH_TEX_ANISO and NOUVEAU_SWITCH_TEX_HQ, which mesa-switch's
-     * and nxvk's nvc0 and NVK read (source/runtime.c): the anisotropic
+     * nvc0 and NVK read (source/runtime.c): the anisotropic
      * filtering of launcher_anisotropy_values, 0 the program's own; and 1
      * for high quality, without the trilinear optimization they give 2x to
      * 10x anisotropy. */
@@ -575,8 +574,9 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "graphics-driver", value, sizeof(value) ) ||
         launcher_kv_get( kv, "gl-driver", value, sizeof(value) ))  /* the key it had first */
     {
-        if (!strcasecmp( value, "zink" )) settings->graphics_driver = LAUNCHER_GRAPHICS_ZINK;
-        else if (!strcasecmp( value, "nxvk" )) settings->graphics_driver = LAUNCHER_GRAPHICS_NXVK;
+        /* nxvk, a second runtime that is gone, was Zink on NVK: Zink now. */
+        if (!strcasecmp( value, "zink" ) || !strcasecmp( value, "nxvk" ))
+            settings->graphics_driver = LAUNCHER_GRAPHICS_ZINK;
     }
     if (!launcher_kv_get( kv, "d3d", value, sizeof(value) ) &&
         !launcher_kv_get( kv, "d3d9", value, sizeof(value) )) value[0] = 0;

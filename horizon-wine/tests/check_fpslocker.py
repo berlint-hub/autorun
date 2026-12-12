@@ -294,7 +294,8 @@ static int mock_clock_gettime( clockid_t clock, struct timespec *time )
 #define clock_gettime mock_clock_gettime
 static uint64_t nx_frame_interval;
 ''' + line(gl, 'static EGLint nx_swap_interval_set') + line(gl, 'static uint64_t nx_fps_lock_due;') + \
-    line(gl, 'static BOOL nx_framegen_frame;') + \
+    line(gl, 'static BOOL nx_framegen_frame;') + line(gl, 'static int nx_swap_interval_multiples') + \
+    body(gl, 'static BOOL nx_swap_interval_kept( void )') + '\n}\n' + \
     line(gl, 'extern int wine_nx_vsync __attribute__((weak));') + \
     body(gl, 'static EGLint nx_vsync_interval( EGLint game )') + '\n}\n' + \
     body(gl, 'static int nx_fps_lock_frame( struct opengl_drawable *base )') + '\n}\n' + \
@@ -396,6 +397,25 @@ int main(void)
     wine_nx_vsync = -1;
     base.interval = -1;
     assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == 9 && last_interval == 1 );
+
+    /* Zink keeps no swap interval above 1: FPSLocker's 30 on the 60 Hz panel
+     * is kept by waiting, at the program's own interval. */
+    {
+        unsigned int calls = interval_calls, waited = sleeps;
+
+        setenv( "MESA_SWITCH_GL_DRIVER", "zink", 1 );
+        nx_swap_interval_multiples = -1;
+        lock( 30, 60 );
+        now_ns += 1000000000ull;
+        assert( nx_fps_lock_frame( &base ) == 0 && interval_calls == calls && last_interval == 1 );
+        now_ns += 10000000;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 1 && slept_ns == 23333300 );
+        unsetenv( "MESA_SWITCH_GL_DRIVER" );
+        nx_swap_interval_multiples = -1;
+        lock( 0, 60 );
+        assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == calls );
+        sleeps = waited;
+    }
 
     /* Frame generation: a swap interval of 1 whatever VSync or FPSLocker's
      * multiple say, and two refreshes for each of the program's frames, which

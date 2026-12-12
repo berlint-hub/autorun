@@ -52,8 +52,7 @@ extern VkResult wine_nx_vkCreateViSurfaceNN( VkInstance instance, const struct n
     __asm__("vkCreateViSurfaceNN");
 
 /* mesa-switch's NVK shares memory between devices through nvmap ids, which
- * D3DKMT's shared resources use; nxvk's has no such calls, and there a shared
- * resource cannot be made (CMakeLists.txt, WINE_NX_NXVK_DIR). */
+ * D3DKMT's shared resources use. */
 extern VkResult nvk_switch_allocate_shared_memory(
     VkDevice device, const VkMemoryAllocateInfo *allocate_info,
     const VkAllocationCallbacks *allocator, uint32_t nvmap_id,
