@@ -13,7 +13,10 @@ is refused without reading past it. The call that is not deferred crosses with
 the batch where the host runs it after the batch (FLUSH_CALLS_THEN, asked once),
 and after it by itself where the host is from before. A program environment
 parameter set to what it holds goes nowhere, until a call that is not known to
-leave them alone, or glBegin, glEnd or glCallList."""
+leave them alone, or glBegin, glEnd or glCallList. On the unix side a run of
+environment parameters for consecutive indices of one target goes to the
+driver as one glProgramEnvParameters4fvEXT with the same values, only below
+the specifications' smallest limits and in a context that has the call."""
 import os
 import pathlib
 import re
@@ -149,9 +152,16 @@ typedef unsigned short WCHAR;
 static void *then_params;
 static void *ulong_to_ptr( uintptr_t u ) { return u == THEN_PARAMS_STANDIN ? then_params : (void *)u; }
 #define ULongToPtr(u) ulong_to_ptr( u )
-typedef struct { void *glReserved1[29]; } TEB;
+typedef int GLsizei; typedef unsigned char BOOLEAN;
+enum { GL_EXT_gpu_program_parameters, GL_EXTENSION_COUNT };
+struct opengl_funcs { void (*p_glProgramEnvParameters4fvEXT)( GLenum target, GLuint index, GLsizei count, const GLfloat *params ); };
+struct opengl_context { BOOLEAN extensions[GL_EXTENSION_COUNT]; };
+typedef struct { void *glReserved1[29]; const struct opengl_funcs *glTable; struct opengl_context *glContext; } TEB;
 static TEB teb;
 static TEB *NtCurrentTeb(void) { return &teb; }
+/* The unix side's 32-bit TEB is the test's own. */
+static TEB *test_teb64( PTR32 teb32 ) { (void)teb32; return &teb; }
+#define get_teb64 test_teb64
 enum unix_funcs { unix_glBindTexture, unix_glProgramEnvParameter4fvARB, unix_glGetError, unix_flush_calls, unix_glCallList,
                   unix_glBegin, unix_glEnd, KEPT_CALLS funcs_count };
 struct flush_calls_params { TEB *teb; void *data; unsigned int size; };
@@ -287,6 +297,58 @@ static void list_call(void)
     UNIX_CALL( glCallList, &args );
 }
 static void reset(void) { seen[0] = 0; crossings = 0; }
+
+/* The unix side's runs of environment parameters, over batches in a 32-bit
+ * program's layout, as the PE side writes them there. */
+static char runs[8192];
+static void record_env_parameters( GLenum target, GLuint index, GLsizei count, const GLfloat *params )
+{
+    char text[64];
+    GLsizei i;
+    snprintf( text, sizeof(text), "envs%x:%u+%d", target, index, count );
+    strcat( runs, text );
+    for (i = 0; i < count * 4; i++) { snprintf( text, sizeof(text), ",%g", params[i] ); strcat( runs, text ); }
+    strcat( runs, " " );
+}
+static const struct opengl_funcs env_funcs = { record_env_parameters }, no_env_funcs = { NULL };
+static struct opengl_context env_context = { { 1 } };
+struct env32 { unsigned int header[2]; PTR32 teb; GLenum target; GLuint index; PTR32 params; GLfloat v[4]; };
+C_ASSERT( sizeof(struct env32) == 40 );
+static unsigned int put_env32( unsigned char *batch, unsigned int at, PTR32 teb32, GLenum target, GLuint index )
+{
+    struct env32 *e = (struct env32 *)(batch + at);
+    unsigned int i;
+    e->header[0] = unix_glProgramEnvParameter4fvARB;
+    e->header[1] = sizeof(*e);
+    e->teb = teb32;
+    e->target = target;
+    e->index = index;
+    e->params = (PTR32)(uintptr_t)e->v;
+    for (i = 0; i < 4; i++) e->v[i] = (GLfloat)(target == GL_VERTEX_PROGRAM_ARB ? 100 : 200) + index + i / 10.0f;
+    return at + sizeof(*e);
+}
+static void want_run( char *want, GLenum target, GLuint index, unsigned int count )
+{
+    char text[64];
+    unsigned int i, j;
+    snprintf( text, sizeof(text), "envs%x:%u+%u", target, index, count );
+    strcat( want, text );
+    for (i = 0; i < count; i++)
+        for (j = 0; j < 4; j++)
+        {
+            snprintf( text, sizeof(text), ",%g", (GLfloat)(target == GL_VERTEX_PROGRAM_ARB ? 100 : 200) + index + i + j / 10.0f );
+            strcat( want, text );
+        }
+    strcat( want, " " );
+}
+/* flush_env_parameter_run at the first entry of a batch: the offset it leaves. */
+static unsigned int run_at_start( unsigned char *batch, unsigned int size )
+{
+    unsigned int offset = 0, func;
+    const void *call = batched_call( batch, size, &offset, &func );
+    assert( call && func == unix_glProgramEnvParameter4fvARB );
+    return flush_env_parameter_run( batch, size, &offset, call ) ? offset : 0;
+}
 
 int main( void )
 {
@@ -431,6 +493,79 @@ int main( void )
             assert( !wow64_flush_calls( &probe ) && !probe.size );
         }
     }
+    /* Doom 3's interaction: its vertex program's 4 to 15, 0 and 1 and its
+     * fragment program's 0 and 1 go as three calls with the same values, and
+     * nothing goes one at a time; 30 in a row as 24 and 6. */
+    {
+        unsigned char *batch = low_calloc( 1, 4096 );
+        struct { PTR32 teb; PTR32 data; UINT32 size; } wow64 = { 0, (PTR32)(uintptr_t)batch, 0 };
+        static char want[8192];
+        unsigned int at = 0;
+
+        teb.glTable = &env_funcs;
+        teb.glContext = &env_context;
+        for (i = 4; i <= 15; i++) at = put_env32( batch, at, 0x1000, GL_VERTEX_PROGRAM_ARB, i );
+        at = put_env32( batch, at, 0x1000, GL_VERTEX_PROGRAM_ARB, 0 );
+        at = put_env32( batch, at, 0x1000, GL_VERTEX_PROGRAM_ARB, 1 );
+        at = put_env32( batch, at, 0x1000, GL_FRAGMENT_PROGRAM_ARB, 0 );
+        at = put_env32( batch, at, 0x1000, GL_FRAGMENT_PROGRAM_ARB, 1 );
+        wow64.size = at;
+        reset();
+        runs[0] = want[0] = 0;
+        assert( !wow64_flush_calls( &wow64 ) && !seen[0] );
+        want_run( want, GL_VERTEX_PROGRAM_ARB, 4, 12 );
+        want_run( want, GL_VERTEX_PROGRAM_ARB, 0, 2 );
+        want_run( want, GL_FRAGMENT_PROGRAM_ARB, 0, 2 );
+        assert( !strcmp( runs, want ) );
+
+        at = 0;
+        for (i = 0; i < 30; i++) at = put_env32( batch, at, 0x1000, GL_VERTEX_PROGRAM_ARB, i );
+        wow64.size = at;
+        runs[0] = want[0] = 0;
+        assert( !wow64_flush_calls( &wow64 ) && !seen[0] );
+        want_run( want, GL_VERTEX_PROGRAM_ARB, 0, 24 );
+        want_run( want, GL_VERTEX_PROGRAM_ARB, 24, 6 );
+        assert( !strcmp( runs, want ) );
+
+        /* A run stops at a gap, another target or another thread's TEB, and
+         * below 24 parameters of a fragment program and 96 of a vertex one:
+         * what is left is not a run, and nothing is sent for it. */
+        runs[0] = 0;
+        at = put_env32( batch, put_env32( batch, put_env32( batch, 0, 0x1000, GL_VERTEX_PROGRAM_ARB, 4 ),
+                                          0x1000, GL_VERTEX_PROGRAM_ARB, 5 ), 0x1000, GL_VERTEX_PROGRAM_ARB, 7 );
+        assert( run_at_start( batch, at ) == 2 * sizeof(struct env32) );
+        assert( !run_at_start( batch + 2 * sizeof(struct env32), sizeof(struct env32) ) );
+        at = put_env32( batch, put_env32( batch, 0, 0x1000, GL_VERTEX_PROGRAM_ARB, 4 ), 0x1000, GL_FRAGMENT_PROGRAM_ARB, 5 );
+        assert( !run_at_start( batch, at ) );
+        at = put_env32( batch, put_env32( batch, 0, 0x1000, GL_VERTEX_PROGRAM_ARB, 4 ), 0x2000, GL_VERTEX_PROGRAM_ARB, 5 );
+        assert( !run_at_start( batch, at ) );
+        at = put_env32( batch, put_env32( batch, put_env32( batch, 0, 0x1000, GL_FRAGMENT_PROGRAM_ARB, 22 ),
+                                          0x1000, GL_FRAGMENT_PROGRAM_ARB, 23 ), 0x1000, GL_FRAGMENT_PROGRAM_ARB, 24 );
+        assert( run_at_start( batch, at ) == 2 * sizeof(struct env32) );
+        assert( !run_at_start( batch + 2 * sizeof(struct env32), sizeof(struct env32) ) );
+        at = put_env32( batch, put_env32( batch, put_env32( batch, 0, 0x1000, GL_VERTEX_PROGRAM_ARB, 94 ),
+                                          0x1000, GL_VERTEX_PROGRAM_ARB, 95 ), 0x1000, GL_VERTEX_PROGRAM_ARB, 96 );
+        assert( run_at_start( batch, at ) == 2 * sizeof(struct env32) );
+        assert( !run_at_start( batch + 2 * sizeof(struct env32), sizeof(struct env32) ) );
+        at = put_env32( batch, put_env32( batch, 0, 0x1000, 2, 4 ), 0x1000, 2, 5 );
+        assert( !run_at_start( batch, at ) );
+        /* Without the call, or in a context without the extension, none is a run. */
+        at = put_env32( batch, put_env32( batch, 0, 0x1000, GL_VERTEX_PROGRAM_ARB, 4 ), 0x1000, GL_VERTEX_PROGRAM_ARB, 5 );
+        assert( run_at_start( batch, at ) == at );
+        teb.glTable = &no_env_funcs;
+        assert( !run_at_start( batch, at ) );
+        teb.glTable = &env_funcs;
+        env_context.extensions[GL_EXT_gpu_program_parameters] = 0;
+        assert( !run_at_start( batch, at ) );
+        env_context.extensions[GL_EXT_gpu_program_parameters] = 1;
+        teb.glContext = NULL;
+        assert( !run_at_start( batch, at ) );
+        teb.glContext = &env_context;
+        runs[0] = want[0] = 0;
+        assert( run_at_start( batch, at ) == at );
+        want_run( want, GL_VERTEX_PROGRAM_ARB, 4, 2 );
+        assert( !strcmp( runs, want ) );
+    }
     /* copy_small: every size a call's parameters and arrays come in, from
      * and to any alignment, as memcpy would, and nothing past it. */
     {
@@ -471,4 +606,4 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-gl-batch-') as directory:
         raise SystemExit(run.stderr.strip()[-3000:])
 print(f'opengl32 call batches: {len(deferred)} deferred thunks; {run.stdout.strip()}; the host runs them in order, with their arrays as made, '
       'across full batches, a missing array, a call made while a batch runs and batching off, refuses broken batches, '
-      'and drops a program environment parameter set to what it holds')
+      'drops a program environment parameter set to what it holds, and sends runs of them as one call')

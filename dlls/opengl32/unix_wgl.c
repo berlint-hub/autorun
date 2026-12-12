@@ -2487,6 +2487,72 @@ static const void *batched_call( const unsigned char *data, unsigned int size, u
     return header + 2;
 }
 
+/* Doom 3 sets an interaction's program environment parameters a call at a
+ * time and in order: its vertex program's 4 to 15, then 0 and 1, then its
+ * fragment program's 0 and 1 (RB_ARB2_DrawInteraction), some sixteen calls
+ * for every surface a light reaches, which the PE side batches and drops
+ * where they would set what is already set. A run of them for consecutive
+ * indices of one target goes to the driver as one glProgramEnvParameters4fvEXT
+ * with the same values: for Mesa one command for the GL thread to take and
+ * run instead of one each. Only below the smallest number of parameters the
+ * specifications allow (96 for a vertex program, 24 for a fragment program),
+ * where no call of the run could have failed alone, and only in a context
+ * that has the call (EXT_gpu_program_parameters, in every compatibility
+ * context of Mesa's). */
+struct wow64_env_parameter
+{
+    PTR32 teb;
+    GLenum target;
+    GLuint index;
+    PTR32 params;
+};
+
+#define ENV_PARAMETER_RUN_MAX 24
+
+static unsigned int env_parameter_limit( GLenum target )
+{
+    if (target == GL_VERTEX_PROGRAM_ARB) return 96;
+    if (target == GL_FRAGMENT_PROGRAM_ARB) return 24;
+    return 0;
+}
+
+/* The run of consecutive environment parameters that first starts, sent as
+ * one call, and offset moved past it; FALSE, with offset left alone, for a
+ * run of one or one that cannot be sent so. */
+static BOOL flush_env_parameter_run( const unsigned char *data, unsigned int size, unsigned int *offset,
+                                     const struct wow64_env_parameter *first )
+{
+    GLfloat values[ENV_PARAMETER_RUN_MAX * 4];
+    unsigned int next = *offset, count = 1, limit = env_parameter_limit( first->target ), at, func;
+    const struct wow64_env_parameter *call;
+    const struct opengl_funcs *funcs;
+    struct opengl_context *ctx;
+    TEB *teb;
+
+    if (!limit || first->index >= limit || !first->params) return FALSE;
+    while (count < ENV_PARAMETER_RUN_MAX && first->index + count < limit)
+    {
+        at = next;
+        if (!(call = batched_call( data, size, &at, &func )) || func != unix_glProgramEnvParameter4fvARB ||
+            at - next < 8 + sizeof(*call) || call->teb != first->teb || call->target != first->target ||
+            call->index != first->index + count || !call->params)
+            break;
+        memcpy( values + 4 * count, ULongToPtr( call->params ), 4 * sizeof(GLfloat) );
+        count++;
+        next = at;
+    }
+    if (count < 2) return FALSE;
+    teb = get_teb64( first->teb );
+    funcs = teb->glTable;
+    if (!funcs || !funcs->p_glProgramEnvParameters4fvEXT || !(ctx = teb->glContext) ||
+        !ctx->extensions[GL_EXT_gpu_program_parameters])
+        return FALSE;
+    memcpy( values, ULongToPtr( first->params ), 4 * sizeof(GLfloat) );
+    funcs->p_glProgramEnvParameters4fvEXT( first->target, first->index, count, values );
+    *offset = next;
+    return TRUE;
+}
+
 /* With FLUSH_CALLS_THEN in its size, the call the program made after the
  * batch follows it in this one unix call, whose status is the call's: the
  * then and then_params fields are there only then, as an opengl32 from before
@@ -2506,7 +2572,7 @@ NTSTATUS wow64_flush_calls( void *args )
         PTR32 then_params;
     } *params = args;
     const unsigned char *data = ULongToPtr( params->data );
-    unsigned int size = params->size & ~FLUSH_CALLS_THEN, offset = 0, func;
+    unsigned int size = params->size & ~FLUSH_CALLS_THEN, offset = 0, start, func;
     const void *call;
     NTSTATUS status;
 
@@ -2518,12 +2584,16 @@ NTSTATUS wow64_flush_calls( void *args )
     if (size % 8) return STATUS_INVALID_PARAMETER;
     while (offset < size)
     {
+        start = offset;
         if (!(call = batched_call( data, size, &offset, &func )))
         {
             ERR( "Invalid batched call at %#x of %#x\n", offset, size );
             if (!(params->size & FLUSH_CALLS_THEN)) return STATUS_INVALID_PARAMETER;
             break;
         }
+        if (func == unix_glProgramEnvParameter4fvARB && offset - start >= 8 + sizeof(struct wow64_env_parameter) &&
+            flush_env_parameter_run( data, size, &offset, call ))
+            continue;
         if ((status = __wine_unix_call_wow64_funcs[func]( (void *)call )))
             WARN( "Batched call %u returned %#x\n", func, (int)status );
     }
