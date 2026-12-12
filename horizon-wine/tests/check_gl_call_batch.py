@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """opengl32's batch of a 32-bit program's state-only calls (make_opengl's
-%deferred_calls, wgl.c's defer_call, unix_wgl.c's wow64_flush_calls).
+%deferred_calls, private.h's defer_call and wgl.c's defer_call_slow, unix_wgl.c's
+wow64_flush_calls).
 
 The thunks of calls that only set the current context's state keep them in a
 batch of the thread's, which crosses the WoW64 unix boundary in one call
@@ -99,7 +100,7 @@ kept = re.findall(r'case unix_(\w+):', private[private.index('static inline BOOL
 assert kept and not [k for k in kept if 'Program' in k or 'List' in k or k in ('glBegin', 'glEnd')], kept
 assert not [k for k in kept if k in deferred], kept
 for name in ('glBegin', 'glEnd', 'glCallList'):
-    assert name in deferred and f'unix_{name}' in wgl[wgl.index('NTSTATUS defer_call('):], name
+    assert name in deferred and f'unix_{name}' in wgl[wgl.index('NTSTATUS defer_call_slow('):], name
 assert not re.search(r'\bWINE_UNIX_CALL\(', thunks)
 assert re.findall(r'WINE_UNIX_CALL\( (\w+)', wgl) == ['unix_flush_calls', 'unix_flush_calls', 'func', 'func',
                                                         'unix_flush_calls'], re.findall(r'WINE_UNIX_CALL\( (\w+)', wgl)
@@ -107,17 +108,40 @@ assert 'if (!call_batch_disabled) probe_call_batch_then();' in wgl
 # The parameters and the array go into the batch by copy_small, not memcpy:
 # ucrtbase's, through the import table, cost more than the copy for a 32-bit
 # program on the Switch, and the compiler is not to make the loop one again.
-defer = wgl[wgl.index('NO_BUILTIN_MEMCPY NTSTATUS defer_call('):]
+defer = wgl[wgl.index('NO_BUILTIN_MEMCPY NTSTATUS defer_call_slow('):]
 defer = defer[:defer.index('\n}\n')]
 assert 'memcpy' not in defer and defer.count('copy_small( ') == 2, defer
 assert 'static inline NO_BUILTIN_MEMCPY void copy_small(' in wgl
 assert '#define NO_BUILTIN_MEMCPY __attribute__((no_builtin("memcpy")))' in wgl
+# The thunk's own half (private.h): only with the sizes known where the thunk
+# is built, room in a batch that is not being run, and not for the calls that
+# forget the program environment parameters; anything else is defer_call_slow's.
+fast = private[private.index('static inline __attribute__((always_inline)) NTSTATUS defer_call( enum unix_funcs func'):]
+fast = fast[:fast.index('\n}\n') + 3]
+for condition in ('!__builtin_constant_p( size )', '!__builtin_constant_p( data_size )', 'size > 64', 'data_size > 64',
+                  'func == unix_glBegin || func == unix_glEnd || func == unix_glCallList', '!batch || batch->flushing',
+                  '(field && !data)', 'need > sizeof(batch->data) - batch->used'):
+    assert condition in fast, condition
+assert fast.count('return defer_call_slow( func, params, size, field, data_size );') == 1
+assert 'copy_small' not in fast and fast.count('__builtin_memcpy( ') == 2
 # The calls' parameters stay at offsets of 8 from the start of the batch.
 assert 'C_ASSERT( offsetof(struct call_batch, data) % 8 == 0 );' in wgl
 
 # --- The PE side and the unix side over a recording host ---------------------
 pe = wgl[wgl.index('#ifndef _WIN64\n\n/* The host reads the batch'):]
 pe = pe[len('#ifndef _WIN64\n'):pe.index('\n#endif\n')]
+# The calls that go to defer_call_slow, counted: those a thunk put into the
+# batch in its own code never do.
+pe = pe.replace('NO_BUILTIN_MEMCPY NTSTATUS defer_call_slow(', 'NO_BUILTIN_MEMCPY NTSTATUS defer_call_slow_counted(')
+pe += r'''
+static unsigned int slow_defers;
+NTSTATUS defer_call_slow( enum unix_funcs func, void *params, unsigned int size, const void *const *field,
+                          unsigned int data_size )
+{
+    slow_defers++;
+    return defer_call_slow_counted( func, params, size, field, data_size );
+}
+'''
 assert '/* WINE_NX_GL_BATCH=0' in pe
 copy = wgl[wgl.index('/* A copy of a few bytes'):wgl.index('static CRITICAL_SECTION wgl_cs;')]
 header = private[private.index('#define WINE_GL_RESERVED_CALL_BATCH'):private.index('#else\n\nstatic inline void flush_calls(void) {}')]
@@ -385,9 +409,15 @@ int main( void )
     error_call();
     assert( !strcmp( seen, "bind1 env7=1,2,3,4 bind2 error error " ) && crossings == 2 );
 
-    /* More than a batch holds: it goes when full, and nothing is lost or reordered. */
+    /* More than a batch holds: it goes when full, and nothing is lost or
+     * reordered; the binds go into the batch in the thunk's own code, but for
+     * the one each time the batch is full. */
     reset();
-    for (i = 0; i < 3000; i++) bind( i );
+    {
+        unsigned int slow = slow_defers;
+        for (i = 0; i < 3000; i++) bind( i );
+        assert( slow_defers - slow == (unsigned int)crossings );
+    }
     flush_calls();
     expected[0] = 0;
     for (i = 0; i < 3000; i++) { char t[16]; snprintf( t, sizeof(t), "bind%u ", i ); strcat( expected, t ); }
@@ -598,7 +628,7 @@ cc = os.environ.get('WINE_NX_HOST_CC') or shutil.which('clang') or 'cc'
 with tempfile.TemporaryDirectory(prefix='wine-nx-gl-batch-') as directory:
     path = pathlib.Path(directory)
     (path / 'test.c').write_text(source)
-    subprocess.run([cc, '-std=gnu11', '-g', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+    subprocess.run([cc, '-std=gnu11', '-g', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-unused-parameter', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     str(path / 'test.c'), '-o', str(path / 'test')], check=True)
     run = subprocess.run([str(path / 'test')], capture_output=True, text=True, timeout=300)
