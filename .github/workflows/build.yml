@@ -234,6 +234,16 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_postfx.c -lEGL -lm -o "$RUNNER_TEMP/gl_postfx"
           "$RUNNER_TEMP/gl_postfx"
 
+      - name: Frame generation for an OpenGL program
+        # A frame made between two of a program's from the motion between them
+        # (source/gl_framegen.h): turns, a still display and crosshair, moving
+        # things and a change of scene, held against the frame halfway, over
+        # llvmpipe as the post-processing above.
+        run: |
+          cd horizon-wine
+          cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"
+          "$RUNNER_TEMP/gl_framegen"
+
       - name: Reports, thread waits and the orchestrator
         # Carafe's diagnostics (PORTING.md, stages 2 and 3): what the [WAITS],
         # [FEX], [FRAMES] and [LATENCY] lines say, what a thread creation at the limit counts, the
@@ -268,7 +278,7 @@ jobs:
           for check in check_thread_creation_wait check_horizon_thread_tls check_horizon_fd_owner \
                        check_shader_affinity check_futex_exit check_orchestrator_setting check_server_pool \
                        check_horizon_suspend check_core_affinity check_yield_backoff check_fps_counter \
-                       check_fpslocker check_wine_mono check_gl_postfx check_screen_fit \
+                       check_fpslocker check_wine_mono check_gl_postfx check_gl_framegen check_screen_fit \
                        check_own_size_windows check_text_edit check_texture_filtering check_low_latency; do
             python3 tests/$check.py > "$RUNNER_TEMP/$check.log" 2>&1 || {
               echo "::error::horizon-wine/tests/$check.py failed: $(grep -m 4 -E 'error|Assertion|Error|never true|data race|failed' "$RUNNER_TEMP/$check.log" | tr '\n' ' ' | cut -c1-900)"

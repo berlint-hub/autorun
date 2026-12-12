@@ -445,6 +445,19 @@ static void test_settings( const char *dir )
     /* Cut short: refused, not half written. */
     assert( !launcher_dxvk_config( &settings, config, 60 ) );
 
+    /* OpenGL frame generation: off unless the file says 1, written only on. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.gl_framegen == 0 );
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "gl-framegen" ) );
+    settings.gl_framegen = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "gl-framegen=1\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.gl_framegen == 1 );
+    load_text( &kv, "gl-framegen=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.gl_framegen == 0 );
+
     snprintf( path, sizeof(path), "%s/game.wine-nx.txt", dir );
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );

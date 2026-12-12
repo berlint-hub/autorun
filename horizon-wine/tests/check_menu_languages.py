@@ -130,10 +130,13 @@ with tempfile.TemporaryDirectory() as temp:
     settings = {(file, key): texts for (file, key, _), texts in by_kind['setting'].items()}
     ids = {(file, key): sid for (file, key, sid) in by_kind['setting']}
     values = by_kind['value']
-    assert len(settings) == 151, len(settings)
+    assert len(settings) == 152, len(settings)
     # Low latency is on with no line in the file, and followed at once.
     assert setting_modes[('program', 'low-latency')] == 'now'
     assert values[('low-latency', '-')][0][EN] == 'Enabled' and values[('low-latency', '0')][0][EN] == 'Disabled'
+    # OpenGL frame generation is off with no line in the file, and followed at once.
+    assert setting_modes[('program', 'gl-framegen')] == 'now'
+    assert values[('gl-framegen', '-')][0][EN] == 'Disabled' and values[('gl-framegen', '1')][0][EN] == 'Enabled'
     assert setting_modes[('keys', 'vibration-button')] == 'now'
     assert setting_modes[('keys', 'vibration-type')] == 'now'
     assert values[('vibration-button', '-1')][0][EN] == 'None'
@@ -307,5 +310,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 151 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 152 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))

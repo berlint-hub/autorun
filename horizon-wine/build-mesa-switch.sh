@@ -27,7 +27,9 @@
 # mesa-switch's own EGL (egl_switch.c): with glthread, which its EGL starts
 # for every context, the GL thread presents the frame and the program's
 # thread goes on with the next; horizon_egl_next_swap_hook, which win32u
-# draws its overlays with (winnx_opengl.c); glBufferData's large data through
+# draws its overlays with (winnx_opengl.c), and horizon_egl_present_from_hook,
+# with which that hook presents the frame frame generation made ahead of the
+# program's (gl_framegen.h); glBufferData's large data through
 # glthread's upload buffer; and queues that signal only a waiting thread. And
 # nvc0's and NVK's samplers take the program's texture filtering settings
 # (forced anisotropy, no trilinear optimization) from NOUVEAU_SWITCH_TEX_ANISO
@@ -43,7 +45,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=808a46240f5685f9179bd3d002533fab44111a7f
+commit=0d3499aede1416adc431ed80f2c8b2d1d73c9013
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"

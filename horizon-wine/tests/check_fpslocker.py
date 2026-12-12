@@ -251,6 +251,7 @@ paths = r'''
 #include "fpslocker.h"
 
 typedef int EGLint;
+typedef int BOOL;
 typedef enum { VK_PRESENT_MODE_IMMEDIATE_KHR = 0, VK_PRESENT_MODE_FIFO_KHR = 2 } VkPresentModeKHR;
 struct opengl_drawable { int interval; };
 struct egl_platform { void *display; };
@@ -293,6 +294,7 @@ static int mock_clock_gettime( clockid_t clock, struct timespec *time )
 #define clock_gettime mock_clock_gettime
 static uint64_t nx_frame_interval;
 ''' + line(gl, 'static EGLint nx_swap_interval_set') + line(gl, 'static uint64_t nx_fps_lock_due;') + \
+    line(gl, 'static BOOL nx_framegen_frame;') + \
     line(gl, 'extern int wine_nx_vsync __attribute__((weak));') + \
     body(gl, 'static EGLint nx_vsync_interval( EGLint game )') + '\n}\n' + \
     body(gl, 'static int nx_fps_lock_frame( struct opengl_drawable *base )') + '\n}\n' + \
@@ -394,6 +396,37 @@ int main(void)
     wine_nx_vsync = -1;
     base.interval = -1;
     assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == 9 && last_interval == 1 );
+
+    /* Frame generation: a swap interval of 1 whatever VSync or FPSLocker's
+     * multiple say, and two refreshes for each of the program's frames, which
+     * keep no target or one of half the panel's rate without waiting; a lower
+     * target waits. Low latency follows a frame of one refresh only. */
+    {
+        unsigned int calls = interval_calls, waited = sleeps;
+
+        nx_framegen_frame = 1;
+        wine_nx_vsync = 0;
+        base.interval = 0;
+        nx_swap_interval_set = 0;
+        assert( nx_fps_lock_frame( &base ) == 2 && interval_calls == calls + 1 && last_interval == 1 );
+        lock( 30, 60 );
+        assert( nx_fps_lock_frame( &base ) == 2 && interval_calls == calls + 1 && sleeps == waited );
+        lock( 20, 60 );
+        now_ns += 1000000000ull;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited );
+        now_ns += 10000000;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 1 && slept_ns == 40000000 );
+        assert( interval_calls == calls + 1 && last_interval == 1 );
+        /* Off again: the program's interval and VSync are back. */
+        nx_framegen_frame = 0;
+        lock( 0, 60 );
+        assert( nx_fps_lock_frame( &base ) == 0 && last_interval == 0 && interval_calls == calls + 2 );
+        wine_nx_vsync = -1;
+        base.interval = -1;
+        assert( nx_fps_lock_frame( &base ) == 1 && last_interval == 1 && interval_calls == calls + 3 );
+        interval_calls = 9;
+        sleeps = waited;
+    }
 
     /* Vulkan: a FIFO swapchain on a panel at the target waits for nothing;
      * any other present mode waits for each frame. */
@@ -547,8 +580,12 @@ assert swap.index('ret = funcs->p_eglSwapBuffers( egl->display, base->surface );
 assert 'extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));' in gl
 frame = body(gl, 'static int nx_fps_lock_frame( struct opengl_drawable *base )')
 assert 'int multiple = fpslocker_swap_interval( target, panel );' in frame
-assert ('multiple ? multiple\n                    : nx_vsync_interval( base->interval != INT_MIN ? '
+assert ('else interval = multiple ? multiple\n                  : nx_vsync_interval( base->interval != INT_MIN ? '
         'abs( base->interval ) : nx_swap_interval_set );') in frame
+# Frame generation: a swap interval of 1, two refreshes a frame (which low
+# latency does not follow), no target or half the panel's rate kept so.
+assert 'if (nx_framegen_frame)\n    {\n        interval = 1;\n        multiple = target <= 0 || multiple == 2;' in frame
+assert 'return nx_framegen_frame ? 2 : interval < 0 ? 1 : interval;' in frame
 assert 'fpslocker_pace( &nx_fps_lock_due, horizon_interrupt_time(), 10000000ull / target )' in frame
 # The VSync setting forces Wine's own interval as it comes too: wined3d's.
 flush = body(gl, 'static void nx_drawable_flush(')

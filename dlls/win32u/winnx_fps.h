@@ -4,9 +4,11 @@
  * (winnx_opengl.c, nx_fps_gl_draw). The only frame rate a game's settings
  * could show was DXVK's HUD, and a game drawn through OpenGL, Wine's own
  * Direct3D among them (Vampire: The Masquerade - Redemption), never passes
- * through DXVK. The label, such as "60 FPS", is in a 5x7 font of its own drawn
- * at three times its size, light on a dark translucent box, in RGBA bytes
- * (glTexImage2D's GL_RGBA, GL_UNSIGNED_BYTE) with the first row at the top.
+ * through DXVK. The label, such as "60 FPS", or with frame generation the
+ * game's rate and the rate shown, such as "30/60 FPS", is in a 5x7 font of
+ * its own drawn at three times its size, light on a dark translucent box, in
+ * RGBA bytes (glTexImage2D's GL_RGBA, GL_UNSIGNED_BYTE) with the first row at
+ * the top.
  */
 #ifndef WINNX_FPS_H
 #define WINNX_FPS_H
@@ -15,7 +17,7 @@
 
 #define WINE_NX_FPS_SCALE  3
 #define WINE_NX_FPS_PAD    6
-#define WINE_NX_FPS_CHARS  8   /* "9999 FPS" */
+#define WINE_NX_FPS_CHARS  13  /* "9999/9999 FPS" */
 #define WINE_NX_FPS_W      (2 * WINE_NX_FPS_PAD + WINE_NX_FPS_CHARS * 6 * WINE_NX_FPS_SCALE - WINE_NX_FPS_SCALE)
 #define WINE_NX_FPS_H      (2 * WINE_NX_FPS_PAD + 7 * WINE_NX_FPS_SCALE)
 /* As a little-endian word: alpha in the top byte, red in the bottom one. */
@@ -42,24 +44,42 @@ static inline const unsigned char *wine_nx_fps_glyph( char c )
     static const unsigned char f[7] = { 0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10 };
     static const unsigned char p[7] = { 0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10 };
     static const unsigned char s[7] = { 0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e };
+    static const unsigned char slash[7] = { 0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10 };
 
     if (c >= '0' && c <= '9') return digits[c - '0'];
     if (c == 'F') return f;
     if (c == 'P') return p;
     if (c == 'S') return s;
+    if (c == '/') return slash;
     return NULL;
 }
 
-/* "fps FPS" into pixels, WINE_NX_FPS_W by WINE_NX_FPS_H; the box is as wide
- * as the text, which width returns, and the rest is left clear. */
-static inline unsigned int wine_nx_fps_draw( unsigned int fps, uint32_t *pixels )
+/* The digits of n, at most 9999, at text + len; the new length. */
+static inline unsigned int wine_nx_fps_digits( char *text, unsigned int len, unsigned int n )
 {
-    char text[WINE_NX_FPS_CHARS], digits[4];
-    unsigned int len = 0, n = 0, width, i, x, y, row, col;
+    char digits[4];
+    unsigned int count = 0;
 
-    if (fps > 9999) fps = 9999;
-    do digits[n++] = '0' + fps % 10; while ((fps /= 10));
-    while (n) text[len++] = digits[--n];
+    if (n > 9999) n = 9999;
+    do digits[count++] = '0' + n % 10; while ((n /= 10));
+    while (count) text[len++] = digits[--count];
+    return len;
+}
+
+/* "fps FPS", or with shown nonzero "fps/shown FPS", into pixels,
+ * WINE_NX_FPS_W by WINE_NX_FPS_H; the box is as wide as the text, which width
+ * returns, and the rest is left clear. */
+static inline unsigned int wine_nx_fps_draw( unsigned int fps, unsigned int shown, uint32_t *pixels )
+{
+    char text[WINE_NX_FPS_CHARS];
+    unsigned int len, width, i, x, y, row, col;
+
+    len = wine_nx_fps_digits( text, 0, fps );
+    if (shown)
+    {
+        text[len++] = '/';
+        len = wine_nx_fps_digits( text, len, shown );
+    }
     text[len++] = ' ';
     text[len++] = 'F';
     text[len++] = 'P';

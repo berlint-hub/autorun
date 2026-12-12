@@ -1812,7 +1812,7 @@ enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_GL_THREAD, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
-    ROW_LOW_LATENCY, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW,
+    ROW_LOW_LATENCY, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
     ROW_ANTI_ALIASING, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS,
     ROW_AUDIO_PROFILE,
@@ -2467,13 +2467,20 @@ static void fex_options_menu( struct launcher *l, struct program *p )
 
 /* Returns 1 when the program is to be started. */
 /* The sections of Game Settings, in the order they stand in the list. */
+/* Frame generation's section: LSFG-VK's rows for Vulkan, and with
+ * mesa-switch's EGL, which presents from its swap hook, the OpenGL frame
+ * generation's (gl_framegen.h, winnx_opengl.c). */
+#if defined(WINE_NX_LSFG) || defined(WINE_NX_MESA_SWITCH)
+#define LAUNCHER_FRAME_GENERATION
+#endif
+
 enum program_section
 {
     SECTION_GENERAL,
     SECTION_EMULATION,
     SECTION_GRAPHICS,
     SECTION_CONTROLS,
-#ifdef WINE_NX_LSFG
+#ifdef LAUNCHER_FRAME_GENERATION
     SECTION_FRAME_GENERATION,
 #endif
     SECTION_DIAGNOSTICS,
@@ -2485,7 +2492,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                              struct launcher_game_settings *game )
 {
     static const char *const sections[] = { "General", "Emulation", "Graphics", "Controls",
-#ifdef WINE_NX_LSFG
+#ifdef LAUNCHER_FRAME_GENERATION
                                             "Frame Generation",
 #endif
                                             "Diagnostics", "Library", "Game Settings" };
@@ -2927,6 +2934,18 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->kind = UI_ROW_SWITCH;
         row->on = !p->settings.texture_hq;
         snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled (high quality)" );
+
+#ifdef WINE_NX_MESA_SWITCH
+        ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation (2x)",
+                 "Makes a frame between each two of an OpenGL game's from the motion between them, Autorun's own, "
+                 "and shows it a refresh ahead of the later one: a game kept at 30 frames a second, as FPSLocker's "
+                 "30 keeps it, is shown at 60. Costs the GPU a few milliseconds a frame and adds about one refresh "
+                 "of latency. The game runs at most at half the screen's rate; VSync stays on and low latency off "
+                 "while it runs. Needs no Lossless.dll, and Carafe's menu turns it on and off as the game runs." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.gl_framegen;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.gl_framegen ? "Enabled" : "Disabled" );
+#endif
 
 #ifdef WINE_NX_LSFG
         runtime_file( l, "lsfg/Lossless.dll", path, sizeof(path) );
@@ -3414,6 +3433,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_LOW_LATENCY:
             p->settings.low_latency = action == UI_ACTION_RESET ? 1 : !p->settings.low_latency;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_GL_FRAMEGEN:
+            p->settings.gl_framegen = action == UI_ACTION_RESET ? 0 : !p->settings.gl_framegen;
             save_program_settings( l, p );
             break;
 

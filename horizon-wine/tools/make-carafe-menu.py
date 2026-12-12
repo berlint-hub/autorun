@@ -486,6 +486,16 @@ def build_menu(horizon_wine: Path) -> str:
         unset="1",
     )
     emit_setting(
+        lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",
+        "OpenGL frame generation",
+        "Makes a frame between each two of an OpenGL game's from the motion between them and shows it a refresh "
+        "ahead, so a game kept at 30 frames a second, as FPSLocker's 30 keeps it, is shown at 60. Costs the GPU "
+        "a few milliseconds a frame and adds about one refresh of latency; VSync stays on and low latency off "
+        "while it runs. Takes effect immediately.",
+        [("-", "Disabled"), ("1", "Enabled")],
+        unset="0",
+    )
+    emit_setting(
         lines, "upscaling", "program", "upscaling", "restart", 0, "-", "-",
         "Upscaling",
         "Scales lower game resolutions to the Switch screen using bilinear filtering, AMD FSR 1.0, or integer scaling.",

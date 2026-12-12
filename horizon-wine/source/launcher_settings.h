@@ -260,6 +260,9 @@ struct launcher_settings
     int lsfg_enabled;
     int lsfg_performance;
     int lsfg_flow;
+    /* Frame generation for an OpenGL program (gl_framegen.h, winnx_opengl.c):
+     * a frame made between each two of its own, shown a refresh ahead. */
+    int gl_framegen;
     int upscaling;
     int upscaling_sharpness;
     int anti_aliasing;  /* drawn over an OpenGL program's frame at its swap (gl_postfx.h) */
@@ -613,6 +616,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->low_latency = launcher_setting_state( kv, "low-latency" ) != 0;
     settings->lsfg_enabled = launcher_setting_state( kv, "lsfg" ) == 1;
     settings->lsfg_performance = launcher_setting_state( kv, "lsfg-performance" ) != 0;
+    settings->gl_framegen = launcher_setting_state( kv, "gl-framegen" ) == 1;
     settings->lsfg_flow = 1;
     if (launcher_kv_get( kv, "lsfg-flow", value, sizeof(value) ))
         for (int i = 0; i < 3; i++)
@@ -725,6 +729,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "lsfg-performance", settings->lsfg_performance ? NULL : "0" ) &&
            launcher_kv_set( kv, "lsfg-flow", settings->lsfg_flow == 1 ? NULL :
                             launcher_lsfg_flow_values[settings->lsfg_flow] ) &&
+           launcher_kv_set( kv, "gl-framegen", settings->gl_framegen ? "1" : NULL ) &&
            launcher_kv_set( kv, "upscaling", settings->upscaling ?
                             launcher_upscaling_values[settings->upscaling] : NULL ) &&
            launcher_kv_set( kv, "upscaling-sharpness", settings->upscaling == 1 && settings->upscaling_sharpness != 2 ?
