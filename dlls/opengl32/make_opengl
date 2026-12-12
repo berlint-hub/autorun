@@ -285,12 +285,16 @@ my %deferred_calls =
      "glMemoryBarrier" => "", "glTextureBarrier" => "", "glTextureBarrierNV" => "", "glBeginQuery" => "",
      "glEndQuery" => "", "glBeginQueryIndexed" => "", "glEndQueryIndexed" => "", "glQueryCounter" => "",
     );
-# Deferred calls that go nowhere when they would set what is already set
-# (private.h, program_env_unchanged): Doom 3's program environment parameters.
+# Calls that go nowhere when they would set what is already set: Doom 3's
+# program environment parameters (private.h, program_env_unchanged), deferred,
+# and its texture priorities (priorities_unchanged), which leave before their
+# object names are looked up.
 my %filtered_calls =
     (
      "glProgramEnvParameter4fvARB" => "program_env_unchanged( target, index, params )",
      "glProgramEnvParameter4fARB" => "program_env_unchanged4( target, index, x, y, z, w )",
+     "glPrioritizeTextures" => "priorities_unchanged( n, priorities )",
+     "glPrioritizeTexturesEXT" => "priorities_unchanged( n, priorities )",
     );
 my %manual_win_thunks =
     (
@@ -1032,6 +1036,11 @@ sub generate_win_thunk($$)
     $ret .= "    int integer;\n" if $get_integer;
     $ret .= "    " . get_func_trace( $name, $func, 1 );
     $ret .= $checks;
+    if (defined $filtered_calls{$name} && !defined $deferred_calls{$name})
+    {
+        die "$name is not a void function" unless is_void_func($func);
+        $ret .= "    if ($filtered_calls{$name}) return;\n";
+    }
     $ret .= $map_args;
     if (defined $deferred_calls{$name})
     {

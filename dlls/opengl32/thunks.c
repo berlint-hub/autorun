@@ -1895,6 +1895,7 @@ void WINAPI glPrioritizeTextures( GLsizei n, const GLuint *textures, const GLflo
     struct glPrioritizeTextures_params args = { .teb = NtCurrentTeb(), .n = n, .priorities = priorities };
     NTSTATUS status;
     TRACE( "n %d, textures %p, priorities %p\n", n, textures, priorities );
+    if (priorities_unchanged( n, priorities )) return;
     textures_tmp = n > 0 ? memdup_objects( n, textures, textures_buf, ARRAY_SIZE(textures_buf) ) : NULL;
     args.textures = n > 0 ? map_context_objects( OBJ_TYPE_TEXTURE, n, textures_tmp ) : NULL;
     if ((status = UNIX_CALL( glPrioritizeTextures, &args ))) WARN( "glPrioritizeTextures returned %#lx\n", status );
@@ -17988,6 +17989,7 @@ static void WINAPI glPrioritizeTexturesEXT( GLsizei n, const GLuint *textures, c
     struct glPrioritizeTexturesEXT_params args = { .teb = NtCurrentTeb(), .n = n, .priorities = priorities };
     NTSTATUS status;
     TRACE( "n %d, textures %p, priorities %p\n", n, textures, priorities );
+    if (priorities_unchanged( n, priorities )) return;
     textures_tmp = n > 0 ? memdup_objects( n, textures, textures_buf, ARRAY_SIZE(textures_buf) ) : NULL;
     args.textures = n > 0 ? map_context_objects( OBJ_TYPE_TEXTURE, n, textures_tmp ) : NULL;
     if ((status = UNIX_CALL( glPrioritizeTexturesEXT, &args ))) WARN( "glPrioritizeTexturesEXT returned %#lx\n", status );

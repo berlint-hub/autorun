@@ -730,6 +730,22 @@ unsigned int wine_nx_syscalls;
 /* Calls per system call id (table << 12 | function), for the runtime's [PROGRESS] line. */
 unsigned int wine_nx_syscall_counts[0x2000];
 static __thread unsigned int wine_nx_syscall_sample;
+
+/* A verbose run's system calls in the log, by id: of each, the first 16 and
+ * then the 32nd, the 64th, the 128th and so on, a line before the call and one
+ * after it; and of those that fail (an NTSTATUS error from ntdll's table), the
+ * same counting their failures, a line each. Every call went to the log before,
+ * two lines each through the log's lock to two files on the card: Doom 3 made
+ * some 200000 in its first half minute, crawled through its start-up, and
+ * showed nothing before the player gave up. */
+static unsigned int wine_nx_syscalls_traced[0x2000], wine_nx_syscalls_failed[0x2000];
+
+static inline unsigned int syscall_trace_turn( unsigned int *count )
+{
+    unsigned int n = __atomic_add_fetch( count, 1, __ATOMIC_RELAXED );
+
+    return n <= 16 || !(n & (n - 1)) ? n : 0;
+}
 void *wine_nx_arm64ec_dispatch_ret;
 
 #ifdef __SWITCH__
@@ -790,8 +806,9 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     ULONG_PTR *handler;
     unsigned int arg_bytes;
     ULONG_PTR result;
-    BOOL trace_syscall = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&
-                         !(table_idx == 1 && func_idx == 1051); /* NtUserGetMessage idle polling */
+    BOOL verbose = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&
+                   !(table_idx == 1 && func_idx == 1051); /* NtUserGetMessage idle polling */
+    unsigned int trace_turn = 0;
 
     if (func_idx >= table->ServiceLimit || !(handler = (ULONG_PTR *)table->ServiceTable[func_idx]))
     {
@@ -799,7 +816,7 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
         return STATUS_INVALID_SYSTEM_SERVICE;
     }
     /* winebox64 reads each x86 syscall's stack arguments through this. */
-    if ((void *)handler == (void *)NtReadVirtualMemory) trace_syscall = FALSE;
+    if ((void *)handler == (void *)NtReadVirtualMemory) verbose = FALSE;
     else if (!(++wine_nx_syscall_sample & 63))
     {
         __atomic_add_fetch( &wine_nx_syscalls, 64, __ATOMIC_RELAXED );
@@ -808,12 +825,12 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
 
     arg_bytes = table->ArgumentTable ? table->ArgumentTable[func_idx] : 0;
 
-    if (trace_syscall)
+    if (verbose && (trace_turn = syscall_trace_turn( &wine_nx_syscalls_traced[syscall_id & 0x1fff] )))
     {
-        char buf[128];
-        snprintf( buf, sizeof(buf), "[SYSCALL] id=0x%04x t=%u f=%u args=%u handler=%p tid=%04x",
+        char buf[144];
+        snprintf( buf, sizeof(buf), "[SYSCALL] id=0x%04x t=%u f=%u args=%u handler=%p tid=%04x call %u",
                   syscall_id, table_idx, func_idx, arg_bytes, handler,
-                  (unsigned)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) );
+                  (unsigned)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), trace_turn );
         wine_nx_runtime_trace( buf );
     }
 
@@ -855,12 +872,21 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
                                            a8,a9,a10,a11,a12,a13,a14,a15);
     }
 
-    if (trace_syscall)
+    if (trace_turn)
     {
         char buf[128];
         snprintf( buf, sizeof(buf), "[SYSCALL] id=0x%04x done status=0x%08x tid=%04x",
                   syscall_id, (unsigned)result,
                   (unsigned)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) );
+        wine_nx_runtime_trace( buf );
+    }
+    else if (verbose && !table_idx && NT_ERROR( (NTSTATUS)result ) &&
+             (trace_turn = syscall_trace_turn( &wine_nx_syscalls_failed[syscall_id & 0x1fff] )))
+    {
+        char buf[128];
+        snprintf( buf, sizeof(buf), "[SYSCALL] id=0x%04x failed status=0x%08x tid=%04x failure %u",
+                  syscall_id, (unsigned)result,
+                  (unsigned)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), trace_turn );
         wine_nx_runtime_trace( buf );
     }
 
