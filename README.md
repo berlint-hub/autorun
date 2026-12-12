@@ -23,7 +23,8 @@ copies to the SD card and start them from Autorun's library.
   to 11 run through [DXVK](https://github.com/doitsujin/dxvk), Direct3D 12
   through [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton).
 - **Frame generation** with [LSFG-VK](https://git.lsfg-vk.dev/lsfg-vk-archive.git),
-  for Vulkan games, with your own copy of Lossless Scaling.
+  for Vulkan games, with your own copy of Lossless Scaling; and Autorun's own,
+  open, for OpenGL games: a game kept at 30 frames a second is shown at 60.
 - **The Windows DLLs games need** are downloaded and kept up to date by the app.
 - **Game fixes**: the app recognises games that need extra setup on the Switch
   and offers their fix before the game starts. See

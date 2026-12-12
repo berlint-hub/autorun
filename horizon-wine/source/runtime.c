@@ -5825,6 +5825,7 @@ int main( int argc, char **argv )
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
         wine_nx_gl_postfx_configure( 0, 0, 0.4f );
+        wine_nx_gl_framegen_configure( 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
         unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
 #endif
@@ -5937,6 +5938,7 @@ int main( int argc, char **argv )
             wine_nx_upscaling_configure( settings.upscaling, launcher_sharpness_values[settings.upscaling_sharpness] );
             wine_nx_gl_postfx_configure( settings.anti_aliasing, settings.upscaling,
                                          launcher_sharpness_values[settings.upscaling_sharpness] );
+            wine_nx_gl_framegen_configure( settings.gl_framegen );
             /* The program's texture filtering: nvc0 and NVK read these for
              * each sampler they make (nv50_state.c, nvk_sampler.c; nxvk's
              * from nxvk-patches/0006), so the program's OpenGL, Direct3D
@@ -6116,6 +6118,11 @@ int main( int argc, char **argv )
     log_line( "[INIT] low latency %s (low-latency)%s", wine_nx_low_latency ? "on" : "off",
               wine_nx_low_latency ? ": an OpenGL frame begins as late as it can still be shown at the next "
               "refresh, one frame queued ahead of the GPU for wined3d and DXVK" : "" );
+#ifdef WINE_NX_MESA_SWITCH
+    log_line( "[INIT] OpenGL frame generation %s (gl-framegen)%s", wine_nx_gl_framegen ? "on" : "off",
+              wine_nx_gl_framegen ? ": a frame made between each two of an OpenGL game's, shown a refresh ahead "
+              "of the later one; VSync on and low latency off while it runs" : "" );
+#endif
     log_line( "[INIT] yield backoff %s (yield-backoff)%s", wine_nx_yield_backoff ? "on" : "off",
               wine_nx_yield_backoff ? ": after 2 ms of quick Sleep(0) or SwitchToThread, each sleeps 100 us" : "" );
     log_line( "[TARGET] %s", target );

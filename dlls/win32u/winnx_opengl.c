@@ -33,6 +33,7 @@
 #include "winnx_fps.h"
 #include "../../horizon-wine/source/fpslocker.h"
 #include "../../horizon-wine/source/gl_postfx.h"
+#include "../../horizon-wine/source/gl_framegen.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wgl);
 
@@ -265,11 +266,13 @@ struct nx_osk_gl
     GLuint cursor_texture;
     GLuint fps_texture;
     unsigned int fps_shown;  /* the rate the texture holds, plus one; 0 for none */
+    unsigned int fps_shown_made;  /* and the rate of frames shown with it, made ones too; 0 for none */
     BOOL menu_failed;
     int width, height;
     unsigned int generation;
     void *pixels;
     struct gl_postfx postfx;  /* the program's own names for its post-processing */
+    struct gl_framegen framegen;  /* and for frame generation, with the frames it keeps */
 };
 static struct nx_osk_gl nx_osk_gl[8];
 static unsigned int nx_osk_gl_next;
@@ -525,21 +528,28 @@ static void nx_cursor_gl_draw( struct nx_osk_gl *osk, int cx, int cy, EGLint wid
     nx_quad_gl_draw( osk, osk->cursor_texture, draw_x, draw_y, draw_w, draw_h, height );
 }
 
-/* The frame rate over the last half second, from the screen's swaps; all of it
+/* The frame rate over the last half second, from the screen's swaps, and with
+ * frame generation the rate of the frames shown, made ones too; all of it
  * under nx_osk_gl_lock. */
 static unsigned long long nx_fps_since;
-static unsigned int nx_fps_frames, nx_fps_value;
+static unsigned int nx_fps_frames, nx_fps_value, nx_fps_presents, nx_fps_shown;
 static BOOL nx_fps_logged;
 
-static void nx_fps_count( void )
+/* A swap of the program's, which showed presents frames (2 with one made). */
+static void nx_fps_count( unsigned int presents )
 {
-    unsigned long long now = horizon_interrupt_time();
+    unsigned long long now = horizon_interrupt_time(), half;
 
     if (!nx_fps_since) nx_fps_since = now;
     nx_fps_frames++;
+    nx_fps_presents += presents;
     if (now - nx_fps_since < 5000000) return;
-    nx_fps_value = (unsigned int)((nx_fps_frames * 10000000ull + (now - nx_fps_since) / 2) / (now - nx_fps_since));
-    nx_fps_frames = 0;
+    half = (now - nx_fps_since) / 2;
+    nx_fps_value = (unsigned int)((nx_fps_frames * 10000000ull + half) / (now - nx_fps_since));
+    /* Shown only while it differs: "30/60 FPS". */
+    nx_fps_shown = nx_fps_presents != nx_fps_frames ?
+                   (unsigned int)((nx_fps_presents * 10000000ull + half) / (now - nx_fps_since)) : 0;
+    nx_fps_frames = nx_fps_presents = 0;
     nx_fps_since = now;
 }
 
@@ -563,13 +573,14 @@ static void nx_fps_gl_draw( struct nx_osk_gl *osk, EGLint height )
                                GL_UNSIGNED_BYTE, NULL );
         osk->fps_shown = 0;
     }
-    if (osk->fps_shown != nx_fps_value + 1)
+    if (osk->fps_shown != nx_fps_value + 1 || osk->fps_shown_made != nx_fps_shown)
     {
-        wine_nx_fps_draw( nx_fps_value, pixels );
+        wine_nx_fps_draw( nx_fps_value, nx_fps_shown, pixels );
         funcs->p_glBindTexture( GL_TEXTURE_2D, osk->fps_texture );
         funcs->p_glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, WINE_NX_FPS_W, WINE_NX_FPS_H, GL_RGBA,
                                   GL_UNSIGNED_BYTE, pixels );
         osk->fps_shown = nx_fps_value + 1;
+        osk->fps_shown_made = nx_fps_shown;
     }
     if (h < 1) h = 1;
     if (nx_quad_gl_draw( osk, osk->fps_texture, margin, margin, WINE_NX_FPS_W * h / WINE_NX_FPS_H, h, height ) &&
@@ -588,6 +599,7 @@ struct nx_osk_target
     EGLint width, height;
     SIZE picture;  /* FSR's upscaling: the program's picture in the surface's corner; 0 for all of it */
     BOOL render_scaled;  /* the picture is drawn smaller under a render resolution: EASU enlarges it anyway */
+    BOOL framegen;  /* a frame made between this one and the one before goes to the screen first */
 };
 
 /* win32u's opengl.c: the render resolution forced on the program (gl_render_scale.h). */
@@ -681,6 +693,90 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
     }
 }
 
+/* Frame generation (gl_framegen.h), from the program's setting (runtime.c),
+ * which Carafe's menu changes while it runs: between each two frames of the
+ * screen, a frame of the moment halfway, made from the motion between them,
+ * presented a refresh ahead of the later one. A game kept at half the
+ * screen's rate, 30 frames a second on its 60 Hz, is shown at 60. Drawn in
+ * the swap's hook after the post-processing, the overlays over both frames
+ * (nx_osk_draw_gl), and presented from the hook (mesa-switch's
+ * horizon_egl_present_from_hook, which nxvk's EGL does not have: no frames
+ * made there). The swap interval is then 1 whatever VSync says, each frame of
+ * the program's being shown for two refreshes (nx_fps_lock_frame), and low
+ * latency gives way: it would count the made frame as one of the program's. */
+int wine_nx_gl_framegen;
+extern int horizon_egl_present_from_hook( void ) __attribute__((weak));
+extern void horizon_egl_next_swap_hook( void (*hook)(void *), void *data ) __attribute__((weak));
+
+void wine_nx_gl_framegen_configure( int enabled )
+{
+    __atomic_store_n( &wine_nx_gl_framegen, enabled != 0, __ATOMIC_RELAXED );
+}
+
+/* On for the screen's next frame: the setting, and an EGL that presents from
+ * its swap hook (said once when it cannot). The swapping thread's, as is
+ * nx_framegen_frame: the frame it set the hook up for gets one made
+ * (nx_osk_draw), for nx_fps_lock_frame to pace. */
+static BOOL nx_framegen_frame;
+
+static BOOL nx_framegen_wanted( void )
+{
+    static BOOL told, was_on;
+    BOOL on = __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED );
+
+    if (on != was_on)
+    {
+        was_on = on;
+        nx_log( "[NXGL] frame generation %s", on ? "on: a swap interval of 1, two refreshes for each of the "
+                "program's frames, and low latency off while it runs" : "off" );
+    }
+    if (!on) return FALSE;
+    if (horizon_egl_next_swap_hook && horizon_egl_present_from_hook) return TRUE;
+    if (!told)
+    {
+        told = TRUE;
+        nx_log( "[NXGL] frame generation off: this runtime's Mesa cannot present from its swap hook" );
+    }
+    return FALSE;
+}
+
+/* With nx_osk_gl_lock held in the swap's hook, the program's context current,
+ * after the post-processing: the frame in the back buffer kept, and with one
+ * before it, the frame halfway drawn in its place, for the caller to draw the
+ * overlays over and present. TRUE when the back buffer holds a made frame. */
+static BOOL nx_framegen_draw( struct nx_osk_gl *osk, EGLint width, EGLint height )
+{
+    static BOOL logged, failed_logged;
+    char error[256];
+
+    if (nx_postfx_loaded < 0) return FALSE;
+    if (!nx_postfx_loaded)
+    {
+        nx_postfx_loaded = gl_postfx_load( &nx_postfx_funcs, nx_postfx_get ) ? 1 : -1;
+        if (nx_postfx_loaded < 0)
+        {
+            nx_log( "[NXGL] frame generation off: the OpenGL driver lacks what it needs" );
+            return FALSE;
+        }
+    }
+    if (gl_framegen_generate( &nx_postfx_funcs, &osk->framegen, width, height, error, sizeof(error) ))
+    {
+        if (!logged)
+        {
+            logged = TRUE;
+            nx_log( "[NXGL] frame generation: a frame made between each two of the program's, %dx%d, shown a "
+                    "refresh ahead of the later one", (int)width, (int)height );
+        }
+        return TRUE;
+    }
+    if (error[0] && !failed_logged)
+    {
+        failed_logged = TRUE;
+        nx_log( "[NXGL] frame generation off for this context: %s", error );
+    }
+    return FALSE;
+}
+
 static void nx_osk_draw_hook( void *data )
 {
     nx_osk_draw_gl( data );
@@ -708,8 +804,11 @@ static void nx_osk_draw( struct opengl_drawable *base )
     BOOL cursor_on = !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
+    BOOL framegen = nx_framegen_wanted();
 
-    if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx) return;
+    nx_framegen_frame = FALSE;
+    if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && !framegen)
+        return;
     if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &target.width ) ||
         !funcs->p_eglQuerySurface( egl->display, base->surface, EGL_HEIGHT, &target.height ) ||
         !(target.context = funcs->p_eglGetCurrentContext()))
@@ -723,12 +822,14 @@ static void nx_osk_draw( struct opengl_drawable *base )
         target.picture = base->render_size;
         target.render_scaled = TRUE;
     }
+    target.framegen = framegen;  /* only with the hook: nx_framegen_wanted */
     if (horizon_egl_next_swap_hook)
     {
         struct nx_osk_target *slot = &targets[next_target++ % ARRAY_SIZE(targets)];
 
         *slot = target;
         horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );
+        nx_framegen_frame = framegen;
         return;
     }
     nx_osk_draw_gl( &target );
@@ -750,16 +851,17 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.cx) || target->render_scaled;
+    BOOL framegen = target->framegen, made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
     {
         overlay_visible = FALSE;
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;
 
     pthread_mutex_lock( &nx_osk_gl_lock );
     if (!__atomic_load_n( &p_glBlitFramebuffer, __ATOMIC_ACQUIRE ))
@@ -795,84 +897,91 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     }
     /* The game's picture first; the overlays go over it untouched. */
     if (postfx_on) nx_postfx_draw( osk, width, height, target->picture, target->render_scaled );
+    /* With frame generation the frame made halfway takes its place, and the
+     * program's, kept, follows it. Off, the frames kept are let go of, and
+     * turned on again it starts over. */
+    if (framegen) made = nx_framegen_draw( osk, width, height );
+    else if (osk->framegen.frames) gl_framegen_reset( &osk->framegen );
+    /* Every swap counts, and the frames it showed. */
+    if (fps_on) nx_fps_count( made ? 2 : 1 );
 
-    funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &read_fb );
-    funcs->p_glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb );
-    funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &texture );
-    funcs->p_glGetIntegerv( GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer );
-    funcs->p_glGetIntegerv( GL_UNPACK_ROW_LENGTH, &row_length );
-    funcs->p_glGetIntegerv( GL_UNPACK_SKIP_PIXELS, &skip_pixels );
-    funcs->p_glGetIntegerv( GL_UNPACK_SKIP_ROWS, &skip_rows );
-    funcs->p_glGetIntegerv( GL_UNPACK_ALIGNMENT, &alignment );
-    scissor = funcs->p_glIsEnabled( GL_SCISSOR_TEST );
-    srgb = funcs->p_glIsEnabled( GL_FRAMEBUFFER_SRGB );
-
-    p_glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
-    funcs->p_glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
-    funcs->p_glPixelStorei( GL_UNPACK_SKIP_PIXELS, 0 );
-    funcs->p_glPixelStorei( GL_UNPACK_SKIP_ROWS, 0 );
-    funcs->p_glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
-
-    if (overlay_visible)
+    /* The overlays over the frame made, if there is one, and over the
+     * program's after it. */
+    for (;;)
     {
-        /* Names the program deleted, or a context that took an old one's place. */
-        if (!osk->texture || !funcs->p_glIsTexture( osk->texture ) || !p_glIsFramebuffer( osk->framebuffer ))
-        {
-            funcs->p_glGenTextures( 1, &osk->texture );
-            p_glGenFramebuffers( 1, &osk->framebuffer );
-            osk->width = osk->height = 0;
-        }
-        funcs->p_glBindTexture( GL_TEXTURE_2D, osk->texture );
-        if (osk->width != frame.width || osk->height != frame.height)
-        {
-            free( osk->pixels );
-            osk->pixels = malloc( (size_t)frame.width * frame.height * 4 );
-            funcs->p_glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, frame.width, frame.height, 0, GL_BGRA,
-                                   GL_UNSIGNED_BYTE, NULL );
-            funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
-            funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
-            osk->width = frame.width;
-            osk->height = frame.height;
-            osk->generation = 0;
-        }
-        if (osk->pixels && osk->generation != frame.generation &&
-            (osk->generation = wine_nx_osk_copy( width, height, osk->pixels, frame.width * 4, 0 )))
-            funcs->p_glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, frame.width, frame.height, GL_BGRA, GL_UNSIGNED_BYTE,
-                                      osk->pixels );
-        if (osk->generation)
-        {
-            BOOL drawn;
+        funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &read_fb );
+        funcs->p_glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb );
+        funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &texture );
+        funcs->p_glGetIntegerv( GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer );
+        funcs->p_glGetIntegerv( GL_UNPACK_ROW_LENGTH, &row_length );
+        funcs->p_glGetIntegerv( GL_UNPACK_SKIP_PIXELS, &skip_pixels );
+        funcs->p_glGetIntegerv( GL_UNPACK_SKIP_ROWS, &skip_rows );
+        funcs->p_glGetIntegerv( GL_UNPACK_ALIGNMENT, &alignment );
+        scissor = funcs->p_glIsEnabled( GL_SCISSOR_TEST );
+        srgb = funcs->p_glIsEnabled( GL_FRAMEBUFFER_SRGB );
 
-            p_glBindFramebuffer( GL_READ_FRAMEBUFFER, osk->framebuffer );
-            p_glFramebufferTexture2D( GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, osk->texture, 0 );
+        p_glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
+        funcs->p_glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
+        funcs->p_glPixelStorei( GL_UNPACK_SKIP_PIXELS, 0 );
+        funcs->p_glPixelStorei( GL_UNPACK_SKIP_ROWS, 0 );
+        funcs->p_glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
+
+        if (overlay_visible)
+        {
+            /* Names the program deleted, or a context that took an old one's place. */
+            if (!osk->texture || !funcs->p_glIsTexture( osk->texture ) || !p_glIsFramebuffer( osk->framebuffer ))
+            {
+                funcs->p_glGenTextures( 1, &osk->texture );
+                p_glGenFramebuffers( 1, &osk->framebuffer );
+                osk->width = osk->height = 0;
+            }
+            funcs->p_glBindTexture( GL_TEXTURE_2D, osk->texture );
+            if (osk->width != frame.width || osk->height != frame.height)
+            {
+                free( osk->pixels );
+                osk->pixels = malloc( (size_t)frame.width * frame.height * 4 );
+                funcs->p_glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, frame.width, frame.height, 0, GL_BGRA,
+                                       GL_UNSIGNED_BYTE, NULL );
+                funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+                funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+                osk->width = frame.width;
+                osk->height = frame.height;
+                osk->generation = 0;
+            }
+            if (osk->pixels && osk->generation != frame.generation &&
+                (osk->generation = wine_nx_osk_copy( width, height, osk->pixels, frame.width * 4, 0 )))
+                funcs->p_glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, frame.width, frame.height, GL_BGRA, GL_UNSIGNED_BYTE,
+                                          osk->pixels );
+            if (osk->generation)
+            {
+                BOOL drawn;
+
+                p_glBindFramebuffer( GL_READ_FRAMEBUFFER, osk->framebuffer );
+                p_glFramebufferTexture2D( GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, osk->texture, 0 );
+                p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
+                if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );
+                if (srgb) funcs->p_glDisable( GL_FRAMEBUFFER_SRGB );
+                drawn = wine_nx_osk_translucent && wine_nx_osk_translucent() && nx_menu_gl_draw( osk, &frame, height );
+                /* The picture's first row is its top; the window's first is its bottom. */
+                if (!drawn)
+                    p_glBlitFramebuffer( 0, 0, frame.width, frame.height, frame.x, height - frame.y,
+                                         frame.x + frame.width, height - frame.y - frame.height, GL_COLOR_BUFFER_BIT, GL_NEAREST );
+                if (scissor) funcs->p_glEnable( GL_SCISSOR_TEST );
+                if (srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );
+                __atomic_store_n( &nx_osk_shown, TRUE, __ATOMIC_RELEASE );
+            }
+        }
+        else if (cursor_on)
+        {
             p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
             if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );
             if (srgb) funcs->p_glDisable( GL_FRAMEBUFFER_SRGB );
-            drawn = wine_nx_osk_translucent && wine_nx_osk_translucent() && nx_menu_gl_draw( osk, &frame, height );
-            /* The picture's first row is its top; the window's first is its bottom. */
-            if (!drawn)
-                p_glBlitFramebuffer( 0, 0, frame.width, frame.height, frame.x, height - frame.y,
-                                     frame.x + frame.width, height - frame.y - frame.height, GL_COLOR_BUFFER_BIT, GL_NEAREST );
+            nx_cursor_gl_draw( osk, cursor_x, cursor_y, width, height );
             if (scissor) funcs->p_glEnable( GL_SCISSOR_TEST );
             if (srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );
-            __atomic_store_n( &nx_osk_shown, TRUE, __ATOMIC_RELEASE );
         }
-    }
-    else if (cursor_on)
-    {
-        p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
-        if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );
-        if (srgb) funcs->p_glDisable( GL_FRAMEBUFFER_SRGB );
-        nx_cursor_gl_draw( osk, cursor_x, cursor_y, width, height );
-        if (scissor) funcs->p_glEnable( GL_SCISSOR_TEST );
-        if (srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );
-    }
-    /* Every swap counts; the label stays out of the way of a menu or the
-     * keyboard. */
-    if (fps_on)
-    {
-        nx_fps_count();
-        if (!overlay_visible)
+        /* The label stays out of the way of a menu or the keyboard. */
+        if (fps_on && !overlay_visible)
         {
             p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
             if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );
@@ -881,16 +990,23 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
             if (scissor) funcs->p_glEnable( GL_SCISSOR_TEST );
             if (srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );
         }
-    }
 
-    p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read_fb );
-    p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, draw_fb );
-    funcs->p_glBindTexture( GL_TEXTURE_2D, texture );
-    p_glBindBuffer( GL_PIXEL_UNPACK_BUFFER, unpack_buffer );
-    funcs->p_glPixelStorei( GL_UNPACK_ROW_LENGTH, row_length );
-    funcs->p_glPixelStorei( GL_UNPACK_SKIP_PIXELS, skip_pixels );
-    funcs->p_glPixelStorei( GL_UNPACK_SKIP_ROWS, skip_rows );
-    funcs->p_glPixelStorei( GL_UNPACK_ALIGNMENT, alignment );
+        p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read_fb );
+        p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, draw_fb );
+        funcs->p_glBindTexture( GL_TEXTURE_2D, texture );
+        p_glBindBuffer( GL_PIXEL_UNPACK_BUFFER, unpack_buffer );
+        funcs->p_glPixelStorei( GL_UNPACK_ROW_LENGTH, row_length );
+        funcs->p_glPixelStorei( GL_UNPACK_SKIP_PIXELS, skip_pixels );
+        funcs->p_glPixelStorei( GL_UNPACK_SKIP_ROWS, skip_rows );
+        funcs->p_glPixelStorei( GL_UNPACK_ALIGNMENT, alignment );
+        if (!made) break;
+        made = FALSE;
+        /* The made frame goes to the screen, and the program's into the back
+         * buffer the present left; a present that failed loses the surface,
+         * which the swap says. */
+        if (!horizon_egl_present_from_hook()) break;
+        gl_framegen_restore( &nx_postfx_funcs, &osk->framegen );
+    }
     pthread_mutex_unlock( &nx_osk_gl_lock );
 }
 
@@ -923,8 +1039,12 @@ static void nx_screen_clear( void )
  * the swap interval that many refreshes; otherwise the frame waits for its
  * time. With no target the program's own interval is back (INT_MIN until Wine
  * first set one: the surface's is left as it is), as the VSync setting has it
- * (nx_vsync_interval). Returns the frame's swap interval, 1 when it was never
- * set (EGL's own), or 0 when FPSLocker made it wait for its time. */
+ * (nx_vsync_interval). With frame generation the swap interval is 1 whatever
+ * VSync says, and each of the program's frames takes two refreshes, the made
+ * frame's and its own: no target, or one of half the panel's rate, is kept
+ * by those; a lower one by waiting. Returns the refreshes the frame takes,
+ * its swap interval (1 when it was never set: EGL's own) or 2 with frame
+ * generation, or 0 when FPSLocker made it wait for its time. */
 static uint64_t nx_fps_lock_due;  /* 100 ns */
 
 static int nx_fps_lock_frame( struct opengl_drawable *base )
@@ -932,10 +1052,16 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     int target = &wine_nx_fps_lock_target ? __atomic_load_n( &wine_nx_fps_lock_target, __ATOMIC_ACQUIRE ) : 0;
     int panel = &wine_nx_fps_lock_panel ? __atomic_load_n( &wine_nx_fps_lock_panel, __ATOMIC_RELAXED ) : 0;
     int multiple = fpslocker_swap_interval( target, panel );
-    EGLint interval = multiple ? multiple
-                    : nx_vsync_interval( base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set );
+    EGLint interval;
     unsigned long long wait;
 
+    if (nx_framegen_frame)
+    {
+        interval = 1;
+        multiple = target <= 0 || multiple == 2;
+    }
+    else interval = multiple ? multiple
+                  : nx_vsync_interval( base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set );
     if (interval >= 0 && interval != nx_swap_interval_set)
     {
         funcs->p_eglSwapInterval( egl->display, interval );
@@ -944,7 +1070,7 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     if (target <= 0 || multiple)
     {
         nx_fps_lock_due = 0;
-        return interval < 0 ? 1 : interval;
+        return nx_framegen_frame ? 2 : interval < 0 ? 1 : interval;
     }
     if ((wait = fpslocker_pace( &nx_fps_lock_due, horizon_interrupt_time(), 10000000ull / target )))
     {

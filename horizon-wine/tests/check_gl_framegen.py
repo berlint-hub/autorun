@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Frame generation for an OpenGL program (source/gl_framegen.h).
+
+The passes themselves run over Mesa in tests/gl_framegen.c; this holds how
+they are reached: the program's setting to the runtime and Carafe's menu, the
+runtime to win32u, win32u making the frame in the swap's hook after the
+post-processing and presenting it from there (mesa-switch's
+horizon_egl_present_from_hook) under the overlays, ahead of the program's,
+and the pacing that goes with it.
+"""
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
+wine = root / 'horizon-wine'
+
+
+def body(text, start):
+    """A function's text, from its definition (not a declaration) to its end."""
+    at = text.index(start + '\n{') if start.endswith(')') else text.index(start)
+    return text[at:text.index('\n}\n', at)]
+
+
+framegen = (wine / 'source/gl_framegen.h').read_text()
+# Self-contained but for the post-processing's entry points and helpers.
+assert '#include "gl_postfx.h"' in framegen and '#include <GL' not in framegen
+for name in ('gl_framegen_luma4', 'gl_framegen_down', 'gl_framegen_search', 'gl_framegen_still',
+             'gl_framegen_cut', 'gl_framegen_interpolate'):
+    assert f'static const char {name}[] =' in framegen, name
+# Bilateral matching on the moment halfway: the earlier frame at p - v/2, the
+# later at p + v/2.
+assert 'texture(earlier, p - h), b = texture(later, p + h)' in framegen
+assert 'vec2 pa = uv - 0.5 * v, pb = uv + 0.5 * v;' in framegen
+# What stays still over the scene is left out of the motion and kept still.
+assert 'float w = (1.0 - a.a) * (1.0 - b.a);' in framegen
+assert 'if (plain_e < still.x && texture(stillness, uv).r > 0.99)' in framegen
+# A change of scene gives the plain mean.
+assert 'texelFetch(cut, ivec2(0), 0).r' in framegen
+# The order of the passes: the pyramid, the motion, the stillness, the
+# verdict, the frame halfway into the back buffer.
+generate = body(framegen, 'static int gl_framegen_generate( const struct gl_postfx_funcs *f, struct gl_framegen *fg, int width, int height,')
+order = ['gl_framegen_pyramid( f, fg, fg->newest );', 'gl_framegen_motion( f, fg );',
+         'gl_framegen_draw( f, fg->stillness, fg->still_fb[!fg->still_newest], width, height );',
+         'gl_framegen_draw( f, fg->cut_check, fg->cut_fb, 1, 1 );',
+         'gl_framegen_draw( f, fg->interpolate, 0, width, height );']
+assert [generate.index(o) for o in order] == sorted(generate.index(o) for o in order)
+# The program's frame copied from the back buffer first, its state saved and
+# put back around everything; units 1 to 4 kept too.
+assert generate.index('gl_framegen_save( f, &saved );') < generate.index('f->ReadBuffer( GLPFX_BACK );')
+assert generate.rstrip().endswith('return made;') and 'gl_framegen_restore_state( f, &saved );\n    return made;' in generate
+save = body(framegen, 'static void gl_framegen_save(')
+assert 'for (unsigned int i = 1; i < GLFG_UNITS; i++)' in save and 'GLPFX_SAMPLER_BINDING' in save
+assert '#define GLFG_UNITS         5' in framegen
+# Names the program deleted, or a new size, start the frames over.
+targets = body(framegen, 'static void gl_framegen_targets(')
+assert 'if (resized || lost) fg->frames = fg->fields = fg->stills = 0;' in targets
+# No pass reads a texture it draws into.
+motion = body(framegen, 'static void gl_framegen_motion(')
+assert 'unsigned int spare = fg->luma[earlier][GLFG_LEVELS - 1];' in motion
+
+winnx = (root / 'dlls/win32u/winnx_opengl.c').read_text()
+assert '#include "../../horizon-wine/source/gl_framegen.h"' in winnx
+assert 'struct gl_framegen framegen;' in winnx and 'BOOL framegen;' in winnx
+configure = body(winnx, 'void wine_nx_gl_framegen_configure( int enabled )')
+assert '__atomic_store_n( &wine_nx_gl_framegen, enabled != 0, __ATOMIC_RELAXED );' in configure
+# Only where the swap's hook can present: mesa-switch's EGL, not nxvk's.
+assert 'extern int horizon_egl_present_from_hook( void ) __attribute__((weak));' in winnx
+wanted = body(winnx, 'static BOOL nx_framegen_wanted( void )')
+assert 'if (horizon_egl_next_swap_hook && horizon_egl_present_from_hook) return TRUE;' in wanted
+# The program's thread: the hook every frame while it is on, and the pacing
+# told this frame gets one.
+setup = body(winnx, 'static void nx_osk_draw( struct opengl_drawable *base )')
+assert setup.index('nx_framegen_frame = FALSE;') < setup.index('return;')
+assert 'target.framegen = framegen;' in setup
+assert setup.index('horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );') < setup.index('nx_framegen_frame = framegen;')
+# The hook: after the post-processing, the frame made; the overlays over it;
+# presented; the program's frame back and the overlays over it again.
+draw = body(winnx, 'static void nx_osk_draw_gl( const struct nx_osk_target *target )')
+at = draw.index('if (framegen) made = nx_framegen_draw( osk, width, height );')
+assert draw.index('nx_postfx_draw( osk, width, height, target->picture, target->render_scaled );') < at
+assert 'else if (osk->framegen.frames) gl_framegen_reset( &osk->framegen );' in draw
+loop = draw[draw.index('    for (;;)\n'):]
+assert loop.index('nx_fps_gl_draw( osk, height );') < loop.index('if (!made) break;') < \
+    loop.index('if (!horizon_egl_present_from_hook()) break;') < \
+    loop.index('gl_framegen_restore( &nx_postfx_funcs, &osk->framegen );')
+assert draw.index('pthread_mutex_lock( &nx_osk_gl_lock );') < at < draw.rindex('pthread_mutex_unlock( &nx_osk_gl_lock );')
+made = body(winnx, 'static BOOL nx_framegen_draw( struct nx_osk_gl *osk, EGLint width, EGLint height )')
+assert 'gl_framegen_generate( &nx_postfx_funcs, &osk->framegen, width, height, error, sizeof(error) )' in made
+# Pacing: a swap interval of 1 and two refreshes a frame; low latency, which
+# would count the made frame as the program's, off while it runs.
+lock = body(winnx, 'static int nx_fps_lock_frame( struct opengl_drawable *base )')
+assert 'return nx_framegen_frame ? 2 : interval < 0 ? 1 : interval;' in lock
+swap = body(winnx, 'static BOOL nx_drawable_swap( struct opengl_drawable *base )')
+assert swap.index('nx_osk_draw( base );') < swap.index('interval = nx_fps_lock_frame( base );')
+low_latency = (wine / 'source/low_latency.c').read_text()
+assert '&& interval == 1;' in body(low_latency, 'void wine_nx_low_latency_frame( int interval )')
+
+# mesa-switch's EGL at a commit with the present from the hook.
+mesa = (wine / 'build-mesa-switch.sh').read_text()
+assert 'horizon_egl_present_from_hook' in mesa
+assert re.search(r'^commit=[0-9a-f]{40}$', mesa, re.M)
+assert not re.search(r'^commit=808a46240f5685f9179bd3d002533fab44111a7f$', mesa, re.M)
+
+# The setting: the program's file, the runtime, Carafe's menu at once.
+settings = (wine / 'source/launcher_settings.h').read_text()
+assert 'settings->gl_framegen = launcher_setting_state( kv, "gl-framegen" ) == 1;' in settings
+assert 'launcher_kv_set( kv, "gl-framegen", settings->gl_framegen ? "1" : NULL )' in settings
+config = (wine / 'source/graphics_config.h').read_text()
+assert 'void wine_nx_gl_framegen_configure(int enabled);' in config
+runtime = (wine / 'source/runtime.c').read_text()
+assert runtime.index('wine_nx_gl_postfx_configure( 0, 0, 0.4f );\n        wine_nx_gl_framegen_configure( 0 );') < \
+    runtime.index('wine_nx_gl_framegen_configure( settings.gl_framegen );')
+assert '[INIT] OpenGL frame generation %s (gl-framegen)%s' in runtime
+launcher = (wine / 'source/launcher.c').read_text()
+assert '#if defined(WINE_NX_LSFG) || defined(WINE_NX_MESA_SWITCH)\n#define LAUNCHER_FRAME_GENERATION' in launcher
+assert 'ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation (2x)",' in launcher
+assert 'p->settings.gl_framegen = action == UI_ACTION_RESET ? 0 : !p->settings.gl_framegen;' in launcher
+carafe = (wine / 'source/carafe_settings.c').read_text()
+assert 'extern void wine_nx_gl_framegen_configure(int enabled) __attribute__((weak));' in carafe
+live = carafe[carafe.index('} else if (strcasecmp(setting->key, "gl-framegen") == 0) {'):]
+live = live[:live.index('    }\n}\n')]
+assert 'wine_nx_gl_framegen_configure(on);' in live
+menu = (wine / 'tools/make-carafe-menu.py').read_text()
+assert 'lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",' in menu
+
+ci = (root / '.github/workflows/build.yml').read_text()
+assert 'tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"' in ci
+print('OpenGL frame generation: the passes and their state, the swap hook making and presenting the frame under '
+      'the overlays, pacing and low latency, the mesa-switch commit, the setting, the runtime and Carafe\'s menu')

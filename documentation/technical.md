@@ -330,6 +330,32 @@ this runs on Mesa's GL thread, in the swap's hook. `[NXGL] post-processing
 over the frame at its swap` says which passes run, from what size to what.
 `tests/gl_postfx.c` runs the passes over Mesa's llvmpipe on the host.
 
+A game's OpenGL frame generation setting (`gl-framegen`, also in Carafe's
+menu while it runs) makes a frame between each two of an OpenGL game's and
+shows it a refresh ahead of the later one (`horizon-wine/source/gl_framegen.h`,
+called from the same swap hook, after the post-processing and under the
+overlays). Each frame is copied into one of two textures, a pyramid of its
+colour made from a quarter of its size to a thirty-second, and the motion
+looked for on the moment halfway, coarse to fine: bilateral block matching,
+the earlier frame at p - v/2 against the later at p + v/2, full searches at
+the two coarsest levels, the coarser level's motion, the motion found for the
+frames before and none tried at each, with half texels from a parabola. What
+has stayed still for eight frames while the scene moves (a heads-up display,
+a crosshair) is left out of the motion and kept still; each pixel of the
+frame made takes the field's motion, the nearest texels', a pixel either way
+or none, whichever ends match, and the plain mean of the two frames where
+none does; a change of scene gives the plain mean throughout. The hook draws
+the overlays over the frame made, presents it with mesa-switch's
+`horizon_egl_present_from_hook` (a present from inside the swap, which nxvk's
+EGL does not have: no frames made there), blits the game's frame back into
+the new back buffer and draws the overlays again. The swap interval is then
+1 whatever VSync says, each game frame takes two refreshes (a game runs at
+most at half the screen's rate; FPSLocker's 30 is kept without waiting, a
+lower target by waiting), low latency is off, and the frame rate label reads
+`30/60 FPS`. `tests/gl_framegen.c` runs the passes over llvmpipe against the
+scene cut halfway, for turns, a still display and crosshair, moving things
+and a change of scene.
+
 A game's Render resolution setting forces it to draw fewer pixels whatever its
 own menu says, and FSR 1.0 enlarges them over the screen
 (`horizon-wine/source/gl_render_scale.h`). Two ways reach it:

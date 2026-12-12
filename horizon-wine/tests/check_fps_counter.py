@@ -31,7 +31,7 @@ int main(void)
     unsigned int width, i, col, row, ink = 0;
 
     /* "60 FPS": five characters and a space, the box as wide as the text. */
-    width = wine_nx_fps_draw( 60, pixels );
+    width = wine_nx_fps_draw( 60, 0, pixels );
     assert( width == 2 * WINE_NX_FPS_PAD + 6 * 6 * WINE_NX_FPS_SCALE - WINE_NX_FPS_SCALE );
     assert( at( 0, 0 ) == WINE_NX_FPS_BOX && at( width - 1, WINE_NX_FPS_H - 1 ) == WINE_NX_FPS_BOX );
     assert( at( width, 0 ) == 0 && at( WINE_NX_FPS_W - 1, WINE_NX_FPS_H - 1 ) == 0 );
@@ -51,10 +51,18 @@ int main(void)
     assert( ink );
 
     /* 0 and the widest, and a rate past four digits is held at 9999. */
-    assert( wine_nx_fps_draw( 0, pixels ) == 2 * WINE_NX_FPS_PAD + 5 * 6 * WINE_NX_FPS_SCALE - WINE_NX_FPS_SCALE );
-    assert( wine_nx_fps_draw( 9999, pixels ) == WINE_NX_FPS_W );
-    assert( wine_nx_fps_draw( 123456, pixels ) == WINE_NX_FPS_W );
+    assert( wine_nx_fps_draw( 0, 0, pixels ) == 2 * WINE_NX_FPS_PAD + 5 * 6 * WINE_NX_FPS_SCALE - WINE_NX_FPS_SCALE );
+    assert( wine_nx_fps_draw( 9999, 0, pixels ) == 2 * WINE_NX_FPS_PAD + 8 * 6 * WINE_NX_FPS_SCALE - WINE_NX_FPS_SCALE );
+    assert( wine_nx_fps_draw( 123456, 0, pixels ) == 2 * WINE_NX_FPS_PAD + 8 * 6 * WINE_NX_FPS_SCALE - WINE_NX_FPS_SCALE );
     for (row = 0; row < 7; row++) assert( (cell( 0, 0, row ) == WINE_NX_FPS_INK) == !!(wine_nx_fps_glyph( '9' )[row] & 0x10) );
+    /* With frame generation, the game's rate and the rate shown: "30/60 FPS",
+     * the slash's top right and bottom left inked; the widest fills the box. */
+    width = wine_nx_fps_draw( 30, 60, pixels );
+    assert( width == 2 * WINE_NX_FPS_PAD + 9 * 6 * WINE_NX_FPS_SCALE - WINE_NX_FPS_SCALE );
+    assert( cell( 2, 4, 0 ) == WINE_NX_FPS_INK && cell( 2, 0, 6 ) == WINE_NX_FPS_INK && cell( 2, 0, 0 ) == WINE_NX_FPS_BOX );
+    for (row = 0; row < 7; row++) assert( cell( 6, 0, row ) == WINE_NX_FPS_INK );  /* F */
+    assert( wine_nx_fps_draw( 9999, 9999, pixels ) == WINE_NX_FPS_W );
+    assert( wine_nx_fps_draw( 123456, 654321, pixels ) == WINE_NX_FPS_W );
 
     printf( "frame rate label: %ux%u, \"60 FPS\" %u wide\n", WINE_NX_FPS_W, WINE_NX_FPS_H, width );
     return 0;
@@ -77,26 +85,34 @@ assert '#include "winnx_fps.h"' in winnx and 'extern int wine_nx_fps_counter __a
 setup = winnx[winnx.index('static void nx_osk_draw( struct opengl_drawable *base )'):]
 setup = setup[:setup.index('\n}\n')]
 assert 'extern void horizon_egl_next_swap_hook( void (*hook)(void *), void *data ) __attribute__((weak));' in winnx
-assert re.search(r'if \(horizon_egl_next_swap_hook\)\s*\{[^}]*horizon_egl_next_swap_hook\( nx_osk_draw_hook, slot \);\s*return;\s*\}\s*'
-                 r'nx_osk_draw_gl\( &target \);', setup)
+assert re.search(r'if \(horizon_egl_next_swap_hook\)\s*\{[^}]*horizon_egl_next_swap_hook\( nx_osk_draw_hook, slot \);\s*'
+                 r'nx_framegen_frame = framegen;\s*return;\s*\}\s*nx_osk_draw_gl\( &target \);', setup)
 assert 'p_glGet' not in setup and 'p_glIsEnabled' not in setup
 assert 'static void nx_osk_draw_hook( void *data )\n{\n    nx_osk_draw_gl( data );\n}' in winnx
 draw = winnx[winnx.index('static void nx_osk_draw_gl( const struct nx_osk_target *target )\n{'):]
 draw = draw[:draw.index('\n}\n')]
 assert 'BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;' in draw
-assert draw.count('if (!overlay_visible && !cursor_on && !fps_on && !postfx_on) return;') == 2
-assert 'if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx) return;' in setup
+assert draw.count('if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;') == 2
+assert ('if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && '
+        '!framegen)\n        return;') in setup
 assert 'if (!overlay_visible && !cursor_on) return;' not in draw
-fps = draw[draw.index('    if (fps_on)\n'):]
-assert re.match(r'    if \(fps_on\)\s*\{\s*nx_fps_count\(\);\s*if \(!overlay_visible\)\s*\{\s*'
-                r'p_glBindFramebuffer\( GL_DRAW_FRAMEBUFFER, 0 \);', fps)
+# Every swap counted once, with the frames it showed (two with one made by
+# frame generation), before the overlays; the label drawn over each frame
+# shown, out of a menu's way.
+assert 'if (fps_on) nx_fps_count( made ? 2 : 1 );' in draw
+assert draw.index('if (fps_on) nx_fps_count( made ? 2 : 1 );') < draw.index('    for (;;)\n')
+assert draw.count('nx_fps_count(') == 1
+fps = draw[draw.index('        if (fps_on && !overlay_visible)\n'):]
+assert re.match(r'        if \(fps_on && !overlay_visible\)\s*\{\s*p_glBindFramebuffer\( GL_DRAW_FRAMEBUFFER, 0 \);', fps)
 assert fps.index('nx_fps_gl_draw( osk, height );') < fps.index('p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read_fb );')
 label = winnx[winnx.index('static void nx_fps_gl_draw( struct nx_osk_gl *osk, EGLint height )'):]
 label = label[:label.index('\n}\n')]
-assert 'wine_nx_fps_draw( nx_fps_value, pixels );' in label and 'nx_quad_gl_draw( osk, osk->fps_texture,' in label
-count = winnx[winnx.index('static void nx_fps_count( void )'):]
+assert 'wine_nx_fps_draw( nx_fps_value, nx_fps_shown, pixels );' in label and 'nx_quad_gl_draw( osk, osk->fps_texture,' in label
+assert 'osk->fps_shown != nx_fps_value + 1 || osk->fps_shown_made != nx_fps_shown' in label
+count = winnx[winnx.index('static void nx_fps_count( unsigned int presents )'):]
 count = count[:count.index('\n}\n')]
 assert 'if (now - nx_fps_since < 5000000) return;' in count
+assert 'nx_fps_shown = nx_fps_presents != nx_fps_frames ?' in count
 
 # The runtime: the program's DXVK HUD setting, cleared for each program.
 runtime = (root / 'horizon-wine/source/runtime.c').read_text()
