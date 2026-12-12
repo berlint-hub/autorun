@@ -393,6 +393,10 @@ static void unlock_object_table( struct object_table *table, BOOL exclusive, BOO
  * orders the two threads' use of the object, as the object itself does. */
 static LONG object_generation;
 
+/* Set once a texture is given a priority other than its first (private.h,
+ * priorities_unchanged). */
+LONG textures_prioritized;
+
 static inline void objects_changed(void)
 {
     InterlockedIncrement( &object_generation );

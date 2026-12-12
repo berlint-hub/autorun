@@ -80,6 +80,36 @@ extern GLuint *del_context_objects( enum object_type type, UINT n, GLuint *handl
 extern GLuint *map_context_objects( enum object_type type, UINT n, GLuint *handles );
 extern BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL extension );
 
+/* glPrioritizeTextures is a hint about which textures to keep in video memory,
+ * which no driver this runs on acts on, and Mesa answers each call by having
+ * every texture unit's state worked out again at the next draw
+ * (_mesa_PrioritizeTextures: FLUSH_VERTICES with _NEW_TEXTURE_OBJECT). Doom 3
+ * with com_purgeAll set makes the call at every texture bind (idImage::Bind),
+ * with priority 1, which every texture has from its creation: thousands of
+ * calls a frame, each a crossing for a 32-bit program and a check of every
+ * texture unit on the GL thread at the next draw. Such a call goes nowhere
+ * (make_opengl, %filtered_calls) while the process has given no texture
+ * another priority; the first call that gives one (below 1, or not a number,
+ * which Mesa takes as 0) goes on, and so does every call after it. */
+extern LONG textures_prioritized;
+
+static inline BOOL priorities_unchanged( GLsizei n, const GLfloat *priorities )
+{
+    GLsizei i;
+
+    /* A negative count is the host's error to report. */
+    if (n < 0 || ReadNoFence( &textures_prioritized )) return FALSE;
+    /* Mesa sets nothing without priorities. */
+    if (!priorities) return TRUE;
+    for (i = 0; i < n; i++)
+    {
+        if (priorities[i] >= 1.0f) continue;
+        InterlockedExchange( &textures_prioritized, 1 );
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* A 32-bit program's calls that only set the current context's state, or draw
  * with nothing of the program's memory read but an array copied with them
  * (glClear, a vertex between glBegin and glEnd, a display list), are kept
