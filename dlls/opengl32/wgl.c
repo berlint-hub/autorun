@@ -47,9 +47,6 @@ static const MAT2 identity = { {0,1},{0,0},{0,0},{0,1} };
 #define WINE_GL_RESERVED_FORMATS_PTR      3
 #define WINE_GL_RESERVED_FORMATS_NUM      4
 #define WINE_GL_RESERVED_FORMATS_ONSCREEN 5
-/* The current context once set_context_attribute has given up tracking its
- * state (every bit of used set, which no call clears): see there. */
-#define WINE_GL_RESERVED_UNTRACKED_RC     6
 
 /* A copy of a few bytes, the parameters of a call or the array it reads, in
  * place of memcpy, which is ucrtbase's: for a 32-bit program on the Switch,
@@ -391,7 +388,7 @@ static void unlock_object_table( struct object_table *table, BOOL exclusive, BOO
  * A thread's binds keep what they found while it holds (private.h,
  * OBJECT_CACHE_SIZE). Another thread's change reaches this one with whatever
  * orders the two threads' use of the object, as the object itself does. */
-static LONG object_generation;
+LONG object_generation;
 
 /* Set once a texture is given a priority other than its first (private.h,
  * priorities_unchanged). */
@@ -1005,8 +1002,10 @@ GLuint *map_context_objects( enum object_type type, UINT n, GLuint *handles )
  * and its table entered once instead of twice. For a 32-bit program on the
  * Switch each is translated x86 code with two interlocked exchanges, on every
  * glBindTexture, glBindBufferARB and glBindProgramARB of a frame. A name
- * without an object goes through the two calls, as before. */
-BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL extension )
+ * without an object goes through the two calls, as before. A 32-bit thunk
+ * looks in the thread's cache in its own code first (private.h,
+ * alloc_map_context_object) and comes here for anything it does not find. */
+BOOL alloc_map_context_object_slow( enum object_type type, GLuint *handle, BOOL extension )
 {
     struct object_table *table;
     struct context *ctx;
@@ -1444,7 +1443,7 @@ static const struct context_attribute_desc *find_context_attribute( GLenum name 
     return NULL;
 }
 
-NO_BUILTIN_MEMCPY void set_context_attribute( GLenum name, const void *value, size_t size )
+NO_BUILTIN_MEMCPY void set_context_attribute_slow( GLenum name, const void *value, size_t size )
 {
     const struct context_attribute_desc *desc;
     TEB *teb = NtCurrentTeb();
@@ -3495,8 +3494,8 @@ NTSTATUS call_after_batch( enum unix_funcs func, void *params )
  * parameter is pointed at. Without a batch (WINE_NX_GL_BATCH=0, or no memory
  * for one), while it is being run, or with no array where one is read, the
  * call crosses at once, after what is batched. */
-NO_BUILTIN_MEMCPY NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
-                                       const void *const *field, unsigned int data_size )
+NO_BUILTIN_MEMCPY NTSTATUS defer_call_slow( enum unix_funcs func, void *params, unsigned int size,
+                                            const void *const *field, unsigned int data_size )
 {
     TEB *teb = NtCurrentTeb();
     struct call_batch *batch = teb->glReserved1[WINE_GL_RESERVED_CALL_BATCH];

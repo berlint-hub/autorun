@@ -25,9 +25,9 @@ assert acquire.index('InterlockedExchange( &lists->shared, 1 );') < acquire.inde
 # Every object table lock goes through the pair; the handle tables keep theirs.
 tail = wgl[wgl.index('static struct object_table *get_object_table('):]
 assert '&table->lock' not in tail
-# Eleven pairs: alloc_map_context_object, the one-name bind path, is the last.
+# Eleven pairs: alloc_map_context_object_slow, the one-name bind path, is the last.
 assert tail.count('LOCK_OBJECT_TABLE( table,') == 2 * tail.count('UNLOCK_OBJECT_TABLE( table,') == 22
-assert 'BOOL alloc_map_context_object(' in tail
+assert 'BOOL alloc_map_context_object_slow(' in tail
 for block in re.findall(r'[^N]LOCK_OBJECT_TABLE\( table, \w+ \)(.*?)UNLOCK_OBJECT_TABLE', tail, re.S):
     assert not re.search(r'\breturn\b|\bgoto\b', block), block
 assert 'lists->tables[i].shared = &lists->shared;' in wgl and 'lists->tables[i].busy = &lists->busy;' in wgl

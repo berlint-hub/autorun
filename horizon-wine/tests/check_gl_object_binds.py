@@ -15,13 +15,16 @@ and the objects it creates, and the tables afterwards.
 
 A 32-bit thread keeps the objects its binds found last in its call batch
 (private.h, OBJECT_CACHE_SIZE): the binds take the same way with it, and a
-bind that finds its name there must give what the table would. Every change
+bind that finds its name there must give what the table would, whether the
+thunk found it in its own code (private.h, alloc_map_context_object) or
+wgl.c's alloc_map_context_object_slow did. Every change
 to a table, a context or the lists it uses must empty it; another context
 current must not find the first one's objects; and its epochs coming round
 again must not bring back an entry from the last time.
 
 set_context_attribute( -1 ), which nearly every thunk calls, returns at once
-for a context whose state it no longer tracks, which it remembers in the TEB,
+for a context whose state it no longer tracks, which it remembers in the TEB
+(in the thunk's own code, private.h; set_context_attribute_slow otherwise),
 and so does an attribute it does not track: it must still look the context
 up for its first such call, after another context became current, and for an
 attribute it tracks, which must still be written."""
@@ -86,9 +89,9 @@ for function, after in (('static GLuint set_object(', '    ids[client_id % L3_CO
 assert wgl.count('objects_changed();') == 6
 # The thread reads the count before it looks at the table: a change made
 # meanwhile empties what it keeps at its next bind.
-bind = between('BOOL alloc_map_context_object(', 'static GLuint get_pname_object_type(')
+bind = between('BOOL alloc_map_context_object_slow(', 'static GLuint get_pname_object_type(')
 assert bind.index('ReadNoFence( &object_generation )') < bind.index('get_current_context()') < bind.index('entry->host = host_id;')
-assert 'batch->object_epoch = 1;' in between('NTSTATUS defer_call(', '\n}\n')
+assert 'batch->object_epoch = 1;' in between('NTSTATUS defer_call_slow(', '\n}\n')
 
 tables = (between('#define L1_COUNT', '#define MAKE_OBJECT_CALL') +
           between('static void init_object_table(', 'struct display_lists\n{'))
@@ -107,7 +110,17 @@ table = re.findall(r'CONTEXT_ATTRIBUTE_DESC\( (\w+), (\w+), ', between('static s
 assert len(table) > 15 and not [n for _, n in table if 'FRAMEBUFFER' in n], table
 assert 'qsort( context_attributes, ARRAY_SIZE(context_attributes), sizeof(*context_attributes), compare_context_attributes );' in wgl
 assert 'bsearch(' not in attributes and 'memcpy(' not in attributes
-reserved = re.search(r'#define WINE_GL_RESERVED_UNTRACKED_RC +\d+\n', wgl).group(0)
+reserved = re.search(r'#define WINE_GL_RESERVED_UNTRACKED_RC +\d+\n', private).group(0)
+assert not re.search(r'#define WINE_GL_RESERVED_UNTRACKED_RC', wgl)
+# The thunks' own halves of the two (private.h): the bind's cache lookup, and
+# the attribute -1 on a context that gave up tracking.
+fast_bind = private[private.index('static inline BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL extension )\n{\n    TEB'):]
+fast_bind = fast_bind[:fast_bind.index('\n}\n') + 3]
+assert 'entry = &batch->objects[(*handle + type * 0x9d) % OBJECT_CACHE_SIZE];' in fast_bind
+assert 'entry = &batch->objects[(*handle + type * 0x9d) % OBJECT_CACHE_SIZE];' in bind
+assert 'batch->object_generation != ReadNoFence( &object_generation )' in fast_bind
+fast_attribute = private[private.index('static inline void set_context_attribute( GLenum name, const void *value, size_t size )'):]
+fast_attribute = fast_attribute[:fast_attribute.index('\n}\n') + 3]
 
 fixture = r'''
 #include <assert.h>
@@ -165,7 +178,7 @@ static long lookups;     /* of the current context: what a bind found in the thr
 static struct context *get_current_context(void) { lookups++; return current ? &current->context : NULL; }
 static void set_gl_error( GLenum error ) { assert( error == GL_INVALID_OPERATION ); current->errors++; }
 static GLuint create_object( enum object_type type ) { (void)type; current->created++; return 0x40000000 + ++current->next_host; }
-''' + objects + r'''
+''' + objects + fast_bind + r'''
 static unsigned long long seed = 0x9e3779b97f4a7c15ull;
 static unsigned int rnd( unsigned int n ) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return (unsigned int)(seed % n); }
 
@@ -426,7 +439,8 @@ static void make_current( HGLRC handle )
     TEB *teb = NtCurrentTeb();
     teb->glCurrentRC = handle;
 ''' + forget + r'''}
-''' + attributes + r'''
+void set_context_attribute_slow( GLenum name, const void *value, size_t size );
+''' + fast_attribute + attributes + r'''
 int main( void )
 {
     static const GLenum const_less = 0x201, flat = 0x1d00;

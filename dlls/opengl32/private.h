@@ -45,7 +45,26 @@ extern BOOL get_sync_from_handle( GLsync handle, GLsync *obj );
 extern void set_gl_error( GLenum error );
 extern struct registry_entry *get_function_entry( const char *name );
 extern BOOL get_integer( GLenum pname, GLuint index, GLint value, GLint *data );
-extern void set_context_attribute( GLenum name, const void *value, size_t size );
+extern void set_context_attribute_slow( GLenum name, const void *value, size_t size );
+
+/* The current context once set_context_attribute has given up tracking its
+ * state (every bit of used set, which no call clears): see there. */
+#define WINE_GL_RESERVED_UNTRACKED_RC     6
+
+/* Nearly every thunk ends with an attribute wglCopyContext cannot copy (-1),
+ * which on a context that already gave up tracking changes nothing: that is
+ * answered in the thunk's own code, without a call, which for a 32-bit
+ * program on the Switch is translated x86 code at each of some 25000 calls a
+ * frame of Doom 3's. Everything else is wgl.c's set_context_attribute_slow. */
+static inline void set_context_attribute( GLenum name, const void *value, size_t size )
+{
+    TEB *teb = NtCurrentTeb();
+
+    if (name == (GLenum)-1 && teb->glCurrentRC &&
+        teb->glReserved1[WINE_GL_RESERVED_UNTRACKED_RC] == teb->glCurrentRC)
+        return;
+    set_context_attribute_slow( name, value, size );
+}
 
 enum object_type
 {
@@ -78,7 +97,7 @@ extern GLuint put_context_object_range( enum object_type type, UINT n, GLuint ba
 extern BOOL alloc_context_objects( enum object_type type, UINT n, const GLuint *handles, BOOL extension );
 extern GLuint *del_context_objects( enum object_type type, UINT n, GLuint *handles );
 extern GLuint *map_context_objects( enum object_type type, UINT n, GLuint *handles );
-extern BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL extension );
+extern BOOL alloc_map_context_object_slow( enum object_type type, GLuint *handle, BOOL extension );
 
 /* glPrioritizeTextures is a hint about which textures to keep in video memory,
  * which no driver this runs on acts on, and Mesa answers each call by having
@@ -185,9 +204,46 @@ struct flush_calls_then_params
 };
 
 extern void flush_call_batch( struct call_batch *batch );
-extern NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
-                            const void *const *field, unsigned int data_size );
+extern NTSTATUS defer_call_slow( enum unix_funcs func, void *params, unsigned int size,
+                                 const void *const *field, unsigned int data_size );
 extern NTSTATUS call_after_batch( enum unix_funcs func, void *params );
+
+/* A deferred call put into the thread's batch in the thunk's own code, where
+ * it can be: the batch has room and is not being run, the call is not one
+ * that forgets the program environment parameters (glBegin, glEnd,
+ * glCallList), and the sizes of its parameters and of the array it reads are
+ * known where the thunk is built, so the compiler writes them into the batch
+ * with a few stores instead of a call to defer_call_slow, its checks and its
+ * copy loop: translated x86 code for a 32-bit program on the Switch, at each
+ * of some 25000 calls a frame of Doom 3's. Anything else, an array of a
+ * count the program passes among it, is defer_call_slow's (wgl.c), as it
+ * was. The entry is the one defer_call_slow writes. Always inlined: the sizes
+ * are constants only in the thunk, and a copy of its own would see neither. */
+static inline __attribute__((always_inline)) NTSTATUS defer_call( enum unix_funcs func, void *params, unsigned int size,
+                                                                  const void *const *field, unsigned int data_size )
+{
+    struct call_batch *batch = NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
+    const void *data = field ? *field : NULL;
+    unsigned int params_size = (size + 7) & ~7, need = 8 + params_size + ((data_size + 7) & ~7);
+    unsigned char *entry;
+
+    if (!__builtin_constant_p( size ) || !__builtin_constant_p( data_size ) || size > 64 || data_size > 64 ||
+        func == unix_glBegin || func == unix_glEnd || func == unix_glCallList ||
+        !batch || batch->flushing || (field && !data) || need > sizeof(batch->data) - batch->used)
+        return defer_call_slow( func, params, size, field, data_size );
+    entry = batch->data + batch->used;
+    ((unsigned int *)entry)[0] = func;
+    ((unsigned int *)entry)[1] = need;
+    __builtin_memcpy( entry + 8, params, size );
+    if (field)
+    {
+        __builtin_memcpy( entry + 8 + params_size, data, data_size );
+        *(const void **)(entry + 8 + ((const unsigned char *)field - (const unsigned char *)params)) =
+            entry + 8 + params_size;
+    }
+    batch->used += need;
+    return STATUS_SUCCESS;
+}
 
 static inline void flush_calls(void)
 {
@@ -277,6 +333,41 @@ static inline BOOL program_env_unchanged( GLenum target, GLuint index, const GLf
 static inline BOOL program_env_unchanged4( GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w ) { return FALSE; }
 #define UNIX_DEFER( func, params ) UNIX_CALL( func, params )
 #define UNIX_DEFER_DATA( func, params, field, size ) UNIX_CALL( func, params )
+
+#endif
+
+#ifndef _WIN64
+
+/* Counts the changes to what a context's name stands for (wgl.c). */
+extern LONG object_generation;
+
+/* A bind of an object the thread's last binds found (struct call_batch,
+ * objects) takes its host name in the thunk's own code, without a call: the
+ * cache stands for the current context and no change since. Anything else,
+ * the cache's upkeep among it, is wgl.c's alloc_map_context_object_slow,
+ * which looks the same entry up first. */
+static inline BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL extension )
+{
+    TEB *teb = NtCurrentTeb();
+    struct call_batch *batch = teb->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
+    struct object_cache_entry *entry;
+
+    if (!batch || !*handle || !teb->glCurrentRC || batch->object_context != teb->glCurrentRC ||
+        batch->object_generation != ReadNoFence( &object_generation ))
+        return alloc_map_context_object_slow( type, handle, extension );
+    entry = &batch->objects[(*handle + type * 0x9d) % OBJECT_CACHE_SIZE];
+    if (entry->key != (type | batch->object_epoch << 8) || entry->client != *handle)
+        return alloc_map_context_object_slow( type, handle, extension );
+    *handle = entry->host;
+    return TRUE;
+}
+
+#else
+
+static inline BOOL alloc_map_context_object( enum object_type type, GLuint *handle, BOOL extension )
+{
+    return alloc_map_context_object_slow( type, handle, extension );
+}
 
 #endif
 
