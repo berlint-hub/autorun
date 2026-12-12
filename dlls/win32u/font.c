@@ -4534,7 +4534,14 @@ static struct gdi_font *select_font( LOGFONTW *lf, FMAT2 dcmat, BOOL can_use_bit
     {
         TRACE( "returning cached gdiFont(%p)\n", font );
 #ifdef __SWITCH__
-        nxfont_trace_wpath( "select_cached", lf->lfFaceName, lf->lfCharSet, font->fs.fsCsb[0] );
+        {
+            /* The first ones only: a program that draws its text again for
+             * every paint (Doom 3's console) finds its font here each time. */
+            static unsigned int cached_traced;
+
+            if (nxfont_trace_enabled() && __atomic_add_fetch( &cached_traced, 1, __ATOMIC_RELAXED ) <= 64)
+                nxfont_trace_wpath( "select_cached", lf->lfFaceName, lf->lfCharSet, font->fs.fsCsb[0] );
+        }
 #endif
         return font;
     }

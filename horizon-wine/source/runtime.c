@@ -2159,9 +2159,9 @@ static void runtime_report_interpreter(void)
     u64 now = armGetSystemTick();
     double seconds;
 
-    if (!wine_nx_runtime_verbose)
+    /* Report progress every 10 seconds, or a heartbeat every 30 when idle; a
+     * verbose run too, which used to say nothing of it. */
     {
-        /* Report progress every 10 seconds, or a heartbeat every 30 when idle. */
         extern unsigned int wine_nx_file_reads __attribute__((weak));
         extern unsigned long long wine_nx_file_read_100ns __attribute__((weak));
         extern unsigned int wine_nx_syscalls __attribute__((weak));
@@ -2413,8 +2413,8 @@ static void runtime_report_interpreter(void)
             if (&wine_nx_sd_cache_report_files) wine_nx_sd_cache_report_files();
             wine_nx_thread_report();
         }
-        return;
     }
+    if (!wine_nx_runtime_verbose) return;
 
 #ifdef WINE_NX_BOX64_DYNAREC
     {
