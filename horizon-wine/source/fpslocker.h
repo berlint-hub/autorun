@@ -118,11 +118,16 @@ static inline int fpslocker_sync_rate( const uint8_t *block, int docked, int syn
 /* The swap interval that keeps a game at FPSLocker's target by the panel's own
  * pace: the panel at the target, or at a multiple of it (2x to 4x, as 30 on
  * 60 Hz), and a frame then waits that many refreshes, as NX-FPS has a game's
- * own interval do. 0 when the target has to be kept by waiting instead
- * (fpslocker_pace). */
+ * own interval do. A panel slower than the target keeps it by itself at one
+ * refresh a frame: a target of 60 with the panel at 50 Hz, as the automatic
+ * refresh rate or a rate set by hand leaves it, had each frame wait for a
+ * sixtieth of a second it always had, and low latency off for it. 0 when the
+ * target has to be kept by waiting instead (fpslocker_pace). */
 static inline int fpslocker_swap_interval( int target, int panel )
 {
-    if (target <= 0 || panel < target || panel % target) return 0;
+    if (target <= 0 || panel <= 0) return 0;
+    if (panel <= target) return 1;
+    if (panel % target) return 0;
     return panel / target <= 4 ? panel / target : 0;
 }
 

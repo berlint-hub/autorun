@@ -147,11 +147,13 @@ int main(void)
     found[FPSLOCKER_TARGET] = found[FPSLOCKER_TARGET_DOCKED] = 0;
     assert( fpslocker_sync_rate( found, 0, 1 ) == 60 && fpslocker_sync_rate( found, 1, 1 ) == 60 );
 
-    /* The swap interval: the panel at the target or a multiple of it up to 4x. */
+    /* The swap interval: the panel at the target or a multiple of it up to 4x;
+     * a panel slower than the target keeps it at one refresh a frame. */
     assert( fpslocker_swap_interval( 30, 60 ) == 2 && fpslocker_swap_interval( 40, 40 ) == 1 );
     assert( fpslocker_swap_interval( 60, 60 ) == 1 && fpslocker_swap_interval( 15, 60 ) == 4 );
     assert( fpslocker_swap_interval( 45, 90 ) == 2 && fpslocker_swap_interval( 12, 60 ) == 0 );
-    assert( fpslocker_swap_interval( 40, 60 ) == 0 && fpslocker_swap_interval( 72, 60 ) == 0 );
+    assert( fpslocker_swap_interval( 40, 60 ) == 0 && fpslocker_swap_interval( 72, 60 ) == 1 );
+    assert( fpslocker_swap_interval( 60, 50 ) == 1 && fpslocker_swap_interval( 60, 45 ) == 1 );
     assert( fpslocker_swap_interval( 60, 0 ) == 0 && fpslocker_swap_interval( 0, 60 ) == 0 );
     assert( fpslocker_swap_interval( -1, 60 ) == 0 );
 

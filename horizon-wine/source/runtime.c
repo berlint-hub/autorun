@@ -5949,7 +5949,7 @@ int main( int argc, char **argv )
               "refresh, one frame queued ahead of the GPU for wined3d and DXVK" : "" );
     log_line( "[INIT] automatic refresh rate %s (auto-refresh)%s", wine_nx_auto_refresh ? "on" : "off",
               !wine_nx_auto_refresh ? "" : wine_nx_fpslocker ? ": in handheld mode the panel's rate follows the "
-              "game's frames, 45 or 40 to 60 Hz in steps of 5, through SaltyNX, while FPSLocker has no target"
+              "game's frames, 45 or 40 to 60 Hz in steps of 5, through SaltyNX, while FPSLocker has no target under 60"
               : ", but it goes through FPSLocker's bridge, which fpslocker=0 turns off" );
 #ifdef WINE_NX_MESA_SWITCH
     log_line( "[INIT] OpenGL frame generation %s (gl-framegen)%s",

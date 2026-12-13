@@ -60,8 +60,10 @@ main = body(bridge, 'static void *bridge_main(')
 assert 'refresh_auto_init( &automatic, panel_lowest() );' in main
 assert main.index('refresh_auto_init( &automatic, panel_lowest() );') < main.index('while (!__atomic_load_n( &bridge_stop')
 assert 'automatic_wanted = __atomic_load_n( &wine_nx_auto_refresh, __ATOMIC_RELAXED );' in main
-assert 'if (automatic_wanted && !docked && !target && !framegen)' in main
-on = main[main.index('if (automatic_wanted && !docked && !target && !framegen)'):]
+# A target of 60 or more limits nothing in handheld mode: no reason to stand aside.
+cond = 'if (automatic_wanted && !docked && (!target || target >= REFRESH_AUTO_HIGH) && !framegen)'
+assert cond in main
+on = main[main.index(cond):]
 on = on[:on.index('\n            else\n')]
 # The game's own time: OpenGL's (and wined3d's) while it swapped in the last
 # second, else low latency's at Direct3D's present.
@@ -69,7 +71,7 @@ assert on.index('if (gl[slot] != gl[oldest] && &wine_nx_gl_frame_work_us)') < on
 assert 'refresh_auto_tick( &automatic, (int64_t)(now / (second / 1000)), counted ? rate : 0.0f, panel,' in on
 assert 'want = automatic.rate;' in on
 # Off: the panel it left goes back to 60 Hz, unless display sync sets it.
-off = main[main.index('if (automatic_wanted && !docked && !target && !framegen)'):]
+off = main[main.index(cond):]
 off = off[off.index('\n            else\n'):]
 off = off[:off.index('if (docked != last_docked || !want) asked = 0;')]
 assert 'want = fpslocker_sync_rate( block, docked, sync );' in off

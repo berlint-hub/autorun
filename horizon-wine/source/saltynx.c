@@ -310,13 +310,15 @@ static void *bridge_main( void *arg )
                 panel_moved = 1;
 
             /* The automatic refresh rate, in handheld mode, while FPSLocker
-             * has no target (its display sync then sets the rate) and OpenGL
-             * frame generation is off (it keeps its own pace with the screen):
-             * the rate that follows the game's frames. Off, a panel it left
-             * off 60 Hz goes back there unless display sync sets it. */
+             * has no target under 60 (with one, its display sync sets the
+             * rate; 60 or more limits nothing the panel does not, and is kept
+             * at any rate: fpslocker_swap_interval) and OpenGL frame
+             * generation is off (it keeps its own pace with the screen): the
+             * rate that follows the game's frames. Off, a panel it left off
+             * 60 Hz goes back there unless display sync sets it. */
             framegen = &wine_nx_gl_framegen ? __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED ) : 0;
             automatic_wanted = __atomic_load_n( &wine_nx_auto_refresh, __ATOMIC_RELAXED );
-            if (automatic_wanted && !docked && !target && !framegen)
+            if (automatic_wanted && !docked && (!target || target >= REFRESH_AUTO_HIGH) && !framegen)
             {
                 unsigned int work = 0;
 
@@ -328,8 +330,9 @@ static void *bridge_main( void *arg )
                 {
                     refresh_auto_reset( &automatic );
                     automatic_on = 1;
-                    bridge_trace( "[FPSLOCKER] automatic refresh rate: on, %d to 60 Hz in steps of 5, the panel at %d Hz",
-                                  automatic.low, panel );
+                    bridge_trace( "[FPSLOCKER] automatic refresh rate: on, %d to 60 Hz in steps of 5, the panel at %d Hz%s",
+                                  automatic.low, panel, target ? ", FPSLocker's target of 60 FPS or more limiting "
+                                  "nothing the panel does not" : "" );
                 }
                 if (refresh_auto_tick( &automatic, (int64_t)(now / (second / 1000)), counted ? rate : 0.0f, panel,
                                        work ))
@@ -344,7 +347,7 @@ static void *bridge_main( void *arg )
                     automatic_left = 1;
                     bridge_trace( "[FPSLOCKER] automatic refresh rate: off for now (%s), %u changes of the panel's "
                                   "rate, %u steps up undone", !automatic_wanted ? "the setting" : docked ? "docked" :
-                                  target ? "FPSLocker's target" : "OpenGL frame generation", automatic.changes,
+                                  target ? "FPSLocker's target under 60 FPS" : "OpenGL frame generation", automatic.changes,
                                   automatic.undone );
                 }
                 /* Display sync: the panel rate the target needs, asked of

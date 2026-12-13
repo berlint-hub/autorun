@@ -109,7 +109,8 @@ runtime; the full package now ships the Mesa 26 one.
   target's refresh rate (command 11) from the game's start and whenever that
   changes, as SaltyNX does for a game it injected; FPSLocker itself asks only
   when its target is changed. The present paths keep the target: with the
-  panel at the target or a multiple of it (up to 4x, as 30 on 60 Hz), OpenGL
+  panel at the target or a multiple of it (up to 4x, as 30 on 60 Hz), or slower
+  than it (a target of 60 with the panel at 50 Hz keeps itself), OpenGL
   sets that swap interval and a FIFO Vulkan swapchain at 1x waits for nothing
   more; otherwise each frame waits for its time (`winnx_opengl.c`
   `nx_fps_lock_frame`, `vulkan.c` `nx_pace_present`). When the program ends,
@@ -120,7 +121,8 @@ runtime; the full package now ships the Mesa 26 one.
   found. `fpslocker` (below) turns it off.
 - **Automatic refresh rate.** A game's `auto-refresh=1` (off by default) has
   the same bridge choose the panel's rate in handheld mode while FPSLocker has
-  no target and OpenGL frame generation is off, and ask SaltyNX for it as
+  no target under 60 (60 or more limits nothing the panel does not) and OpenGL
+  frame generation is off, and ask SaltyNX for it as
   display sync does (`source/refresh_auto.h`, `saltynx.c`): steps of 5 Hz from
   45 Hz on an OLED (`setsysGetProductModel`, Aula) or 40 Hz on the others to
   60. A game under the rate for a second gets the highest step at or under its
@@ -140,7 +142,7 @@ runtime; the full package now ships the Mesa 26 one.
   ten minutes of games at steady, dipping, GPU-bound and wavering rates and
   counts the changes, the time frames stayed twice on the screen and the time
   the panel was lower than the game could be shown at. Stopping it (docked,
-  FPSLocker's target, frame generation, the setting) puts the panel back at
+  FPSLocker's target under 60, frame generation, the setting) puts the panel back at
   60 Hz unless display sync sets it; `[FPSLOCKER] automatic refresh rate` lines
   say each change and why.
 - **Audio.** `winenxaudio.drv` plays through audout, for mmdevapi and DirectSound.

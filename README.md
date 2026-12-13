@@ -336,8 +336,9 @@ than the lowest rate gets the lowest, except one at 30 frames a second, which
 stays at 60 Hz and shows each frame twice.
 
 It goes through SaltyNX as FPSLocker's display sync does, so it needs Autorun
-started as an application (a game's HOME menu shortcut). With a target set in
-FPSLocker, FPSLocker's display sync decides the rate instead; docked and with
+started as an application (a game's HOME menu shortcut). With a target under
+60 set in FPSLocker, FPSLocker's display sync decides the rate instead (a
+target of 60 limits nothing in handheld mode and changes nothing); docked and with
 OpenGL frame generation on it stands aside, and the screen goes back to 60 Hz.
 `[FPSLOCKER] automatic refresh rate` lines in the game's log say each change
 and why. It is off until you turn it on.

@@ -2860,8 +2860,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                      "shown at 50 Hz, every frame for one refresh, without the jumps it has at 60 Hz. The rate goes "
                      "down about a second after the game slows and up a few seconds after it has room again, "
                      "seldom, as the screen is a little darker at a lower rate. Needs SaltyNX, the game started "
-                     "from its HOME menu shortcut, and no target in FPSLocker (with one, FPSLocker's display sync "
-                     "sets the rate); off while OpenGL frame generation is on." );
+                     "from its HOME menu shortcut, and no target under 60 in FPSLocker (with one, FPSLocker's "
+                     "display sync sets the rate); off while OpenGL frame generation is on." );
             row->kind = UI_ROW_SWITCH;
             row->on = p->settings.auto_refresh;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
