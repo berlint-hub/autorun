@@ -136,7 +136,8 @@ with tempfile.TemporaryDirectory() as temp:
     assert values[('low-latency', '-')][0][EN] == 'Enabled' and values[('low-latency', '0')][0][EN] == 'Disabled'
     # OpenGL frame generation is off with no line in the file, and followed at once.
     assert setting_modes[('program', 'gl-framegen')] == 'now'
-    assert values[('gl-framegen', '-')][0][EN] == 'Disabled' and values[('gl-framegen', '1')][0][EN] == 'Enabled'
+    assert values[('gl-framegen', '-')][0][EN] == 'Disabled' and values[('gl-framegen', '1')][0][EN] == '2x, locked (30 to 60)'
+    assert values[('gl-framegen', 'adaptive')][0][EN] == 'Adaptive'
     assert setting_modes[('keys', 'vibration-button')] == 'now'
     assert setting_modes[('keys', 'vibration-type')] == 'now'
     assert values[('vibration-button', '-1')][0][EN] == 'None'

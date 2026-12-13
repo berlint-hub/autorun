@@ -650,14 +650,15 @@ static void gl_framegen_targets( const struct gl_postfx_funcs *f, struct gl_fram
 /* The frame in the back buffer of a surface of width x height, which the
  * program just made and post-processing left, the program's context
  * current: kept as the newer of the two frames, and with one before it, the
- * frame halfway between them drawn into the back buffer in its place. 1 when
+ * frame halfway between them drawn into the back buffer in its place
+ * (make; 0 only keeps the frame, for the next to be made from). 1 when
  * the back buffer now holds a made frame, for the caller to present ahead of
  * the program's, which gl_framegen_restore then puts back; 0 when it still
  * holds the program's own: the first frame of a size, a frame too small, or
  * passes that could not be built in this context, which error then says the
  * first time. */
 static int gl_framegen_generate( const struct gl_postfx_funcs *f, struct gl_framegen *fg, int width, int height,
-                                 char *error, size_t error_size )
+                                 int make, char *error, size_t error_size )
 {
     struct gl_framegen_saved saved;
     int made = 0;
@@ -686,8 +687,8 @@ static int gl_framegen_generate( const struct gl_postfx_funcs *f, struct gl_fram
 
     if (fg->frames == 2)
     {
-        gl_framegen_motion( f, fg );
-        /* How long each pixel has stayed, from the count before. */
+        /* How long each pixel has stayed, from the count before: kept up
+         * whether or not a frame is made this time. */
         gl_framegen_bind( f, 0, fg->color[!fg->newest] );
         gl_framegen_bind( f, 1, fg->color[fg->newest] );
         gl_framegen_bind( f, 2, fg->stills ? fg->still[fg->still_newest] : fg->luma[0][0] );
@@ -696,12 +697,17 @@ static int gl_framegen_generate( const struct gl_postfx_funcs *f, struct gl_fram
         gl_framegen_draw( f, fg->stillness, fg->still_fb[!fg->still_newest], width, height );
         fg->still_newest = !fg->still_newest;
         fg->stills++;
+    }
+    if (fg->frames == 2 && make)
+    {
+        gl_framegen_motion( f, fg );
 
         /* Whether the frames show the same at all. */
         gl_framegen_bind( f, 0, gl_framegen_newest_field( fg ) );
         gl_framegen_draw( f, fg->cut_check, fg->cut_fb, 1, 1 );
 
         gl_framegen_bind( f, 0, fg->color[!fg->newest] );
+        gl_framegen_bind( f, 1, fg->color[fg->newest] );
         gl_framegen_bind( f, 2, gl_framegen_newest_field( fg ) );
         gl_framegen_bind( f, 3, fg->still[fg->still_newest] );
         gl_framegen_bind( f, 4, fg->cut );

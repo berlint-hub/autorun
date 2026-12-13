@@ -457,6 +457,14 @@ static void test_settings( const char *dir )
     load_text( &kv, "gl-framegen=0\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.gl_framegen == 0 );
+    /* Adaptive: read and written by name. */
+    load_text( &kv, "gl-framegen=adaptive\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.gl_framegen == 2 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "gl-framegen=adaptive\n" ) );
+    settings.gl_framegen = 3;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.gl_framegen = 0;
 
     snprintf( path, sizeof(path), "%s/game.wine-nx.txt", dir );
     load_text( &kv, "# written by hand\n" );

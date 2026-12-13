@@ -260,7 +260,8 @@ struct launcher_settings
     int lsfg_performance;
     int lsfg_flow;
     /* Frame generation for an OpenGL program (gl_framegen.h, winnx_opengl.c):
-     * a frame made between each two of its own, shown a refresh ahead. */
+     * a frame made between each two of its own, shown a refresh ahead; 1 for
+     * every frame, 2 only while the program is slower than the screen. */
     int gl_framegen;
     int upscaling;
     int upscaling_sharpness;
@@ -290,6 +291,7 @@ enum {
     LAUNCHER_HUD_COUNT = 4,
     LAUNCHER_UPSCALING_COUNT = 3,
     LAUNCHER_ANTI_ALIASING_COUNT = 3,
+    LAUNCHER_GL_FRAMEGEN_COUNT = 3,
     LAUNCHER_RENDER_RESOLUTION_COUNT = 5,
     LAUNCHER_ANISOTROPY_COUNT = 6,
     LAUNCHER_AUDIO_PROFILE_COUNT = 5,
@@ -307,6 +309,10 @@ static const char *const launcher_upscaling_labels[] = { "Off (Bilinear)", "FSR 
 static const char *const launcher_upscaling_values[] = { "off", "fsr", "integer" };
 static const char *const launcher_sharpness_labels[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
 static const char *const launcher_anti_aliasing_labels[] = { "Off", "FXAA", "CMAA2" };
+/* OpenGL frame generation: off, locked at half the screen's rate (gl-framegen=1
+ * as it was first written), or adaptive. */
+static const char *const launcher_gl_framegen_labels[] = { "Disabled", "2x, locked (30 to 60)", "Adaptive" };
+static const char *const launcher_gl_framegen_values[] = { NULL, "1", "adaptive" };
 static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };
 static const char *const launcher_render_resolution_labels[] =
     { "Program's own", "640 x 360", "854 x 480", "960 x 540", "1024 x 576" };
@@ -616,7 +622,9 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->low_latency = launcher_setting_state( kv, "low-latency" ) != 0;
     settings->lsfg_enabled = launcher_setting_state( kv, "lsfg" ) == 1;
     settings->lsfg_performance = launcher_setting_state( kv, "lsfg-performance" ) != 0;
-    settings->gl_framegen = launcher_setting_state( kv, "gl-framegen" ) == 1;
+    settings->gl_framegen = 0;
+    if (launcher_kv_get( kv, "gl-framegen", value, sizeof(value) ))
+        settings->gl_framegen = !strcasecmp( value, "adaptive" ) ? 2 : launcher_setting_state( kv, "gl-framegen" ) == 1;
     settings->lsfg_flow = 1;
     if (launcher_kv_get( kv, "lsfg-flow", value, sizeof(value) ))
         for (int i = 0; i < 3; i++)
@@ -677,6 +685,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
         settings->anti_aliasing < 0 || settings->anti_aliasing >= LAUNCHER_ANTI_ALIASING_COUNT ||
+        settings->gl_framegen < 0 || settings->gl_framegen >= LAUNCHER_GL_FRAMEGEN_COUNT ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
         settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
         settings->audio_profile < 0 || settings->audio_profile >= LAUNCHER_AUDIO_PROFILE_COUNT ||
@@ -729,7 +738,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "lsfg-performance", settings->lsfg_performance ? NULL : "0" ) &&
            launcher_kv_set( kv, "lsfg-flow", settings->lsfg_flow == 1 ? NULL :
                             launcher_lsfg_flow_values[settings->lsfg_flow] ) &&
-           launcher_kv_set( kv, "gl-framegen", settings->gl_framegen ? "1" : NULL ) &&
+           launcher_kv_set( kv, "gl-framegen", launcher_gl_framegen_values[settings->gl_framegen] ) &&
            launcher_kv_set( kv, "upscaling", settings->upscaling ?
                             launcher_upscaling_values[settings->upscaling] : NULL ) &&
            launcher_kv_set( kv, "upscaling-sharpness", settings->upscaling == 1 && settings->upscaling_sharpness != 2 ?

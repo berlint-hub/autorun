@@ -5944,9 +5944,11 @@ int main( int argc, char **argv )
               wine_nx_low_latency ? ": an OpenGL frame begins as late as it can still be shown at the next "
               "refresh, one frame queued ahead of the GPU for wined3d and DXVK" : "" );
 #ifdef WINE_NX_MESA_SWITCH
-    log_line( "[INIT] OpenGL frame generation %s (gl-framegen)%s", wine_nx_gl_framegen ? "on" : "off",
-              wine_nx_gl_framegen ? ": a frame made between each two of an OpenGL game's, shown a refresh ahead "
-              "of the later one; VSync on and low latency off while it runs" : "" );
+    log_line( "[INIT] OpenGL frame generation %s (gl-framegen)%s",
+              wine_nx_gl_framegen == 2 ? "adaptive" : wine_nx_gl_framegen ? "locked" : "off",
+              wine_nx_gl_framegen == 2 ? ": frames made between an OpenGL game's while it is slower than the "
+              "screen, its own as they come otherwise" : wine_nx_gl_framegen ? ": a frame made between each two of "
+              "an OpenGL game's, shown a refresh ahead of the later one; VSync on and low latency off" : "" );
 #endif
     log_line( "[INIT] yield backoff %s (yield-backoff)%s", wine_nx_yield_backoff ? "on" : "off",
               wine_nx_yield_backoff ? ": after 2 ms of quick Sleep(0) or SwitchToThread, each sleeps 100 us" : "" );

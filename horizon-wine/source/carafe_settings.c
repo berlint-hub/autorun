@@ -65,7 +65,7 @@ extern void wine_nx_audio_profile_choose(const char* value) __attribute__((weak)
 /* Low latency (low_latency.c): read at each OpenGL frame. */
 extern int wine_nx_low_latency __attribute__((weak));
 /* OpenGL frame generation (winnx_opengl.c): read at each frame of the screen. */
-extern void wine_nx_gl_framegen_configure(int enabled) __attribute__((weak));
+extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
 
 static pthread_mutex_t g_tick_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1867,16 +1867,17 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
         }
         note("[CARAFE] settings menu: low latency %s while the game runs", on ? "on" : "off");
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
-        /* The next frame of the screen follows it; "-" is off. */
+        /* The next frame of the screen follows it; "-" is off, "1" locked. */
         const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
-        int on = strcmp(val, "1") == 0;
+        int mode = strcmp(val, "1") == 0 ? 1 : strcasecmp(val, "adaptive") == 0 ? 2 : 0;
         applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
         removeChange(CarafeFileProgram, setting->key);
         carafeSaveChanges();
         if (wine_nx_gl_framegen_configure != NULL) {
-            wine_nx_gl_framegen_configure(on);
+            wine_nx_gl_framegen_configure(mode);
         }
-        note("[CARAFE] settings menu: OpenGL frame generation %s while the game runs", on ? "on" : "off");
+        note("[CARAFE] settings menu: OpenGL frame generation %s while the game runs",
+             mode == 2 ? "adaptive" : mode ? "locked" : "off");
     }
 }
 

@@ -489,10 +489,11 @@ def build_menu(horizon_wine: Path) -> str:
         lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",
         "OpenGL frame generation",
         "Makes a frame between each two of an OpenGL game's from the motion between them and shows it a refresh "
-        "ahead, so a game kept at 30 frames a second, as FPSLocker's 30 keeps it, is shown at 60. Costs the GPU "
-        "a few milliseconds a frame and adds about one refresh of latency; VSync stays on and low latency off "
-        "while it runs. Takes effect immediately.",
-        [("-", "Disabled"), ("1", "Enabled")],
+        "ahead. Locked: for every frame, the game at 30 shown at 60, low latency off. Adaptive: only while the "
+        "game cannot keep up with the screen, its own frames with low latency otherwise. Costs the GPU a few "
+        "milliseconds a frame and adds about one refresh of latency while frames are made. Takes effect "
+        "immediately.",
+        [("-", "Disabled"), ("1", "2x, locked (30 to 60)"), ("adaptive", "Adaptive")],
         unset="0",
     )
     emit_setting(

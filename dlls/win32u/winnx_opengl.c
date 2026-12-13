@@ -599,7 +599,7 @@ struct nx_osk_target
     EGLint width, height;
     SIZE picture;  /* FSR's upscaling: the program's picture in the surface's corner; 0 for all of it */
     BOOL render_scaled;  /* the picture is drawn smaller under a render resolution: EASU enlarges it anyway */
-    BOOL framegen;  /* a frame made between this one and the one before goes to the screen first */
+    int framegen;  /* NX_FRAME_KEPT: kept for frame generation; NX_FRAME_MADE: a frame made goes first */
 };
 
 /* win32u's opengl.c: the render resolution forced on the program (gl_render_scale.h). */
@@ -702,48 +702,95 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
  * (nx_osk_draw_gl), and presented from the hook (mesa-switch's
  * horizon_egl_present_from_hook). The swap interval is then 1 whatever VSync says, each frame of
  * the program's being shown for two refreshes (nx_fps_lock_frame), and low
- * latency gives way: it would count the made frame as one of the program's. */
+ * latency gives way: it would count the made frame as one of the program's.
+ *
+ * Two modes (enum below): locked makes a frame for every one of the
+ * program's, which holds it at half the screen's rate; adaptive makes them
+ * only while the program cannot keep up with the screen (its own time for a
+ * frame, outside the swap, above 1.25 refreshes, until it is below 1.1), and
+ * otherwise shows the program's frames as they come, up to the screen's rate,
+ * low latency at work. The frames are kept either way, so the first one made
+ * has the one before. */
+enum { NX_FRAMEGEN_OFF, NX_FRAMEGEN_LOCKED, NX_FRAMEGEN_ADAPTIVE };
 int wine_nx_gl_framegen;
 extern int horizon_egl_present_from_hook( void ) __attribute__((weak));
 extern void horizon_egl_next_swap_hook( void (*hook)(void *), void *data ) __attribute__((weak));
 
-void wine_nx_gl_framegen_configure( int enabled )
+void wine_nx_gl_framegen_configure( int mode )
 {
-    __atomic_store_n( &wine_nx_gl_framegen, enabled != 0, __ATOMIC_RELAXED );
+    __atomic_store_n( &wine_nx_gl_framegen, mode == NX_FRAMEGEN_LOCKED || mode == NX_FRAMEGEN_ADAPTIVE ?
+                      mode : NX_FRAMEGEN_OFF, __ATOMIC_RELAXED );
 }
 
-/* On for the screen's next frame: the setting, and an EGL that presents from
- * its swap hook (said once when it cannot). The swapping thread's, as is
- * nx_framegen_frame: the frame it set the hook up for gets one made
- * (nx_osk_draw), for nx_fps_lock_frame to pace. */
-static BOOL nx_framegen_frame;
+/* What the screen's next frame gets (nx_osk_draw), for nx_fps_lock_frame to
+ * pace: NX_FRAME_KEPT, frame generation on and the frame only kept; or
+ * NX_FRAME_MADE, a frame made ahead of it. The swapping thread's, as are the
+ * program's own time for a frame and the adaptive mode's state. */
+enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE };
+static int nx_framegen_frame;
+static unsigned long long nx_frame_work;  /* the program's time for a frame outside the swap, smoothed; 100 ns */
+static BOOL nx_framegen_adapting;           /* the adaptive mode makes frames now */
 
-static BOOL nx_framegen_wanted( void )
+/* The screen's refresh, from the panel's rate FPSLocker's bridge reads; 60 Hz
+ * without it. 100 ns. */
+static unsigned long long nx_refresh_period( void )
 {
-    static BOOL told, was_on;
-    BOOL on = __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED );
+    int panel = &wine_nx_fps_lock_panel ? __atomic_load_n( &wine_nx_fps_lock_panel, __ATOMIC_RELAXED ) : 0;
 
-    if (on != was_on)
+    return 10000000ull / (panel >= 30 && panel <= 240 ? panel : 60);
+}
+
+/* What frame generation does for the screen's next frame: the setting, and an
+ * EGL that presents from its swap hook (said once when it cannot). */
+static int nx_framegen_wanted( void )
+{
+    static BOOL told;
+    static int was;
+    int mode = __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED );
+
+    if (mode != was)
     {
-        was_on = on;
-        nx_log( "[NXGL] frame generation %s", on ? "on: a swap interval of 1, two refreshes for each of the "
-                "program's frames, and low latency off while it runs" : "off" );
+        was = mode;
+        nx_framegen_adapting = FALSE;
+        nx_log( "[NXGL] frame generation %s", mode == NX_FRAMEGEN_LOCKED ? "locked: a frame made for each of the "
+                "program's, a swap interval of 1, two refreshes for each, and low latency off while it runs" :
+                mode == NX_FRAMEGEN_ADAPTIVE ? "adaptive: frames made while the program is slower than the screen "
+                "(each then shown for two refreshes, low latency off), its own frames as they come otherwise" :
+                "off" );
     }
-    if (!on) return FALSE;
-    if (horizon_egl_next_swap_hook && horizon_egl_present_from_hook) return TRUE;
-    if (!told)
+    if (mode == NX_FRAMEGEN_OFF) return NX_FRAME_PLAIN;
+    if (!horizon_egl_next_swap_hook || !horizon_egl_present_from_hook)
     {
-        told = TRUE;
-        nx_log( "[NXGL] frame generation off: this runtime's Mesa cannot present from its swap hook" );
+        if (!told)
+        {
+            told = TRUE;
+            nx_log( "[NXGL] frame generation off: this runtime's Mesa cannot present from its swap hook" );
+        }
+        return NX_FRAME_PLAIN;
     }
-    return FALSE;
+    if (mode == NX_FRAMEGEN_LOCKED) return NX_FRAME_MADE;
+    /* Adaptive: by the program's own time, which the swap's wait leaves out,
+     * so frames made at two refreshes each do not keep themselves going. */
+    if (nx_frame_work)
+    {
+        unsigned long long refresh = nx_refresh_period();
+        BOOL slow = nx_framegen_adapting ? nx_frame_work * 10 > refresh * 11 : nx_frame_work * 4 > refresh * 5;
+
+        if (slow != nx_framegen_adapting)
+        {
+            nx_framegen_adapting = slow;
+            nx_log( "[NXGL] adaptive frame generation %s: the program takes %.1f ms a frame of its own",
+                    slow ? "makes frames" : "shows the program's frames as they come", nx_frame_work / 10000.0 );
+        }
+    }
+    return nx_framegen_adapting ? NX_FRAME_MADE : NX_FRAME_KEPT;
 }
 
 /* With nx_osk_gl_lock held in the swap's hook, the program's context current,
  * after the post-processing: the frame in the back buffer kept, and with one
- * before it, the frame halfway drawn in its place, for the caller to draw the
+ * before it and make, the frame halfway drawn in its place, for the caller to draw the
  * overlays over and present. TRUE when the back buffer holds a made frame. */
-static BOOL nx_framegen_draw( struct nx_osk_gl *osk, EGLint width, EGLint height )
+static BOOL nx_framegen_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, BOOL make )
 {
     static BOOL logged, failed_logged;
     char error[256];
@@ -758,7 +805,7 @@ static BOOL nx_framegen_draw( struct nx_osk_gl *osk, EGLint width, EGLint height
             return FALSE;
         }
     }
-    if (gl_framegen_generate( &nx_postfx_funcs, &osk->framegen, width, height, error, sizeof(error) ))
+    if (gl_framegen_generate( &nx_postfx_funcs, &osk->framegen, width, height, make, error, sizeof(error) ))
     {
         if (!logged)
         {
@@ -803,9 +850,9 @@ static void nx_osk_draw( struct opengl_drawable *base )
     BOOL cursor_on = !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
-    BOOL framegen = nx_framegen_wanted();
+    int framegen = nx_framegen_wanted();
 
-    nx_framegen_frame = FALSE;
+    nx_framegen_frame = NX_FRAME_PLAIN;
     if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && !framegen)
         return;
     if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &target.width ) ||
@@ -850,7 +897,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.cx) || target->render_scaled;
-    BOOL framegen = target->framegen, made = FALSE;
+    int framegen = target->framegen;
+    BOOL made = FALSE;
     unsigned int i;
 
     if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;
@@ -899,7 +947,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     /* With frame generation the frame made halfway takes its place, and the
      * program's, kept, follows it. Off, the frames kept are let go of, and
      * turned on again it starts over. */
-    if (framegen) made = nx_framegen_draw( osk, width, height );
+    if (framegen) made = nx_framegen_draw( osk, width, height, framegen == NX_FRAME_MADE );
     else if (osk->framegen.frames) gl_framegen_reset( &osk->framegen );
     /* Every swap counts, and the frames it showed. */
     if (fps_on) nx_fps_count( made ? 2 : 1 );
@@ -1077,10 +1125,17 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     unsigned long long wait;
 
     if (multiple > 1 && !nx_framegen_frame && !nx_swap_interval_kept()) multiple = 0;
-    if (nx_framegen_frame)
+    if (nx_framegen_frame == NX_FRAME_MADE)
     {
         interval = 1;
         multiple = target <= 0 || multiple == 2;
+    }
+    else if (nx_framegen_frame == NX_FRAME_KEPT)
+    {
+        /* Adaptive frame generation between frames made: the same interval,
+         * so the screen's present mode stays, and a target kept by waiting. */
+        interval = 1;
+        multiple = target <= 0 || multiple == 1;
     }
     else interval = multiple ? multiple
                   : nx_vsync_interval( base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set );
@@ -1092,7 +1147,7 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     if (target <= 0 || multiple)
     {
         nx_fps_lock_due = 0;
-        return nx_framegen_frame ? 2 : interval < 0 ? 1 : interval;
+        return nx_framegen_frame == NX_FRAME_MADE ? 2 : interval < 0 ? 1 : interval;
     }
     if ((wait = fpslocker_pace( &nx_fps_lock_due, horizon_interrupt_time(), 10000000ull / target )))
     {
@@ -1109,6 +1164,10 @@ extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));
 
 static void nx_screen_fit( struct opengl_drawable *base );
 
+/* When the program's thread left the last swap of the screen, for its own
+ * time for a frame (nx_frame_work); 0 none yet. 100 ns. */
+static unsigned long long nx_swap_left;
+
 static BOOL nx_drawable_swap( struct opengl_drawable *base )
 {
     unsigned long long start;
@@ -1117,6 +1176,15 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
 
     if (!impl_from_opengl_drawable( base )->screen)
         return funcs->p_eglSwapBuffers( egl->display, base->surface );
+    start = horizon_interrupt_time();
+    if (nx_swap_left && start > nx_swap_left)
+    {
+        unsigned long long work = start - nx_swap_left;
+
+        /* A pause (a load, the HOME menu) says nothing of the frames. */
+        if (work < 2000000) nx_frame_work = nx_frame_work ? nx_frame_work + ((long long)(work - nx_frame_work) >> 2)
+                                                         : work;
+    }
     nx_osk_draw( base );
     interval = nx_fps_lock_frame( base );
     start = horizon_interrupt_time();
@@ -1140,6 +1208,7 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
     }
     if (ret) nx_screen_fit( base );
     if (ret && wine_nx_low_latency_frame) wine_nx_low_latency_frame( interval );
+    nx_swap_left = horizon_interrupt_time();
     return ret;
 }
 
