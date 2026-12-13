@@ -351,8 +351,12 @@ the new back buffer and draws the overlays again. The setting has two modes.
 `1` (2x, locked) makes a frame for every game frame: the swap interval is then
 1 whatever VSync says, each game frame takes two refreshes (a game runs at
 most at half the screen's rate; FPSLocker's 30 is kept without waiting, a
-lower target by waiting), low latency is off, and the frame rate label reads
-`30/60 FPS`. `adaptive` keeps the pyramid and the stillness counts of every
+lower target by waiting), and the frame rate label reads `30/60 FPS`. Low
+latency takes the two frames as one: the hook says which frame queued is the
+made one (`wine_nx_low_latency_made`), only that one is fed to the turns, the
+game's own following it at the next refresh, and the turns are two refreshes
+apart (`low_latency_stride`), so the game begins each frame just in time for
+the made frame to be ready before its refresh instead of a queue ahead. `adaptive` keeps the pyramid and the stillness counts of every
 frame but makes frames only while the game's own time per frame (the time
 outside its swaps, a running mean) is above 1.25 refreshes, and stops below
 1.1: a game that keeps up is shown as it comes, at interval 1, low latency on

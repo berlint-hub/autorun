@@ -822,6 +822,111 @@ static void test_queued(void)
     assert( ll.lag == 7 * MS );
 }
 
+/* OpenGL frame generation: each of the program's frames goes to the screen as
+ * two, a frame made ahead of it (ready once the program's GPU work and its
+ * own are done) and then the program's own a refresh later. Only the made
+ * frame is fed (low_latency_stride, source/low_latency.c). Without low latency
+ * the program runs ahead until a buffer is free, two of its frames queued;
+ * with it each frame begins just in time for its made frame to be ready
+ * before its refresh. */
+static void frame_pairs( int on, double *latency, unsigned int *repeats, unsigned int *behinds )
+{
+    enum { N = 2400 };
+    static int64_t begun[N], handed[N], ready[N], shown[N];
+    struct low_latency ll;
+    int64_t base = 1000 * MS, t = base, gpu_free = 0, total = 0;
+    unsigned int vsyncs = 0, readies = 0, count = 0;
+    int i;
+
+    seed = 11;
+    low_latency_init( &ll, MS );
+    low_latency_stride( &ll, 2 );
+    *repeats = *behinds = 0;
+    for (i = 0; i < N; i++)
+    {
+        int64_t start, at, k;
+
+        /* A buffer for the frame: the program's frame two before shown. */
+        if (i >= 2 && t < shown[i - 2] + P60) t = shown[i - 2] + P60;
+        begun[i] = t;
+        handed[i] = t + 6 * MS + rnd( 2 * MS );
+        start = handed[i] > gpu_free ? handed[i] : gpu_free;
+        ready[i] = start + 9 * MS + rnd( MS );    /* the program's GPU work and the frame made */
+        gpu_free = ready[i] + MS / 2;              /* the program's frame drawn back */
+        k = low_latency_floor( ready[i] - base, P60 ) + 1;
+        at = base + k * P60;
+        if (i && at <= shown[i - 1] + P60) at = shown[i - 1] + 2 * P60;
+        shown[i] = at;
+        if (i > SKIP)
+        {
+            total += shown[i] - begun[i];
+            count++;
+            *repeats += (unsigned int)((shown[i] - shown[i - 1]) / P60 - 2);
+        }
+        t = handed[i];
+        if (!on) continue;
+        /* What the console's threads hear of by then: the refreshes, a
+         * little after them, and the made frames' readiness. The program's
+         * thread waits while the GPU has two of them to do. */
+        for (;;)
+        {
+            int64_t vsync = base + (int64_t)vsyncs * P60 + MS / 4;
+            unsigned int in_flight = (unsigned int)i + 1 - readies;
+
+            if (in_flight >= 2 && ready[readies] > t && ready[readies] <= vsync) t = ready[readies];
+            if (vsync <= t && (readies > (unsigned int)i || vsync <= ready[readies]))
+            {
+                low_latency_vsync( &ll, vsync );
+                vsyncs++;
+            }
+            else if (readies <= (unsigned int)i && ready[readies] <= t)
+            {
+                int was = handed[readies] < (readies ? shown[readies - 1] + P60 : 0);
+
+                if (low_latency_ready( &ll, handed[readies], ready[readies], was ) && readies > SKIP) (*behinds)++;
+                readies++;
+            }
+            else if (in_flight >= 2) t = ready[readies] < vsync ? ready[readies] : vsync;
+            else break;
+        }
+        {
+            unsigned int in_flight = (unsigned int)i + 1 - readies;
+            int64_t now = low_latency_begin( &ll, handed[i], t, in_flight );
+
+            assert( now >= t && now - t <= 4 * P60 );
+            t = now;
+        }
+    }
+    *latency = (double)total / count / MS;
+}
+
+static void test_frame_pairs(void)
+{
+    struct low_latency ll;
+    double off, on;
+    unsigned int off_repeats, on_repeats, off_behind, on_behind;
+
+    /* The stride: 1 or 2, and the turns start again when it changes. */
+    low_latency_init( &ll, MS );
+    assert( ll.stride == 1 );
+    ll.next = 5 * MS;
+    low_latency_stride( &ll, 2 );
+    assert( ll.stride == 2 && !ll.next );
+    ll.next = 5 * MS;
+    low_latency_stride( &ll, 2 );
+    assert( ll.next == 5 * MS );
+    low_latency_stride( &ll, 7 );
+    assert( ll.stride == 1 && !ll.next );
+
+    frame_pairs( 0, &off, &off_repeats, &off_behind );
+    frame_pairs( 1, &on, &on_repeats, &on_behind );
+    printf( "  %-24s off %5.1f ms %3u repeats | on %5.1f ms %3u repeats, %u made frames waited behind another\n",
+            "frame generation", off, off_repeats, on, on_repeats, on_behind );
+    /* The queue goes: at least a refresh sooner, as many frames shown. */
+    assert( on + 16.0 < off );
+    assert( on_repeats <= 20 );
+}
+
 int main( void )
 {
     test_helpers();
@@ -846,6 +951,7 @@ int main( void )
     test_rate_change();
     test_d3d();
     test_d3d_gpu_bound();
+    test_frame_pairs();
     puts( "low_latency: ok" );
     return 0;
 }

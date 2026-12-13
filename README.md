@@ -300,7 +300,8 @@ installation to `switch/wine/lsfg/Lossless.dll`, then turn on **LSFG-VK (2x)** i
 the game's **Frame Generation** options.
 
 OpenGL games have their own **OpenGL frame generation** setting: **2x, locked
-(30 to 60)** holds the game to 30 FPS and makes a frame between each two, and
+(30 to 60)** holds the game to 30 FPS and makes a frame between each two (low
+latency then paces the game to each pair of refreshes), and
 **Adaptive** makes frames only while the game cannot keep up with the screen
 (below about 48 FPS) and otherwise shows the game's frames unlocked, with low
 latency on.

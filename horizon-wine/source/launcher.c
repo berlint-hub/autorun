@@ -2922,7 +2922,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation",
                  "Makes a frame between each two of an OpenGL game's from the motion between them, Autorun's own, "
                  "and shows it a refresh ahead of the later one. Locked does so for every frame: the game runs at "
-                 "half the screen's rate (30, as FPSLocker's 30) and is shown at 60, evenly; low latency is off. "
+                 "half the screen's rate (30, as FPSLocker's 30) and is shown at 60, evenly, low latency's turns "
+                 "two refreshes apart. "
                  "Adaptive does so only while the game cannot keep up with the screen, below about 48 frames a "
                  "second of its own, and shows its own frames as they come, with low latency, while it can. "
                  "Costs the GPU a few milliseconds a frame and adds about one refresh of latency while frames are "

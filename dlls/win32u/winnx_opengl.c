@@ -702,7 +702,8 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
  * (nx_osk_draw_gl), and presented from the hook (mesa-switch's
  * horizon_egl_present_from_hook). The swap interval is then 1 whatever VSync says, each frame of
  * the program's being shown for two refreshes (nx_fps_lock_frame), and low
- * latency gives way: it would count the made frame as one of the program's.
+ * latency takes the two as one, its turns two refreshes apart: the hook says
+ * which frame queued is the made one (wine_nx_low_latency_made).
  *
  * Two modes (enum below): locked makes a frame for every one of the
  * program's, which holds it at half the screen's rate; adaptive makes them
@@ -714,6 +715,7 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
 enum { NX_FRAMEGEN_OFF, NX_FRAMEGEN_LOCKED, NX_FRAMEGEN_ADAPTIVE };
 int wine_nx_gl_framegen;
 extern int horizon_egl_present_from_hook( void ) __attribute__((weak));
+extern void wine_nx_low_latency_made( int made ) __attribute__((weak));
 extern void horizon_egl_next_swap_hook( void (*hook)(void *), void *data ) __attribute__((weak));
 
 void wine_nx_gl_framegen_configure( int mode )
@@ -753,9 +755,9 @@ static int nx_framegen_wanted( void )
         was = mode;
         nx_framegen_adapting = FALSE;
         nx_log( "[NXGL] frame generation %s", mode == NX_FRAMEGEN_LOCKED ? "locked: a frame made for each of the "
-                "program's, a swap interval of 1, two refreshes for each, and low latency off while it runs" :
+                "program's, a swap interval of 1, two refreshes for each, low latency's turns two refreshes apart" :
                 mode == NX_FRAMEGEN_ADAPTIVE ? "adaptive: frames made while the program is slower than the screen "
-                "(each then shown for two refreshes, low latency off), its own frames as they come otherwise" :
+                "(each then shown for two refreshes, low latency's turns two apart), its own frames as they come otherwise" :
                 "off" );
     }
     if (mode == NX_FRAMEGEN_OFF) return NX_FRAME_PLAIN;
@@ -1051,7 +1053,12 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         /* The made frame goes to the screen, and the program's into the back
          * buffer the present left; a present that failed loses the surface,
          * which the swap says. */
-        if (!horizon_egl_present_from_hook()) break;
+        if (wine_nx_low_latency_made) wine_nx_low_latency_made( 1 );
+        if (!horizon_egl_present_from_hook())
+        {
+            if (wine_nx_low_latency_made) wine_nx_low_latency_made( 0 );
+            break;
+        }
         gl_framegen_restore( &nx_postfx_funcs, &osk->framegen );
     }
     pthread_mutex_unlock( &nx_osk_gl_lock );
@@ -1147,7 +1154,7 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     if (target <= 0 || multiple)
     {
         nx_fps_lock_due = 0;
-        return nx_framegen_frame == NX_FRAME_MADE ? 2 : interval < 0 ? 1 : interval;
+        return interval < 0 ? 1 : interval;
     }
     if ((wait = fpslocker_pace( &nx_fps_lock_due, horizon_interrupt_time(), 10000000ull / target )))
     {
@@ -1160,7 +1167,7 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
 
 /* Low latency (the runtime's low_latency.c): after a frame went to the screen,
  * the program's thread waits for the frame after it to have its turn. */
-extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));
+extern void wine_nx_low_latency_frame( int interval, int frames ) __attribute__((weak));
 
 static void nx_screen_fit( struct opengl_drawable *base );
 
@@ -1207,7 +1214,8 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
         if (clears) nx_screen_clear();
     }
     if (ret) nx_screen_fit( base );
-    if (ret && wine_nx_low_latency_frame) wine_nx_low_latency_frame( interval );
+    if (ret && wine_nx_low_latency_frame)
+        wine_nx_low_latency_frame( interval, nx_framegen_frame == NX_FRAME_MADE ? 2 : 1 );
     nx_swap_left = horizon_interrupt_time();
     return ret;
 }

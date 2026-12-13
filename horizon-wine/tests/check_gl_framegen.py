@@ -89,19 +89,36 @@ assert draw.index('nx_postfx_draw( osk, width, height, target->picture, target->
 assert 'else if (osk->framegen.frames) gl_framegen_reset( &osk->framegen );' in draw
 loop = draw[draw.index('    for (;;)\n'):]
 assert loop.index('nx_fps_gl_draw( osk, height );') < loop.index('if (!made) break;') < \
-    loop.index('if (!horizon_egl_present_from_hook()) break;') < \
+    loop.index('if (!horizon_egl_present_from_hook())') < loop.index('            break;\n        }') < \
     loop.index('gl_framegen_restore( &nx_postfx_funcs, &osk->framegen );')
 assert draw.index('pthread_mutex_lock( &nx_osk_gl_lock );') < at < draw.rindex('pthread_mutex_unlock( &nx_osk_gl_lock );')
 made = body(winnx, 'static BOOL nx_framegen_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, BOOL make )')
 assert 'gl_framegen_generate( &nx_postfx_funcs, &osk->framegen, width, height, make, error, sizeof(error) )' in made
-# Pacing: a swap interval of 1 and two refreshes a frame; low latency, which
-# would count the made frame as the program's, off while it runs.
+# Pacing: a swap interval of 1 and two refreshes a frame; low latency takes
+# the two as one, its turns two refreshes apart: the hook says which frame
+# queued is the made one (cleared again when its present failed), the swap
+# that its frame went as two.
 lock = body(winnx, 'static int nx_fps_lock_frame( struct opengl_drawable *base )')
-assert 'return nx_framegen_frame == NX_FRAME_MADE ? 2 : interval < 0 ? 1 : interval;' in lock
+assert 'return interval < 0 ? 1 : interval;' in lock
+assert ('if (wine_nx_low_latency_made) wine_nx_low_latency_made( 1 );\n        if (!horizon_egl_present_from_hook())\n'
+        '        {\n            if (wine_nx_low_latency_made) wine_nx_low_latency_made( 0 );') in winnx
+assert 'extern void wine_nx_low_latency_made( int made ) __attribute__((weak));' in winnx
 swap = body(winnx, 'static BOOL nx_drawable_swap( struct opengl_drawable *base )')
 assert swap.index('nx_osk_draw( base );') < swap.index('interval = nx_fps_lock_frame( base );')
 low_latency = (wine / 'source/low_latency.c').read_text()
-assert '&& interval == 1;' in body(low_latency, 'void wine_nx_low_latency_frame( int interval )')
+frame = body(low_latency, 'void wine_nx_low_latency_frame( int interval, int frames )')
+assert '&& interval == 1;' in frame and 'll_pace( handed, on, 0, frames );' in frame
+assert 'wine_nx_low_latency_frame( interval, nx_framegen_frame == NX_FRAME_MADE ? 2 : 1 );' in swap
+# The queue: the made frame is the one for the turns, the program's after it
+# only counted; the stride restarts the turns when it changes.
+queue = body(low_latency, 'Result __wrap_nwindowQueueBuffer(')
+assert 'int behind, made = __atomic_exchange_n( &ll_made_next, 0, __ATOMIC_RELAXED );' in queue
+assert queue.index('if (ll_active && ll_follow && !made)') < queue.index('ll_follow = 0;') < \
+    queue.index('ll_follow = made && ll.stride == 2;') < queue.index('if (ll_head - ll_tail >= LOW_LATENCY_RING) ll_tail++;')
+assert 'low_latency_stride( &ll, stride );' in body(low_latency, 'static void ll_pace( int64_t handed, int on, int present, int stride )')
+header = (wine / 'source/low_latency.h').read_text()
+assert 'turn = (ll->stride > 1 ? ll->stride : 1) * period;' in header
+assert 'if (refreshes > stride) ll->repeats += (int)(refreshes - stride) * 256;' in header
 
 # mesa-switch's EGL at a commit with the present from the hook.
 mesa = (wine / 'build-mesa-switch.sh').read_text()
