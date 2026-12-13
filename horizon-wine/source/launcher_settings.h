@@ -256,6 +256,9 @@ struct launcher_settings
      * a frame for the next to be shown just in time (source/low_latency.c),
      * and wined3d and DXVK queue one frame ahead, not three. */
     int low_latency;
+    /* Automatic refresh rate: in handheld mode the panel's rate follows the
+     * program's frame rate in steps of 5 Hz (refresh_auto.h, saltynx.c). */
+    int auto_refresh;
     int lsfg_enabled;
     int lsfg_performance;
     int lsfg_flow;
@@ -620,6 +623,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
             if (!strcasecmp( value, launcher_frame_limit_labels[i] )) settings->frame_limit = i;
     settings->vsync = launcher_setting_state( kv, "vsync" ) != 0;
     settings->low_latency = launcher_setting_state( kv, "low-latency" ) != 0;
+    settings->auto_refresh = launcher_setting_state( kv, "auto-refresh" ) == 1;
     settings->lsfg_enabled = launcher_setting_state( kv, "lsfg" ) == 1;
     settings->lsfg_performance = launcher_setting_state( kv, "lsfg-performance" ) != 0;
     settings->gl_framegen = 0;
@@ -734,6 +738,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                             launcher_frame_limit_labels[settings->frame_limit] : NULL ) &&
            launcher_kv_set( kv, "vsync", settings->vsync ? NULL : "0" ) &&
            launcher_kv_set( kv, "low-latency", settings->low_latency ? NULL : "0" ) &&
+           launcher_kv_set( kv, "auto-refresh", settings->auto_refresh ? "1" : NULL ) &&
            launcher_kv_set( kv, "lsfg", settings->lsfg_enabled ? "1" : NULL ) &&
            launcher_kv_set( kv, "lsfg-performance", settings->lsfg_performance ? NULL : "0" ) &&
            launcher_kv_set( kv, "lsfg-flow", settings->lsfg_flow == 1 ? NULL :

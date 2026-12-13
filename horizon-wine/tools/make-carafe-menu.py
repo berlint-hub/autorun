@@ -486,6 +486,16 @@ def build_menu(horizon_wine: Path) -> str:
         unset="1",
     )
     emit_setting(
+        lines, "auto-refresh", "program", "auto-refresh", "now", 0, "-", "-",
+        "Automatic refresh rate",
+        "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, from 45 Hz on "
+        "an OLED (40 Hz on the other models) to 60 Hz, so each frame is shown for one refresh. Changes seldom, as "
+        "the screen is a little darker at a lower rate. Needs SaltyNX and no target in FPSLocker; off while "
+        "OpenGL frame generation is on. Takes effect immediately.",
+        [("-", "Disabled"), ("1", "Enabled")],
+        unset="0",
+    )
+    emit_setting(
         lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",
         "OpenGL frame generation",
         "Makes a frame between each two of an OpenGL game's from the motion between them and shows it a refresh "
