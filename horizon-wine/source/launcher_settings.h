@@ -184,6 +184,21 @@ enum launcher_graphics_driver
     LAUNCHER_GRAPHICS_ZINK,
     LAUNCHER_GRAPHICS_COUNT
 };
+
+/* OpenAL, as a program's sound library: 0 what Windows has, the program's own
+ * OpenAL32.dll or Wine's, as it would be on a PC. 1 OpenAL Soft's, which the
+ * DLL repository carries: a game that asks OpenAL for 3D positions gets them
+ * drawn for headphones (HRTF), with elevation, which DirectSound cannot do.
+ * 2 the OpenAL Soft file alone, without HRTF, for a game that wants OpenAL
+ * Soft's other behaviour but its own panning (or a card whose HRTF is not
+ * wanted with a crossfeed profile on top). */
+enum launcher_openal
+{
+    LAUNCHER_OPENAL_DEFAULT,
+    LAUNCHER_OPENAL_SOFT_HRTF,
+    LAUNCHER_OPENAL_SOFT,
+    LAUNCHER_OPENAL_COUNT
+};
 static const char *const launcher_graphics_labels[] =
     { "mesa-switch (nvc0)", "mesa-switch (Zink)" };
 static const char *const launcher_graphics_values[] = { NULL, "zink" };
@@ -283,6 +298,10 @@ struct launcher_settings
     /* The voicing of the program's sound (audio_unix.c): 0 the launcher's
      * setting for every program, else launcher_audio_profile_values'. */
     int audio_profile;
+    /* Which OpenAL the program's sound goes through (runtime.c): the one
+     * Windows would have, or OpenAL Soft's from the DLL repository, which
+     * draws 3D sound for headphones. See enum launcher_openal. */
+    int openal;
     /* Whether the program's own keys apply over the shared ones: -1 they do
      * when it has a file of them, which is what a card written before this
      * setting existed means; 0 Autorun's keys alone, the file kept for when it
@@ -327,6 +346,12 @@ static const int launcher_anisotropy_levels[] = { 0, 1, 2, 4, 8, 16 };
 static const char *const launcher_audio_profile_labels[] =
     { "Settings default", "Neutral", "Automatic (by output)", "Headphones (crossfeed)", "Handheld speakers" };
 static const char *const launcher_audio_profile_values[] = { "-", "neutral", "auto", "headphones", "speakers" };
+/* OpenAL, for a game that asks for it: Windows' own (the game's OpenAL32.dll
+ * or Wine's), or OpenAL Soft's from the DLL repository, with or without its
+ * headphone rendering. */
+static const char *const launcher_openal_labels[] =
+    { "Automatic", "OpenAL Soft (HRTF, headphones)", "OpenAL Soft (no HRTF)" };
+static const char *const launcher_openal_values[] = { NULL, "soft-hrtf", "soft" };
 static const float launcher_sharpness_values[] = { 0.0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f };
 
 static inline int launcher_dxvk_config( const struct launcher_settings *settings, char *out, size_t size )
@@ -666,6 +691,10 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "audio-profile", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_AUDIO_PROFILE_COUNT; i++)
             if (!strcasecmp( value, launcher_audio_profile_values[i] )) settings->audio_profile = i;
+    settings->openal = 0;
+    if (launcher_kv_get( kv, "openal", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_OPENAL_COUNT; i++)
+            if (!strcasecmp( value, launcher_openal_values[i] )) settings->openal = i;
 }
 
 /* Store settings, leaving out what matches the global settings. */
@@ -693,6 +722,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
         settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
         settings->audio_profile < 0 || settings->audio_profile >= LAUNCHER_AUDIO_PROFILE_COUNT ||
+        settings->openal < 0 || settings->openal >= LAUNCHER_OPENAL_COUNT ||
         settings->picture_mode < -1 || settings->picture_mode > 3 ||
         settings->mode_emulation < -1 || settings->mode_emulation > 1) return 0;
     return launcher_kv_set( kv, "title", settings->title[0] ? settings->title : NULL ) &&
@@ -754,7 +784,9 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "anisotropic-filtering", launcher_anisotropy_values[settings->anisotropy] ) &&
            launcher_kv_set( kv, "texture-optimizations", settings->texture_hq ? "0" : NULL ) &&
            launcher_kv_set( kv, "audio-profile", settings->audio_profile ?
-                            launcher_audio_profile_values[settings->audio_profile] : NULL );
+                            launcher_audio_profile_values[settings->audio_profile] : NULL ) &&
+           launcher_kv_set( kv, "openal", settings->openal ?
+                            launcher_openal_values[settings->openal] : NULL );
 }
 
 /* A game's Reset to defaults: every value its menus set goes back to its

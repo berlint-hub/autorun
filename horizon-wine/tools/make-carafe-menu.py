@@ -622,6 +622,16 @@ def build_menu(horizon_wine: Path) -> str:
         unset=ABSENT,
     )
     emit_setting(
+        lines, "openal", "program", "openal", "restart", 0, "-", "-",
+        "OpenAL",
+        "Which OpenAL the game's sound goes through, from its next start. Automatic is the library Windows "
+        "would have, the game's own OpenAL32.dll or Wine's. OpenAL Soft draws a sound's place for headphones "
+        "(HRTF), elevation included; a game that does not use OpenAL is not affected. With HRTF, set Audio "
+        "profile to Neutral.",
+        [("-", "Automatic"), ("soft-hrtf", "OpenAL Soft (HRTF, headphones)"), ("soft", "OpenAL Soft (no HRTF)")],
+        unset=ABSENT,
+    )
+    emit_setting(
         lines, "cpu", "program", "cpu", "restart", 0, "-", "-",
         "CPU translator",
         "Uses FEX for x86/x86-64 emulation or Box64 as fallback.",

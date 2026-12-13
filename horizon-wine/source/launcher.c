@@ -1812,7 +1812,7 @@ enum program_row
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
     ROW_ANTI_ALIASING, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS,
-    ROW_AUDIO_PROFILE,
+    ROW_AUDIO_PROFILE, ROW_OPENAL,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
 };
@@ -2581,6 +2581,16 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->kind = UI_ROW_DROPDOWN;
         snprintf( row->value, sizeof(row->value), "%s", launcher_audio_profile_labels[p->settings.audio_profile] );
         row->choices = LAUNCHER_AUDIO_PROFILE_COUNT;
+
+        ADD_ROW( ROW_OPENAL, SECTION_GENERAL, "OpenAL",
+                 "Which OpenAL the game's sound goes through. Automatic is the library Windows would have: the "
+                 "game's own OpenAL32.dll, or Wine's. OpenAL Soft is the one the DLL repository carries and draws "
+                 "a sound's place for headphones (HRTF), a sound above or below you included; a game that does not "
+                 "use OpenAL is not affected. With HRTF on, set Audio profile to Neutral: two headphone treatments "
+                 "one after the other sound smeared." );
+        row->kind = UI_ROW_DROPDOWN;
+        snprintf( row->value, sizeof(row->value), "%s", launcher_openal_labels[p->settings.openal] );
+        row->choices = LAUNCHER_OPENAL_COUNT;
 
         ADD_ROW( ROW_ARGS, SECTION_GENERAL, "Arguments",
                  "The command line after the program's name, kept beside it as NAME.args.txt. "
@@ -3552,6 +3562,24 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                                                  p->settings.audio_profile );
                 if (selected < 0) break;
                 p->settings.audio_profile = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_OPENAL:
+            if (action == UI_ACTION_RESET) p->settings.openal = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_OPENAL_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_OPENAL_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_openal_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_OPENAL_COUNT,
+                                                 p->settings.openal );
+                if (selected < 0) break;
+                p->settings.openal = selected;
             }
             else break;
             save_program_settings( l, p );

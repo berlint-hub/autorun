@@ -719,6 +719,13 @@ int wine_nx_program_orchestrating( void )
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
 static char runtime_dxvk_version[32];
+/* OpenAL Soft from the DLL repository, for the program's sound: 0 the library
+ * Windows would have, 1 with its headphone rendering (HRTF), 2 without. */
+static int runtime_openal;
+/* Where it is kept relative to C:, and the name the program looks for, as
+ * DXVK's d3d9.dll is in drive_c/dxvk: the DLL repository writes both. */
+#define RUNTIME_OPENAL_DIR "openal-soft"
+#define RUNTIME_OPENAL_DLL "OpenAL32.dll"
 
 /* libdrm_nouveau's switch for CPU-cacheable pinned GPU memory, cleared by
  * sdmc:/switch/wine/gl-uncached.txt containing 1. */
@@ -2560,6 +2567,87 @@ static void audio_profile_environment( int driver )
     setenv( "WINE_NX_AUDIO_AUTO_PROFILE", driver == 1 ? "1" : "0", 1 );
 }
 
+/* OpenAL Soft, the one the DLL repository carries beside DXVK
+ * (drive_c/openal-soft). A program that does not use OpenAL never asks for it,
+ * so leaving it on the search path costs nothing but a failed look. */
+static int openal_soft_installed( char *dll, size_t size )
+{
+    snprintf( dll, size, WINE_DRIVE_C "/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL );
+    return access( dll, F_OK ) == 0;
+}
+
+/* OpenAL Soft's own settings, next to the DLL it belongs to, so that a card
+ * without this setting keeps whatever it has there. Written only when they
+ * differ, since reading a file costs more than a card probe would like at
+ * every start. Returns 0 when it could not be written. */
+static int openal_soft_configure( int hrtf, const char *dll )
+{
+    static const char with_hrtf[] =
+        "[general]\n"
+        "hrtf = true\n"
+        "\n"
+        "[hrtf]\n"
+        "enabled = true\n";
+    static const char without_hrtf[] =
+        "[general]\n"
+        "hrtf = false\n"
+        "\n"
+        "[hrtf]\n"
+        "enabled = false\n";
+    const char *wanted = hrtf ? with_hrtf : without_hrtf;
+    size_t wanted_size = hrtf ? sizeof(with_hrtf) - 1 : sizeof(without_hrtf) - 1;
+    char path[512], current[256];
+    FILE *file;
+    size_t read;
+
+    snprintf( path, sizeof(path), "%s", dll );
+    {
+        char *slash = strrchr( path, '/' );
+
+        if (!slash) return 0;
+        snprintf( slash + 1, sizeof(path) - (slash + 1 - path), "alsoft.ini" );
+    }
+    if ((file = fopen( path, "rb" )))
+    {
+        read = fread( current, 1, sizeof(current), file );
+        fclose( file );
+        if (read == wanted_size && !memcmp( current, wanted, wanted_size )) return 1;
+    }
+    if (!(file = fopen( path, "wb" ))) return 0;
+    read = fwrite( wanted, 1, wanted_size, file );
+    fclose( file );
+    return read == wanted_size;
+}
+
+/* The program's OpenAL, from its settings (enum launcher_openal): 0 whatever
+ * the program would load on its own. Otherwise OpenAL Soft's directory goes on
+ * the search path ahead of system32, so that a program looking for OpenAL32.dll
+ * finds it there and a program carrying its own beside its executable still
+ * wins, and its settings say whether it draws for headphones. */
+static int openal_search_path( char *out, size_t size )
+{
+    char dll[512];
+
+    if (runtime_openal == LAUNCHER_OPENAL_DEFAULT) return 0;
+    if (!openal_soft_installed( dll, sizeof(dll) ))
+    {
+        log_line( "[AUDIO] OpenAL Soft is not installed; the program's OpenAL is its own" );
+        return 0;
+    }
+    if (!openal_soft_configure( runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF, dll ))
+    {
+        log_line( "[AUDIO] could not write OpenAL Soft's alsoft.ini" );
+        return 0;
+    }
+    /* A program's own DLL beside its executable is tried before this, and
+     * Windows' own is on the path afterwards: nothing is taken away. */
+    if ((size_t)snprintf( out, size, "C:\\" RUNTIME_OPENAL_DIR ";" ) >= size) return 0;
+    log_line( "[AUDIO] OpenAL Soft from C:\\" RUNTIME_OPENAL_DIR ", %s",
+              runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF ? "sound placed for headphones (HRTF)"
+                                                          : "no HRTF, the program's own panning" );
+    return 1;
+}
+
 /* The settings menu over the game changed its audio profile (carafe_settings.c):
  * value as the program's file has it, "-" for the launcher's. It is heard at
  * once, and a stream the program opens later gets it too. */
@@ -3028,6 +3116,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     WCHAR *cursor;
     const char *cmdline_str, *dxvk_hud = launcher_hud_values[runtime_dxvk_hud];
     char dxvk_dir[96], vkd3d_dir[96], vkd3d_path[104] = "", graphics_path[208] = "";
+    char openal_path[32] = "";
     struct dxvk_version dxvk = {0}, vkd3d = {0};
     int left4dead = 0;
     NTSTATUS status;
@@ -3084,8 +3173,11 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     }
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
         log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
-    snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
-              current_dir, graphics_path );
+    /* OpenAL Soft goes after the program's own directory and before
+     * system32; graphics_path is where DXVK and VKD3D are, if any. */
+    if (!openal_search_path( openal_path, sizeof(openal_path) )) openal_path[0] = 0;
+    snprintf( dll_path, sizeof(dll_path), "%s;%s%sC:\\windows\\system32;C:\\windows;C:\\",
+              current_dir, graphics_path, openal_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
      * stores it; relative paths are appended to it directly. */
     if ((chars = strlen( current_dir )) && current_dir[chars - 1] != '\\' && chars + 1 < sizeof(current_dir))
@@ -5675,6 +5767,7 @@ int main( int argc, char **argv )
         runtime_dxvk_hud = 0;
         wine_nx_fps_counter = 0;
         runtime_fex_carafe = runtime_fex_carafe_active = 0;
+        runtime_openal = LAUNCHER_OPENAL_DEFAULT;
         runtime_fex_version[0] = 0;
 #ifdef WINE_NX_FEX
         runtime_fex = 1;
@@ -5803,6 +5896,9 @@ int main( int argc, char **argv )
                 audio_profile_environment( driver );
                 log_line( "[AUDIO] profile %s, from the program's settings", audio_driver_texts[driver] );
             }
+            /* The program's OpenAL: OpenAL Soft's from the DLL repository, or
+             * the library Windows would have. */
+            runtime_openal = settings.openal;
 #ifdef WINE_NX_LSFG
             wine_nx_lsfg_configure( settings.lsfg_enabled, settings.lsfg_performance, settings.lsfg_flow );
 #endif

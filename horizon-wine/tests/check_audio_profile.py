@@ -8,6 +8,7 @@ menu over the game makes (wine_nx_audio_profile_choose). Then how it is
 reached: the program's settings at its start, and the menu's row, which takes
 effect at once."""
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -35,8 +36,15 @@ harness = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "launcher_settings.h"
+/* The runtime's own names for these, from its OpenAL block; WINE_DRIVE_C is
+ * the test's own card, passed on the command line. */
+#define RUNTIME_OPENAL_DIR "openal-soft"
+#define RUNTIME_OPENAL_DLL "OpenAL32.dll"
 static int runtime_audio_auto_profile, runtime_handheld_speaker_clarity, runtime_headphone_crossfeed;
+static int runtime_openal;
 static int driver_set = -1;
 static char logged[256];
 static void wine_nx_audio_profile_set( int profile ) { driver_set = profile; }
@@ -47,7 +55,9 @@ static void log_line( const char *format, ... )
 static const char *const audio_driver_texts[] =
     { "neutral", "automatic output", "headphones (crossfeed)", "handheld speakers" };
 ''' + function('audio_profile_driver') + function('audio_profile_environment') + \
-    function('wine_nx_audio_profile_choose').replace('if (wine_nx_audio_profile_set) ', '') + r'''
+    function('wine_nx_audio_profile_choose').replace('if (wine_nx_audio_profile_set) ', '') + \
+    function('openal_soft_installed') + function('openal_soft_configure') + \
+    function('openal_search_path') + r'''
 static void environment( const char *crossfeed, const char *speakers, const char *automatic )
 {
     assert( !strcmp( getenv( "WINE_NX_HEADPHONE_CROSSFEED" ), crossfeed ) );
@@ -91,16 +101,80 @@ int main( void )
     wine_nx_audio_profile_choose( NULL );
     assert( driver_set == 3 );
     puts( "audio profile: a program's own over the launcher's, at its start and from the menu" );
+
+    /* OpenAL Soft: on the search path only when asked for, ahead of system32
+     * and behind the program's own directory; its settings follow the choice,
+     * and a program left alone gets nothing new. */
+    {
+        char path[64];
+        char dll[640], root[512], ini[1024], text[128];
+        FILE *file;
+        size_t read;
+
+        snprintf( root, sizeof(root), "%s", getenv( "AUDIO_PROFILE_ROOT" ) );
+        snprintf( dll, sizeof(dll), "%s/drive_c/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL, root );
+        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR "/alsoft.ini", root );
+        /* Not installed: the program keeps whatever it would load on its own. */
+        runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
+        assert( !openal_search_path( path, sizeof(path) ) );
+        assert( strstr( logged, "OpenAL Soft is not installed" ) );
+
+        mkdir( root, 0777 );
+        snprintf( ini, sizeof(ini), "%s/drive_c", root );
+        mkdir( ini, 0777 );
+        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR, root );
+        mkdir( ini, 0777 );
+        /* The runtime's own card, the one openal_soft_installed looks in. */
+        snprintf( ini, sizeof(ini), "%s", WINE_DRIVE_C );
+        mkdir( ini, 0777 );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR, WINE_DRIVE_C );
+        mkdir( ini, 0777 );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL, WINE_DRIVE_C );
+        assert( (file = fopen( ini, "wb" )) );
+        fclose( file );
+        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL, root );
+        assert( (file = fopen( ini, "wb" )) );
+        fclose( file );
+        assert( openal_soft_installed( ini, sizeof(ini) ) );
+
+        /* Asked for, or not: the path is the same, the settings differ. */
+        /* Left alone, nothing is added: the caller clears what it passed. */
+        runtime_openal = LAUNCHER_OPENAL_DEFAULT;
+        path[0] = 'x';
+        assert( !openal_search_path( path, sizeof(path) ) && path[0] == 'x' );
+        runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
+        assert( openal_search_path( path, sizeof(path) ) );
+        assert( !strcmp( path, "C:\\" RUNTIME_OPENAL_DIR ";" ) );
+        assert( strstr( logged, "HRTF" ) );
+        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR "/alsoft.ini", root );
+        assert( (file = fopen( ini, "rb" )) );
+        read = fread( text, 1, sizeof(text), file );
+        fclose( file );
+        assert( read == sizeof("[general]\nhrtf = true\n\n[hrtf]\nenabled = true\n") - 1 );
+        assert( !strncmp( text, "[general]\nhrtf = true", 21 ) );
+
+        runtime_openal = LAUNCHER_OPENAL_SOFT;
+        assert( openal_search_path( path, sizeof(path) ) );
+        assert( (file = fopen( ini, "rb" )) );
+        read = fread( text, 1, sizeof(text), file );
+        fclose( file );
+        assert( !strncmp( text, "[general]\nhrtf = false", 22 ) );
+        puts( "openal: OpenAL Soft on the path beside the program's own, its HRTF in alsoft.ini" );
+    }
     return 0;
 }
 '''
 with tempfile.TemporaryDirectory(prefix='audio-profile-') as temp:
     source, exe = Path(temp) / 'audio_profile.c', Path(temp) / 'audio_profile'
     source.write_text(harness)
+    # WINE_DRIVE_C is the test's card, as the runtime's is the SD card's.
+    card = Path(temp) / 'card'
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-                    '-fsanitize=address,undefined', '-I', str(wine / 'source'), str(source), '-o', str(exe)],
+                    '-fsanitize=address,undefined', '-I', str(wine / 'source'),
+                    f'-DWINE_DRIVE_C="{card}/drive_c"', str(source), '-o', str(exe)],
                    check=True)
-    print(subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip())
+    print(subprocess.run([str(exe)], check=True, capture_output=True, text=True,
+                         env={**os.environ, 'AUDIO_PROFILE_ROOT': str(card)}).stdout.strip())
 
 # At the program's start, its own profile over the launcher's.
 start = runtime[runtime.index('wine_nx_gl_postfx_configure( settings.anti_aliasing'):]
