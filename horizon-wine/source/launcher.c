@@ -2753,10 +2753,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         if (l->options->vulkan)
         {
-            ADD_ROW( ROW_GRAPHICS_DRIVER, SECTION_GRAPHICS, "Graphics driver",
-                     "How mesa-switch draws the game's OpenGL. nvc0 is the default and the fastest. Zink draws "
-                     "it through Vulkan (NVK) instead, for games nvc0 draws wrong; a mesa-switch built without "
-                     "Zink runs such a game on nvc0." );
+            ADD_ROW( ROW_GRAPHICS_DRIVER, SECTION_GRAPHICS, "OpenGL driver",
+                     "Only OpenGL games, and Direct3D set to Wine below, use this: nvc0 draws OpenGL itself "
+                     "and is the fastest, but stops at OpenGL 4.3; Zink draws it through Vulkan (NVK) and has "
+                     "the whole 4.x, for games nvc0 draws wrong. A Direct3D game on DXVK never uses OpenGL, "
+                     "so this does nothing for it." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s%s",
                       launcher_graphics_labels[p->settings.graphics_driver],
@@ -2766,18 +2767,27 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         if (l->options->vulkan && (x86 || x64))
         {
             ADD_ROW( ROW_D3D9, SECTION_GRAPHICS, "Direct3D renderer",
-                      "Wine uses its built-in renderer. DXVK uses Vulkan for Direct3D 9/10/11; "
-                      "DXVK + VKD3D adds Direct3D 12. "
-                     "Graphics DLLs next to the game have priority." );
+                     "How a Direct3D game is drawn. DXVK is the one to pick: it draws Direct3D 9/10/11 on "
+                     "Vulkan and never touches OpenGL, so the OpenGL driver above does not matter and it is "
+                     "the fastest. Wine draws Direct3D 9/10/11 on OpenGL instead: set the OpenGL driver above "
+                     "to Zink with it, since nvc0's OpenGL is too old and breaks shading such as shadows. "
+                     "DXVK + VKD3D adds Direct3D 12. Graphics DLLs next to the game have priority." );
             row->kind = UI_ROW_DROPDOWN;
             row->choices = 3;
             row->download = p->settings.d3d != LAUNCHER_D3D_WINE &&
                             (!dxvk_ready || (p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D && !vkd3d.installed));
             snprintf( row->value, sizeof(row->value), "%s%s%s",
-                      p->settings.d3d == LAUNCHER_D3D_WINE ? "Wine" :
-                      p->settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" : "DXVK + VKD3D",
+                      p->settings.d3d == LAUNCHER_D3D_WINE ? "Wine (on OpenGL)" :
+                      p->settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK (on Vulkan)" :
+                      "DXVK + VKD3D (on Vulkan, D3D12)",
                       row->download ? " (download required)" : "",
                       dxvk_beside ? " (app DLL first)" : "" );
+            /* Wine draws on OpenGL, so nvc0's 4.3 shows up as broken shading
+             * (Doom 3's artifact, Prince of Persia's shadows). Said here, where
+             * the two rows are seen together, rather than left to be found. */
+            if (p->settings.d3d == LAUNCHER_D3D_WINE && p->settings.graphics_driver == LAUNCHER_GRAPHICS_NVC0)
+                snprintf( row->value + strlen( row->value ),
+                          sizeof(row->value) - strlen( row->value ), " - set Zink above" );
 
             if (p->settings.d3d == LAUNCHER_D3D_DXVK_VKD3D)
             {
@@ -3222,7 +3232,10 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_D3D9:
         {
-            static const char *const names[] = { "Wine", "DXVK", "DXVK + VKD3D" };
+            /* Each says what it draws on, so that the OpenGL driver above is
+             * not taken for something a DXVK choice also uses. */
+            static const char *const names[] = { "Wine (on OpenGL)", "DXVK (on Vulkan)",
+                                                 "DXVK + VKD3D (on Vulkan, D3D12)" };
             struct launcher_settings previous = p->settings;
             struct ui_row items[3] = {0};
             int selected;
