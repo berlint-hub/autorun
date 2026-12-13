@@ -9,7 +9,11 @@
  * - The program's thread after each swap of an OpenGL frame to the screen with
  *   a swap interval of 1 (win32u's winnx_opengl.c), which waits there while
  *   the GPU has two frames to do and then for its turn
- *   (wine_nx_low_latency_frame).
+ *   (wine_nx_low_latency_frame). With OpenGL frame generation the swap goes
+ *   to the screen as two frames, the one made ahead first, which the swap's
+ *   hook says (wine_nx_low_latency_made): that one is the frame's for the
+ *   turns, the program's own after it only counted, and the turns are two
+ *   refreshes apart (low_latency_stride).
  * - Or the program's thread at Direct3D's present, before it reads its input
  *   for the next frame: wined3d and Carafe's DXVK ask win32u for its turn
  *   (NtUserCallOneParam_WineNxLowLatencyPresent, wine_nx_low_latency_present).
@@ -77,6 +81,16 @@ static int64_t ll_present_last;  /* Direct3D's latest present; 0 none */
 static int64_t ll_swap_last;     /* the latest OpenGL swap; 0 none */
 static int ll_swap_interval;     /* its swap interval */
 static int ll_present_traced;
+/* The next frame queued is one frame generation made ahead of the program's
+ * (set by the swap's hook, on the thread that queues both); the frame queued
+ * after that one is the program's own, which follows it. */
+static int ll_made_next;
+static int ll_follow;  /* under ll_lock */
+
+void wine_nx_low_latency_made( int made )
+{
+    __atomic_store_n( &ll_made_next, made, __ATOMIC_RELAXED );
+}
 
 /* libnx opens its default display once, for the default window
  * (__nx_win_init): the display whose refreshes are the screen's. */
@@ -113,17 +127,24 @@ Result __wrap_nwindowQueueBuffer( NWindow *nw, s32 slot, const NvMultiFence *fen
 {
     int64_t queued = (int64_t)armGetSystemTick();
     Result rc = __real_nwindowQueueBuffer( nw, slot, fence );
-    int behind;
+    int behind, made = __atomic_exchange_n( &ll_made_next, 0, __ATOMIC_RELAXED );
 
     if (R_FAILED( rc )) return rc;
     behind = nwindowIsConsumerRunningBehind( nw );
     mutexLock( &ll_lock );
     ll_queued++;
     if (behind) ll_behind++;
-    if (ll_active)
+    if (ll_active && ll_follow && !made)
+    {
+        /* The program's frame after the one made ahead of it: shown at the
+         * refresh after that one, whose turn it was. */
+        ll_follow = 0;
+    }
+    else if (ll_active)
     {
         struct low_latency_frame *frame;
 
+        ll_follow = made && ll.stride == 2;
         if (ll_head - ll_tail >= LOW_LATENCY_RING) ll_tail++;
         frame = &ll_ring[ll_head++ % LOW_LATENCY_RING];
         frame->queued = queued;
@@ -242,8 +263,9 @@ static int ll_start(void)
 
 /* The program's thread handed a frame over at handed: when on, it waits for
  * the GPU and for its turn. present: at Direct3D's present, its frame on its
- * way to the queue. Called with ll_lock held, and leaves it unlocked. */
-static void ll_pace( int64_t handed, int on, int present )
+ * way to the queue. stride: the refreshes the frame takes (2 with a frame made
+ * ahead of it). Called with ll_lock held, and leaves it unlocked. */
+static void ll_pace( int64_t handed, int on, int present, int stride )
 {
     int64_t now, begin;
     int state;
@@ -253,6 +275,7 @@ static void ll_pace( int64_t handed, int on, int present )
         if (ll_active)
         {
             ll_active = 0;
+            ll_follow = 0;
             ll_tail = ll_head;
             ll_pending_tail = ll_pending_head;
             low_latency_restart( &ll );
@@ -277,6 +300,7 @@ static void ll_pace( int64_t handed, int on, int present )
         return;
     }
     ll_active = 1;
+    low_latency_stride( &ll, stride );
     /* The time from a hand-over to the queue is Direct3D's: an OpenGL swap
      * queues its frame itself. */
     if (!present) ll.lag = 0;
@@ -307,8 +331,9 @@ static void ll_pace( int64_t handed, int on, int present )
 }
 
 /* After the program's thread swapped a frame to the screen, at a swap
- * interval of interval (0 when FPSLocker paces it otherwise). */
-void wine_nx_low_latency_frame( int interval )
+ * interval of interval (0 when FPSLocker paces it otherwise), as frames
+ * frames (2 with one frame generation made ahead of it). */
+void wine_nx_low_latency_frame( int interval, int frames )
 {
     int64_t handed = (int64_t)armGetSystemTick();
     int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1;
@@ -323,7 +348,7 @@ void wine_nx_low_latency_frame( int interval )
         mutexUnlock( &ll_lock );
         return;
     }
-    ll_pace( handed, on, 0 );
+    ll_pace( handed, on, 0, frames );
 }
 
 /* At Direct3D's present on the program's thread (wined3d, Carafe's DXVK,
@@ -349,7 +374,7 @@ int wine_nx_low_latency_present( unsigned long interval )
     else
         on = on && interval == 1;
     if (on && ll_state == 1 && !ll_present_traced) ll_present_traced = first = 1;
-    ll_pace( handed, on, 1 );
+    ll_pace( handed, on, 1, 1 );
     if (first) ll_trace( "[LATENCY] low latency: Direct3D's present takes the frames' turns, on the program's thread" );
     return 1;
 }

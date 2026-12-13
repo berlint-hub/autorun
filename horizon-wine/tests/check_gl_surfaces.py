@@ -201,10 +201,12 @@ static unsigned long long horizon_interrupt_time(void) { static unsigned int tic
 static unsigned int wine_nx_gl_swaps;
 static unsigned long long wine_nx_gl_swap_time;
 static unsigned long long nx_swap_left, nx_frame_work;
+enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE };
+static int nx_framegen_frame;
 /* The runtime's [FRAMES] line, not linked here. */
 static void (*wine_nx_frame_presented)(unsigned int, unsigned long long);
 /* Low latency (the runtime's low_latency.c, check_low_latency.py), not linked here. */
-static void (*wine_nx_low_latency_frame)(int);
+static void (*wine_nx_low_latency_frame)(int, int);
 static unsigned int GetCurrentThreadId(void) { return 1; }
 struct egl_platform { void *display; EGLConfig configs[2]; unsigned int config_count; };
 struct opengl_funcs {

@@ -75,7 +75,7 @@ assert 'threadCreate( thread, entry, NULL, NULL, 0x4000, 0x24, 2 )' in glue
 # interval is 1; at most LOW_LATENCY_GPU_WAIT refreshes waiting for the GPU,
 # and at most two refreshes for its turn (low_latency_begin). Frames handed
 # over at Direct3D's present and not yet queued count as the GPU's.
-pace = body(glue, 'static void ll_pace( int64_t handed, int on, int present )')
+pace = body(glue, 'static void ll_pace( int64_t handed, int on, int present, int stride )')
 assert pace.index('ll_state = 2;') < pace.index('state = ll_start();')  # starting is not failing
 assert 'if (ll_state != 1)' in pace
 assert 'condvarWaitTimeout( &ll_ready_wake, &ll_lock' in pace
@@ -87,27 +87,27 @@ assert 'if (!present) ll.lag = 0;' in pace  # an OpenGL swap's frames have no ha
 assert 'return (ll_head - ll_tail) + (ll_pending_head - ll_pending_tail);' in body(glue, 'static unsigned int ll_in_flight(')
 assert 'low_latency_queued( &ll, ll_pending[ll_pending_tail++ % LOW_LATENCY_PENDING], queued );' in queue
 assert 'int64_t gpu_target = done - ll->cpu - ll->lag - (ll->ms + 2 * ll->cpu_jitter);' in header
-frame = body(glue, 'void wine_nx_low_latency_frame( int interval )')
+frame = body(glue, 'void wine_nx_low_latency_frame( int interval, int frames )')
 assert "__atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ) && interval == 1" in frame
 # Under Direct3D's present, wined3d's own swap only says its interval.
-assert frame.index('ll_swap_interval = interval;') < frame.index('handed - ll_present_last <') < frame.index('ll_pace( handed, on, 0 );')
+assert frame.index('ll_swap_interval = interval;') < frame.index('handed - ll_present_last <') < frame.index('ll_pace( handed, on, 0, frames );')
 present = body(glue, 'int wine_nx_low_latency_present( unsigned long interval )')
 assert "int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ), first = 0;" in present
-assert present.index('if (ll_state < 0)') < present.index('return 0;') < present.index('ll_pace( handed, on, 1 );')
+assert present.index('if (ll_state < 0)') < present.index('return 0;') < present.index('ll_pace( handed, on, 1, 1 );')
 # wined3d's swap under the present: its interval, as the VSync setting forced
 # it, decides; with none (DXVK) the present's own, dxvk.conf's.
 assert ('handed - ll_swap_last < (int64_t)(armGetSystemTickFreq() / 4))\n'
         '        on = on && ll_swap_interval == 1;\n    else\n        on = on && interval == 1;') in present
-assert present.index('on = on && interval == 1;') < present.index('ll_pace( handed, on, 1 );')
+assert present.index('on = on && interval == 1;') < present.index('ll_pace( handed, on, 1, 1 );')
 assert present.rstrip().endswith('return 1;')
-assert 'if (gpu_target > now + 2 * period) gpu_target = now + 2 * period;' in header
-assert 'if (target - now > 2 * period) target = now + period;' in header
+assert 'if (gpu_target > now + 2 * turn) gpu_target = now + 2 * turn;' in header
+assert 'if (target - now > 2 * turn) target = now + turn;' in header
 
 # win32u: after the swap of a screen frame, at the interval FPSLocker left.
 swap = body(gl, 'static BOOL nx_drawable_swap( struct opengl_drawable *base )')
 assert 'interval = nx_fps_lock_frame( base );' in swap
-assert swap.index('nx_screen_fit( base );') < swap.index('wine_nx_low_latency_frame( interval );')
-assert 'extern void wine_nx_low_latency_frame( int interval ) __attribute__((weak));' in gl
+assert swap.index('nx_screen_fit( base );') < swap.index('wine_nx_low_latency_frame( interval, ')
+assert 'extern void wine_nx_low_latency_frame( int interval, int frames ) __attribute__((weak));' in gl
 
 # Direct3D's present asks for the wait on the program's thread through
 # win32u's NtUserCallOneParam with a code of Wine-NX's own, which wow64win
