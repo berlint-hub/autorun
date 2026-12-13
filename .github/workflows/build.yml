@@ -257,10 +257,14 @@ jobs:
           # Low latency, as NVIDIA's Reflex, against a screen in memory, and
           # the [LATENCY] line (source/low_latency.h).
           cc $flags -I source tests/low_latency.c -o "$RUNNER_TEMP/low_latency"
+          # The automatic refresh rate against a game and a panel in memory
+          # (source/refresh_auto.h).
+          cc $flags -I source tests/refresh_auto.c -o "$RUNNER_TEMP/refresh_auto"
           "$RUNNER_TEMP/carafe_reports"
           "$RUNNER_TEMP/frame_pacing"
           "$RUNNER_TEMP/thread_profile"
           "$RUNNER_TEMP/low_latency"
+          "$RUNNER_TEMP/refresh_auto"
           # Stage 4: what the orchestrator decides (Carafe's own test), that it
           # does nothing behind its switch, and how the two settings reach it.
           cc -std=c11 -O2 -Wall -Wextra -Werror -I source tests/orchestrator.c source/orchestrator_policy.c \
@@ -279,7 +283,8 @@ jobs:
                        check_shader_affinity check_futex_exit check_orchestrator_setting check_server_pool \
                        check_horizon_suspend check_core_affinity check_yield_backoff check_fps_counter \
                        check_fpslocker check_wine_mono check_gl_postfx check_gl_framegen check_screen_fit \
-                       check_own_size_windows check_text_edit check_texture_filtering check_low_latency; do
+                       check_own_size_windows check_text_edit check_texture_filtering check_low_latency \
+                       check_refresh_auto; do
             python3 tests/$check.py > "$RUNNER_TEMP/$check.log" 2>&1 || {
               echo "::error::horizon-wine/tests/$check.py failed: $(grep -m 4 -E 'error|Assertion|Error|never true|data race|failed' "$RUNNER_TEMP/$check.log" | tr '\n' ' ' | cut -c1-900)"
               exit 1

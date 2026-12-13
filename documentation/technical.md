@@ -118,6 +118,31 @@ runtime; the full package now ships the Mesa 26 one.
   game. It needs Autorun started as an application (a forwarder), since
   FPSLocker follows only those; `[FPSLOCKER]` lines in the log say what it
   found. `fpslocker` (below) turns it off.
+- **Automatic refresh rate.** A game's `auto-refresh=1` (off by default) has
+  the same bridge choose the panel's rate in handheld mode while FPSLocker has
+  no target and OpenGL frame generation is off, and ask SaltyNX for it as
+  display sync does (`source/refresh_auto.h`, `saltynx.c`): steps of 5 Hz from
+  45 Hz on an OLED (`setsysGetProductModel`, Aula) or 40 Hz on the others to
+  60. A game under the rate for a second gets the highest step at or under its
+  frame rate; under the lowest step, one twice or three times it (30 frames a
+  second: 60 Hz), else the lowest. A game at the rate goes up when its own time
+  for a frame, outside the waits for the screen, fits the higher rate's frame
+  with 8% to spare for two seconds: OpenGL's and wined3d's from win32u's swap
+  (`wine_nx_gl_frame_work_us`), else low latency's at Direct3D's present
+  (`wine_nx_low_latency_work_us`); without either, one step is tried after
+  five seconds. A step up undone within 20 seconds makes steps go one at a
+  time, and that rate is not tried for five minutes when it was measured
+  (unless the game's own time becomes a tenth shorter: a GPU slower than the
+  game's thread gives no room its own time sees) or for 30 seconds, doubling to
+  five minutes, when it was not. A step down holds for ten seconds, and a load
+  under 15 frames a second decides nothing. The OLED is a little darker at a
+  lower rate, so all of it is for changing seldom: `tests/refresh_auto.c` runs
+  ten minutes of games at steady, dipping, GPU-bound and wavering rates and
+  counts the changes, the time frames stayed twice on the screen and the time
+  the panel was lower than the game could be shown at. Stopping it (docked,
+  FPSLocker's target, frame generation, the setting) puts the panel back at
+  60 Hz unless display sync sets it; `[FPSLOCKER] automatic refresh rate` lines
+  say each change and why.
 - **Audio.** `winenxaudio.drv` plays through audout, for mmdevapi and DirectSound.
 - **Input.** Single-finger and two-finger 40px scroll touchscreen input, docked
   USB mouse (`hidGetMouseStates` with left/right/middle buttons and wheel delta

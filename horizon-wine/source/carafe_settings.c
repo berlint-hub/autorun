@@ -64,6 +64,8 @@ extern void wine_nx_graphics_configure(int frame_limit, int vsync) __attribute__
 extern void wine_nx_audio_profile_choose(const char* value) __attribute__((weak));
 /* Low latency (low_latency.c): read at each OpenGL frame. */
 extern int wine_nx_low_latency __attribute__((weak));
+/* Automatic refresh rate (saltynx.c): read ten times a second. */
+extern int wine_nx_auto_refresh __attribute__((weak));
 /* OpenGL frame generation (winnx_opengl.c): read at each frame of the screen. */
 extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
@@ -1110,6 +1112,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
         && (strcmp(text, "1") == 0 || strcasecmp(text, "on") == 0)) {
         return "-";
     } else if ((strcasecmp(key, "lsfg") == 0 || strcasecmp(key, "gl-framegen") == 0
+                   || strcasecmp(key, "auto-refresh") == 0
                    || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
         && (strcmp(text, "0") == 0 || strcasecmp(text, "off") == 0)) {
@@ -1866,6 +1869,17 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
             __atomic_store_n(&wine_nx_low_latency, on, __ATOMIC_RELAXED);
         }
         note("[CARAFE] settings menu: low latency %s while the game runs", on ? "on" : "off");
+    } else if (strcasecmp(setting->key, "auto-refresh") == 0) {
+        /* The bridge follows it within a tenth of a second; "-" is off. */
+        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
+        int on = strcmp(val, "1") == 0;
+        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
+        removeChange(CarafeFileProgram, setting->key);
+        carafeSaveChanges();
+        if (&wine_nx_auto_refresh != NULL) {
+            __atomic_store_n(&wine_nx_auto_refresh, on, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: automatic refresh rate %s while the game runs", on ? "on" : "off");
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
         /* The next frame of the screen follows it; "-" is off, "1" locked. */
         const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;

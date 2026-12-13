@@ -445,6 +445,23 @@ static void test_settings( const char *dir )
     /* Cut short: refused, not half written. */
     assert( !launcher_dxvk_config( &settings, config, 60 ) );
 
+    /* Automatic refresh rate: off unless the file says 1, written only on. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.auto_refresh == 0 );
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "auto-refresh" ) );
+    settings.auto_refresh = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "auto-refresh=1\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.auto_refresh == 1 );
+    load_text( &kv, "auto-refresh=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.auto_refresh == 0 );
+    load_text( &kv, "auto-refresh=on\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.auto_refresh == 1 );
+    settings.auto_refresh = 0;
+
     /* OpenGL frame generation: off unless the file says 1, written only on. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
@@ -526,7 +543,7 @@ static void test_reset(void)
                     "sync=horizon\ncpu=box64\nfex-build=carafe\nfour-cores=0\nlazy-file-views=1\nlarge-address-aware=1\ngl-old-extensions=1\ngl-thread=1\n"
                     "orchestrator=1\nlock-boost=1\nserver-pool=1\nwindows=framebuffer\npicture=edges\n"
                     "video-memory=512\nmemory=1536\n"
-                    "mode-emulation=0\ngraphics-driver=zink\nd3d=wine\ndxvk-hud=fps\nvsync=0\nlow-latency=0\nlsfg=1\n"
+                    "mode-emulation=0\ngraphics-driver=zink\nd3d=wine\ndxvk-hud=fps\nvsync=0\nlow-latency=0\nauto-refresh=1\nlsfg=1\n"
                     "large-pages=1\nyield-backoff=0\nfpslocker=0\nverbose=1\nprofile=0\nFEX_TSOENABLED=1\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.gl_thread == 1 && settings.gl_old_extensions == 1 );
@@ -548,7 +565,7 @@ static void test_reset(void)
             !strstr( kv.text, "fpslocker" ) && !strstr( kv.text, "large-address" ) && !strstr( kv.text, "gl-old" ) &&
             !strstr( kv.text, "gl-thread" ) && !strstr( kv.text, "video-memory" ) && !strstr( kv.text, "memory=" ) &&
             !strstr( kv.text, "d3d=" ) && !strstr( kv.text, "cpu=" ) && !strstr( kv.text, "lsfg" ) &&
-            !strstr( kv.text, "low-latency" ) );
+            !strstr( kv.text, "low-latency" ) && !strstr( kv.text, "auto-refresh" ) );
 
     /* An empty file stays empty but for what the defaults always write. */
     kv = empty;

@@ -731,6 +731,10 @@ void wine_nx_gl_framegen_configure( int mode )
 enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE };
 static int nx_framegen_frame;
 static unsigned long long nx_frame_work;  /* the program's time for a frame outside the swap, smoothed; 100 ns */
+/* The same in microseconds, for the automatic refresh rate (the runtime's
+ * saltynx.c, refresh_auto.h): a game held to the panel's rate says by it how
+ * much faster it could go. */
+unsigned int wine_nx_gl_frame_work_us;
 static BOOL nx_framegen_adapting;           /* the adaptive mode makes frames now */
 
 /* The screen's refresh, from the panel's rate FPSLocker's bridge reads; 60 Hz
@@ -1189,8 +1193,11 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
         unsigned long long work = start - nx_swap_left;
 
         /* A pause (a load, the HOME menu) says nothing of the frames. */
-        if (work < 2000000) nx_frame_work = nx_frame_work ? nx_frame_work + ((long long)(work - nx_frame_work) >> 2)
-                                                         : work;
+        if (work < 2000000)
+        {
+            nx_frame_work = nx_frame_work ? nx_frame_work + ((long long)(work - nx_frame_work) >> 2) : work;
+            __atomic_store_n( &wine_nx_gl_frame_work_us, (unsigned int)(nx_frame_work / 10), __ATOMIC_RELAXED );
+        }
     }
     nx_osk_draw( base );
     interval = nx_fps_lock_frame( base );

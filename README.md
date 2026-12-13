@@ -322,6 +322,26 @@ that NetherSX2_nx uses. Started from the album, Autorun is not an application
 and FPSLocker does not follow it. `[FPSLOCKER]` lines in the game's log show
 what Autorun found; `"fpslocker": false` in `config/settings.json` turns it off.
 
+### Automatic refresh rate
+
+**Automatic refresh rate** in a game's Graphics options (and in the settings
+menu while it runs) lets the screen's refresh rate follow the game in handheld
+mode, in steps of 5 Hz: from 45 Hz on an OLED (40 Hz on the other models) to
+60 Hz. A game at 50 frames a second is then shown at 50 Hz, every frame for one
+refresh, without the jumps it has at 60 Hz. The rate goes down about a second
+after the game slows, and up again a few seconds after it has room for more:
+seldom, as the screen is a little darker at a lower rate. A step up the game
+does not keep up with is undone and not tried again for a while. A game slower
+than the lowest rate gets the lowest, except one at 30 frames a second, which
+stays at 60 Hz and shows each frame twice.
+
+It goes through SaltyNX as FPSLocker's display sync does, so it needs Autorun
+started as an application (a game's HOME menu shortcut). With a target set in
+FPSLocker, FPSLocker's display sync decides the rate instead; docked and with
+OpenGL frame generation on it stands aside, and the screen goes back to 60 Hz.
+`[FPSLOCKER] automatic refresh rate` lines in the game's log say each change
+and why. It is off until you turn it on.
+
 ### .NET programs (Wine Mono)
 
 A program written for .NET, as many games' configurators are, needs Wine Mono,

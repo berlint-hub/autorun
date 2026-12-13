@@ -548,7 +548,9 @@ asking = main[main.index('if (want && want != asked)\n'):]
 assert 'saltysd_call( SALTYSD_SET_REFRESH_RATE, want, NULL, NULL, 0, &connect );' in asking
 assert 'if (R_SUCCEEDED( connect ) || ++refused >= 10)' in asking
 assert 'if (want != 60 && R_SUCCEEDED( connect ) && !result) panel_moved = 1;' in asking
-assert 'if (panel && panel != 60 && (sync || ((block[FPSLOCKER_DISPLAY_SYNC] >> docked) & 1))) panel_moved = 1;' in main
+# The panel off 60 Hz is put back when the program ends, whoever moved it:
+# display sync, or the automatic refresh rate (check_refresh_auto.py).
+assert 'if (panel && panel != 60 && (sync || ((block[FPSLOCKER_DISPLAY_SYNC] >> docked) & 1) || automatic_on))' in main
 assert main.index('__atomic_store_n( &wine_nx_fps_lock_panel') < main.index('__atomic_store_n( &wine_nx_fps_lock_target')
 assert 'svcSleepThread( BRIDGE_PERIOD_NS );' in main and '#define BRIDGE_PERIOD_NS 100000000ll' in bridge
 assert 'next_try = now + second * (tries < 10 ? 1 : 10);' in main

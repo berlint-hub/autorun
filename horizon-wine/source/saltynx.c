@@ -17,8 +17,13 @@
  *   SaltyNX asked for the panel rate the target needs (command 11) whenever
  *   that changes, from the game's start: FPSLocker asks it only when its
  *   target is changed, and SaltyNX itself only for a game it injected.
- * When the program ends, the panel goes back to 60 Hz if display sync moved it
- * off 60: SaltyNX does that itself only for a game it injected.
+ * - with the program's Automatic refresh rate on (refresh_auto.h), in handheld
+ *   mode, without a target of FPSLocker's and without OpenGL frame
+ *   generation, the panel rate that follows the game's frame rate, asked of
+ *   SaltyNX the same way.
+ * When the program ends, the panel goes back to 60 Hz if display sync or the
+ * automatic refresh rate moved it off 60: SaltyNX does that itself only for a
+ * game it injected.
  */
 #include <pthread.h>
 #include <stdarg.h>
@@ -27,17 +32,28 @@
 #include <switch.h>
 
 #include "fpslocker.h"
+#include "refresh_auto.h"
 #include "saltynx.h"
 
 extern void wine_nx_runtime_trace( const char *line );
 extern unsigned int wine_nx_frames_shown( void );                 /* runtime.c */
 extern unsigned int wine_nx_gl_swaps __attribute__((weak));       /* winnx_opengl.c */
 extern unsigned int wine_nx_vk_presents __attribute__((weak));    /* vulkan.c */
+/* For the automatic refresh rate: the game's own time for a frame, outside the
+ * waits for the screen (OpenGL and wined3d, winnx_opengl.c; low latency's,
+ * low_latency.c, for Direct3D's present), in microseconds, 0 not measured;
+ * and OpenGL frame generation, which keeps its own pace with the screen. */
+extern unsigned int wine_nx_gl_frame_work_us __attribute__((weak));  /* winnx_opengl.c */
+extern int wine_nx_gl_framegen __attribute__((weak));                /* winnx_opengl.c */
+extern unsigned int wine_nx_low_latency_work_us( void ) __attribute__((weak));  /* low_latency.c */
 
 /* For the present paths: FPSLocker's target for the console's mode (0 none)
  * and the panel's refresh rate (0 not known). */
 int wine_nx_fps_lock_target;
 int wine_nx_fps_lock_panel;
+/* The program's Automatic refresh rate setting (runtime.c), changed live by
+ * Carafe's menu. */
+int wine_nx_auto_refresh;
 
 #define BRIDGE_PERIOD_NS 100000000ll  /* a tenth of a second */
 #define BRIDGE_WINDOW    10           /* periods the frame rate is counted over */
@@ -206,6 +222,23 @@ static int file_exists( const char *path )
     return 1;
 }
 
+/* The panel's lowest rate in handheld mode: 45 Hz on an OLED, 40 Hz on the
+ * other models, as FPSLocker has them; 45 Hz, which all have, when the model
+ * cannot be asked. */
+static int panel_lowest( void )
+{
+    SetSysProductModel model;
+    int lowest = REFRESH_AUTO_LOW_OLED;
+
+    if (R_SUCCEEDED( setsysInitialize() ))
+    {
+        if (R_SUCCEEDED( setsysGetProductModel( &model ) ) && model != SetSysProductModel_Aula)
+            lowest = REFRESH_AUTO_LOW_LCD;
+        setsysExit();
+    }
+    return lowest;
+}
+
 static void *bridge_main( void *arg )
 {
     unsigned int frames[BRIDGE_WINDOW + 1], gl[BRIDGE_WINDOW + 1], vk[BRIDGE_WINDOW + 1];
@@ -213,9 +246,14 @@ static void *bridge_main( void *arg )
     unsigned int filled = 0, slot = 0, tries = 0, api = 0, looks = 0, refused = 0;
     int last_target = -1, last_panel = -1, last_sync = -1, last_docked = -1, asked = 0;
     int sync_flags[2] = {0, 0};
+    /* The automatic refresh rate: whether it chooses the panel's rate now, and
+     * whether it left the panel off 60 Hz when it stopped. */
+    struct refresh_auto automatic;
+    int automatic_on = 0, automatic_left = 0;
 
     (void)arg;
     svcGetInfo( &title, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0 );
+    refresh_auto_init( &automatic, panel_lowest() );
     while (!__atomic_load_n( &bridge_stop, __ATOMIC_ACQUIRE ))
     {
         const uint64_t now = armGetSystemTick(), second = armGetSystemTickFreq();
@@ -249,7 +287,7 @@ static void *bridge_main( void *arg )
             const unsigned int counted = frames[slot] - frames[oldest];
             const uint64_t span = ticks[slot] - ticks[oldest];
             const float rate = span ? (float)counted * (float)second / (float)span : 0.0f;
-            int target, sync, panel, want;
+            int target, sync, panel, want, framegen, automatic_wanted;
 
             block = find_or_make_block( base, title, !looks );
             if (gl[slot] != gl[oldest]) api = FPSLOCKER_API_EGL;
@@ -268,14 +306,57 @@ static void *bridge_main( void *arg )
             panel = base[FPSLOCKER_PANEL_RATE];
             __atomic_store_n( &wine_nx_fps_lock_panel, panel, __ATOMIC_RELAXED );
             __atomic_store_n( &wine_nx_fps_lock_target, target, __ATOMIC_RELEASE );
-            if (panel && panel != 60 && (sync || ((block[FPSLOCKER_DISPLAY_SYNC] >> docked) & 1))) panel_moved = 1;
+            if (panel && panel != 60 && (sync || ((block[FPSLOCKER_DISPLAY_SYNC] >> docked) & 1) || automatic_on))
+                panel_moved = 1;
 
-            /* Display sync: the panel rate the target needs, asked of SaltyNX
-             * when that changes and the panel is not there already (FPSLocker
-             * asks when its target is changed); asked again a tenth of a second
-             * later while FPSLocker holds SaltySD's one session, up to ten
-             * times. Each mode's panel is asked for its own. */
-            want = fpslocker_sync_rate( block, docked, sync );
+            /* The automatic refresh rate, in handheld mode, while FPSLocker
+             * has no target (its display sync then sets the rate) and OpenGL
+             * frame generation is off (it keeps its own pace with the screen):
+             * the rate that follows the game's frames. Off, a panel it left
+             * off 60 Hz goes back there unless display sync sets it. */
+            framegen = &wine_nx_gl_framegen ? __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED ) : 0;
+            automatic_wanted = __atomic_load_n( &wine_nx_auto_refresh, __ATOMIC_RELAXED );
+            if (automatic_wanted && !docked && !target && !framegen)
+            {
+                unsigned int work = 0;
+
+                if (gl[slot] != gl[oldest] && &wine_nx_gl_frame_work_us)
+                    work = __atomic_load_n( &wine_nx_gl_frame_work_us, __ATOMIC_RELAXED );
+                else if (wine_nx_low_latency_work_us)
+                    work = wine_nx_low_latency_work_us();
+                if (!automatic_on)
+                {
+                    refresh_auto_reset( &automatic );
+                    automatic_on = 1;
+                    bridge_trace( "[FPSLOCKER] automatic refresh rate: on, %d to 60 Hz in steps of 5, the panel at %d Hz",
+                                  automatic.low, panel );
+                }
+                if (refresh_auto_tick( &automatic, (int64_t)(now / (second / 1000)), counted ? rate : 0.0f, panel,
+                                       work ))
+                    bridge_trace( "[FPSLOCKER] automatic refresh rate: %d Hz, %s", automatic.rate, automatic.why );
+                want = automatic.rate;
+            }
+            else
+            {
+                if (automatic_on)
+                {
+                    automatic_on = 0;
+                    automatic_left = 1;
+                    bridge_trace( "[FPSLOCKER] automatic refresh rate: off for now (%s), %u changes of the panel's "
+                                  "rate, %u steps up undone", !automatic_wanted ? "the setting" : docked ? "docked" :
+                                  target ? "FPSLocker's target" : "OpenGL frame generation", automatic.changes,
+                                  automatic.undone );
+                }
+                /* Display sync: the panel rate the target needs, asked of
+                 * SaltyNX when that changes and the panel is not there already
+                 * (FPSLocker asks when its target is changed). Each mode's
+                 * panel is asked for its own. */
+                want = fpslocker_sync_rate( block, docked, sync );
+                if (docked || !panel || panel == 60) automatic_left = 0;
+                if (!want && automatic_left) want = 60;
+            }
+            /* Asked again a tenth of a second later while FPSLocker holds
+             * SaltySD's one session, up to ten times. */
             if (docked != last_docked || !want) asked = 0;
             if (want && want != asked && want == panel) asked = want;
             if (want && want != asked)
@@ -285,9 +366,13 @@ static void *bridge_main( void *arg )
 
                 if (R_SUCCEEDED( connect ) || ++refused >= 10)
                 {
-                    bridge_trace( "[FPSLOCKER] display sync %s: the panel asked for %d Hz, for a target of %d FPS: %s",
-                                  docked ? "docked" : "handheld", want, target,
-                                  R_FAILED( connect ) ? "no session" : result ? "SaltyNX refused" : "done" );
+                    if (automatic_on || automatic_left)
+                        bridge_trace( "[FPSLOCKER] automatic refresh rate: the panel asked for %d Hz: %s", want,
+                                      R_FAILED( connect ) ? "no session" : result ? "SaltyNX refused" : "done" );
+                    else
+                        bridge_trace( "[FPSLOCKER] display sync %s: the panel asked for %d Hz, for a target of %d FPS: %s",
+                                      docked ? "docked" : "handheld", want, target,
+                                      R_FAILED( connect ) ? "no session" : result ? "SaltyNX refused" : "done" );
                     if (want != 60 && R_SUCCEEDED( connect ) && !result) panel_moved = 1;
                     asked = want;
                     refused = 0;
@@ -299,9 +384,10 @@ static void *bridge_main( void *arg )
             {
                 const int interval = fpslocker_swap_interval( target, panel );
 
-                bridge_trace( "[FPSLOCKER] target %d FPS %s, display sync %s, panel %d Hz: %s", target,
+                bridge_trace( "[FPSLOCKER] target %d FPS %s, display sync %s, panel %d Hz: %s%s", target,
                               docked ? "docked" : "handheld", sync ? "on" : "off", panel,
-                              !target ? "no limit" : interval ? "kept by the swap interval" : "kept by waiting" );
+                              !target ? "no limit" : interval ? "kept by the swap interval" : "kept by waiting",
+                              automatic_on ? ", the rate chosen by the automatic refresh rate" : "" );
                 last_target = target;
                 last_sync = sync;
                 last_panel = panel;

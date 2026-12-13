@@ -379,6 +379,25 @@ int wine_nx_low_latency_present( unsigned long interval )
     return 1;
 }
 
+/* The program's own time for a frame lately, from its beginning to its
+ * hand-over, in microseconds, for the automatic refresh rate (saltynx.c,
+ * refresh_auto.h); 0 while low latency does not take the frames' turns. It
+ * leaves out the wait for the frame's turn, so a game held to the screen's
+ * rate says how much faster it could go. */
+unsigned int wine_nx_low_latency_work_us( void )
+{
+    int64_t now = (int64_t)armGetSystemTick(), cpu = 0, ms = 0;
+
+    mutexLock( &ll_lock );
+    if (ll_active && ll_state == 1 && ll.cpu > 0 && ll.began && now - ll.began < (int64_t)armGetSystemTickFreq())
+    {
+        cpu = ll.cpu;
+        ms = ll.ms;
+    }
+    mutexUnlock( &ll_lock );
+    return cpu && ms ? (unsigned int)(cpu * 1000 / ms) : 0;
+}
+
 /* The [LATENCY] line since the last, into line; 0 when no frame was queued. */
 int wine_nx_low_latency_report( char *line, size_t size )
 {

@@ -799,6 +799,8 @@ int wine_nx_fps_counter;
 int wine_nx_fpslocker = 1;
 /* Low latency (low_latency.c), the program's setting. */
 extern int wine_nx_low_latency;
+/* Automatic refresh rate (saltynx.c, refresh_auto.h), the program's setting. */
+extern int wine_nx_auto_refresh;
 /* The program's VSync setting, over the game's own: 1, a frame of OpenGL and
  * wined3d waits for the display's refresh whatever interval the game asked
  * for (one asking for every second refresh keeps it); 0, frames go out at
@@ -5702,6 +5704,7 @@ int main( int argc, char **argv )
         wine_nx_gl_old_extensions = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_batch_off = 0;
+        wine_nx_auto_refresh = 0;
         wine_nx_low_latency = 1;
         wine_nx_vsync = 1;
         runtime_video_memory_mb = runtime_memory_mb = 0;
@@ -5772,6 +5775,7 @@ int main( int argc, char **argv )
             wine_nx_fps_counter = settings.dxvk_hud != 0;
             wine_nx_graphics_configure( launcher_frame_limits[settings.frame_limit], settings.vsync );
             wine_nx_low_latency = settings.low_latency;
+            wine_nx_auto_refresh = settings.auto_refresh;
             wine_nx_upscaling_configure( settings.upscaling, launcher_sharpness_values[settings.upscaling_sharpness] );
             wine_nx_gl_postfx_configure( settings.anti_aliasing, settings.upscaling,
                                          launcher_sharpness_values[settings.upscaling_sharpness] );
@@ -5943,6 +5947,10 @@ int main( int argc, char **argv )
     log_line( "[INIT] low latency %s (low-latency)%s", wine_nx_low_latency ? "on" : "off",
               wine_nx_low_latency ? ": an OpenGL frame begins as late as it can still be shown at the next "
               "refresh, one frame queued ahead of the GPU for wined3d and DXVK" : "" );
+    log_line( "[INIT] automatic refresh rate %s (auto-refresh)%s", wine_nx_auto_refresh ? "on" : "off",
+              !wine_nx_auto_refresh ? "" : wine_nx_fpslocker ? ": in handheld mode the panel's rate follows the "
+              "game's frames, 45 or 40 to 60 Hz in steps of 5, through SaltyNX, while FPSLocker has no target"
+              : ", but it goes through FPSLocker's bridge, which fpslocker=0 turns off" );
 #ifdef WINE_NX_MESA_SWITCH
     log_line( "[INIT] OpenGL frame generation %s (gl-framegen)%s",
               wine_nx_gl_framegen == 2 ? "adaptive" : wine_nx_gl_framegen ? "locked" : "off",

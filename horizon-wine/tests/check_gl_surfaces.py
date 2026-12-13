@@ -201,6 +201,8 @@ static unsigned long long horizon_interrupt_time(void) { static unsigned int tic
 static unsigned int wine_nx_gl_swaps;
 static unsigned long long wine_nx_gl_swap_time;
 static unsigned long long nx_swap_left, nx_frame_work;
+/* For the automatic refresh rate (the runtime's saltynx.c, check_refresh_auto.py). */
+static unsigned int wine_nx_gl_frame_work_us;
 enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE };
 static int nx_framegen_frame;
 /* The runtime's [FRAMES] line, not linked here. */

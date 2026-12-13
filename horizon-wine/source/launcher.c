@@ -1809,7 +1809,7 @@ enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
-    ROW_LOW_LATENCY, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
+    ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
     ROW_ANTI_ALIASING, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS,
     ROW_AUDIO_PROFILE,
@@ -2854,6 +2854,18 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             row->on = p->settings.low_latency;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.low_latency ? "Enabled" : "Disabled" );
 
+            ADD_ROW( ROW_AUTO_REFRESH, SECTION_GRAPHICS, "Automatic refresh rate",
+                     "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, "
+                     "from 45 Hz on an OLED (40 Hz on the other models) to 60 Hz: a game at 50 frames a second is "
+                     "shown at 50 Hz, every frame for one refresh, without the jumps it has at 60 Hz. The rate goes "
+                     "down about a second after the game slows and up a few seconds after it has room again, "
+                     "seldom, as the screen is a little darker at a lower rate. Needs SaltyNX, the game started "
+                     "from its HOME menu shortcut, and no target in FPSLocker (with one, FPSLocker's display sync "
+                     "sets the rate); off while OpenGL frame generation is on." );
+            row->kind = UI_ROW_SWITCH;
+            row->on = p->settings.auto_refresh;
+            snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
+
             ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",
                      "Smooths jagged edges over an OpenGL game's picture before it is shown. FXAA costs about a "
                      "millisecond of the GPU a frame and softens the picture slightly. CMAA2 smooths only clear "
@@ -3413,6 +3425,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_LOW_LATENCY:
             p->settings.low_latency = action == UI_ACTION_RESET ? 1 : !p->settings.low_latency;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_AUTO_REFRESH:
+            p->settings.auto_refresh = action == UI_ACTION_RESET ? 0 : !p->settings.auto_refresh;
             save_program_settings( l, p );
             break;
 
