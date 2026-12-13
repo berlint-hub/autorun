@@ -227,7 +227,7 @@ static void mean_of( image out, image a, image b )
 static void generate( struct gl_framegen *fg, int width, int height, int expect )
 {
     char error[512];
-    int made_one = gl_framegen_generate( &f, fg, width, height, error, sizeof(error) );
+    int made_one = gl_framegen_generate( &f, fg, width, height, 1, error, sizeof(error) );
 
     if (error[0]) fprintf( stderr, "%s\n", error );
     assert( !error[0] );
@@ -478,6 +478,34 @@ static void test_cut( struct gl_framegen *fg )
     QUALITY( off < 8.0 );
 }
 
+/* Frames only kept (make 0, as the adaptive mode keeps them while the game is
+ * fast enough): the back buffer keeps the program's frame, and the next frame
+ * made comes from the two before it. */
+static void test_kept_only( struct gl_framegen *fg )
+{
+    char error[512];
+    int made_one;
+
+    cut( earlier, scene, 200, 150 );
+    cut( later, scene, 208, 154 );
+    gl_framegen_reset( fg );
+    show( earlier );
+    generate( fg, W, H, 0 );
+    show( later );
+    made_one = gl_framegen_generate( &f, fg, W, H, 0, error, sizeof(error) );
+    assert( !made_one && !error[0] );
+    no_error();
+    read_back( kept );
+    assert( !memcmp( kept, later, sizeof(image) ) );
+    cut( earlier, scene, 216, 158 );
+    show( earlier );
+    generate( fg, W, H, 1 );
+    read_back( made );
+    cut( truth, scene, 212, 156 );
+    printf( "kept without making, then made: %.2f off the frame halfway\n", difference( made, truth, 10, 10, W - 10, H - 10 ) );
+    QUALITY( difference( made, truth, 10, 10, W - 10, H - 10 ) < 3.0 );
+}
+
 /* The program's frame back into the back buffer after the made one went. */
 static void test_restore( struct gl_framegen *fg )
 {
@@ -654,6 +682,7 @@ int main( void )
     test_moving_thing( &fg, 12 );
     test_moving_thing( &fg, 40 );
     test_cut( &fg );
+    test_kept_only( &fg );
     test_restore( &fg );
     test_state( &fg );
     test_names_and_sizes( &fg );

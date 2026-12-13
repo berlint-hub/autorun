@@ -2919,15 +2919,17 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled (high quality)" );
 
 #ifdef WINE_NX_MESA_SWITCH
-        ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation (2x)",
+        ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation",
                  "Makes a frame between each two of an OpenGL game's from the motion between them, Autorun's own, "
-                 "and shows it a refresh ahead of the later one: a game kept at 30 frames a second, as FPSLocker's "
-                 "30 keeps it, is shown at 60. Costs the GPU a few milliseconds a frame and adds about one refresh "
-                 "of latency. The game runs at most at half the screen's rate; VSync stays on and low latency off "
-                 "while it runs. Needs no Lossless.dll, and Carafe's menu turns it on and off as the game runs." );
-        row->kind = UI_ROW_SWITCH;
-        row->on = p->settings.gl_framegen;
-        snprintf( row->value, sizeof(row->value), "%s", p->settings.gl_framegen ? "Enabled" : "Disabled" );
+                 "and shows it a refresh ahead of the later one. Locked does so for every frame: the game runs at "
+                 "half the screen's rate (30, as FPSLocker's 30) and is shown at 60, evenly; low latency is off. "
+                 "Adaptive does so only while the game cannot keep up with the screen, below about 48 frames a "
+                 "second of its own, and shows its own frames as they come, with low latency, while it can. "
+                 "Costs the GPU a few milliseconds a frame and adds about one refresh of latency while frames are "
+                 "made. VSync stays on. Needs no Lossless.dll; Carafe's menu changes it as the game runs." );
+        row->kind = UI_ROW_DROPDOWN;
+        snprintf( row->value, sizeof(row->value), "%s", launcher_gl_framegen_labels[p->settings.gl_framegen] );
+        row->choices = LAUNCHER_GL_FRAMEGEN_COUNT;
 #endif
 
 #ifdef WINE_NX_LSFG
@@ -3414,7 +3416,20 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             break;
 
         case ROW_GL_FRAMEGEN:
-            p->settings.gl_framegen = action == UI_ACTION_RESET ? 0 : !p->settings.gl_framegen;
+            if (action == UI_ACTION_RESET) p->settings.gl_framegen = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_GL_FRAMEGEN_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_GL_FRAMEGEN_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_gl_framegen_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_GL_FRAMEGEN_COUNT,
+                                                 p->settings.gl_framegen );
+                if (selected < 0) break;
+                p->settings.gl_framegen = selected;
+            }
+            else break;
             save_program_settings( l, p );
             break;
 

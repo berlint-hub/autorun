@@ -299,6 +299,12 @@ drawing a frame between each two the game draws. It needs Lossless Scaling's
 installation to `switch/wine/lsfg/Lossless.dll`, then turn on **LSFG-VK (2x)** in
 the game's **Frame Generation** options.
 
+OpenGL games have their own **OpenGL frame generation** setting: **2x, locked
+(30 to 60)** holds the game to 30 FPS and makes a frame between each two, and
+**Adaptive** makes frames only while the game cannot keep up with the screen
+(below about 48 FPS) and otherwise shows the game's frames unlocked, with low
+latency on.
+
 ### FPSLocker
 
 With SaltyNX and FPSLocker's overlay installed, a game Autorun runs as an

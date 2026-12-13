@@ -200,6 +200,7 @@ static void nx_screen_first_frame(struct nx_gl_drawable *gl, int format) { (void
 static unsigned long long horizon_interrupt_time(void) { static unsigned int ticks; return ++ticks; }
 static unsigned int wine_nx_gl_swaps;
 static unsigned long long wine_nx_gl_swap_time;
+static unsigned long long nx_swap_left, nx_frame_work;
 /* The runtime's [FRAMES] line, not linked here. */
 static void (*wine_nx_frame_presented)(unsigned int, unsigned long long);
 /* Low latency (the runtime's low_latency.c, check_low_latency.py), not linked here. */

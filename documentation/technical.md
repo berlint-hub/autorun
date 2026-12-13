@@ -347,11 +347,18 @@ or none, whichever ends match, and the plain mean of the two frames where
 none does; a change of scene gives the plain mean throughout. The hook draws
 the overlays over the frame made, presents it with mesa-switch's
 `horizon_egl_present_from_hook` (a present from inside the swap), blits the game's frame back into
-the new back buffer and draws the overlays again. The swap interval is then
+the new back buffer and draws the overlays again. The setting has two modes.
+`1` (2x, locked) makes a frame for every game frame: the swap interval is then
 1 whatever VSync says, each game frame takes two refreshes (a game runs at
 most at half the screen's rate; FPSLocker's 30 is kept without waiting, a
 lower target by waiting), low latency is off, and the frame rate label reads
-`30/60 FPS`. `tests/gl_framegen.c` runs the passes over llvmpipe against the
+`30/60 FPS`. `adaptive` keeps the pyramid and the stillness counts of every
+frame but makes frames only while the game's own time per frame (the time
+outside its swaps, a running mean) is above 1.25 refreshes, and stops below
+1.1: a game that keeps up is shown as it comes, at interval 1, low latency on
+and FPSLocker's target kept, and one that falls behind is held to half the
+screen's rate with a frame made between each two. A rate between the two
+cannot be filled in, since the frame is made and shown inside the game's swap. `tests/gl_framegen.c` runs the passes over llvmpipe against the
 scene cut halfway, for turns, a still display and crosshair, moving things
 and a change of scene.
 
