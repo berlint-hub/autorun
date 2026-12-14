@@ -51,6 +51,7 @@ const char *const horizon_dlls_folders[] =
     "drive_c/windows/syswow64",
     "drive_c/dxvk",
     "drive_c/dxvk64",
+    "drive_c/openal-soft",
     "drive_c/vkd3d64",
     "drive_c/physx/Engine/v2.7.1",
     "drive_c/physx/Engine/v2.7.2",

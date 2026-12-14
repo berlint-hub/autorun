@@ -122,12 +122,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: minizip, zlib, OpenSSL and fonts
+      - name: minizip, zlib, OpenSSL, zstd and fonts
         # The fonts are for check_font_tables, a CJK collection among them.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libminizip-dev zlib1g-dev libssl-dev \
+          sudo apt-get install -y --no-install-recommends clang zstd libminizip-dev libzstd-dev zlib1g-dev libssl-dev \
             fonts-dejavu-core fonts-wqy-zenhei
+
+      - name: The DLL manager against its repository
+        run: |
+          git submodule update --init --depth 1 horizon-dlls
+          sh horizon-wine/tests/check-horizon-dlls.sh
 
       - name: The runtime's console checks
         # Horizon's file access, memory, registry, queues, pad and the
