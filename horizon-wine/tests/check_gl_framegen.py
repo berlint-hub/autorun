@@ -133,7 +133,7 @@ assert 'launcher_kv_set( kv, "gl-framegen", launcher_gl_framegen_values[settings
 config = (wine / 'source/graphics_config.h').read_text()
 assert 'void wine_nx_gl_framegen_configure(int mode);' in config
 runtime = (wine / 'source/runtime.c').read_text()
-assert runtime.index('wine_nx_gl_postfx_configure( 0, 0, 0.4f );\n        wine_nx_gl_framegen_configure( 0 );') < \
+assert runtime.index('wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );\n        wine_nx_gl_framegen_configure( 0 );') < \
     runtime.index('wine_nx_gl_framegen_configure( settings.gl_framegen );')
 assert '[INIT] OpenGL frame generation %s (gl-framegen)%s' in runtime
 launcher = (wine / 'source/launcher.c').read_text()

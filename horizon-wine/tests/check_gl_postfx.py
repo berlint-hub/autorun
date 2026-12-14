@@ -26,10 +26,12 @@ for cap in ('BLEND', 'DEPTH_TEST', 'STENCIL_TEST', 'CULL_FACE', 'SCISSOR_TEST', 
 
 winnx = (root / 'dlls/win32u/winnx_opengl.c').read_text()
 assert '#include "../../horizon-wine/source/gl_postfx.h"' in winnx
-configure = winnx[winnx.index('void wine_nx_gl_postfx_configure( int anti_aliasing, int upscaling, float sharpness )'):]
+configure = winnx[winnx.index('void wine_nx_gl_postfx_configure( int anti_aliasing, int upscaling, float sharpness, float edge_threshold,'):]
 configure = configure[:configure.index('\n}\n')]
 assert 'nx_postfx_rcas = upscaling == 1 ? gl_postfx_rcas_strength( sharpness ) : 0;' in configure
 assert 'nx_postfx_upscale = upscaling == 1;' in configure
+assert 'nx_postfx_threshold = edge_threshold > 0 ? edge_threshold : 0.07f;' in configure
+assert 'nx_postfx_fxaa_preset = fxaa_preset > 0 ? fxaa_preset : 12;' in configure
 draw = winnx[winnx.index('static void nx_osk_draw_gl( const struct nx_osk_target *target )\n{'):]
 draw = draw[:draw.index('\n}\n')]
 # Under the lock, in the program's context, before any overlay is drawn.
@@ -54,6 +56,27 @@ assert '(nx_postfx_upscale && target->picture.cx)' in draw
 postfx_draw = winnx[winnx.index('static void nx_postfx_draw('):]
 postfx_draw = postfx_draw[:postfx_draw.index('\n}\n')]
 assert 'gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture.cx, picture.cy,' in postfx_draw
+# The tuning reaches the passes: CMAA2's threshold, colour edges and extra
+# sharpening, FXAA's preset.
+assert 'osk->postfx.aa_edge_threshold = nx_postfx_threshold;' in postfx_draw
+assert 'osk->postfx.aa_color_edges = nx_postfx_color_edges;' in postfx_draw
+assert 'osk->postfx.aa_sharpening = nx_postfx_sharpening;' in postfx_draw
+assert 'osk->postfx.fxaa_preset = nx_postfx_fxaa_preset;' in postfx_draw
+# Intel's CMAA2 presets: the edge thresholds, extra sharpness's contrast and
+# blur amounts, and its colour edge path.
+assert 'static const float launcher_aa_thresholds[] = { 0.07f, 0.05f, 0.10f, 0.15f };' in \
+    (wine / 'source/launcher_settings.h').read_text()
+for text in ('greaterThan(e - contrast, vec2(edge_threshold))', 'uniform float edge_contrast;', 'uniform int color_edges;',
+             'uniform float shape_blur;', 'uniform float dampen_base;', 'uniform float dampen_div;',
+             'fx->aa_sharpening ? 0.15f : 0.10f', 'fx->aa_sharpening ? 0.07f : 0.10f',
+             'fx->aa_sharpening ? 1.15f : 1.30f', 'fx->aa_sharpening ? 8.0f : 10.0f',
+             'fx->aa_sharpening ? 0.11f : 0.15f', 'uniform float blend_dampen;'):
+    assert text in postfx, text
+# FXAA 3.11's presets as the steps along an edge.
+for p in ('p10[] = { 1.5f, 3.0f, 12.0f }', 'p11[] = { 1.0f, 1.5f, 3.0f, 12.0f }', 'p12[] = { 1.0f, 1.5f, 2.0f, 4.0f, 12.0f }',
+          'p13[] = { 1.0f, 1.5f, 2.0f, 2.0f, 4.0f, 12.0f }', 'p14[] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 12.0f }',
+          'p15[] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 2.0f, 4.0f, 12.0f }', 'uniform float steps[12];'):
+    assert p in postfx, p
 # What ran is logged, CMAA2 or the FXAA it gave way to, and why it did, once.
 assert 'gl_postfx_aa_name( osk->postfx.aa ),' in postfx_draw
 assert 'if (error[0]) nx_log( "[NXGL] %s", error );' in postfx_draw
@@ -68,15 +91,20 @@ for name in ('gl_postfx_cmaa2_edges', 'gl_postfx_cmaa2_args', 'gl_postfx_cmaa2_c
 assert 'gl_postfx_compute_save( f, &compute );' in postfx and 'gl_postfx_compute_restore( f, &compute );' in postfx
 
 runtime = (wine / 'source/runtime.c').read_text()
-assert 'wine_nx_gl_postfx_configure( 0, 0, 0.4f );' in runtime
+assert 'wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );' in runtime
 assert re.search(r'wine_nx_gl_postfx_configure\( settings\.anti_aliasing, settings\.upscaling,\s*'
-                 r'launcher_sharpness_values\[settings\.upscaling_sharpness\] \);', runtime)
-assert 'void wine_nx_gl_postfx_configure(int anti_aliasing, int upscaling, float sharpness);' in \
+                 r'launcher_sharpness_values\[settings\.upscaling_sharpness\],\s*'
+                 r'launcher_aa_thresholds\[settings\.anti_aliasing_threshold\],\s*'
+                 r'settings\.anti_aliasing_color_edges, settings\.anti_aliasing_sharpening,\s*'
+                 r'launcher_fxaa_presets\[settings\.fxaa_quality\] \);', runtime)
+assert 'void wine_nx_gl_postfx_configure(int anti_aliasing, int upscaling, float sharpness, float edge_threshold,' in \
     (wine / 'source/graphics_config.h').read_text()
 
 launcher = (wine / 'source/launcher.c').read_text()
 assert 'ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",' in launcher
 assert 'case ROW_ANTI_ALIASING:' in launcher
+for row in ('ROW_AA_THRESHOLD', 'ROW_AA_SHARPENING', 'ROW_AA_EDGES', 'ROW_FXAA_QUALITY'):
+    assert f'ADD_ROW( {row}, SECTION_GRAPHICS,' in launcher and f'case {row}:' in launcher, row
 settings = (wine / 'source/launcher_settings.h').read_text()
 assert 'static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };' in settings
 print('OpenGL post-processing: settings, the runtime, the swap under the overlays, CMAA2 or the FXAA it gives way '

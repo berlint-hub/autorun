@@ -284,6 +284,15 @@ struct launcher_settings
     int upscaling;
     int upscaling_sharpness;
     int anti_aliasing;  /* drawn over an OpenGL program's frame at its swap (gl_postfx.h) */
+    /* The stairsteps CMAA2 smooths, its own presets from Intel's CMAA2 2.3
+     * (gl_postfx.h): higher catches fainter edges and is slower. 0 when the
+     * setting is absent, which is the high preset it has always had. */
+    int anti_aliasing_threshold;
+    /* CMAA2's colour edge path (1) instead of luma (0), and its extra
+     * sharpening; FXAA's quality, 0 the one it has always had. */
+    int anti_aliasing_color_edges;
+    int anti_aliasing_sharpening;
+    int fxaa_quality;
     /* A render resolution forced on an OpenGL program, whatever its own menu
      * says (gl_render_scale.h): launcher_render_resolution_values', 0 its own. */
     int render_resolution;
@@ -313,6 +322,8 @@ enum {
     LAUNCHER_HUD_COUNT = 4,
     LAUNCHER_UPSCALING_COUNT = 3,
     LAUNCHER_ANTI_ALIASING_COUNT = 3,
+    LAUNCHER_AA_THRESHOLD_COUNT = 4,
+    LAUNCHER_FXAA_COUNT = 4,
     LAUNCHER_GL_FRAMEGEN_COUNT = 3,
     LAUNCHER_RENDER_RESOLUTION_COUNT = 5,
     LAUNCHER_ANISOTROPY_COUNT = 6,
@@ -331,6 +342,16 @@ static const char *const launcher_upscaling_labels[] = { "Off (Bilinear)", "FSR 
 static const char *const launcher_upscaling_values[] = { "off", "fsr", "integer" };
 static const char *const launcher_sharpness_labels[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
 static const char *const launcher_anti_aliasing_labels[] = { "Off", "FXAA", "CMAA2" };
+/* CMAA2's edge threshold: Intel's four quality presets, high (0.07) first as
+ * what there always was. */
+static const char *const launcher_aa_threshold_labels[] = { "High", "Ultra", "Medium", "Low" };
+static const char *const launcher_aa_threshold_values[] = { NULL, "ultra", "medium", "low" };
+static const float launcher_aa_thresholds[] = { 0.07f, 0.05f, 0.10f, 0.15f };
+/* FXAA 3.11's quality presets: what it has always had (12), and three
+ * either side, fewest steps to most. */
+static const char *const launcher_fxaa_labels[] = { "Default (12)", "Fast (10)", "High (13)", "Highest (15)" };
+static const char *const launcher_fxaa_values[] = { NULL, "10", "13", "15" };
+static const int launcher_fxaa_presets[] = { 12, 10, 13, 15 };
 /* OpenGL frame generation: off, locked at half the screen's rate (gl-framegen=1
  * as it was first written), or adaptive. */
 static const char *const launcher_gl_framegen_labels[] = { "Disabled", "2x, locked (30 to 60)", "Adaptive" };
@@ -678,6 +699,20 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "anti-aliasing", value, sizeof(value) ))
         for (int i = 0; i < LAUNCHER_ANTI_ALIASING_COUNT; i++)
             if (!strcasecmp( value, launcher_anti_aliasing_values[i] )) settings->anti_aliasing = i;
+    settings->anti_aliasing_threshold = 0;
+    if (launcher_kv_get( kv, "anti-aliasing-threshold", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_AA_THRESHOLD_COUNT; i++)
+            if (!strcasecmp( value, launcher_aa_threshold_values[i] )) settings->anti_aliasing_threshold = i;
+    settings->anti_aliasing_color_edges = 0;
+    if (launcher_kv_get( kv, "anti-aliasing-edges", value, sizeof(value) ))
+        settings->anti_aliasing_color_edges = !strcasecmp( value, "color" );
+    settings->anti_aliasing_sharpening = 0;
+    if (launcher_kv_get( kv, "anti-aliasing-sharpening", value, sizeof(value) ))
+        settings->anti_aliasing_sharpening = !strcasecmp( value, "1" );
+    settings->fxaa_quality = 0;
+    if (launcher_kv_get( kv, "fxaa", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_FXAA_COUNT; i++)
+            if (!strcasecmp( value, launcher_fxaa_values[i] )) settings->fxaa_quality = i;
     settings->render_resolution = 0;
     if (launcher_kv_get( kv, "render-resolution", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_RENDER_RESOLUTION_COUNT; i++)
@@ -718,6 +753,10 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
         settings->anti_aliasing < 0 || settings->anti_aliasing >= LAUNCHER_ANTI_ALIASING_COUNT ||
+        settings->anti_aliasing_threshold < 0 || settings->anti_aliasing_threshold >= LAUNCHER_AA_THRESHOLD_COUNT ||
+        settings->anti_aliasing_color_edges < 0 || settings->anti_aliasing_color_edges > 1 ||
+        settings->anti_aliasing_sharpening < 0 || settings->anti_aliasing_sharpening > 1 ||
+        settings->fxaa_quality < 0 || settings->fxaa_quality >= LAUNCHER_FXAA_COUNT ||
         settings->gl_framegen < 0 || settings->gl_framegen >= LAUNCHER_GL_FRAMEGEN_COUNT ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
         settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
@@ -780,6 +819,12 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                             launcher_sharpness_labels[settings->upscaling_sharpness] : NULL ) &&
            launcher_kv_set( kv, "anti-aliasing", settings->anti_aliasing ?
                             launcher_anti_aliasing_values[settings->anti_aliasing] : NULL ) &&
+           launcher_kv_set( kv, "anti-aliasing-threshold", settings->anti_aliasing_threshold ?
+                            launcher_aa_threshold_values[settings->anti_aliasing_threshold] : NULL ) &&
+           launcher_kv_set( kv, "anti-aliasing-edges", settings->anti_aliasing_color_edges ? "color" : NULL ) &&
+           launcher_kv_set( kv, "anti-aliasing-sharpening", settings->anti_aliasing_sharpening ? "1" : NULL ) &&
+           launcher_kv_set( kv, "fxaa", settings->fxaa_quality ?
+                            launcher_fxaa_values[settings->fxaa_quality] : NULL ) &&
            launcher_kv_set( kv, "render-resolution", launcher_render_resolution_values[settings->render_resolution] ) &&
            launcher_kv_set( kv, "anisotropic-filtering", launcher_anisotropy_values[settings->anisotropy] ) &&
            launcher_kv_set( kv, "texture-optimizations", settings->texture_hq ? "0" : NULL ) &&

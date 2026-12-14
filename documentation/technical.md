@@ -328,7 +328,11 @@ does not need the profiler.
 An OpenGL game's picture can be post-processed at its swap, before the
 overlays are drawn over it (`horizon-wine/source/gl_postfx.h`, called from
 `dlls/win32u/winnx_opengl.c`): the game's Anti-aliasing setting runs FXAA
-(FXAA 3.11's quality algorithm, preset 12) or CMAA2, and its Upscaling
+(FXAA 3.11's quality algorithm, preset 12 unless its FXAA quality row asks
+for another of Intel's presets 10, 12, 13, 15) or CMAA2 (with its edge
+threshold from Intel's four quality presets: High 0.07 as before, Ultra 0.05,
+Medium 0.10, Low 0.15; its colour edge path instead of luma; and its extra
+sharpening, Intel's `CMAA2_EXTRA_SHARPNESS`), and its Upscaling
 setting on FSR 1.0 runs FSR's RCAS at the FSR Sharpness, counted as the
 Vulkan presentation counts it. With FSR 1.0, a game in a display mode below the screen's (display
 mode emulation off) keeps a surface of the screen's size instead of one of
@@ -340,8 +344,8 @@ The game's picture is copied into a texture of its size, and each pass draws
 a triangle over its target in the game's own context: FXAA at the picture's
 size, EASU and RCAS over the whole surface; everything the passes bind,
 enable or mask is put back, and no GL error is raised or taken. CMAA2 is a
-GLSL port of Intel's Conservative Morphological Anti-Aliasing 2.3 (its high
-preset): four compute passes change the picture's copy in place, finding
+GLSL port of Intel's Conservative Morphological Anti-Aliasing 2.3: four
+compute passes change the picture's copy in place, finding
 luma edges with local contrast adaptation, blending the simple shapes and
 the Z-shaped steps along their lines in linear colour (the copy is read
 through an sRGB view of it), and writing back only the pixels it blended,

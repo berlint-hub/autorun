@@ -83,6 +83,7 @@ struct gl_postfx_funcs
     int (*GetUniformLocation)( unsigned int program, const char *name );
     void (*Uniform1i)( int location, int value );
     void (*Uniform1f)( int location, float value );
+    void (*Uniform1fv)( int location, int count, const float *value );
     void (*Uniform2f)( int location, float x, float y );
     void (*GenVertexArrays)( int n, unsigned int *arrays );
     void (*BindVertexArray)( unsigned int array );
@@ -141,6 +142,15 @@ struct gl_postfx
     unsigned int cmaa2_edges, cmaa2_heads;           /* each pixel's edges, and each 2x2 quad's blends */
     unsigned int cmaa2_buffers[GLPFX_CMAA2_BUFFERS];
     unsigned int cmaa2[GLPFX_CMAA2_PROGRAMS];
+    /* What was asked for: CMAA2's edge threshold, its colour path instead of
+     * luma, Intel's extra sharpening; FXAA's quality preset. 0 is what there
+     * was before. */
+    float aa_edge_threshold;        /* 0.07 high, 0.05 ultra, 0.10 medium */
+    int aa_color_edges, aa_sharpening;
+    int fxaa_preset;                /* FXAA 3.11's quality preset, 12 unless asked */
+    int cmaa2_threshold_loc, cmaa2_contrast_loc, cmaa2_color_loc;
+    int cmaa2_blur_loc, cmaa2_dampen_base_loc, cmaa2_dampen_div_loc, cmaa2_blend_dampen_loc;
+    int fxaa_steps_loc, fxaa_step_count_loc;
 };
 
 #define GLPFX_TEXTURE_2D                0x0DE1
@@ -231,19 +241,21 @@ static const char gl_postfx_vertex[] =
     "    gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
-/* FXAA 3.11, quality preset 12: five steps along an edge (1, 1.5, 2, 4, 12
- * pixels), luma from the colour, as the back buffer's alpha holds none. */
+/* FXAA 3.11, quality: its steps along an edge as a uniform (preset 12,
+ * 1, 1.5, 2, 4, 12 pixels, unless set otherwise), luma from the colour, as
+ * the back buffer's alpha holds none. */
 static const char gl_postfx_fxaa[] =
     "#version 130\n"
     "uniform sampler2D frame;\n"
     "uniform vec2 rcp;\n"
+    "uniform float steps[12];\n"
+    "uniform int step_count;\n"
     "in vec2 uv;\n"
     "out vec4 color;\n"
     "float luma(vec2 p) { return dot(textureLod(frame, p, 0.0).rgb, vec3(0.299, 0.587, 0.114)); }\n"
     "#define LUMA_AT(x, y) dot(textureLodOffset(frame, uv, 0.0, ivec2(x, y)).rgb, vec3(0.299, 0.587, 0.114))\n"
     "void main()\n"
     "{\n"
-    "    const float steps[5] = float[5](1.0, 1.5, 2.0, 4.0, 12.0);\n"
     "    vec4 rgbM = textureLod(frame, uv, 0.0);\n"
     "    float lumaM = dot(rgbM.rgb, vec3(0.299, 0.587, 0.114));\n"
     "    float lumaS = LUMA_AT(0, 1), lumaE = LUMA_AT(1, 0);\n"
@@ -289,7 +301,7 @@ static const char gl_postfx_fxaa[] =
     "    bool lumaMLTZero = lumaMM < 0.0;\n"
     "    float lumaEndN = luma(posN) - lumaNN * 0.5, lumaEndP = luma(posP) - lumaNN * 0.5;\n"
     "    bool doneN = abs(lumaEndN) >= gradientScaled, doneP = abs(lumaEndP) >= gradientScaled;\n"
-    "    for (int i = 1; i < 5 && !(doneN && doneP); i++)\n"
+    "    for (int i = 1; i < step_count && !(doneN && doneP); i++)\n"
     "    {\n"
     "        if (!doneN) posN -= offNP * steps[i];\n"
     "        if (!doneP) posP += offNP * steps[i];\n"
@@ -449,40 +461,62 @@ static const char gl_postfx_cmaa2_common[] =
 /* EdgesColor2x2CS: a 2x2 block of pixels for each invocation, 14x14 blocks a
  * work group with a block of border around them. Each pixel's luma
  * difference to the one to its right and below, less a share of its
- * neighbours' (local contrast adaptation), above 0.07 is an edge; a pixel
- * with two edges at a corner is a shape candidate. Every block's edges are
+ * neighbours' (local contrast adaptation), above the edge threshold (0.07
+ * unless asked otherwise) is an edge; a pixel with two edges at a corner is
+ * a shape candidate. With colour_edges set, the difference is per channel
+ * as Intel's EdgeDetectColorCalcDiff has it, not luma alone. Every block's edges are
  * written, none included; a block with any difference has its quad's list of
  * blends emptied. */
 static const char gl_postfx_cmaa2_edges[] =
     "layout(local_size_x = 16, local_size_y = 16) in;\n"
+    "uniform float edge_threshold;\n"
+    "uniform float edge_contrast;\n"
+    "uniform int color_edges;\n"
     "shared vec4 fractions_h[256], fractions_v[256];\n"
     "vec2 nb[16];\n"
     "#define NB(x, y) nb[(x) * 4 + (y)]\n"
     "float luma(ivec2 p) { return dot(sqrt(color_at(p)), vec3(0.299, 0.587, 0.114)); }\n"
+    "/* The per-channel difference, weighted as luma: CMAA2's colour path\n"
+    " * (EdgeDetectColorCalcDiff) on colours ProcessColorForEdgeDetect raised. */\n"
+    "vec3 color_diff(ivec2 p) { return sqrt(color_at(p)); }\n"
     "float contrast_v(int x, int y)\n"
     "{\n"
-    "    return max(max(NB(x + 1, y).y, NB(x + 1, y + 1).y), max(NB(x + 2, y).y, NB(x + 2, y + 1).y)) * 0.10;\n"
+    "    return max(max(NB(x + 1, y).y, NB(x + 1, y + 1).y), max(NB(x + 2, y).y, NB(x + 2, y + 1).y)) * edge_contrast;\n"
     "}\n"
     "float contrast_h(int x, int y)\n"
     "{\n"
-    "    return max(max(NB(x, y + 1).x, NB(x + 1, y + 1).x), max(NB(x, y + 2).x, NB(x + 1, y + 2).x)) * 0.10;\n"
+    "    return max(max(NB(x, y + 1).x, NB(x + 1, y + 1).x), max(NB(x, y + 2).x, NB(x + 1, y + 2).x)) * edge_contrast;\n"
     "}\n"
     "void quad(int at, out vec2 e00, out vec2 e10, out vec2 e01, out vec2 e11)\n"
     "{\n"
     "    vec4 h = fractions_h[at], v = fractions_v[at];\n"
     "    e00 = vec2(v.x, h.x); e10 = vec2(v.y, h.y); e01 = vec2(v.z, h.z); e11 = vec2(v.w, h.w);\n"
     "}\n"
-    "vec2 over(vec2 e, vec2 contrast) { return vec2(greaterThan(e - contrast, vec2(0.07))); }\n"
+    "vec2 over(vec2 e, vec2 contrast) { return vec2(greaterThan(e - contrast, vec2(edge_threshold))); }\n"
     "void main()\n"
     "{\n"
     "    ivec2 t = ivec2(gl_LocalInvocationID.xy);\n"
     "    ivec2 p = (ivec2(gl_WorkGroupID.xy) * 14 + t - 1) * 2;\n"
     "    int c = t.x + t.y * 16;\n"
     "    bool inner = t.x != 0 && t.x != 15 && t.y != 0 && t.y != 15;\n"
-    "    float l[8];\n"
-    "    for (int i = 0; i < 8; i++) l[i] = luma(p + ivec2(i % 3, i / 3));\n"
-    "    vec2 qe0 = abs(vec2(l[0] - l[1], l[0] - l[3])), qe1 = abs(vec2(l[1] - l[2], l[1] - l[4]));\n"
-    "    vec2 qe2 = abs(vec2(l[3] - l[4], l[3] - l[6])), qe3 = abs(vec2(l[4] - l[5], l[4] - l[7]));\n"
+    "    vec2 qe0, qe1, qe2, qe3;\n"
+    "    if (color_edges != 0)\n"
+    "    {\n"
+    "        vec3 k[8];\n"
+    "        for (int i = 0; i < 8; i++) k[i] = color_diff(p + ivec2(i % 3, i / 3));\n"
+    "        const vec3 w = vec3(0.299, 0.587, 0.114);\n"
+    "        qe0 = vec2(dot(abs(k[0] - k[1]), w), dot(abs(k[0] - k[3]), w));\n"
+    "        qe1 = vec2(dot(abs(k[1] - k[2]), w), dot(abs(k[1] - k[4]), w));\n"
+    "        qe2 = vec2(dot(abs(k[3] - k[4]), w), dot(abs(k[3] - k[6]), w));\n"
+    "        qe3 = vec2(dot(abs(k[4] - k[5]), w), dot(abs(k[4] - k[7]), w));\n"
+    "    }\n"
+    "    else\n"
+    "    {\n"
+    "        float l[8];\n"
+    "        for (int i = 0; i < 8; i++) l[i] = luma(p + ivec2(i % 3, i / 3));\n"
+    "        qe0 = abs(vec2(l[0] - l[1], l[0] - l[3])); qe1 = abs(vec2(l[1] - l[2], l[1] - l[4]));\n"
+    "        qe2 = abs(vec2(l[3] - l[4], l[3] - l[6])); qe3 = abs(vec2(l[4] - l[5], l[4] - l[7]));\n"
+    "    }\n"
     "    fractions_v[c] = vec4(qe0.x, qe1.x, qe2.x, qe3.x);\n"
     "    fractions_h[c] = vec4(qe0.y, qe1.y, qe2.y, qe3.y);\n"
     "    memoryBarrierShared();\n"
@@ -554,6 +588,10 @@ static const char gl_postfx_cmaa2_args[] =
  * kept as R11G11B10 with 4-bit exponents (Pack_R11G11B10_E4_FLOAT). */
 static const char gl_postfx_cmaa2_candidates[] =
     "layout(local_size_x = 128) in;\n"
+    "uniform float shape_blur;\n"
+    "uniform float dampen_base;\n"
+    "uniform float dampen_div;\n"
+    "uniform float blend_dampen;\n"
     "shared uint blend_count;\n"
     "shared uvec2 blend_items[768];\n"
     "uint half_of(float v) { return packHalf2x16(vec2(v, 0.0)) & 0xFFFFu; }\n"
@@ -578,7 +616,7 @@ static const char gl_postfx_cmaa2_candidates[] =
      * right, below. */
     "vec4 simple_shape(vec4 e, vec4 l, vec4 r, vec4 t, vec4 b)\n"
     "{\n"
-    "    float from_right = e.x, from_below = e.y, from_left = e.z, from_above = e.w, blur = 0.10;\n"
+    "    float from_right = e.x, from_below = e.y, from_left = e.z, from_above = e.w, blur = shape_blur;\n"
     "    float around = dot(l.zyw + r.xyw + t.xzw + b.xyz, vec3(1.0));\n"
     "    if (dot(e, vec4(1.0)) == 2.0)\n"
     "    {\n"
@@ -588,7 +626,7 @@ static const char gl_postfx_cmaa2_candidates[] =
     "        from_left += 0.9 * (e.w * b.z * (1.0 - r.w) + e.y * t.z * (1.0 - r.y));\n"
     "        from_above += 0.9 * (e.x * l.w * (1.0 - b.x) + e.z * r.w * (1.0 - b.z));\n"
     "    }\n"
-    "    blur *= clamp(1.30 - around / 10.0, 0.0, 1.0);\n"
+    "    blur *= clamp(dampen_base - around / dampen_div, 0.0, 1.0);\n"
     "    return vec4(from_left, from_above, from_right, from_below) * blur;\n"
     "}\n"
     /* DetectZsHorizontal */
@@ -625,7 +663,7 @@ static const char gl_postfx_cmaa2_candidates[] =
     "void blend_zs(ivec2 p, bool horizontal, bool inverted, float quality, float left, float right)\n"
     "{\n"
     "    float left_odd = 0.22 * fmod2(left), right_odd = 0.22 * fmod2(right);\n"
-    "    float dampen = clamp((left + right - quality) * 0.15, 0.0, 1.0);\n"
+    "    float dampen = clamp((left + right - quality) * blend_dampen, 0.0, 1.0);\n"
     "    int from = int(-floor((left + 1.0) / 2.0)) + 1, to = int(floor((right + 1.0) / 2.0));\n"
     "    float lerp_step = 1.0 / (float(to - from + 1) - left_odd - right_odd);\n"
     "    float lerp_from = (0.5 - left_odd - float(from)) * lerp_step;\n"
@@ -748,7 +786,7 @@ static int gl_postfx_load( struct gl_postfx_funcs *f, void *(*get)( const char *
     GLPFX_GET(GetShaderiv); GLPFX_GET(GetShaderInfoLog); GLPFX_GET(DeleteShader); GLPFX_GET(CreateProgram);
     GLPFX_GET(AttachShader); GLPFX_GET(LinkProgram); GLPFX_GET(GetProgramiv); GLPFX_GET(DeleteProgram);
     GLPFX_GET(IsProgram); GLPFX_GET(GetUniformLocation); GLPFX_GET(Uniform1i); GLPFX_GET(Uniform1f);
-    GLPFX_GET(Uniform2f); GLPFX_GET(GenVertexArrays); GLPFX_GET(BindVertexArray); GLPFX_GET(IsVertexArray);
+    GLPFX_GET(Uniform1fv); GLPFX_GET(Uniform2f); GLPFX_GET(GenVertexArrays); GLPFX_GET(BindVertexArray); GLPFX_GET(IsVertexArray);
     GLPFX_GET(GenFramebuffers); GLPFX_GET(BindFramebuffer); GLPFX_GET(FramebufferTexture2D);
     GLPFX_GET(IsFramebuffer); GLPFX_GET(BlitFramebuffer); GLPFX_GET(BindSampler); GLPFX_GET(ClipControl);
     GLPFX_GET(GetString); GLPFX_GET(DispatchCompute); GLPFX_GET(DispatchComputeIndirect); GLPFX_GET(MemoryBarrier);
@@ -833,6 +871,28 @@ static unsigned int gl_postfx_program( const struct gl_postfx_funcs *f, const ch
     return gl_postfx_link( f, fragment, NULL, error, error_size );
 }
 
+/* FXAA 3.11's quality presets as the steps along an edge, in pixels: 12 is
+ * what there always was (1, 1.5, 2, 4, 12), the others few or more. */
+static int gl_postfx_fxaa_steps( int preset, float steps[12] )
+{
+    static const float p10[] = { 1.5f, 3.0f, 12.0f };
+    static const float p11[] = { 1.0f, 1.5f, 3.0f, 12.0f };
+    static const float p12[] = { 1.0f, 1.5f, 2.0f, 4.0f, 12.0f };
+    static const float p13[] = { 1.0f, 1.5f, 2.0f, 2.0f, 4.0f, 12.0f };
+    static const float p14[] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 12.0f };
+    static const float p15[] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 2.0f, 4.0f, 12.0f };
+    const float *from = p12;
+    int count = 5, i;
+
+    if (preset == 10) from = p10, count = 3;
+    else if (preset == 11) from = p11, count = 4;
+    else if (preset == 13) from = p13, count = 6;
+    else if (preset == 14) from = p14, count = 7;
+    else if (preset == 15) from = p15, count = 8;
+    for (i = 0; i < count; i++) steps[i] = from[i];
+    return count;
+}
+
 /* The programs, made once in the context; the program may delete names it
  * never made, so each is checked before use and made again. */
 static int gl_postfx_prepare( const struct gl_postfx_funcs *f, struct gl_postfx *fx, char *error, size_t size )
@@ -845,6 +905,8 @@ static int gl_postfx_prepare( const struct gl_postfx_funcs *f, struct gl_postfx 
         !(fx->rcas = gl_postfx_program( f, gl_postfx_rcas, error, size )))
         return 0;
     fx->fxaa_rcp = f->GetUniformLocation( fx->fxaa, "rcp" );
+    fx->fxaa_steps_loc = f->GetUniformLocation( fx->fxaa, "steps[0]" );
+    fx->fxaa_step_count_loc = f->GetUniformLocation( fx->fxaa, "step_count" );
     fx->easu_scale = f->GetUniformLocation( fx->easu, "scale" );
     fx->easu_offset = f->GetUniformLocation( fx->easu, "offset" );
     fx->rcas_sharpness = f->GetUniformLocation( fx->rcas, "sharpness" );
@@ -906,16 +968,25 @@ static int gl_postfx_cmaa2_prepare( const struct gl_postfx_funcs *f, struct gl_p
     int i, ready = 1;
 
     for (i = 0; i < GLPFX_CMAA2_PROGRAMS; i++) ready = ready && fx->cmaa2[i] && f->IsProgram( fx->cmaa2[i] );
-    if (ready) return 1;
-    if (!gl_postfx_cmaa2_supported( f ))
+    if (!ready && !gl_postfx_cmaa2_supported( f ))
         snprintf( why, sizeof(why), "it needs OpenGL 4.3's compute shaders, which this context does not have" );
     else
         for (i = 0; i < GLPFX_CMAA2_PROGRAMS && !why[0]; i++)
             if (!fx->cmaa2[i] || !f->IsProgram( fx->cmaa2[i] ))
                 fx->cmaa2[i] = gl_postfx_link( f, NULL, passes[i], why, sizeof(why) );
-    if (!why[0]) return 1;
-    snprintf( error, error_size, "CMAA2 off for this context, FXAA instead: %s", why );
-    return 0;
+    if (why[0])
+    {
+        snprintf( error, error_size, "CMAA2 off for this context, FXAA instead: %s", why );
+        return 0;
+    }
+    fx->cmaa2_threshold_loc = f->GetUniformLocation( fx->cmaa2[GLPFX_CMAA2_EDGES], "edge_threshold" );
+    fx->cmaa2_contrast_loc = f->GetUniformLocation( fx->cmaa2[GLPFX_CMAA2_EDGES], "edge_contrast" );
+    fx->cmaa2_color_loc = f->GetUniformLocation( fx->cmaa2[GLPFX_CMAA2_EDGES], "color_edges" );
+    fx->cmaa2_blur_loc = f->GetUniformLocation( fx->cmaa2[GLPFX_CMAA2_CANDIDATES], "shape_blur" );
+    fx->cmaa2_dampen_base_loc = f->GetUniformLocation( fx->cmaa2[GLPFX_CMAA2_CANDIDATES], "dampen_base" );
+    fx->cmaa2_dampen_div_loc = f->GetUniformLocation( fx->cmaa2[GLPFX_CMAA2_CANDIDATES], "dampen_div" );
+    fx->cmaa2_blend_dampen_loc = f->GetUniformLocation( fx->cmaa2[GLPFX_CMAA2_CANDIDATES], "blend_dampen" );
+    return 1;
 }
 
 static void gl_postfx_filter( const struct gl_postfx_funcs *f, int filter )
@@ -1058,12 +1129,25 @@ static void gl_postfx_cmaa2_run( const struct gl_postfx_funcs *f, struct gl_post
     f->BindTexture( GLPFX_TEXTURE_2D, fx->cmaa2_srgb );
 
     f->UseProgram( fx->cmaa2[GLPFX_CMAA2_EDGES] );
+    f->Uniform1f( fx->cmaa2_threshold_loc, fx->aa_edge_threshold ? fx->aa_edge_threshold : 0.07f );
+    /* Intel's LocalContrastAdaptationAmount, 0.15 with extra sharpness, 0.10 otherwise. */
+    f->Uniform1f( fx->cmaa2_contrast_loc, fx->aa_sharpening ? 0.15f : 0.10f );
+    f->Uniform1i( fx->cmaa2_color_loc, fx->aa_color_edges );
     f->DispatchCompute( (unsigned int)((width + 1) / 2 + 13) / 14, (unsigned int)((height + 1) / 2 + 13) / 14, 1 );
     f->MemoryBarrier( GLPFX_SHADER_STORAGE_BARRIER_BIT | GLPFX_SHADER_IMAGE_ACCESS_BARRIER_BIT );
     f->UseProgram( fx->cmaa2[GLPFX_CMAA2_ARGS] );
     f->DispatchCompute( 2, 1, 1 );
     f->MemoryBarrier( GLPFX_SHADER_STORAGE_BARRIER_BIT | GLPFX_COMMAND_BARRIER_BIT );
     f->UseProgram( fx->cmaa2[GLPFX_CMAA2_CANDIDATES] );
+    /* Intel's SimpleShapeBlurinessAmount and the dampening of the blur
+     * around many edges: CMAA2_EXTRA_SHARPNESS's 0.07 and 1.15 - n / 8,
+     * otherwise 0.10 and 1.30 - n / 10. */
+    f->Uniform1f( fx->cmaa2_blur_loc, fx->aa_sharpening ? 0.07f : 0.10f );
+    f->Uniform1f( fx->cmaa2_dampen_base_loc, fx->aa_sharpening ? 1.15f : 1.30f );
+    f->Uniform1f( fx->cmaa2_dampen_div_loc, fx->aa_sharpening ? 8.0f : 10.0f );
+    /* Its blendZ dampening (c_dampeningEffect): 0.11 with extra sharpness,
+     * 0.15 otherwise. */
+    f->Uniform1f( fx->cmaa2_blend_dampen_loc, fx->aa_sharpening ? 0.11f : 0.15f );
     f->DispatchComputeIndirect( 0 );
     f->MemoryBarrier( GLPFX_SHADER_STORAGE_BARRIER_BIT | GLPFX_SHADER_IMAGE_ACCESS_BARRIER_BIT );
     f->UseProgram( fx->cmaa2[GLPFX_CMAA2_ARGS] );
@@ -1271,6 +1355,14 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
     {
         f->UseProgram( fx->fxaa );
         f->Uniform2f( fx->fxaa_rcp, 1.0f / picture_width, 1.0f / picture_height );
+        if (fx->fxaa_steps_loc >= 0)
+        {
+            float steps[12] = {0};
+            int count = gl_postfx_fxaa_steps( fx->fxaa_preset, steps );
+
+            f->Uniform1fv( fx->fxaa_steps_loc, count, steps );
+            if (fx->fxaa_step_count_loc >= 0) f->Uniform1i( fx->fxaa_step_count_loc, count );
+        }
         gl_postfx_pass_sized( f, fx->fxaa, picture, rcas || easu ? fx->mid_fb : 0, picture_width, picture_height );
         picture = fx->mid;
     }

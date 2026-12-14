@@ -358,6 +358,53 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.anti_aliasing = 0;
 
+    /* CMAA2's edge threshold, colour edges and extra sharpening; FXAA's
+     * preset: the defaults unless the file says otherwise. */
+    load_text( &kv, "anti-aliasing-threshold=ultra\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anti_aliasing_threshold == 1 );
+    load_text( &kv, "anti-aliasing-threshold=low\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anti_aliasing_threshold == 3 );
+    load_text( &kv, "anti-aliasing-threshold=nonsense\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anti_aliasing_threshold == 0 );
+    settings.anti_aliasing_threshold = 2;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "anti-aliasing-threshold=medium" ) );
+    settings.anti_aliasing_threshold = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "anti-aliasing-threshold=" ) );
+    load_text( &kv, "anti-aliasing-edges=color\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anti_aliasing_color_edges == 1 );
+    load_text( &kv, "anti-aliasing-edges=luma\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anti_aliasing_color_edges == 0 );
+    settings.anti_aliasing_color_edges = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "anti-aliasing-edges=color" ) );
+    settings.anti_aliasing_color_edges = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "anti-aliasing-edges=" ) );
+    load_text( &kv, "anti-aliasing-sharpening=1\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.anti_aliasing_sharpening == 1 );
+    settings.anti_aliasing_sharpening = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "anti-aliasing-sharpening=1" ) );
+    settings.anti_aliasing_sharpening = 2;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.anti_aliasing_sharpening = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "anti-aliasing-sharpening=" ) );
+    load_text( &kv, "fxaa=13\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.fxaa_quality == 2 );
+    load_text( &kv, "fxaa=nonsense\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.fxaa_quality == 0 );
+    settings.fxaa_quality = 3;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "fxaa=15" ) );
+    settings.fxaa_quality = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.fxaa_quality = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "fxaa=" ) );
+
     /* A render resolution forced on an OpenGL program: the program's own
      * unless the file names one of the sizes; written as the runtime reads it
      * (gl_render_resolution_parse), and left out for the program's own. */
