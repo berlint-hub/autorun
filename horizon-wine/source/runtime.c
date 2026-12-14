@@ -722,9 +722,12 @@ static char runtime_dxvk_version[32];
 /* OpenAL Soft from the DLL repository, for the program's sound: 0 the library
  * Windows would have, 1 with its headphone rendering (HRTF), 2 without. */
 static int runtime_openal;
-/* Where it is kept relative to C:, and the name the program looks for, as
- * DXVK's d3d9.dll is in drive_c/dxvk: the DLL repository writes both. */
-#define RUNTIME_OPENAL_DIR "openal-soft"
+/* Where it is kept relative to C:, as DXVK's d3d9.dll is in drive_c/dxvk, and
+ * the name the program looks for. Both of OpenAL Soft's builds are called
+ * OpenAL32.dll - that is the name a program imports - so which one a program
+ * gets is the directory's: 32-bit and 64-bit can't share one. */
+#define RUNTIME_OPENAL_DIR32 "openal-soft"
+#define RUNTIME_OPENAL_DIR64 "openal-soft64"
 #define RUNTIME_OPENAL_DLL "OpenAL32.dll"
 
 /* libdrm_nouveau's switch for CPU-cacheable pinned GPU memory, cleared by
@@ -2567,12 +2570,25 @@ static void audio_profile_environment( int driver )
     setenv( "WINE_NX_AUDIO_AUTO_PROFILE", driver == 1 ? "1" : "0", 1 );
 }
 
-/* OpenAL Soft, the one the DLL repository carries beside DXVK
- * (drive_c/openal-soft). A program that does not use OpenAL never asks for it,
- * so leaving it on the search path costs nothing but a failed look. */
-static int openal_soft_installed( char *dll, size_t size )
+/* OpenAL Soft's directory for the machine a program was built for, relative to
+ * C:, or NULL for one there is no build of it for: an ARM64 or ARM64EC program
+ * has none. Same choice as launcher_dxvk_directory's. */
+static const char *openal_soft_directory( USHORT machine )
 {
-    snprintf( dll, size, WINE_DRIVE_C "/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL );
+    if (machine == 0x014c) return RUNTIME_OPENAL_DIR32;  /* i386 */
+    if (machine == 0x8664) return RUNTIME_OPENAL_DIR64;  /* AMD64 */
+    return NULL;
+}
+
+/* OpenAL Soft, the one the DLL repository carries beside DXVK. A program that
+ * does not use OpenAL never asks for it, so leaving it on the search path costs
+ * nothing but a failed look. */
+static int openal_soft_installed( USHORT machine, char *dll, size_t size )
+{
+    const char *dir = openal_soft_directory( machine );
+
+    if (!dir) return 0;
+    snprintf( dll, size, WINE_DRIVE_C "/%s/" RUNTIME_OPENAL_DLL, dir );
     return access( dll, F_OK ) == 0;
 }
 
@@ -2624,14 +2640,22 @@ static int openal_soft_configure( int hrtf, const char *dll )
  * the search path ahead of system32, so that a program looking for OpenAL32.dll
  * finds it there and a program carrying its own beside its executable still
  * wins, and its settings say whether it draws for headphones. */
-static int openal_search_path( char *out, size_t size )
+static int openal_search_path( USHORT machine, char *out, size_t size )
 {
+    const char *dir = openal_soft_directory( machine );
     char dll[512];
 
     if (runtime_openal == LAUNCHER_OPENAL_DEFAULT) return 0;
-    if (!openal_soft_installed( dll, sizeof(dll) ))
+    if (!dir)
     {
-        log_line( "[AUDIO] OpenAL Soft is not installed; the program's OpenAL is its own" );
+        log_line( "[AUDIO] this program's machine (%04x) has no OpenAL Soft; the program's OpenAL is its own",
+                  machine );
+        return 0;
+    }
+    if (!openal_soft_installed( machine, dll, sizeof(dll) ))
+    {
+        log_line( "[AUDIO] OpenAL Soft for %s is not installed; the program's OpenAL is its own",
+                  machine == 0x014c ? "32-bit programs" : "64-bit programs" );
         return 0;
     }
     if (!openal_soft_configure( runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF, dll ))
@@ -2641,8 +2665,8 @@ static int openal_search_path( char *out, size_t size )
     }
     /* A program's own DLL beside its executable is tried before this, and
      * Windows' own is on the path afterwards: nothing is taken away. */
-    if ((size_t)snprintf( out, size, "C:\\" RUNTIME_OPENAL_DIR ";" ) >= size) return 0;
-    log_line( "[AUDIO] OpenAL Soft from C:\\" RUNTIME_OPENAL_DIR ", %s",
+    if ((size_t)snprintf( out, size, "C:\\%s;", dir ) >= size) return 0;
+    log_line( "[AUDIO] OpenAL Soft from C:\\%s, %s", dir,
               runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF ? "sound placed for headphones (HRTF)"
                                                           : "no HRTF, the program's own panning" );
     return 1;
@@ -3175,7 +3199,8 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
     /* OpenAL Soft goes after the program's own directory and before
      * system32; graphics_path is where DXVK and VKD3D are, if any. */
-    if (!openal_search_path( openal_path, sizeof(openal_path) )) openal_path[0] = 0;
+    if (!openal_search_path( main_image_info.Machine, openal_path, sizeof(openal_path) ))
+        openal_path[0] = 0;
     snprintf( dll_path, sizeof(dll_path), "%s;%s%sC:\\windows\\system32;C:\\windows;C:\\",
               current_dir, graphics_path, openal_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
