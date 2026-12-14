@@ -233,6 +233,34 @@ static void rejects( const char *manifest )
     CHECK( horizon_dlls_parse( manifest, strlen( manifest ), features, feature_count, &m ) == HORIZON_DLLS_INVALID );
 }
 
+/* OpenAL Soft lives outside the Windows system directories, but the runtime
+ * loads its i386 DLL from C:\openal-soft. Keep a focused fixture so that
+ * neither the repository's folder list nor its payload can mask a regression. */
+static int phase_openal( void )
+{
+    const struct horizon_dll_file *f;
+    char path[1024], *downloaded, *source;
+    size_t downloaded_size, source_size;
+
+    CHECK( check( 0 ) == HORIZON_DLLS_OK );
+    CHECK( remote.count == 1 && remote.skipped == 0 && plan.pending == 1 && plan.unsupported == 0 );
+    f = named( "OpenAL32.dll" );
+    CHECK( f && !strcmp( horizon_dlls_folders[f->folder], "drive_c/openal-soft" ) );
+    CHECK( !strcmp( f->arch, "i386" ) && !strcmp( remote.categories[f->category].key, "audio" ) );
+    CHECK( update() == HORIZON_DLLS_OK );
+    CHECK( check( 0 ) == HORIZON_DLLS_OK && plan.pending == 0 && plan.current == 1 );
+    f = named( "OpenAL32.dll" );
+    card_path( path, sizeof(path), f );
+    downloaded = read_all( path, &downloaded_size );
+    snprintf( path, sizeof(path), "%s/switch/wine/drive_c/openal-soft/OpenAL32.dll", repo );
+    source = read_all( path, &source_size );
+    CHECK( downloaded && source && downloaded_size == source_size && !memcmp( downloaded, source, source_size ) );
+    free( downloaded );
+    free( source );
+    printf( "openal: i386 OpenAL32.dll parsed in drive_c/openal-soft (not skipped), offered under audio and downloaded\n" );
+    return 0;
+}
+
 /* The repository changed d3d9.dll, and no longer has dsound.dll or
  * xinput1_3.dll, the last of which the player replaced with their own. */
 static int phase_update( void )
@@ -327,6 +355,7 @@ int main( int argc, char **argv )
         if (line[0]) features[feature_count++] = strdup( line );
     }
     fclose( list );
+    if (!strcmp( argv[1], "openal" )) return phase_openal();
     if (!strcmp( argv[1], "update" )) return phase_update();
     if (!strcmp( argv[1], "release" )) return phase_release();
     if (!strcmp( argv[1], "damaged" )) return phase_damaged();

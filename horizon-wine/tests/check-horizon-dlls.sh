@@ -94,7 +94,32 @@ for f in m3['files']:
         f['sha256'] = '0' * 64
         f['compressed']['sha256'] = '1' * 64
 serve('served3', m3, files)
+
+# A small, self-contained fork-manifest fixture for OpenAL. Its payload is
+# deliberately synthetic: this tests folder parsing and downloader plumbing,
+# while the published manifest carries the real i386 DLL and hashes.
+openal_payload = b'OpenAL Soft i386 test payload'
+openal_file = {
+    'name': 'OpenAL32.dll', 'path': 'drive_c/openal-soft', 'arch': 'i386',
+    'category': 'audio', 'version': 1, 'size': len(openal_payload),
+    'sha256': hashlib.sha256(openal_payload).hexdigest(),
+    'url': 'https://raw.githubusercontent.com/autorunhq/autorun-horizon-dlls/main/switch/wine/drive_c/openal-soft/OpenAL32.dll',
+    'requires': {'flavor': 'arm64x', 'features': []},
+}
+openal_manifest = {
+    'schema': 2, 'flavor': 'arm64x', 'categories': {'audio': 'Windows audio'},
+    'files': [openal_file],
+}
+openal_repo = build / 'openal-repo/switch/wine/drive_c/openal-soft/OpenAL32.dll'
+openal_repo.parent.mkdir(parents=True)
+openal_repo.write_bytes(openal_payload)
+serve('openal-served', openal_manifest,
+      {'switch/wine/drive_c/openal-soft/OpenAL32.dll': openal_payload})
 PY
+
+# A focused OpenAL manifest/download regression, then the full DLL manager suite.
+mkdir -p "$build/openal-card"
+"$build/horizon_dlls" openal "$build/openal-repo" "$build/openal-served" "$build/features.txt" "$build/openal-card"
 
 # A card brought up from the release, then what it did not bring.
 mkdir -p "$build/release-card"
