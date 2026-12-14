@@ -41,7 +41,12 @@ harness = r'''
 #include "launcher_settings.h"
 /* The runtime's own names for these, from its OpenAL block; WINE_DRIVE_C is
  * the test's own card, passed on the command line. */
-#define RUNTIME_OPENAL_DIR "openal-soft"
+#define RUNTIME_OPENAL_DIR32 "openal-soft"
+#define RUNTIME_OPENAL_DIR64 "openal-soft64"
+typedef unsigned short USHORT;
+#define I386 0x014c
+#define AMD64 0x8664
+#define ARM64 0xaa64
 #define RUNTIME_OPENAL_DLL "OpenAL32.dll"
 static int runtime_audio_auto_profile, runtime_handheld_speaker_clarity, runtime_headphone_crossfeed;
 static int runtime_openal;
@@ -56,7 +61,8 @@ static const char *const audio_driver_texts[] =
     { "neutral", "automatic output", "headphones (crossfeed)", "handheld speakers" };
 ''' + function('audio_profile_driver') + function('audio_profile_environment') + \
     function('wine_nx_audio_profile_choose').replace('if (wine_nx_audio_profile_set) ', '') + \
-    function('openal_soft_installed') + function('openal_soft_configure') + \
+    function('openal_soft_directory') + function('openal_soft_installed') + \
+    function('openal_soft_configure') + \
     function('openal_search_path') + r'''
 static void environment( const char *crossfeed, const char *speakers, const char *automatic )
 {
@@ -102,64 +108,81 @@ int main( void )
     assert( driver_set == 3 );
     puts( "audio profile: a program's own over the launcher's, at its start and from the menu" );
 
-    /* OpenAL Soft: on the search path only when asked for, ahead of system32
-     * and behind the program's own directory; its settings follow the choice,
-     * and a program left alone gets nothing new. */
+    /* OpenAL Soft: which build a program gets is its directory's, since both
+     * are called OpenAL32.dll; on the path only when asked for, ahead of
+     * system32 and behind the program's own directory. */
     {
         char path[64];
-        char dll[640], root[512], ini[1024], text[128];
+        char root[512], dll[640], ini[1024], text[128];
         FILE *file;
         size_t read;
 
         snprintf( root, sizeof(root), "%s", getenv( "AUDIO_PROFILE_ROOT" ) );
-        snprintf( dll, sizeof(dll), "%s/drive_c/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL, root );
-        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR "/alsoft.ini", root );
-        /* Not installed: the program keeps whatever it would load on its own. */
-        runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
-        assert( !openal_search_path( path, sizeof(path) ) );
-        assert( strstr( logged, "OpenAL Soft is not installed" ) );
-
         mkdir( root, 0777 );
         snprintf( ini, sizeof(ini), "%s/drive_c", root );
         mkdir( ini, 0777 );
-        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR, root );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR32, WINE_DRIVE_C );
         mkdir( ini, 0777 );
-        /* The runtime's own card, the one openal_soft_installed looks in. */
-        snprintf( ini, sizeof(ini), "%s", WINE_DRIVE_C );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR64, WINE_DRIVE_C );
         mkdir( ini, 0777 );
-        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR, WINE_DRIVE_C );
-        mkdir( ini, 0777 );
-        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL, WINE_DRIVE_C );
-        assert( (file = fopen( ini, "wb" )) );
-        fclose( file );
-        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR "/" RUNTIME_OPENAL_DLL, root );
-        assert( (file = fopen( ini, "wb" )) );
-        fclose( file );
-        assert( openal_soft_installed( ini, sizeof(ini) ) );
 
-        /* Asked for, or not: the path is the same, the settings differ. */
+        /* A machine with no build of it: nothing to offer, and the program
+         * keeps whatever it would load on its own. */
+        runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
+        assert( !openal_soft_directory( ARM64 ) );
+        path[0] = 'x';
+        assert( !openal_search_path( ARM64, path, sizeof(path) ) && path[0] == 'x' );
+
+        /* Neither build installed yet. */
+        assert( !openal_search_path( I386, path, sizeof(path) ) );
+        assert( strstr( logged, "OpenAL Soft for 32-bit programs is not installed" ) );
+        assert( !openal_search_path( AMD64, path, sizeof(path) ) );
+        assert( strstr( logged, "OpenAL Soft for 64-bit programs is not installed" ) );
+
+        /* The 32-bit build alone: a 32-bit program gets it, a 64-bit one does
+         * not take it - the name would match, the machine would not. */
+        snprintf( dll, sizeof(dll), "%s/" RUNTIME_OPENAL_DIR32 "/" RUNTIME_OPENAL_DLL, WINE_DRIVE_C );
+        assert( (file = fopen( dll, "wb" )) );
+        fclose( file );
+        assert( openal_soft_installed( I386, dll, sizeof(dll) ) );
+        assert( !openal_soft_installed( AMD64, dll, sizeof(dll) ) );
+        assert( openal_search_path( I386, path, sizeof(path) ) );
+        assert( !strcmp( path, "C:\\" RUNTIME_OPENAL_DIR32 ";" ) );
+        assert( !openal_search_path( AMD64, path, sizeof(path) ) );
+
+        /* Both, and each program of the right one. */
+        snprintf( dll, sizeof(dll), "%s/" RUNTIME_OPENAL_DIR64 "/" RUNTIME_OPENAL_DLL, WINE_DRIVE_C );
+        assert( (file = fopen( dll, "wb" )) );
+        fclose( file );
+        assert( openal_search_path( AMD64, path, sizeof(path) ) );
+        assert( !strcmp( path, "C:\\" RUNTIME_OPENAL_DIR64 ";" ) );
+
         /* Left alone, nothing is added: the caller clears what it passed. */
         runtime_openal = LAUNCHER_OPENAL_DEFAULT;
         path[0] = 'x';
-        assert( !openal_search_path( path, sizeof(path) ) && path[0] == 'x' );
+        assert( !openal_search_path( AMD64, path, sizeof(path) ) && path[0] == 'x' );
+
+        /* OpenAL Soft's settings sit beside the DLL they belong to. */
         runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
-        assert( openal_search_path( path, sizeof(path) ) );
-        assert( !strcmp( path, "C:\\" RUNTIME_OPENAL_DIR ";" ) );
-        assert( strstr( logged, "HRTF" ) );
-        snprintf( ini, sizeof(ini), "%s/drive_c/" RUNTIME_OPENAL_DIR "/alsoft.ini", root );
+        assert( openal_search_path( AMD64, path, sizeof(path) ) && strstr( logged, "HRTF" ) );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR64 "/alsoft.ini", WINE_DRIVE_C );
         assert( (file = fopen( ini, "rb" )) );
         read = fread( text, 1, sizeof(text), file );
         fclose( file );
         assert( read == sizeof("[general]\nhrtf = true\n\n[hrtf]\nenabled = true\n") - 1 );
         assert( !strncmp( text, "[general]\nhrtf = true", 21 ) );
+        /* The 32-bit build's is its own. */
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR32 "/alsoft.ini", WINE_DRIVE_C );
+        assert( !access( ini, F_OK ) );
 
         runtime_openal = LAUNCHER_OPENAL_SOFT;
-        assert( openal_search_path( path, sizeof(path) ) );
+        assert( openal_search_path( AMD64, path, sizeof(path) ) );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR64 "/alsoft.ini", WINE_DRIVE_C );
         assert( (file = fopen( ini, "rb" )) );
         read = fread( text, 1, sizeof(text), file );
         fclose( file );
         assert( !strncmp( text, "[general]\nhrtf = false", 22 ) );
-        puts( "openal: OpenAL Soft on the path beside the program's own, its HRTF in alsoft.ini" );
+        puts( "openal: each machine its own build, on the path beside the program's own, HRTF in alsoft.ini" );
     }
     return 0;
 }
