@@ -5807,7 +5807,7 @@ int main( int argc, char **argv )
 #ifdef WINE_NX_MESA_SWITCH
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
-        wine_nx_gl_postfx_configure( 0, 0, 0.4f );
+        wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );
         wine_nx_gl_framegen_configure( 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
         unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
@@ -5896,7 +5896,10 @@ int main( int argc, char **argv )
             wine_nx_auto_refresh = settings.auto_refresh;
             wine_nx_upscaling_configure( settings.upscaling, launcher_sharpness_values[settings.upscaling_sharpness] );
             wine_nx_gl_postfx_configure( settings.anti_aliasing, settings.upscaling,
-                                         launcher_sharpness_values[settings.upscaling_sharpness] );
+                                         launcher_sharpness_values[settings.upscaling_sharpness],
+                                         launcher_aa_thresholds[settings.anti_aliasing_threshold],
+                                         settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,
+                                         launcher_fxaa_presets[settings.fxaa_quality] );
             wine_nx_gl_framegen_configure( settings.gl_framegen );
             /* The program's texture filtering: nvc0 and NVK read these for
              * each sampler they make (nv50_state.c, nvk_sampler.c), so the program's OpenGL, Direct3D

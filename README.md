@@ -181,7 +181,9 @@ The touchscreen works everywhere too.
 - pick how its graphics are drawn (Wine's Direct3D or DXVK), how a picture
   smaller than the screen is enlarged (FSR 1.0, also for an OpenGL game set to
   a lower resolution, or whole-pixel steps for pixel art), anti-aliasing
-  (FXAA or CMAA2) and FSR's sharpening over an OpenGL game's picture, a
+  (FXAA, with its quality preset, or CMAA2, with its edge threshold, colour
+  edge detection and extra sharpening) and FSR's sharpening over an OpenGL
+  game's picture, a
   render resolution forced on a game whatever its own menu says (640 x
   360 up to 1024 x 576, enlarged by FSR 1.0: fewer pixels to draw), for an
   OpenGL game and, through its swapchain, a Direct3D one on DXVK or VKD3D,

@@ -1810,7 +1810,7 @@ enum program_row
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
-    ROW_ANTI_ALIASING, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
+    ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS,
     ROW_AUDIO_PROFILE, ROW_OPENAL,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS,
@@ -2896,6 +2896,46 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", launcher_anti_aliasing_labels[p->settings.anti_aliasing] );
             row->choices = LAUNCHER_ANTI_ALIASING_COUNT;
 
+            if (p->settings.anti_aliasing == 2)
+            {
+                ADD_ROW( ROW_AA_THRESHOLD, SECTION_GRAPHICS, "CMAA2 edge threshold",
+                         "How faint an edge CMAA2 still sees as a stair-step to smooth. Ultra catches the "
+                         "faintest and smooths the most, at the most GPU time; Medium leaves the most alone; "
+                         "High is what it has always used." );
+                row->kind = UI_ROW_DROPDOWN;
+                snprintf( row->value, sizeof(row->value), "%s", launcher_aa_threshold_labels[p->settings.anti_aliasing_threshold] );
+                row->choices = LAUNCHER_AA_THRESHOLD_COUNT;
+
+                ADD_ROW( ROW_AA_SHARPENING, SECTION_GRAPHICS, "CMAA2 extra sharpening",
+                         "Intel's CMAA2 sharpening: blends less at the edges around text and fine textures, "
+                         "so they stay crisper, with slightly less smoothing there. It also raises the local "
+                         "contrast the edge test subtracts, so faint edges are left alone." );
+                row->kind = UI_ROW_SWITCH;
+                row->on = p->settings.anti_aliasing_sharpening;
+                snprintf( row->value, sizeof(row->value), "%s",
+                          p->settings.anti_aliasing_sharpening ? "Enabled" : "Disabled" );
+
+                ADD_ROW( ROW_AA_EDGES, SECTION_GRAPHICS, "CMAA2 edge detection",
+                         "Which pixels count as an edge. Luma looks only at brightness, so a change in hue "
+                         "alone is missed; Colour compares each channel, as Intel's other path does, and "
+                         "smooths colour steps too." );
+                row->kind = UI_ROW_DROPDOWN;
+                snprintf( row->value, sizeof(row->value), "%s",
+                          p->settings.anti_aliasing_color_edges ? "Colour" : "Luma" );
+                row->choices = 2;
+            }
+
+            if (p->settings.anti_aliasing == 1)
+            {
+                ADD_ROW( ROW_FXAA_QUALITY, SECTION_GRAPHICS, "FXAA quality",
+                         "FXAA 3.11's quality preset: how many steps it looks along an edge, from Fast's three "
+                         "to Highest's eight. More steps smooth longer edges at more GPU time; Default is the "
+                         "preset of 12 it has always used." );
+                row->kind = UI_ROW_DROPDOWN;
+                snprintf( row->value, sizeof(row->value), "%s", launcher_fxaa_labels[p->settings.fxaa_quality] );
+                row->choices = LAUNCHER_FXAA_COUNT;
+            }
+
             ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_GRAPHICS, "Render resolution",
                      "Draws a game's picture at most this large, whatever resolution its own menu is set to, and "
                      "FSR 1.0 enlarges it over the screen: fewer pixels for the GPU to draw. The game keeps its own "
@@ -3581,6 +3621,65 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                                                  p->settings.openal );
                 if (selected < 0) break;
                 p->settings.openal = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_AA_THRESHOLD:
+            if (action == UI_ACTION_RESET) p->settings.anti_aliasing_threshold = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_AA_THRESHOLD_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_AA_THRESHOLD_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_aa_threshold_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_AA_THRESHOLD_COUNT,
+                                                 p->settings.anti_aliasing_threshold );
+                if (selected < 0) break;
+                p->settings.anti_aliasing_threshold = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_AA_SHARPENING:
+        {
+            p->settings.anti_aliasing_sharpening = action == UI_ACTION_RESET ? 0 : !p->settings.anti_aliasing_sharpening;
+            save_program_settings( l, p );
+            break;
+        }
+
+        case ROW_AA_EDGES:
+            if (action == UI_ACTION_RESET) p->settings.anti_aliasing_color_edges = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[2] = {0};
+                int selected;
+
+                snprintf( items[0].label, sizeof(items[0].label), "Luma" );
+                snprintf( items[1].label, sizeof(items[1].label), "Colour" );
+                selected = ui_settings_dropdown( ui, &list, items, 2, p->settings.anti_aliasing_color_edges );
+                if (selected < 0) break;
+                p->settings.anti_aliasing_color_edges = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_FXAA_QUALITY:
+            if (action == UI_ACTION_RESET) p->settings.fxaa_quality = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_FXAA_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_FXAA_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_fxaa_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_FXAA_COUNT, p->settings.fxaa_quality );
+                if (selected < 0) break;
+                p->settings.fxaa_quality = selected;
             }
             else break;
             save_program_settings( l, p );

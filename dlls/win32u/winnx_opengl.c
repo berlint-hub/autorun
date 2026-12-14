@@ -616,6 +616,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target );
  * at the swap, under the overlays. */
 static int nx_postfx_aa, nx_postfx_upscale;
 static float nx_postfx_rcas;
+static float nx_postfx_threshold;
+static int nx_postfx_color_edges, nx_postfx_sharpening, nx_postfx_fxaa_preset;
 static struct gl_postfx_funcs nx_postfx_funcs;
 static int nx_postfx_loaded;  /* 1 loaded, -1 the driver lacks an entry point */
 /* With FSR's upscaling, a program in a display mode below the screen's draws
@@ -625,11 +627,16 @@ static int nx_postfx_loaded;  /* 1 loaded, -1 the driver lacks an entry point */
  * thread's. */
 static SIZE nx_easu_picture;
 
-void wine_nx_gl_postfx_configure( int anti_aliasing, int upscaling, float sharpness )
+void wine_nx_gl_postfx_configure( int anti_aliasing, int upscaling, float sharpness, float edge_threshold,
+                                  int color_edges, int sharpening, int fxaa_preset )
 {
     nx_postfx_aa = anti_aliasing > 0 && anti_aliasing < GL_POSTFX_AA_COUNT ? anti_aliasing : GL_POSTFX_AA_OFF;
     nx_postfx_upscale = upscaling == 1;
     nx_postfx_rcas = upscaling == 1 ? gl_postfx_rcas_strength( sharpness ) : 0;
+    nx_postfx_threshold = edge_threshold > 0 ? edge_threshold : 0.07f;
+    nx_postfx_color_edges = color_edges != 0;
+    nx_postfx_sharpening = sharpening != 0;
+    nx_postfx_fxaa_preset = fxaa_preset > 0 ? fxaa_preset : 12;
 }
 
 static BOOL nx_postfx_wanted( void )
@@ -665,6 +672,10 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
         return;
     }
     if (!easu) picture.cx = width, picture.cy = height;
+    osk->postfx.aa_edge_threshold = nx_postfx_threshold;
+    osk->postfx.aa_color_edges = nx_postfx_color_edges;
+    osk->postfx.aa_sharpening = nx_postfx_sharpening;
+    osk->postfx.fxaa_preset = nx_postfx_fxaa_preset;
     if (gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture.cx, picture.cy,
                                 nx_postfx_aa, easu, nx_postfx_rcas, error, sizeof(error) ))
     {
