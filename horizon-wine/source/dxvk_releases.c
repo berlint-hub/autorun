@@ -63,9 +63,14 @@ static const struct release_backend dxvk_backend = {
     "dxvk", "doitsujin/dxvk", "https://github.com/doitsujin/dxvk/", "dxvk", "gz",
     "dxvk", "dxvk64", dxvk_dlls, sizeof(dxvk_dlls) / sizeof(dxvk_dlls[0]), 0, NULL, 0, 0
 };
+/* DXVK-Sarek as this fork builds it (carafe/dlls/build-sarek.sh): berlint-hub/
+ * dxvk-sarek, pythonlover02's with what the Switch needs, released in this
+ * repository as dxvk-sarek-<version>, 1.15.0-1 and on. */
+#define SAREK_RELEASES "https://github.com/" WINE_NX_CARAFE_DLLS_REPO "/"
 static const struct release_backend sarek_backend = {
-    "dxvk-sarek", "pythonlover02/dxvk-sarek", "https://github.com/pythonlover02/dxvk-sarek/", "dxvk-sarek", "gz",
-    "dxvk-sarek", "dxvk-sarek64", sarek_dlls, sizeof(sarek_dlls) / sizeof(sarek_dlls[0]), 0, NULL, 0, 0
+    "dxvk-sarek", WINE_NX_CARAFE_DLLS_REPO, SAREK_RELEASES, "dxvk-sarek", "gz",
+    "dxvk-sarek", "dxvk-sarek64", sarek_dlls, sizeof(sarek_dlls) / sizeof(sarek_dlls[0]), 0,
+    "dxvk-sarek-", 1, 0
 };
 static const struct release_backend gplasync_backend = {
     "dxvk-gplasync", "43488626", "https://gitlab.com/Ph42oN/dxvk-gplasync/", "dxvk-gplasync", "gz",
@@ -1020,6 +1025,8 @@ static int backend_stable_version( const struct release_backend *backend, const 
     const char *suffix;
 
     if (!backend->numbered) return stable_version( version );
+    /* pythonlover02's Sarek releases a card may still hold have no build number. */
+    if (backend == &sarek_backend && stable_version( version )) return 1;
     if (!launcher_dxvk_version_selectable( version ) || !(suffix = strrchr( version, '-' )) || !suffix[1])
         return 0;
     for (const char *p = suffix + 1; *p; p++) if (!isdigit( (unsigned char)*p )) return 0;

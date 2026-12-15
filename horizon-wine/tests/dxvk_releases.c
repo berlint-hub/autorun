@@ -88,6 +88,10 @@ int main(void)
     dll( root, "dxvk-sarek64/versions/1.13.0", "d3d9.dll", 0x8664 );
     dll( root, "dxvk-gplasync64/versions/3.1.1-1", "d3d9.dll", 0x8664 );
     check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "", "1.13.0", 1, 0 );
+    /* This fork's build is the newest installed beside pythonlover02's. */
+    dll( root, "dxvk-sarek64/versions/1.15.0-1", "d3d9.dll", 0x8664 );
+    check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "", "1.15.0-1", 1, 0 );
+    check_source( root, 0, DXVK_SOURCE_SAREK, 0x8664, "1.13.0", "1.13.0", 1, 0 );
     check_source( root, 0, DXVK_SOURCE_GPLASYNC, 0x8664, "", "3.1.1-1", 1, 0 );
     check_source( root, 0, DXVK_SOURCE_GPLASYNC, 0x014c, "", "", 0, 0 );
 
@@ -95,13 +99,17 @@ int main(void)
         static const char official[] = "[{\"tag_name\":\"v3.1.1\",\"draft\":false,\"prerelease\":false,"
             "\"assets\":[{\"name\":\"dxvk-3.1.1.tar.gz\","
             "\"browser_download_url\":\"https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz\"}]}]";
-        /* Sarek 1.14.1 is packed as 1.13.0 was (its Makefile's release target). */
-        static const char github[] = "[{\"tag_name\":\"v1.14.1\",\"draft\":false,\"prerelease\":false,"
-            "\"assets\":[{\"name\":\"dxvk-sarek-1.14.1.tar.gz\","
-            "\"browser_download_url\":\"https://github.com/pythonlover02/dxvk-sarek/releases/download/v1.14.1/dxvk-sarek-1.14.1.tar.gz\"}]},"
-            "{\"tag_name\":\"v1.13.0\",\"draft\":false,\"prerelease\":false,"
-            "\"assets\":[{\"name\":\"dxvk-sarek-1.13.0.tar.gz\","
-            "\"browser_download_url\":\"https://github.com/pythonlover02/dxvk-sarek/releases/download/v1.13.0/dxvk-sarek-1.13.0.tar.gz\"}]}]";
+        /* Sarek as this fork builds it, released beside Carafe's DXVK and FEX
+         * (carafe/dlls/package.py sarek): only the dxvk-sarek- tags are its. */
+        static const char github[] = "[{\"tag_name\":\"dxvk-sarek-1.15.0-2\",\"draft\":false,\"prerelease\":false,"
+            "\"assets\":[{\"name\":\"dxvk-sarek-1.15.0-2.tar.gz\","
+            "\"browser_download_url\":\"https://github.com/berlint-hub/autorun/releases/download/dxvk-sarek-1.15.0-2/dxvk-sarek-1.15.0-2.tar.gz\"}]},"
+            "{\"tag_name\":\"dxvk-carafe-3.1.1-3\",\"draft\":false,\"prerelease\":false,"
+            "\"assets\":[{\"name\":\"dxvk-carafe-3.1.1-3.tar.gz\","
+            "\"browser_download_url\":\"https://github.com/berlint-hub/autorun/releases/download/dxvk-carafe-3.1.1-3/dxvk-carafe-3.1.1-3.tar.gz\"}]},"
+            "{\"tag_name\":\"dxvk-sarek-1.15.0-1\",\"draft\":false,\"prerelease\":false,"
+            "\"assets\":[{\"name\":\"dxvk-sarek-1.15.0-1.tar.gz\","
+            "\"browser_download_url\":\"https://github.com/berlint-hub/autorun/releases/download/dxvk-sarek-1.15.0-1/dxvk-sarek-1.15.0-1.tar.gz\"}]}]";
         static const char gitlab[] = "[{\"tag_name\":\"v3.1.1-1\",\"assets\":{\"links\":["
             "{\"name\":\"dxvk-gplasync-v3.1.1-1.zip\",\"direct_asset_url\":\"https://gitlab.com/Ph42oN/dxvk-gplasync/zip\"},"
             "{\"name\":\"dxvk-gplasync-v3.1.1-1.tar.gz\","
@@ -112,7 +120,11 @@ int main(void)
         assert( seen == 1 && !strcmp( readback[0].version, "3.1.1" ) );
         seen = 0;
         assert( parse_release_page( &sarek_backend, (const unsigned char *)github, strlen(github), readback, 4, &seen ) == 2 );
-        assert( seen == 2 && !strcmp( readback[0].version, "1.14.1" ) && !strcmp( readback[1].version, "1.13.0" ) );
+        assert( seen == 3 && !strcmp( readback[0].version, "1.15.0-2" ) && !strcmp( readback[1].version, "1.15.0-1" ) );
+        assert( backend_stable_version( &sarek_backend, "1.15.0-1" ) && backend_stable_version( &sarek_backend, "1.15.0" ) );
+        assert( !backend_stable_version( &sarek_backend, "1.15.0-rc1" ) );
+        /* A build of this fork's is newer than pythonlover02's release a card may hold. */
+        assert( compare_versions( "1.15.0-1", "1.15.0" ) > 0 && compare_versions( "1.15.0-2", "1.15.0-1" ) > 0 );
         seen = 0;
         assert( parse_release_page( &gplasync_backend, (const unsigned char *)gitlab, strlen(gitlab), readback, 4, &seen ) == 1 );
         assert( seen == 1 && !strcmp( readback[0].version, "3.1.1-1" ) );

@@ -485,7 +485,8 @@ static int live( const char *root, enum dxvk_source source, const char *name, un
         printf( "%s: the release list could not be fetched\n", name );
         return 77;
     }
-    if (source == DXVK_BACKEND_FEX_EXPERIMENTAL && (result == DXVK_OK || result == DXVK_NOT_FOUND) && count < 1)
+    if ((source == DXVK_BACKEND_FEX_EXPERIMENTAL || source == DXVK_SOURCE_SAREK) &&
+        (result == DXVK_OK || result == DXVK_NOT_FOUND) && count < 1)
     {
         /* Its first release is made by the run that first builds it. */
         printf( "%s: none released yet\n", name );
@@ -527,7 +528,7 @@ int main( int argc, char **argv )
     assert( mkdtemp( root ) );
     if (argc > 1 && !strcmp( argv[1], "live" ))
     {
-        int fex, dxvk32, dxvk64 = 0, experimental;
+        int fex, dxvk32, dxvk64 = 0, experimental, sarek;
 
         fex = live( root, DXVK_BACKEND_FEX_CARAFE, "FEX Carafe", 0x014c, "libwow64fex.dll", 0xaa64 );
         dxvk32 = live( root, DXVK_SOURCE_CARAFE, "DXVK Carafe", 0x014c, "d3d9.dll", 0x014c );
@@ -570,6 +571,22 @@ int main( int argc, char **argv )
             assert( strcmp( one, other ) );
         }
         if (experimental == 1) fex = 1;
+        /* DXVK-Sarek from berlint-hub/dxvk-sarek (build-sarek.sh), with
+         * ddraw.dll for 32-bit programs and none for 64-bit ones. */
+        sarek = live( root, DXVK_SOURCE_SAREK, "DXVK-Sarek", 0x014c, "ddraw.dll", 0x014c );
+        if (!sarek)
+        {
+            struct dxvk_version v;
+            char path[1024], file[1100];
+
+            dxvk_resolve_version( DXVK_SOURCE_SAREK, root, 0x8664, "", &v );
+            assert( v.installed && dxvk_release_path( DXVK_SOURCE_SAREK, root, 0x8664, v.version, path, sizeof(path) ) );
+            snprintf( file, sizeof(file), "%s/d3d9.dll", path );
+            assert( valid_pe( file, 0x8664 ) );
+            snprintf( file, sizeof(file), "%s/ddraw.dll", path );
+            assert( access( file, F_OK ) );
+        }
+        if (sarek == 1) dxvk32 = 1;
         status = fex == 1 || dxvk32 == 1 || dxvk64 ? 1 : fex == 77 || dxvk32 == 77 ? 77 : 0;
         assert( remove_tree( root ) );
         puts( status == 77 ? "Carafe DLL releases: not reachable from here" :

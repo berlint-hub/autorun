@@ -5954,31 +5954,84 @@ static void nx_note_acquired( struct swapchain *swapchain, VkResult res, const u
         __atomic_fetch_or( &swapchain->nx_acquired, 1ull << *image_index, __ATOMIC_RELAXED );
 }
 
+/* An acquire that waits holds the screen for a slice at a time. A program
+ * that acquires on one thread and presents on another (DXVK before 2.0, as
+ * DXVK-Sarek) can wait in the acquire for the image a present will give back;
+ * a window drawn with GDI meanwhile displaces the swapchain, which waits for
+ * the acquire to leave and holds the present back, and neither the picture
+ * nor the compositor moved again. Between slices the displacement goes ahead:
+ * the acquire then answers VK_ERROR_OUT_OF_DATE_KHR, and the present is
+ * refused, as for any displaced swapchain. */
+#define NX_ACQUIRE_SLICE_NS 2000000ull
+
+static uint64_t nx_acquire_deadline( uint64_t timeout )
+{
+    struct timespec now;
+    uint64_t current;
+
+    if (timeout == UINT64_MAX || clock_gettime( CLOCK_MONOTONIC, &now )) return UINT64_MAX;
+    current = (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
+    return timeout > UINT64_MAX - current ? UINT64_MAX : current + timeout;
+}
+
+/* The next slice to wait, 0 once the deadline is past. */
+static uint64_t nx_acquire_slice( uint64_t deadline )
+{
+    struct timespec now;
+    uint64_t current;
+
+    if (deadline == UINT64_MAX || clock_gettime( CLOCK_MONOTONIC, &now )) return NX_ACQUIRE_SLICE_NS;
+    current = (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
+    if (current >= deadline) return 0;
+    return deadline - current < NX_ACQUIRE_SLICE_NS ? deadline - current : NX_ACQUIRE_SLICE_NS;
+}
+
 static VkResult nx_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchainKHR client_swapchain, uint64_t timeout,
                                           VkSemaphore client_semaphore, VkFence client_fence, uint32_t *image_index )
 {
     struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
+    uint64_t deadline = nx_acquire_deadline( timeout ), slice = timeout;
     VkResult res;
 
-    if (!nx_screen_enter( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    res = win32u_vkAcquireNextImageKHR( client_device, client_swapchain, timeout, client_semaphore, client_fence,
-                                        image_index );
-    nx_note_acquired( swapchain, res, image_index );
-    nx_screen_leave();
-    return res;
+    for (;;)
+    {
+        if (!nx_screen_enter( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+        if (timeout) slice = nx_acquire_slice( deadline );
+        if (timeout && !slice)
+        {
+            nx_screen_leave();
+            return VK_TIMEOUT;
+        }
+        res = win32u_vkAcquireNextImageKHR( client_device, client_swapchain, slice, client_semaphore, client_fence,
+                                            image_index );
+        nx_note_acquired( swapchain, res, image_index );
+        nx_screen_leave();
+        if (res != VK_TIMEOUT || !timeout) return res;
+    }
 }
 
 static VkResult nx_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
                                            uint32_t *image_index )
 {
     struct swapchain *swapchain = swapchain_from_handle( acquire_info->swapchain );
+    VkAcquireNextImageInfoKHR info = *acquire_info;
+    uint64_t deadline = nx_acquire_deadline( acquire_info->timeout );
     VkResult res;
 
-    if (!nx_screen_enter( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
-    res = win32u_vkAcquireNextImage2KHR( client_device, acquire_info, image_index );
-    nx_note_acquired( swapchain, res, image_index );
-    nx_screen_leave();
-    return res;
+    for (;;)
+    {
+        if (!nx_screen_enter( swapchain )) return VK_ERROR_OUT_OF_DATE_KHR;
+        if (acquire_info->timeout) info.timeout = nx_acquire_slice( deadline );
+        if (acquire_info->timeout && !info.timeout)
+        {
+            nx_screen_leave();
+            return VK_TIMEOUT;
+        }
+        res = win32u_vkAcquireNextImage2KHR( client_device, &info, image_index );
+        nx_note_acquired( swapchain, res, image_index );
+        nx_screen_leave();
+        if (res != VK_TIMEOUT || !acquire_info->timeout) return res;
+    }
 }
 
 static VkResult nx_present_refused( VkQueue client_queue, const VkPresentInfoKHR *present_info )
