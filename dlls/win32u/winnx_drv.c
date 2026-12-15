@@ -1285,6 +1285,11 @@ static void wine_nx_fit_screen_to_game( void )
     height = client.bottom - client.top;
     screen_width = get_system_metrics( SM_CXSCREEN );
     screen_height = get_system_metrics( SM_CYSCREEN );
+    if ((get_window_long( game, GWL_STYLE ) & WS_CAPTION) == WS_CAPTION &&
+        get_window_rect( game, &window, dpi ) &&
+        !window.left && !window.top &&
+        window.right == screen_width && window.bottom == screen_height)
+        return;
     if (width != screen_width || height != screen_height)
     {
         ret = wine_nx_fit_screen( width, height );
@@ -1300,8 +1305,10 @@ static void wine_nx_fit_screen_to_game( void )
     if (!client.left && !client.top) flags |= SWP_NOMOVE;
     if ((flags & SWP_NOMOVE) && !(flags & SWP_FRAMECHANGED)) return;
     if (!get_window_rect( game, &window, dpi )) return;
-    NtUserSetWindowPos( game, 0, window.left - client.left, window.top - client.top, 0, 0, flags );
-    NtUserRedrawWindow( game, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
+    if (!NtUserSetWindowPos( game, 0, window.left - client.left, window.top - client.top, 0, 0, flags ))
+        return;
+    NtUserRedrawWindow( game, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+                        RDW_ALLCHILDREN | RDW_UPDATENOW );
     if (!(flags & SWP_NOMOVE) && &wine_nx_runtime_trace)
     {
         snprintf( line, sizeof(line), "[NXSCREEN] the game's window moved by %d,%d to the screen's corner",

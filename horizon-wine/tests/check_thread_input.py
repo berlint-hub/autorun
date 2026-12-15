@@ -34,13 +34,13 @@ fixture = r'''
 #define horizon_trace(...) ((void)0)
 '''
 fixture += "\n".join(re.findall(
-    r"^#define HORIZON_(?:STATUS_(?:SUCCESS|INVALID_HANDLE|NO_MEMORY|ACCESS_DENIED)|"
+    r"^#define HORIZON_(?:STATUS_(?:SUCCESS|INVALID_HANDLE|INVALID_PARAMETER|NO_MEMORY|ACCESS_DENIED)|"
     r"REQ_SET_(?:FOCUS|ACTIVE)_WINDOW|CAPTURE_\w+|SET_CARET_\w+|CARET_STATE_\w+)\s+.*$",
     source, re.M))
 fixture += "\n" + "\n".join(declaration(name) for name in (
     "horizon_server_request_header", "horizon_server_reply_header", "horizon_obj_locator",
     "horizon_rectangle", "horizon_shared_cursor", "horizon_desktop_shm",
-    "horizon_input_shm", "horizon_thread_input",
+    "horizon_input_shm", "horizon_thread_input", "horizon_input_attach",
     "horizon_get_thread_input_request", "horizon_get_thread_input_reply",
     "horizon_input_window_request", "horizon_input_window_reply",
     "horizon_set_foreground_window_request", "horizon_set_foreground_window_reply",
@@ -56,6 +56,7 @@ static struct horizon_shared_object objects[16];
 static unsigned char *horizon_session_data = (void *)objects;
 static unsigned long long horizon_session_next_id;
 static struct horizon_thread_input *horizon_thread_inputs, *horizon_foreground_input;
+static struct horizon_input_attach *horizon_input_attachments;
 static unsigned int allocations, flushes;
 static int fail_alloc;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -222,17 +223,45 @@ int main(void)
     assert(!reused->shared->focus && !reused->shared->capture && !reused->shared->caret && !reused->caret_hide);
     assert(!reused->shared->keystate[0x10] && !reused->desktop_keystate[0x10]);
     assert(main_input->shared->focus == 0x10030 && flushes > 0);
+
+    /* Carafe's 0209: AttachThreadInput gives two threads one input state, the
+     * one they were attached to, and detaching gives the first a fresh one. */
+    struct horizon_thread_input *a = horizon_server_thread_input_locked(30, 1);
+    struct horizon_thread_input *b = horizon_server_thread_input_locked(31, 1);
+    assert(a && b && a != b);
+    assert(horizon_server_attach_thread_input_locked(30, 30) == HORIZON_STATUS_ACCESS_DENIED);
+    assert(horizon_server_attach_thread_input_locked(30, 31) == HORIZON_STATUS_SUCCESS);
+    assert(horizon_server_thread_input_locked(30, 0) == b && horizon_server_input_shared_locked(30) == b->shared);
+    assert(!horizon_server_shared_object_locked(a->locator)->id);
+    b->shared->focus = 0x20040;
+    assert(horizon_server_input_shared_locked(30)->focus == 0x20040);
+    assert(horizon_server_detach_thread_input_locked(30, 31, 0) == HORIZON_STATUS_SUCCESS);
+    assert(horizon_server_thread_input_locked(30, 0) == a && horizon_server_shared_object_locked(a->locator)->id);
+    assert(!a->shared->focus);
+    assert(horizon_server_detach_thread_input_locked(30, 31, 0) == HORIZON_STATUS_INVALID_PARAMETER);
+    /* The thread they share is released: the one attached to it keeps the
+     * shared state as its own. */
+    assert(horizon_server_attach_thread_input_locked(30, 31) == HORIZON_STATUS_SUCCESS);
+    b->shared->focus = 0x20050;
+    horizon_server_release_input_locked(31);
+    assert(horizon_server_thread_input_locked(30, 0) == a && !a->attached && a->shared->focus == 0x20050);
+    assert(!horizon_input_attachments);
+
     while (horizon_thread_inputs)
     {
         struct horizon_thread_input *next = horizon_thread_inputs->next;
         free(horizon_thread_inputs);
         horizon_thread_inputs = next;
     }
-    puts("PASS: per-thread focus, foreground notification routing, capture, caret and input-state reuse");
+    puts("PASS: per-thread focus, foreground notification routing, capture, caret, input-state reuse "
+         "and AttachThreadInput");
 }
 '''
 body = "\n".join(function(name) for name in (
-    "horizon_server_flush_input_locked", "horizon_server_thread_input_locked",
+    "horizon_server_flush_input_locked", "horizon_server_own_thread_input_locked",
+    "horizon_server_resolve_input_locked", "horizon_server_thread_input_locked",
+    "horizon_server_invalidate_input_shm_locked", "horizon_server_reactivate_input_shm_locked",
+    "horizon_server_attach_thread_input_locked", "horizon_server_detach_thread_input_locked",
     "horizon_server_input_shared_locked", "horizon_server_input_state_locked",
     "horizon_server_release_input_locked", "horizon_server_set_caret_window_locked",
     "horizon_server_set_caret_info_locked", "horizon_server_handle_get_thread_input",

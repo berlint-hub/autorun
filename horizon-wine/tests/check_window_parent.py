@@ -35,6 +35,9 @@ static struct horizon_user_window *horizon_server_find_window_locked(unsigned in
     for (unsigned int i = 0; i < window_count; i++) if (windows[i].handle == handle) return &windows[i];
     return NULL;
 }
+/* Carafe's 0209 attaches a child to its parent's thread input; not what this checks. */
+static void horizon_server_attach_parent_thread_locked(const struct horizon_user_window *window, int attach)
+{ (void)window; (void)attach; }
 '''
 tests = r'''
 enum { DESKTOP = 0x10020 };

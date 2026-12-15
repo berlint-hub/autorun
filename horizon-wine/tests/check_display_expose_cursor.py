@@ -179,6 +179,9 @@ static void horizon_server_window_screen_rects_locked( const struct horizon_user
     *client = w->client_rect;
 }
 
+/* Carafe's 0183: paint changes are published to the window's queue; nothing to see here. */
+static void horizon_server_publish_window_paint_locked( const struct horizon_user_window *w, int fresh )
+{ (void)w; (void)fresh; }
 static void horizon_server_mark_window_update_locked( struct horizon_user_window *w, struct horizon_rectangle r, int erase )
 {
     w->has_update_rect = 1;
