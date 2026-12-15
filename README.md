@@ -422,7 +422,9 @@ button is held: up to four buttons (**Vibration 1** to **4**), each with its
 own type, a pulse, a low-frequency rumble or a higher-frequency one. Of
 several held, the one pressed last plays.
 
-**Hold + and − together for a second** to close a game.
+**Hold + and − together for a second** to close a game. With **L** and **R**
+they open the settings menu instead, and letting go of L and R first does not
+close the game: let go of + and − too before holding them to quit.
 
 **Minus + B** opens the on-screen keyboard over the game (it
 also opens by itself when a text field is selected; **Settings -> On-screen

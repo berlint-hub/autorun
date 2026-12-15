@@ -1936,7 +1936,14 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     wine_nx_pointer_moved |= moved;
     {
         const u64 chord = HidNpadButton_Plus | HidNpadButton_Minus;
-        if ((all_held & (chord | HidNpadButton_L | HidNpadButton_R)) != chord) quit_since = 0;
+        static int quit_blocked;
+
+        /* The settings menu is L, R, + and - together. Letting go of L and R a
+         * moment before + and - must not leave + and - held to end the game: L or
+         * R latches the quit off until + and - are both released (Carafe's 0198). */
+        if (all_held & (HidNpadButton_L | HidNpadButton_R)) quit_blocked = 1;
+        else if (!(all_held & chord)) quit_blocked = 0;
+        if (quit_blocked || (all_held & chord) != chord) quit_since = 0;
         else if (!quit_since) quit_since = now;
         else if (armTicksToNs( now - quit_since ) >= 1000000000ull) leave = 1;
     }

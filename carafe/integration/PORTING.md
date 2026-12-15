@@ -18,6 +18,7 @@ Compared trees:
 | Carafe | `73ffb5a` (v0.5.6) | 2026-11-10 |
 | Autorun as Carafe pins it | `636913ca` | 2026-10-03 |
 | Carafe's 127 Autorun patches as a branch | `carafe-patches` `b785476` | on `636913ca` |
+| Carafe, again, for stage 8 | `7678805` (74 more Autorun patches, `0139` to `0212`; FEX `0024` to `0029`; DXVK `0015`) | 2026-12-13 |
 
 ## What the comparison found
 
@@ -78,6 +79,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 5 | Carafe's FEX and DXVK patches, dxwrapper, Wine Mono, WinRT classes, and with them `carafe_fex_stats.c`, the FEX and DXVK options and the five missing menu rows | FEX for 32-bit programs and DXVK: **done**, downloaded from this repository's releases. The rest is open, see below |
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
+| 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | Group 1 **done**; the others follow it, one at a time, each tried on a console first |
 
 ### Stage 1, done
 
@@ -698,6 +700,47 @@ drawn over Vulkan and OpenGL, more log lines); nothing there comes from
 Carafe. No file changed for this part. It is a reading of the code: none of
 it was run, and what the 0107 fence does on a console is not known.
 
+### Stage 8: what Carafe added after v0.5.6
+
+Carafe at `7678805` (2026-12-13) has 74 Autorun patches more than the
+comparison above (`0139` to `0212`), six more FEX patches and one more DXVK
+patch. Measured as for the 127 (the share of a patch's added lines found in
+the file it changes), almost none of them is here. They come in four groups,
+taken one at a time:
+
+| Group | Patches | State |
+|---|---|---|
+| 1. FEX, DXVK and small runtime fixes | FEX `0028`, `0029`; DXVK `0015`; `0197`, `0198`, `0205`, `0206`, `0207` | **done**, below |
+| 2. Windows and input | `0178` to `0184` (painting child controls), `0208` to `0212` (`WM_SHOWWINDOW`, `AttachThreadInput`, `WindowFromPoint`, mouse messages to other threads' child windows, `GetAsyncKeyState`'s pressed bit for mouse buttons) | next |
+| 3. Files, logs, pipes | `0139`, `0140`, `0181` (directory masks, Wine's name rules, resuming an enumeration), `0141`, `0142`, `0143` (the `NUL` device), `0187` (a byte budget for the logs), `0188` (overlapped named pipes) | to come |
+| 5. Programs that start other programs | `0144` to `0196`, Wine DLL patches `0006` to `0009`, FEX `0024` to `0026` | to come: some 50 patches through ntdll, the loader, WoW64 and FEX, and rebuilt DLLs |
+
+Not taken: `0199` and `0200` (the arrow over Vulkan swapchains: this fork
+draws it already, `vulkan.c` `want_mode == 2`), `0201` to `0204` (gyro aiming;
+not wanted here), FEX `0027` (SLDT stores the null selector: FEX-2611.1, which
+this fork builds, does that itself), and Carafe's FEX `0024`/`0025` of the
+same numbers as this fork's, which are already here.
+
+Group 1, what each does here:
+
+| Patch | Where | What |
+|---|---|---|
+| FEX `0028` | `carafe/dlls/fex` | A memory system call that faults on a guest page under self-modifying-code tracking, while its thread holds `ThreadCreationMutex`, no longer deadlocks in `BTCpuResetToConsistentState` (wow64's `NtProtectVirtualMemory` writes `old_prot` into such code) |
+| FEX `0029` | `carafe/dlls/fex` | A code page that keeps taking write faults (16) joins the natively written intervals and its blocks get full SMC checks, instead of a fault, an invalidation and a recompile at every write: packers that keep data beside the loop writing it stalled |
+| DXVK `0015` | `carafe/dlls/dxvk` | `ProcessVertices` with neither an output declaration nor a destination FVF returns `D3DERR_INVALIDCALL` instead of reading what is not there |
+| `0197` | `input_profile.c` | The two 8 KB `launcher_kv` of a profile load are on the heap: the settings menu over the game loads a profile on a thread with little stack (`carafe_settings.c`) |
+| `0198` | `runtime.c` | L or R latches the + and - quit off until + and - are both let go: the settings menu is L, R, + and -, and letting go of L and R first left + and - to end the game. Carafe also raised the hold to 5 s; here it stays 1 s, as the README says |
+| `0205` | `process.c` | `ProcessDebugPort`, `ProcessDebugFlags` and `ProcessDebugObjectHandle` answer "no debugger" where the Horizon server has no debug info, as Windows does; exception handlers that ask declined, and the program crashed |
+| `0206` | `virtual.c` | `VirtualQuery` of a `SEC_RESERVE` view the server has no committed range for describes the rest of the view from its page bits instead of a region of size 0, which a memory walk looped on |
+| `0207` | `virtual.c` | 32-bit `DYNAMIC_BASE` DLLs are mapped top-down when the server gave no address, as wineserver gives them, so Wine's x86 DLLs (linked at `0x10000000`) leave that address to the program |
+
+The FEX builds (`fex`, `fex-experimental`) are `2611-6` and DXVK Carafe
+`3.1.1-3`: both FEX builds and DXVK were built and packed on a computer with
+these patches (`build-fex.sh`, `build-dxvk.sh`, `package.py`). A program set to
+the newest FEX build moves to `2611-6` at its next start; DXVK Carafe's
+`3.1.1-3` is chosen in a game's Graphics options. None of it has been run on a
+console yet.
+
 ## Left out, and why
 
 | Carafe part | Why it stays out |
@@ -757,7 +800,7 @@ fork has it in its own form, which the last column names.
 | 0037 | unhandled exceptions are noted for the error screen | 3 | 100 % | in the fork |
 | 0038 | horizon refused threads are noted for the error screen | 2 | 50 % | in the fork, with one more condition: only once a program's threads exist |
 | 0039 | horizon a runtime fault ends the program for the error screen | 17 | 100 % | in the fork |
-| 0041 | runtime settings menu buttons | 3 | 100 % | in the fork |
+| 0041 | runtime settings menu buttons | 3 | 66 % | in the fork; its quit test is now the latched one of stage 8's `0198` |
 | 0042 | vulkan menu over the frame | 461 | 90 % | in the fork, grown since: one routine records the upload of the menu's and the pointer's picture, and the pointer has a descriptor set of its own |
 | 0043 | winnx opengl menu over the frame | 155 | 99 % | in the fork, with the call made weak |
 | 0044 | compositor gl quad blends | 0 | 100 % | in the fork |
