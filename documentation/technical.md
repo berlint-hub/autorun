@@ -456,15 +456,20 @@ the wiring of both ways.
 A game's texture filtering is the drivers' to change, so it reaches OpenGL
 (nvc0 or Zink), Wine's Direct3D, DXVK, VKD3D and Vulkan alike. Its
 Anisotropic filtering setting sets `NOUVEAU_SWITCH_TEX_ANISO` (1 for Off, 2
-to 16) and its Texture filtering optimizations turned off set
-`NOUVEAU_SWITCH_TEX_HQ=1` before the game starts (`source/runtime.c`).
+to 16), its Texture filtering optimizations turned off set
+`NOUVEAU_SWITCH_TEX_HQ=1`, and its Clamp negative LOD bias sets
+`NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS=1` before the game starts
+(`source/runtime.c`).
 mesa-switch's nvc0 and NVK (`nv50_state.c`, `nvk_sampler.c`) read them for each sampler they make: the
 anisotropy replaces the game's for every sampler that filters a mipmapped
 texture linearly without depth comparison (2D drawing, fonts and
 post-processing, without mipmaps or nearest-filtered, keep the game's), and
 high quality leaves out the trilinear optimization the drivers otherwise give
 the hardware from 2x to 10x anisotropy, which blends between mipmaps over a
-shorter distance. `[NXGL] texture filtering from the program's settings` says
+shorter distance. The clamp makes a negative LOD bias of every sampler 0, as
+DXVK's `clampNegativeLodBias` does for Direct3D, so OpenGL games get it too:
+textures a game sharpens that way no longer shimmer (a bias a shader gives its
+own lookup stays). `[NXGL] texture filtering from the program's settings` says
 what the game got.
 
 `[FRAMES]`, with every thread report and without the profiler, is the

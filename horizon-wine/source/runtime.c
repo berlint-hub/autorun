@@ -6883,6 +6883,7 @@ int main( int argc, char **argv )
         wine_nx_gl_framegen_configure( 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
         unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
+        unsetenv( "NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS" );
 #endif
 #ifdef WINE_NX_LSFG
         wine_nx_lsfg_configure( 0, 1, 1 );
@@ -6984,10 +6985,13 @@ int main( int argc, char **argv )
                 setenv( "NOUVEAU_SWITCH_TEX_ANISO", level, 1 );
             }
             if (settings.texture_hq) setenv( "NOUVEAU_SWITCH_TEX_HQ", "1", 1 );
-            if (settings.anisotropy || settings.texture_hq)
+            if (settings.texture_clamp_lod_bias) setenv( "NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS", "1", 1 );
+            if (settings.anisotropy || settings.texture_hq || settings.texture_clamp_lod_bias)
                 log_line( "[NXGL] texture filtering from the program's settings: anisotropic %s, "
-                          "trilinear optimization %s", launcher_anisotropy_labels[settings.anisotropy],
-                          settings.texture_hq ? "off" : "on" );
+                          "trilinear optimization %s, negative LOD bias %s",
+                          launcher_anisotropy_labels[settings.anisotropy],
+                          settings.texture_hq ? "off" : "on",
+                          settings.texture_clamp_lod_bias ? "clamped to 0" : "kept" );
             /* The program's own audio profile over the launcher's. */
             if (settings.audio_profile)
             {
