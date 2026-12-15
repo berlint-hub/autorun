@@ -54,6 +54,11 @@ static void horizon_server_set_caret_window_locked(struct horizon_input_shm *shm
 static void horizon_server_flush_input_locked(struct horizon_input_shm *shm)
 { (void)shm; flushed++; }
 static void horizon_server_refresh_queues_locked(void) { refreshed++; }
+/* Carafe's 0209: a child window of another thread's parent shares its input
+ * while it lives; destroying it lets go of that (attach 0). */
+static unsigned int parents_detached;
+static void horizon_server_attach_parent_thread_locked(const struct horizon_user_window *window, int attach)
+{ (void)window; if (!attach) parents_detached++; }
 static int horizon_server_write_status(int fd, unsigned int status) { (void)fd; return status; }
 '''
 

@@ -79,7 +79,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 5 | Carafe's FEX and DXVK patches, dxwrapper, Wine Mono, WinRT classes, and with them `carafe_fex_stats.c`, the FEX and DXVK options and the five missing menu rows | FEX for 32-bit programs and DXVK: **done**, downloaded from this repository's releases. The rest is open, see below |
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
-| 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | Group 1 **done**; the others follow it, one at a time, each tried on a console first |
+| 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | Groups 1 and 2 **done**; the others follow, one at a time, each tried on a console first |
 
 ### Stage 1, done
 
@@ -711,8 +711,8 @@ taken one at a time:
 | Group | Patches | State |
 |---|---|---|
 | 1. FEX, DXVK and small runtime fixes | FEX `0028`, `0029`; DXVK `0015`; `0197`, `0198`, `0205`, `0206`, `0207` | **done**, below |
-| 2. Windows and input | `0178` to `0184` (painting child controls), `0208` to `0212` (`WM_SHOWWINDOW`, `AttachThreadInput`, `WindowFromPoint`, mouse messages to other threads' child windows, `GetAsyncKeyState`'s pressed bit for mouse buttons) | next |
-| 3. Files, logs, pipes | `0139`, `0140`, `0181` (directory masks, Wine's name rules, resuming an enumeration), `0141`, `0142`, `0143` (the `NUL` device), `0187` (a byte budget for the logs), `0188` (overlapped named pipes) | to come |
+| 2. Windows and input | `0178` to `0184` (painting child controls), `0186`, `0208` to `0212` (`WM_SHOWWINDOW`, `AttachThreadInput`, `WindowFromPoint`, mouse messages to other threads' child windows, `GetAsyncKeyState`'s pressed bit for mouse buttons) | **done**, below |
+| 3. Files, logs, pipes | `0139`, `0140`, `0181` (directory masks, Wine's name rules, resuming an enumeration), `0141`, `0142`, `0143` (the `NUL` device), `0187` (a byte budget for the logs), `0188` (overlapped named pipes) | next |
 | 5. Programs that start other programs | `0144` to `0196`, Wine DLL patches `0006` to `0009`, FEX `0024` to `0026` | to come: some 50 patches through ntdll, the loader, WoW64 and FEX, and rebuilt DLLs |
 
 Not taken: `0199` and `0200` (the arrow over Vulkan swapchains: this fork
@@ -740,6 +740,29 @@ these patches (`build-fex.sh`, `build-dxvk.sh`, `package.py`). A program set to
 the newest FEX build moves to `2611-6` at its next start; DXVK Carafe's
 `3.1.1-3` is chosen in a game's Graphics options. None of it has been run on a
 console yet.
+
+Group 2, what each does here (all in `dlls/ntdll/unix/horizon.c` unless named):
+
+| Patch | What |
+|---|---|
+| `0178`, `0179` | A pending paint of a parent is dispatched before a child paints into the same surface, and a parent that takes a paint or erase region invalidates the children it overlaps |
+| `0180` (`winnx_drv.c`) | Moving or refitting the game window finishes repainting its whole hierarchy |
+| `0183`, `0184` | Showing, invalidating or validating a window publishes the paint queue's change, and new paint work wakes the queue even when its paint bit was already set |
+| `0186` (`winnx_drv.c`) | A framed game window whose outer rectangle already fills the screen keeps its place instead of being pushed by its frame's thickness |
+| `0208` (`win32u/window.c`) | `WM_SHOWWINDOW` is still sent when a full-screen `SW_SHOW` is promoted to `SW_SHOWMAXIMIZED` |
+| `0209` | `AttachThreadInput`, and a child window of another thread's parent sharing that thread's input, as `server/window.c` does: attached threads resolve to one input state, and detaching or ending the thread they share hands it on |
+| `0210` | `WindowFromPoint` descends from the desktop's root window, whose rectangle the Horizon server leaves empty |
+| `0211` | Hardware mouse messages go to the visible child window under the pointer even when another thread owns it (`server/queue.c` `window_thread_from_point`) |
+| `0212` | A mouse button press sets 0xc0 in the desktop's state and a release clears only 0x80, so `GetAsyncKeyState(VK_LBUTTON)` reports a click since its last poll; applied by hand, the lines had moved |
+
+Not from Carafe, found while taking these: `HORIZON_REQ_SET_KEY_STATE` (192) was
+defined but never dispatched, so `SetKeyboardState` failed. It now has a handler
+after `server/queue.c`'s `set_key_state`. `tests/check_horizon_request_numbers.py`
+holds every `HORIZON_REQ_*` number to its place in `server_protocol.h`'s
+`enum request` and to a dispatch case, which is how it was found;
+`attach_thread_input` (188) is checked there too. `tests/check_thread_input.py`
+now runs the attach and detach functions themselves, and the window checks that
+extract functions `0183` and `0209` call into stub them. Not run on a console.
 
 ## Left out, and why
 
@@ -777,7 +800,7 @@ fork has it in its own form, which the last column names.
 | 0014 | winnx opengl clear after loading screen | 29 | 82 % | in the fork, with atomic loads and stores |
 | 0015 | win32u screen size of a window | 15 | 100 % | in the fork |
 | 0016 | opengl present at window position | 31 | 100 % | in the fork |
-| 0017 | winnx screen follows game window | 72 | 100 % | in the fork |
+| 0017 | winnx screen follows game window | 72 | 98 % | in the fork; stage 8's `0180` checks the move and repaints at once |
 | 0018 | horizon mouse hit test in program coordinates | 39 | 94 % | in the fork; it falls back to the first active monitor instead of the first |
 | 0019 | horizon thread budget and server requests | 91 | 96 % | taken (stage 2); its `[BUDGET]` line is now the one of `0023`, with `pool=` |
 | 0020 | horizon thread creation waits for a place | 42 | 59 % | in the fork as horizon_thread_may_wait and HORIZON_THREAD_WAIT_*; the wait counters taken (stage 2) |
@@ -847,7 +870,7 @@ fork has it in its own form, which the last column names.
 | 0090 | horizon server shown window exposes its children | 11 | 100 % | in the fork |
 | 0091 | modules without unix calls are noted in the log | 9 | 100 % | ported in stage 1 |
 | 0092 | xinput notes the first read and press | 16 | 100 % | in the fork |
-| 0094 | winnx game window repainted after the screen follows it | 1 | 100 % | in the fork |
+| 0094 | winnx game window repainted after the screen follows it | 1 | 0 % | in the fork; stage 8's `0180` checks the move and repaints at once |
 | 0095 | ntdll system locale follows the console language | 9 | 66 % | in the fork, as `wine_nx_console_locale` (`runtime.c`): the same table of languages, except that British English gives `en-GB` here and `en-US` in Carafe |
 | 0096 | media ffmpeg parser for directshow | 808 | 98 % | ported in stage 1 (parser, codecs, filter registration); thirteen lines differ since the host check: where a packet without a time has its place, MPEG after a move, the last picture's time |
 | 0097 | winnx screen follows the window on its own thread | 8 | 62 % | in the fork, with atomic loads and stores |
