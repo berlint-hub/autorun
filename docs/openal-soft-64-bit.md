@@ -2,11 +2,12 @@
 
 Both of OpenAL Soft's builds are in
 [`berlint-hub/autorun-horizon-dlls`](https://github.com/berlint-hub/autorun-horizon-dlls):
-the 32-bit one since its PR #21 and the 64-bit one since its PR #22. A card
-downloads them with the other Windows DLLs. The Autorun side is in PRs #85, #86
-and #90 here: the setting, the search path, `ALSOFT_CONF` and the DLL manager's
-folders. The DLL manager knows `drive_c/openal-soft` from `autorun-401` and
-`drive_c/openal-soft64` from `autorun-403`.
+the 32-bit one since its PR #21 (rebuilt as version 2 in PR #23) and the 64-bit
+one since its PR #22. A card downloads them with the other Windows DLLs. The
+Autorun side is in PRs #85, #86 and #90 here: the setting, the search path,
+`ALSOFT_CONF` and the DLL manager's folders. The DLL manager knows
+`drive_c/openal-soft` from `autorun-401` and `drive_c/openal-soft64` from
+`autorun-403`.
 
 ## What the runtime does
 
@@ -51,51 +52,51 @@ and the game keeps its own OpenAL, with no HRTF.
 
 | | 32-bit | 64-bit |
 |---|---|---|
-| File | `drive_c/openal-soft/OpenAL32.dll` | `drive_c/openal-soft64/OpenAL32.dll` |
-| Recipe | `tools/build-openal.py`, `EXTRA` key `openal-soft-i386` | `tools/build-openal64.py`, `EXTRA` key `openal-soft-amd64` |
-| Validator | `tools/openal_payload.py` (PE32, i386) | `tools/openal_payload64.py` (PE32+, AMD64, imports) |
-| Source | OpenAL Soft 1.25.2, `kcat/openal-soft@b2c48f77` | the same; the revision is taken from `openal_payload.py` |
-| Options | WinMM only, Release, the default HRTF data set built in | the same, and see below |
+| File | `drive_c/openal-soft/OpenAL32.dll`, version 2 | `drive_c/openal-soft64/OpenAL32.dll`, version 1 |
+| Recipe | `tools/build-openal.py --arch i386`, `EXTRA` key `openal-soft-i386` | `tools/build-openal.py --arch x86_64`, `EXTRA` key `openal-soft-amd64` |
+| Validator | `tools/openal_payload.py`: PE32, i386 | the same: PE32+, AMD64 |
+| Source | OpenAL Soft 1.25.2, `kcat/openal-soft@b2c48f77` | the same |
+| Options | WinMM only, Release, the default HRTF data set built in | the same |
 
 `alsoft.ini` is not shipped with either. The runtime writes it beside the DLL it
 belongs to and names it in the program's `ALSOFT_CONF`. Each build keeps its
 own file, and a card that never turns the setting on keeps whatever it has
 there.
 
-## How the 64-bit one is built
+## How they are built
 
-It uses the same source and the same OpenAL Soft options as the 32-bit one,
-plus four changes. Each one was needed:
+One recipe builds both, from the same source with the same OpenAL Soft
+options. On top of those, four things are needed:
 
 - **The toolchain is pinned** to llvm-mingw 20260505 (clang 22.1.5), the one
   the rest of the DLL repository and `build.sh` use, and the script checks
-  it. The linker writes no time stamp (`--no-insert-timestamp`), so the DLL
+  it. The linker writes no time stamp (`--no-insert-timestamp`), so each DLL
   can be built again byte for byte.
-- **`-Wno-error=function-effects`.** OpenAL Soft turns that diagnostic into
-  an error on every clang that has it (20 and later). At this revision its
-  mixers' `nonblocking` functions call a literal operator that can throw, so
-  no such clang builds the source as it is. The warning stays a warning and
-  the generated code is unchanged.
+- **`HAVE_WFUNCTION_EFFECTS=OFF`.** OpenAL Soft turns on clang's
+  function-effects diagnostics, as errors, on every clang that has them (20
+  and later). At this revision its mixers' `nonblocking` functions call the
+  `_uz` literal operator, whose narrowing check can throw where `size_t` is
+  32 bits, so no such clang builds the i386 DLL as it is. Setting the
+  check's result beforehand keeps the diagnostics off. They only check
+  annotations: the x86_64 DLL is the same, byte for byte, with them or
+  without. `-Wno-error=function-effects` in `CMAKE_CXX_FLAGS` is not enough,
+  because OpenAL Soft's own `-Werror=function-effects` comes after it.
 - **libc++ and libunwind are linked in** (`ALSOFT_STATIC_LIBGCC`,
   `ALSOFT_STATIC_STDCXX`). Otherwise llvm-mingw links them as `libc++.dll`,
-  which no card has, so the DLL would not load. `openal_payload64` refuses
-  any DLL that imports something other than system32's modules and the CRT
+  which no card has, so the DLL would not load. `openal_payload.py` refuses
+  any DLL that imports something other than Windows' own modules and the CRT
   api sets (which Wine's apiset schema maps to `ucrtbase.dll`).
-- **It is stripped** of debug information, as Wine's modules are.
+- **They are stripped** of debug information, as Wine's modules are.
 
 `tests/test_openal_payload.py` there checks both payloads: machine and
-format, exports, the HRTF data set, the manifest entry with its pin and
-compressed copy, and the license.
+format, exports, imports, the HRTF data set, the manifest entry with its pin
+and compressed copy, and the license.
 
-## The 32-bit one
-
-The shipped 32-bit `OpenAL32.dll` cannot be built again from
-`tools/build-openal.py` as committed. Every clang from 20 on fails on
-`-Werror=function-effects`. clang 19 builds it, but its DLL imports
-`libc++.dll` and `libunwind.dll`, which the shipped DLL does not, so it is a
-different file. Rebuilding it with the 64-bit recipe's options would make
-both builds reproducible. Its version would then go to 2, and every card
-would download it again.
+The first 32-bit DLL (version 1, PR #21) could not be built again from its
+recipe. Every clang from 20 on stopped on `-Werror=function-effects`, and
+clang 19's DLL imported `libc++.dll`. Version 2 is built by the recipe above.
+It imports what version 1 did, plus `api-ms-win-crt-filesystem`
+(`_lock_file`, `_unlock_file`, which Wine's ucrtbase has).
 
 ## Not needed
 
