@@ -973,7 +973,7 @@ fork has it in its own form, which the last column names.
 | 0104 | runtime the log is written out before the game closes | 6 | 100 % | in the fork |
 | 0105 | runtime the runtimes own dxvk is the system direct3d | 10 | 0 % | not taken: Carafe's DXVK is a release source here, in its own folder in front of system32 |
 | 0106 | runtime the screen follows what a window shows last | 35 | 100 % | in the fork |
-| 0107 | vulkan a swapchain gives the screen to gdi drawing | 152 | 86 % | in the fork, with the calls made weak and `nx_acquired` atomic; a refused present waits on every semaphore and passes the driver's fence, not the program's handle |
+| 0107 | vulkan a swapchain gives the screen to gdi drawing | 152 | 85 % | in the fork, with the calls made weak and `nx_acquired` atomic; a refused present waits on every semaphore and passes the driver's fence, not the program's handle; an acquire that waits holds the screen 2 ms at a time, so a displacement does not deadlock a program that presents on another thread (DXVK-Sarek) |
 | 0108 | winnx a picture the program draws in a window is reported | 25 | 64 % | in the fork, with the calls made weak and the pixel test kept inside the picture |
 | 0111 | winnx a fullscreen window in a scaled mode is placed between the bars | 11 | 100 % | in the fork |
 | 0112 | win32u a window surface knows when the program drew into it | 15 | 86 % | in the fork: the hunk is in `dibdrv/dc.c`, the call weak |
