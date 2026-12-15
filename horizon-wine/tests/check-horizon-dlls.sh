@@ -106,15 +106,27 @@ openal_file = {
     'url': 'https://raw.githubusercontent.com/autorunhq/autorun-horizon-dlls/main/switch/wine/drive_c/openal-soft/OpenAL32.dll',
     'requires': {'flavor': 'arm64x', 'features': []},
 }
+# The 64-bit build goes to drive_c/openal-soft64, where the runtime looks
+# for it: a card must take it as soon as the repository has it, not leave it
+# out as a folder of a later Autorun. A folder no Autorun knows is left out,
+# and counted, which is what the Windows DLLs screen tells the player.
+openal64_payload = b'OpenAL Soft amd64 test payload'
+openal64_file = dict(openal_file, path='drive_c/openal-soft64', arch='x86_64', size=len(openal64_payload),
+                     sha256=hashlib.sha256(openal64_payload).hexdigest(),
+                     url=openal_file['url'].replace('/openal-soft/', '/openal-soft64/'))
+unknown_file = dict(openal_file, path='drive_c/openal-soft-arm64',
+                    url=openal_file['url'].replace('/openal-soft/', '/openal-soft-arm64/'))
 openal_manifest = {
     'schema': 2, 'flavor': 'arm64x', 'categories': {'audio': 'Windows audio'},
-    'files': [openal_file],
+    'files': [openal_file, openal64_file, unknown_file],
 }
-openal_repo = build / 'openal-repo/switch/wine/drive_c/openal-soft/OpenAL32.dll'
-openal_repo.parent.mkdir(parents=True)
-openal_repo.write_bytes(openal_payload)
+for folder, payload in (('openal-soft', openal_payload), ('openal-soft64', openal64_payload)):
+    openal_repo = build / f'openal-repo/switch/wine/drive_c/{folder}/OpenAL32.dll'
+    openal_repo.parent.mkdir(parents=True)
+    openal_repo.write_bytes(payload)
 serve('openal-served', openal_manifest,
-      {'switch/wine/drive_c/openal-soft/OpenAL32.dll': openal_payload})
+      {'switch/wine/drive_c/openal-soft/OpenAL32.dll': openal_payload,
+       'switch/wine/drive_c/openal-soft64/OpenAL32.dll': openal64_payload})
 PY
 
 # A focused OpenAL manifest/download regression, then the full DLL manager suite.

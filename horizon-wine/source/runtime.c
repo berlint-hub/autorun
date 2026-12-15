@@ -2593,9 +2593,13 @@ static int openal_soft_installed( USHORT machine, char *dll, size_t size )
 }
 
 /* OpenAL Soft's own settings, next to the DLL it belongs to, so that a card
- * without this setting keeps whatever it has there. Written only when they
- * differ, since reading a file costs more than a card probe would like at
- * every start. Returns 0 when it could not be written. */
+ * without this setting keeps whatever it has there. OpenAL Soft does not look
+ * there by itself: on Windows it reads %APPDATA%\alsoft.ini, the one beside
+ * the program's .exe and the file ALSOFT_CONF names (alc/alconfig.cpp,
+ * ReadALConfig), so the program is given ALSOFT_CONF for this one
+ * (openal_search_path). Written only when they differ, since reading a file
+ * costs more than a card probe would like at every start. Returns 0 when it
+ * could not be written. */
 static int openal_soft_configure( int hrtf, const char *dll )
 {
     static const char with_hrtf[] =
@@ -2639,8 +2643,10 @@ static int openal_soft_configure( int hrtf, const char *dll )
  * the program would load on its own. Otherwise OpenAL Soft's directory goes on
  * the search path ahead of system32, so that a program looking for OpenAL32.dll
  * finds it there and a program carrying its own beside its executable still
- * wins, and its settings say whether it draws for headphones. */
-static int openal_search_path( USHORT machine, char *out, size_t size )
+ * wins, and its settings say whether it draws for headphones. out is the
+ * directory as the search path takes it, conf the settings file as
+ * ALSOFT_CONF names it; the caller clears both when it returns 0. */
+static int openal_search_path( USHORT machine, char *out, size_t size, char *conf, size_t conf_size )
 {
     const char *dir = openal_soft_directory( machine );
     char dll[512];
@@ -2654,7 +2660,8 @@ static int openal_search_path( USHORT machine, char *out, size_t size )
     }
     if (!openal_soft_installed( machine, dll, sizeof(dll) ))
     {
-        log_line( "[AUDIO] OpenAL Soft for %s is not installed; the program's OpenAL is its own",
+        log_line( "[AUDIO] OpenAL Soft for %s is not installed (Settings > System > Windows DLLs brings it "
+                  "where the DLL repository has it); the program's OpenAL is its own",
                   machine == 0x014c ? "32-bit programs" : "64-bit programs" );
         return 0;
     }
@@ -2665,6 +2672,7 @@ static int openal_search_path( USHORT machine, char *out, size_t size )
     }
     /* A program's own DLL beside its executable is tried before this, and
      * Windows' own is on the path afterwards: nothing is taken away. */
+    if ((size_t)snprintf( conf, conf_size, "C:\\%s\\alsoft.ini", dir ) >= conf_size) return 0;
     if ((size_t)snprintf( out, size, "C:\\%s;", dir ) >= size) return 0;
     log_line( "[AUDIO] OpenAL Soft from C:\\%s, %s", dir,
               runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF ? "sound placed for headphones (HRTF)"
@@ -2905,6 +2913,8 @@ static void put_process_string( WCHAR **cursor, UNICODE_STRING *string, const ch
 #define LOW_LATENCY_D3D_CONFIG ",max_frame_latency=1"
 static const char runtime_environment[] =
     "ALLUSERSPROFILE=C:\\ProgramData\0"
+    /* OpenAL Soft's alsoft.ini, for a program set to it; left out otherwise. */
+    "ALSOFT_CONF=\0"
     "APPDATA=C:\\users\\steamuser\\AppData\\Roaming\0"
     "DXVK_ASYNC=1\0"
     "DXVK_CONFIG_FILE=C:\\users\\steamuser\\AppData\\Local\\Autorun\\dxvk.conf\0"
@@ -3139,8 +3149,9 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     size_t chars, size, i, fex_environment_size;
     WCHAR *cursor;
     const char *cmdline_str, *dxvk_hud = launcher_hud_values[runtime_dxvk_hud];
-    char dxvk_dir[96], vkd3d_dir[96], vkd3d_path[104] = "", graphics_path[208] = "";
-    char openal_path[32] = "";
+    /* graphics_path: VKD3D's and DXVK's directories, then OpenAL Soft's. */
+    char dxvk_dir[96], vkd3d_dir[96], vkd3d_path[104] = "", graphics_path[240] = "";
+    char openal_path[32] = "", alsoft_conf[48] = "";
     struct dxvk_version dxvk = {0}, vkd3d = {0};
     int left4dead = 0;
     NTSTATUS status;
@@ -3198,11 +3209,24 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
         log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
     /* OpenAL Soft goes after the program's own directory and before
-     * system32; graphics_path is where DXVK and VKD3D are, if any. */
-    if (!openal_search_path( main_image_info.Machine, openal_path, sizeof(openal_path) ))
-        openal_path[0] = 0;
-    snprintf( dll_path, sizeof(dll_path), "%s;%s%sC:\\windows\\system32;C:\\windows;C:\\",
-              current_dir, graphics_path, openal_path );
+     * system32, behind DXVK and VKD3D if any. It goes in graphics_path, as
+     * they do, and not only in DllPath: DllPath is where a program's static
+     * imports are found, but LoadLibrary searches the path ntdll makes
+     * (get_dll_load_path), which takes WINE_NX_GRAPHICS_PATH and PATH. Most
+     * games load OpenAL32.dll by name at run time, and with OpenAL Soft in
+     * DllPath alone they found no OpenAL at all. */
+    if (!openal_search_path( main_image_info.Machine, openal_path, sizeof(openal_path),
+                             alsoft_conf, sizeof(alsoft_conf) ))
+        openal_path[0] = alsoft_conf[0] = 0;
+    else if (strlen( graphics_path ) + strlen( openal_path ) < sizeof(graphics_path))
+        strcat( graphics_path, openal_path );
+    else
+    {
+        log_line( "[AUDIO] no room for OpenAL Soft's directory on the search path; the program's OpenAL is its own" );
+        openal_path[0] = alsoft_conf[0] = 0;
+    }
+    snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
+              current_dir, graphics_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
      * stores it; relative paths are appended to it directly. */
     if ((chars = strlen( current_dir )) && current_dir[chars - 1] != '\\' && chars + 1 < sizeof(current_dir))
@@ -3276,6 +3300,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     chars += strlen( dos_path ) + 1;
     chars += strlen( nt_path ) + 1;
     chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( dxvk_hud ) - 1;
+    chars += strlen( alsoft_conf );
     chars += sizeof(LOW_LATENCY_D3D_CONFIG) - 1;
     chars += fex_environment_size;
     chars += strlen( picture_event );
@@ -3306,6 +3331,12 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         const char *value = entry;
 
         if (runtime_d3d == LAUNCHER_D3D_WINE && !strncmp( entry, "DXVK_", 5 )) continue;
+        if (!strncmp( entry, "ALSOFT_CONF=", 12 ))
+        {
+            if (!alsoft_conf[0]) continue;
+            for (i = 0; i < 12; i++) *cursor++ = (unsigned char)*value++;
+            value = alsoft_conf;
+        }
         if (!strncmp( entry, "DXVK_ASYNC=", 11 ) &&
             (runtime_dxvk_source != DXVK_SOURCE_GPLASYNC || !dxvk.installed)) continue;
         if (!strncmp( entry, "DXVK_HUD=", 9 ))

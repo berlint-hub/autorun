@@ -3,7 +3,8 @@
 What `berlint-hub/autorun-horizon-dlls` needs to add, and why the 32-bit one
 alone is not enough. It is written to be handed to whoever works on that
 repository; the Autorun side is already done (PRs #85 and #86, release
-`autorun-394`).
+`autorun-394`; the DLL manager knows `drive_c/openal-soft` from
+`autorun-401` and `drive_c/openal-soft64` from the build after it).
 
 ## Why
 
@@ -13,8 +14,16 @@ Autorun's launcher gives a program an `OpenAL` setting (General, under
 | Choice | What the runtime does |
 |---|---|
 | `Automatic` | nothing; the program gets its own `OpenAL32.dll`, or Wine's |
-| `OpenAL Soft (HRTF, headphones)` | puts OpenAL Soft's directory on `DllPath` ahead of `system32`, writes `hrtf = true` |
+| `OpenAL Soft (HRTF, headphones)` | puts OpenAL Soft's directory on the DLL search path ahead of `system32` (`DllPath`, `PATH` and `WINE_NX_GRAPHICS_PATH`), writes `hrtf = true` to its `alsoft.ini` and names that file in `ALSOFT_CONF` |
 | `OpenAL Soft (no HRTF)` | the same, with `hrtf = false` |
+
+The search path is both: `DllPath` is where a program's static imports are
+found, while `LoadLibrary("OpenAL32.dll")`, which most games use, searches the
+path ntdll makes (`get_dll_load_path`) from `WINE_NX_GRAPHICS_PATH` and `PATH`.
+And OpenAL Soft reads `%APPDATA%\alsoft.ini`, the one beside the program's
+`.exe` and the one `ALSOFT_CONF` names, never the one beside its own DLL
+(`alc/alconfig.cpp`, `ReadALConfig`): without `ALSOFT_CONF` the HRTF choice
+would not be read.
 
 The directory is chosen by the machine the program was built for, because
 **both of OpenAL Soft's builds are called `OpenAL32.dll`** — that is the name a
@@ -138,17 +147,21 @@ def build_openal_soft64(scratch):
 - It is smaller than a debug build and loads under FEX: a 64-bit game on a
   Switch is x86-64 translated, so nothing here is native ARM.
 - `alsoft.ini` is **not** shipped. The runtime writes it beside the DLL it
-  belongs to, so each build keeps its own and a card that never turns the
-  setting on keeps whatever it has there.
+  belongs to and names it in the program's `ALSOFT_CONF`, so each build keeps
+  its own and a card that never turns the setting on keeps whatever it has
+  there.
 - HRTF needs the default HRTF data set compiled in; do not pass
   `-DALSOFT_HRTF_DEFS=OFF`.
 
 ## Not needed
 
-- No `DllOverrides`. The directory is on `DllPath`, ahead of `system32` and
-  behind the program's own directory, so a game carrying its own
-  `OpenAL32.dll` beside its executable still wins.
-- No change to Autorun. The path is already `C:\openal-soft64`; the file is
-  all that is missing.
+- No `DllOverrides`. The directory is on the search path, ahead of
+  `system32` and behind the program's own directory, so a game carrying its
+  own `OpenAL32.dll` beside its executable still wins.
+- No further change to Autorun. The path is already `C:\openal-soft64`, and
+  the DLL manager knows the folder (`horizon_dlls_folders`); the file is all
+  that is missing. A card on a build from before that leaves the file out, as
+  a folder of a later Autorun, and its Windows DLLs screen says how many files
+  need a newer Autorun instead of "Up to date".
 - Not the Creative installer's router. That `OpenAL32.dll` loads `*oal.dll`
   drivers and would add a second layer over OpenAL Soft.

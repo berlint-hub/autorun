@@ -485,11 +485,20 @@ void launcher_dlls_open( struct launcher_dlls *d )
         else if (d->plan.pending)
             snprintf( rows[0].value, sizeof(rows[0].value), "%u files, %s", d->plan.pending,
                       size_text( d->plan.download_bytes, amount, sizeof(amount) ) );
+        /* Files in folders this build does not know are left out of the
+         * plan (horizon_dlls_parse): "Up to date" would hide that they are
+         * there and need a newer Autorun to come. */
+        else if (d->remote.skipped)
+            snprintf( rows[0].value, sizeof(rows[0].value), "%u need a newer Autorun", d->remote.skipped );
         else snprintf( rows[0].value, sizeof(rows[0].value), "Up to date" );
         rows[0].kind = UI_ROW_ACTION;
         rows[0].disabled = offline || !d->plan.pending;
-        rows[0].value_tone = offline ? UI_VALUE_DANGER : d->plan.pending ? UI_VALUE_NORMAL : UI_VALUE_SUCCESS;
+        rows[0].value_tone = offline ? UI_VALUE_DANGER :
+                             d->plan.pending || d->remote.skipped ? UI_VALUE_NORMAL : UI_VALUE_SUCCESS;
         rows[0].help = offline ? horizon_dlls_error( d->result ) :
+                       d->remote.skipped ? "Downloads the files that are new or changed in the DLL repository. "
+                                           "Some of its files go where this Autorun does not know of: "
+                                           "Settings > System > Check for update brings one that takes them." :
                        "Downloads the files that are new or changed in the DLL repository.";
         snprintf( rows[1].label, sizeof(rows[1].label), "Check again" );
         rows[1].kind = UI_ROW_ACTION;

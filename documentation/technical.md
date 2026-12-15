@@ -155,9 +155,14 @@ runtime; the full package now ships the Mesa 26 one.
 - **Audio.** `winenxaudio.drv` plays through audout, for mmdevapi and DirectSound.
   A game's **OpenAL** option (`openal=soft-hrtf` or `openal=soft` in its
   settings file; Automatic, the game's own `OpenAL32.dll` or Wine's, without
-  it) puts OpenAL Soft's directory on `DllPath`, after the program's own
-  directory and ahead of `system32`, and writes `alsoft.ini` beside the DLL
-  with HRTF on or off (`source/runtime.c`, `openal_search_path`). Both of
+  it) puts OpenAL Soft's directory on the DLL search path, after the program's
+  own directory and ahead of `system32`: in `DllPath`, where static imports
+  are found, and in `PATH` and `WINE_NX_GRAPHICS_PATH`, which ntdll's
+  `get_dll_load_path` takes for `LoadLibrary`, the way most games load
+  OpenAL. It writes `alsoft.ini` beside the DLL with HRTF on or off and names
+  it in the program's `ALSOFT_CONF`, since OpenAL Soft reads only
+  `%APPDATA%`'s, the `.exe`'s and that one (`source/runtime.c`,
+  `openal_search_path`). Both of
   OpenAL Soft's builds are called `OpenAL32.dll`, so the directory goes by
   the program's machine: `C:\openal-soft` for i386, `C:\openal-soft64` for
   AMD64. The DLL repository carries the 32-bit one only so far; a 64-bit
