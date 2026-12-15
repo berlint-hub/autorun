@@ -747,43 +747,6 @@ void wine_nx_runtime_open_error_log( void )
     pthread_mutex_unlock( &log_mutex );
 }
 
-const char *wine_nx_console_locale( void )
-{
-    static const char *cached;
-    u64 code = 0;
-    SetLanguage lang = SetLanguage_ENUS;
-
-    if (cached) return cached;
-    cached = "en-US";
-    if (R_FAILED( setInitialize() )) return cached;
-    if (R_SUCCEEDED( setGetSystemLanguage( &code ) ) && R_SUCCEEDED( setMakeLanguage( code, &lang ) ))
-    {
-        switch (lang)
-        {
-        case SetLanguage_JA: cached = "ja-JP"; break;
-        case SetLanguage_FR: cached = "fr-FR"; break;
-        case SetLanguage_DE: cached = "de-DE"; break;
-        case SetLanguage_IT: cached = "it-IT"; break;
-        case SetLanguage_ES: cached = "es-ES"; break;
-        case SetLanguage_ZHCN:
-        case SetLanguage_ZHHANS: cached = "zh-CN"; break;
-        case SetLanguage_KO: cached = "ko-KR"; break;
-        case SetLanguage_NL: cached = "nl-NL"; break;
-        case SetLanguage_PT: cached = "pt-PT"; break;
-        case SetLanguage_RU: cached = "ru-RU"; break;
-        case SetLanguage_ZHTW:
-        case SetLanguage_ZHHANT: cached = "zh-TW"; break;
-        case SetLanguage_ENGB: cached = "en-GB"; break;
-        case SetLanguage_FRCA: cached = "fr-CA"; break;
-        case SetLanguage_ES419: cached = "es-MX"; break;
-        case SetLanguage_PTBR: cached = "pt-BR"; break;
-        default: break;
-        }
-    }
-    setExit();
-    return cached;
-}
-
 /* Per-operation traces (system calls, server requests, fonts, window painting)
  * are formatted and written to the SD card as they happen, which slows the
  * whole program down. Their call sites check this first; it is set from
@@ -815,6 +778,7 @@ int wine_nx_program_orchestrating( void )
     if (!__atomic_load_n( &runtime_program_settings_read, __ATOMIC_ACQUIRE )) return -1;
     return runtime_orchestrator != 0;
 }
+static int runtime_language;  /* of console_languages */
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
 static char runtime_dxvk_version[32];
@@ -6370,6 +6334,33 @@ static unsigned long long runtime_title_id( void )
     return id;
 }
 
+static const char *windows_locale = "en-US";
+
+/* The Windows locale Wine starts with (init_locale, dlls/ntdll/unix/env.c). */
+const char *wine_nx_windows_locale(void)
+{
+    return windows_locale;
+}
+
+static void runtime_choose_locale( int language )
+{
+    u64 code = 0;
+
+    if (!language && R_SUCCEEDED(setInitialize()))
+    {
+        if (R_FAILED(setGetSystemLanguage( &code ))) code = 0;
+        setExit();
+    }
+    {
+        char name[sizeof(code) + 1] = {0};
+
+        memcpy( name, &code, sizeof(code) );
+        windows_locale = console_language_locale( language, name );
+        log_line( "[NLS] Windows locale %s, %s%s", windows_locale, language ? "from the program's settings"
+                                                                          : "for the console's language ", name );
+    }
+}
+
 static void runtime_boost_thread_limit(void)
 {
     if (appletGetAppletType() != AppletType_Application || R_FAILED(pmshellInitialize())) return;
@@ -6905,6 +6896,7 @@ int main( int argc, char **argv )
         wine_nx_low_latency = 1;
         wine_nx_vsync = 1;
         runtime_video_memory_mb = runtime_memory_mb = 0;
+        runtime_language = 0;
         if (target[1] != ':' &&
             launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
             launcher_kv_load( &kv, settings_path ))
@@ -6930,6 +6922,7 @@ int main( int argc, char **argv )
                 if (backoff >= 0) wine_nx_yield_backoff = backoff;
                 if (fpslocker >= 0) wine_nx_fpslocker = fpslocker;
             }
+            runtime_language = settings.language;
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
             runtime_fex_carafe = settings.fex_carafe;
@@ -7090,6 +7083,7 @@ int main( int argc, char **argv )
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
     runtime_boost_thread_limit();
+    runtime_choose_locale( runtime_language );
     log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     log_line( "[SYNC] server threads: %s",
               !horizon_server_pool_wanted ? "one for each of the program's threads"

@@ -175,6 +175,18 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.mode_emulation = 0;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "mode-emulation" ) );
+    load_text( &kv, "language=ja-jp\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.language && !strcmp( console_languages[settings.language].locale, "ja-JP" ) );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "language=ja-JP\n" ) );
+    settings.language = 0;  /* the console's language leaves no line */
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "language=" ) );
+    load_text( &kv, "language=xx-XX\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.language );
+    settings.language = CONSOLE_LANGUAGE_COUNT;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.language = 0;
     load_text( &kv, "server-pool=yes\n" );
     launcher_settings_read( &kv, &settings );
     assert( !settings.server_pool );

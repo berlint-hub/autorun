@@ -1813,7 +1813,7 @@ enum program_row
     ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL,
-    ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS,
+    ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
 };
 
@@ -2604,6 +2604,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "args.txt: %s", global_line );
         else snprintf( row->value, sizeof(row->value), "None" );
 
+        ADD_ROW( ROW_LANGUAGE, SECTION_GENERAL, "Language",
+                 "The Windows language the game runs under, which many games pick their own from. Games older than "
+                 "Unicode also show their text with it: a Japanese one needs Japanese." );
+        row->kind = UI_ROW_DROPDOWN;
+        row->choices = CONSOLE_LANGUAGE_COUNT;
+        snprintf( row->value, sizeof(row->value), "%s", console_languages[p->settings.language].label );
+
 #ifdef WINE_NX_FEX
         if (x86 || x64)
         {
@@ -3377,6 +3384,26 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             p->settings.server_pool = action == UI_ACTION_RESET ? 0 : !p->settings.server_pool;
             save_program_settings( l, p );
             break;
+
+        case ROW_LANGUAGE:
+        {
+            struct ui_row items[CONSOLE_LANGUAGE_COUNT] = {0};
+
+            if (action == UI_ACTION_RESET) p->settings.language = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                int selected;
+
+                for (i = 0; i < CONSOLE_LANGUAGE_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", console_languages[i].label );
+                selected = ui_settings_dropdown( ui, &list, items, CONSOLE_LANGUAGE_COUNT, p->settings.language );
+                if (selected < 0) break;
+                p->settings.language = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+        }
 
         case ROW_ORCHESTRATOR:
             p->settings.orchestrator = action == UI_ACTION_RESET ? 0 : !p->settings.orchestrator;

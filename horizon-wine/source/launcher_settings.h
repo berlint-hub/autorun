@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "console_language.h"
 #include "dxvk_releases.h"
 
 #define LAUNCHER_KV_MAX 8192
@@ -247,6 +248,7 @@ struct launcher_settings
      * threads share a few server threads instead of having one each
      * (dlls/ntdll/unix/horizon.c). Off unless asked for. */
     int server_pool;
+    int language;     /* of console_languages; 0 follows the console */
     int framebuffer;  /* 1: windows go to the framebuffer, 0: through the compositor */
     /* A display mode of the program's own: -1 the shared setting, 0 the whole
      * picture with black bars, 1 filling the screen with its edges cropped,
@@ -610,6 +612,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->orchestrator = launcher_setting_state( kv, "orchestrator" ) == 1;
     settings->lock_boost = launcher_setting_state( kv, "lock-boost" ) == 1;
     settings->server_pool = launcher_setting_state( kv, "server-pool" ) == 1;
+    settings->language = launcher_kv_get( kv, "language", value, sizeof(value) ) ? console_language_find( value ) : 0;
     settings->framebuffer = -1;
     if (launcher_kv_get( kv, "windows", value, sizeof(value) ))
     {
@@ -755,6 +758,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->dxvk_source < 0 || settings->dxvk_source >= DXVK_SOURCE_COUNT ||
         settings->frame_limit < 0 || settings->frame_limit >= LAUNCHER_FRAME_LIMIT_COUNT ||
         settings->lsfg_flow < 0 || settings->lsfg_flow >= 3 ||
+        settings->language < 0 || settings->language >= CONSOLE_LANGUAGE_COUNT ||
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
         settings->anti_aliasing < 0 || settings->anti_aliasing >= LAUNCHER_ANTI_ALIASING_COUNT ||
@@ -789,6 +793,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "orchestrator", settings->orchestrator ? "1" : NULL ) &&
            launcher_kv_set( kv, "lock-boost", settings->lock_boost ? "1" : NULL ) &&
            launcher_kv_set( kv, "server-pool", settings->server_pool ? "1" : NULL ) &&
+           launcher_kv_set( kv, "language", console_languages[settings->language].locale ) &&
            launcher_kv_set( kv, "windows", settings->framebuffer < 0 ? NULL :
                                            settings->framebuffer ? "framebuffer" : "compositor" ) &&
            launcher_kv_set( kv, "picture", settings->picture_mode < 0 ? NULL :
