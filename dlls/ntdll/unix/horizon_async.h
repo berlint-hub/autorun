@@ -69,6 +69,7 @@ struct horizon_async_data
 
 struct horizon_async
 {
+    unsigned int owner_pid;
     struct horizon_async *next;
     unsigned int id;           /* the wait handle the client knows it by */
     unsigned int apc_id;       /* the system APC running it, while it runs */
@@ -234,18 +235,24 @@ static inline int horizon_async_any_queued( const struct horizon_async_list *lis
 /* The oldest one waiting on this socket in this direction, and only if none
  * before it is still being run: the next recv must not overtake the one whose
  * callback is still reading. */
-static inline struct horizon_async *horizon_async_next_queued( const struct horizon_async_list *list,
-                                                               unsigned int sock, int direction )
+static inline struct horizon_async *horizon_async_next_queued_for_pid( const struct horizon_async_list *list,
+                                                                       unsigned int pid, unsigned int sock, int direction )
 {
     struct horizon_async *async;
 
     for (async = list->head; async; async = async->next)
     {
-        if (async->sock != sock || async->direction != direction) continue;
+        if ((pid && async->owner_pid != pid) || async->sock != sock || async->direction != direction) continue;
         if (async->state == HORIZON_ASYNC_QUEUED) return async;
         if (async->state == HORIZON_ASYNC_READY || async->state == HORIZON_ASYNC_RUNNING) return NULL;
     }
     return NULL;
+}
+
+static inline struct horizon_async *horizon_async_next_queued( const struct horizon_async_list *list,
+                                                               unsigned int sock, int direction )
+{
+    return horizon_async_next_queued_for_pid( list, 0, sock, direction );
 }
 
 /* Whether anything on this socket is waiting for it to be ready, in either
@@ -292,7 +299,7 @@ static inline unsigned int horizon_async_completion( const struct horizon_async 
  * Cancelled, they end STATUS_CANCELLED. When the socket is closed, a recv or
  * send ends as server/async.c's free_async_queue ends it, STATUS_HANDLES_CLOSED,
  * and an accept as server/sock.c's sock_close_handle ends it, cancelled. */
-static inline unsigned int horizon_async_cancel( struct horizon_async_list *list, unsigned int sock,
+static inline unsigned int horizon_async_cancel_for_pid( struct horizon_async_list *list, unsigned int pid, unsigned int sock,
                                                  unsigned long long iosb, unsigned int tid,
                                                  unsigned long long now, int closing )
 {
@@ -301,6 +308,7 @@ static inline unsigned int horizon_async_cancel( struct horizon_async_list *list
 
     for (async = list->head; async; async = async->next)
     {
+        if (pid && async->owner_pid != pid) continue;
         if (async->sock != sock && !(async->kind == HORIZON_ASYNC_ACCEPT_INTO && async->accept_into == sock))
             continue;
         if (iosb && async->data.iosb != iosb) continue;
@@ -311,6 +319,13 @@ static inline unsigned int horizon_async_cancel( struct horizon_async_list *list
         count++;
     }
     return count;
+}
+
+static inline unsigned int horizon_async_cancel( struct horizon_async_list *list, unsigned int sock,
+                                                 unsigned long long iosb, unsigned int tid,
+                                                 unsigned long long now, int closing )
+{
+    return horizon_async_cancel_for_pid( list, 0, sock, iosb, tid, now, closing );
 }
 
 /* The buffer AcceptEx fills, as server/sock.c's fill_accept_output lays it out

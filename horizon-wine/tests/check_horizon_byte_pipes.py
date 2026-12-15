@@ -17,20 +17,26 @@ fixture = fixture.replace('int type, refs, signaled, file_fd;', '''int type, ref
     unsigned int file_sharing, pipe_flags, rootdir, name_len;
     unsigned char *name;
     void *device_file;''')
-fixture = fixture.replace('struct horizon_server_object *object; };',
-                          'struct horizon_server_object *object; struct horizon_server_handle_entry *next; };')
-fixture = fixture.replace('static unsigned int next_handle = 1;', '''static unsigned int next_handle = 1;
-static struct horizon_server_handle_entry *horizon_server_handles;''')
+# The socket fixture already lists its handles (horizon_server_handles), each
+# owned by a process; a pipe end is an I/O object too, for each process.
+assert 'horizon_server_handles = &entries[handle];' in fixture
 fixture = fixture.replace('objects[handle].file_fd = -1;', '''objects[handle].file_fd = -1;
-    objects[handle].file_peer_fd = -1;
-    entries[handle].next = horizon_server_handles;
-    horizon_server_handles = &entries[handle];''')
-fixture = fixture.replace('return horizon_server_find_sock_locked( handle, object );', '''
-    struct horizon_server_handle_entry *entry = horizon_server_find_handle_locked(handle);
+    objects[handle].file_peer_fd = -1;''')
+io_lookup = 'return horizon_server_find_sock_for_pid_locked( pid, handle, object );'
+assert fixture.count(io_lookup) == 1
+fixture = fixture.replace(io_lookup, '''
+    struct horizon_server_handle_entry *entry = horizon_server_find_handle_for_pid_locked(pid, handle);
     *object = entry ? entry->object : NULL;
     return !entry ? HORIZON_STATUS_INVALID_HANDLE :
            (*object)->type == HORIZON_SERVER_OBJECT_SOCK || (*object)->type == HORIZON_SERVER_OBJECT_NAMED_PIPE ?
            0 : HORIZON_STATUS_OBJECT_TYPE_MISMATCH;''')
+fixture = fixture.replace('''static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object )
+{
+    return horizon_server_find_sock_locked( handle, object );
+}''', '''static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object )
+{
+    return horizon_server_find_io_object_for_pid_locked( horizon_server_root_pid, handle, object );
+}''')
 fixture = fixture.replace('static struct horizon_byte_pipe_end *horizon_byte_pipe_from_fd( int fd ) { (void)fd; return NULL; }', '''
 static struct horizon_byte_pipe_end native_ends[64];
 static unsigned int next_fd = 1000;

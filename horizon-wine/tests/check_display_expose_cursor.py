@@ -111,6 +111,8 @@ struct horizon_set_cursor_reply {
 
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int horizon_process_winstation = 0x10;
+/* The root process's window station, as horizon_winstation_locked answers for it (Carafe 0189). */
+static unsigned int horizon_winstation_locked( unsigned int pid ) { (void)pid; return horizon_process_winstation; }
 static struct horizon_server_object mock_winstation = { 0x10, 1, HORIZON_SERVER_OBJECT_WINSTATION };
 static struct horizon_user_window *horizon_windows;
 static struct horizon_desktop_shm mock_desktop;

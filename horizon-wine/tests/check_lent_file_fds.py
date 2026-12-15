@@ -118,9 +118,17 @@ enum { HORIZON_SERVER_OBJECT_FILE = 1, HORIZON_SERVER_OBJECT_MAPPING, HORIZON_SE
     struct(horizon, 'horizon_get_handle_fd_request') + struct(horizon, 'horizon_get_handle_fd_reply') + \
     struct(horizon, 'horizon_set_fd_name_info_request') + r'''
 struct horizon_server_object { int type, file_fd, file_is_dir, file_is_null; unsigned int file_access, file_options; char *file_name; };
-struct horizon_server_handle_entry { unsigned int handle; struct horizon_server_object *object;
+struct horizon_server_handle_entry { unsigned int handle, owner_pid; struct horizon_server_object *object;
                                      struct horizon_server_handle_entry *next; };
 static struct horizon_server_handle_entry *horizon_server_handles;
+/* Only the root process caches descriptors (Carafe 0173): the program here is
+ * the root, and its thread says so. */
+static unsigned int horizon_server_root_pid = 0x20;
+unsigned int horizon_guest_root_pid( void ) { return horizon_server_root_pid; }
+typedef struct { struct { HANDLE UniqueProcess, UniqueThread; } ClientId; } TEB;
+static TEB test_teb = { { (HANDLE)0x20, (HANDLE)4 } };
+static TEB *NtCurrentTeb( void ) { return &test_teb; }
+#define HandleToULong(h) ((unsigned int)(uintptr_t)(h))
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
 {
@@ -210,6 +218,7 @@ static void add_handle( unsigned int handle, struct horizon_server_object *objec
     struct horizon_server_handle_entry *entry = &entries[nentries++];
 
     entry->handle = handle;
+    entry->owner_pid = horizon_server_root_pid;
     entry->object = object;
     entry->next = horizon_server_handles;
     horizon_server_handles = entry;

@@ -1182,6 +1182,14 @@ struct horizon_close_handle_request
     unsigned int handle;
 };
 
+struct horizon_set_handle_info_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
+    int flags;
+    int mask;
+};
+
 struct horizon_set_handle_info_reply
 {
     struct horizon_server_reply_header header;
@@ -3401,6 +3409,24 @@ struct horizon_server_object
     unsigned int max;
     struct horizon_mutex_state mutex;
     struct horizon_thread_state thread;
+    struct
+    {
+        unsigned int pid;
+        unsigned int ppid;
+        unsigned int exit_code;
+        unsigned int guest_ctx_id;
+        unsigned int live_threads;
+        unsigned int winstation;
+        unsigned int desktop;
+        unsigned short machine;
+        int is_child;
+        int armed;
+        int exiting;
+        int terminated;
+        unsigned long long peb;
+        struct horizon_guest_exited_thread *exited_threads;
+        struct horizon_server_object *next;
+    } process;
     union
     {
         struct horizon_server_object *thread_next;
@@ -3467,6 +3493,7 @@ struct horizon_server_object
     int mapping_is_session;
     struct horizon_pe_image_info mapping_image;
     unsigned int user_flags;
+    unsigned int thread_desktop;
     unsigned int desktop_winstation;
     unsigned int desktop_top_window;
     unsigned int desktop_msg_window;
@@ -3489,10 +3516,18 @@ struct horizon_server_object
     void *device_file;
 };
 
+struct horizon_guest_exited_thread
+{
+    void *thread_data;
+    struct horizon_guest_exited_thread *next;
+};
+
 struct horizon_server_handle_entry
 {
     unsigned int handle;
+    unsigned int owner_pid;
     unsigned int access;
+    unsigned int inherit;
     struct horizon_server_object *object;
     struct horizon_server_handle_entry *next;
     struct horizon_server_handle_entry **pprev;     /* what points at it in horizon_server_handles */
@@ -3502,6 +3537,18 @@ struct horizon_server_handle_entry
 static struct horizon_reg horizon_registry;
 
 static LONG horizon_server_next_handle = 0x100;
+static LONG horizon_server_next_pid = 0x100;
+static unsigned int horizon_server_root_pid;
+unsigned int horizon_guest_root_pid( void );
+
+unsigned int horizon_guest_root_pid( void )
+{
+    return __atomic_load_n( &horizon_server_root_pid, __ATOMIC_RELAXED );
+}
+
+extern int wine_nx_create_guest_winprocs( unsigned int pid ) __attribute__((weak));
+extern void wine_nx_destroy_guest_winprocs( unsigned int pid ) __attribute__((weak));
+static struct horizon_server_object *horizon_server_processes;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Pending selects and thread start gates sleep here, releasing the object lock;
  * each change that can signal an object wakes them. */
@@ -3821,6 +3868,8 @@ static void carafe_server_client_ended( unsigned int requests )
 static void horizon_sync_notify_object_locked( struct horizon_server_object *object, int satisfy );
 static void horizon_sync_notify_async_locked(void);
 static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object );
+static unsigned int horizon_server_find_io_object_for_pid_locked( unsigned int pid, unsigned int handle,
+                                                                  struct horizon_server_object **object );
 
 static void horizon_sync_notify_legacy_locked(void)
 {
@@ -5303,31 +5352,48 @@ static int horizon_server_sync_reply( struct horizon_server_connection *connecti
     return 0;
 }
 
+static unsigned int horizon_server_current_pid(void)
+{
+    if (horizon_server_current && horizon_server_current->pid)
+        return horizon_server_current->pid;
+    return horizon_server_root_pid;
+}
+
 static unsigned int horizon_server_alloc_handle(void)
 {
     return __sync_add_and_fetch( &horizon_server_next_handle, 4 );
 }
 
-static struct horizon_server_handle_entry **horizon_server_handle_bucket( unsigned int handle )
+static struct horizon_server_handle_entry **horizon_server_handle_bucket( unsigned int pid, unsigned int handle )
 {
-    return &horizon_server_handle_hash[(handle >> 2) & (HORIZON_SERVER_HANDLE_HASH_SIZE - 1)];
+    unsigned int key = (handle >> 2) ^ (pid * 2654435761u);
+    return &horizon_server_handle_hash[key & (HORIZON_SERVER_HANDLE_HASH_SIZE - 1)];
+}
+
+static struct horizon_server_handle_entry *horizon_server_find_handle_for_pid_locked( unsigned int pid,
+                                                                                     unsigned int handle )
+{
+    struct horizon_server_handle_entry *entry;
+
+    if (!pid) pid = horizon_server_root_pid;
+    for (entry = *horizon_server_handle_bucket( pid, handle ); entry; entry = entry->hash_next)
+        if (entry->handle == handle && entry->owner_pid == pid) return entry;
+
+    return NULL;
 }
 
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
 {
-    struct horizon_server_handle_entry *entry;
-
-    for (entry = *horizon_server_handle_bucket( handle ); entry; entry = entry->hash_next)
-        if (entry->handle == handle) return entry;
-
-    return NULL;
+    return horizon_server_find_handle_for_pid_locked( horizon_server_current_pid(), handle );
 }
 
 /* Adds an entry, its handle already set, to the list and the hash. */
 static void horizon_server_link_handle_locked( struct horizon_server_handle_entry *entry )
 {
-    struct horizon_server_handle_entry **bucket = horizon_server_handle_bucket( entry->handle );
+    struct horizon_server_handle_entry **bucket;
 
+    if (!entry->owner_pid) entry->owner_pid = horizon_server_current_pid();
+    bucket = horizon_server_handle_bucket( entry->owner_pid, entry->handle );
     if ((entry->next = horizon_server_handles)) entry->next->pprev = &entry->next;
     entry->pprev = &horizon_server_handles;
     horizon_server_handles = entry;
@@ -5338,7 +5404,7 @@ static void horizon_server_link_handle_locked( struct horizon_server_handle_entr
 
 static void horizon_server_unlink_handle_locked( struct horizon_server_handle_entry *entry )
 {
-    struct horizon_server_handle_entry **ptr = horizon_server_handle_bucket( entry->handle );
+    struct horizon_server_handle_entry **ptr = horizon_server_handle_bucket( entry->owner_pid, entry->handle );
 
     if ((*entry->pprev = entry->next)) entry->next->pprev = entry->pprev;
     while (*ptr != entry) ptr = &(*ptr)->hash_next;
@@ -5346,7 +5412,8 @@ static void horizon_server_unlink_handle_locked( struct horizon_server_handle_en
     if (entry->object) entry->object->handle_count--;
 }
 
-static struct horizon_server_handle_entry *horizon_server_create_handle_locked( int type )
+static struct horizon_server_handle_entry *horizon_server_create_handle_for_pid_locked( unsigned int owner_pid,
+                                                                                       int type )
 {
     struct horizon_server_object *object = calloc( 1, sizeof(*object) );
     struct horizon_server_handle_entry *entry = calloc( 1, sizeof(*entry) );
@@ -5359,6 +5426,7 @@ static struct horizon_server_handle_entry *horizon_server_create_handle_locked( 
     }
 
     entry->handle = horizon_server_alloc_handle();
+    entry->owner_pid = owner_pid ? owner_pid : horizon_server_current_pid();
     entry->object = object;
     horizon_server_link_handle_locked( entry );
 
@@ -5370,18 +5438,30 @@ static struct horizon_server_handle_entry *horizon_server_create_handle_locked( 
     return entry;
 }
 
-static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_locked(
-    struct horizon_server_object *object )
+static struct horizon_server_handle_entry *horizon_server_create_handle_locked( int type )
+{
+    return horizon_server_create_handle_for_pid_locked( horizon_server_current_pid(), type );
+}
+
+static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_pid_locked(
+    unsigned int owner_pid, struct horizon_server_object *object )
 {
     struct horizon_server_handle_entry *entry = calloc( 1, sizeof(*entry) );
 
     if (!entry) return NULL;
     entry->handle = horizon_server_alloc_handle();
+    entry->owner_pid = owner_pid ? owner_pid : horizon_server_current_pid();
     entry->object = object;
     object->refs++;
     if (object->type == HORIZON_SERVER_OBJECT_COMPLETION) object->completion_closed = 0;
     horizon_server_link_handle_locked( entry );
     return entry;
+}
+
+static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_locked(
+    struct horizon_server_object *object )
+{
+    return horizon_server_create_handle_for_object_pid_locked( horizon_server_current_pid(), object );
 }
 
 static void horizon_server_unlink_timer_locked( struct horizon_server_object *timer )
@@ -5525,6 +5605,24 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     }
     if (object->type == HORIZON_SERVER_OBJECT_TIMER) horizon_server_unlink_timer_locked( object );
     if (object->type == HORIZON_SERVER_OBJECT_DEVICE && carafeHidClose) carafeHidClose( object->device_file );
+    if (object->type == HORIZON_SERVER_OBJECT_PROCESS && object->process.is_child)
+    {
+        struct horizon_server_object **ptr;
+
+        while (object->process.exited_threads)
+        {
+            struct horizon_guest_exited_thread *next = object->process.exited_threads->next;
+            free( object->process.exited_threads );
+            object->process.exited_threads = next;
+        }
+        for (ptr = &horizon_server_processes; *ptr; ptr = &(*ptr)->process.next)
+        {
+            if (*ptr != object) continue;
+            *ptr = object->process.next;
+            object->process.next = NULL;
+            break;
+        }
+    }
     if (object->type == HORIZON_SERVER_OBJECT_THREAD)
     {
         struct horizon_server_object **ptr;
@@ -5617,67 +5715,95 @@ static int horizon_server_object_has_handles_locked( const struct horizon_server
     return 0;
 }
 
+static unsigned int horizon_server_close_handle_entry_locked( struct horizon_server_handle_entry *entry )
+{
+    struct horizon_server_object *object = entry->object;
+    unsigned int handle = entry->handle;
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+
+    horizon_server_unlink_handle_locked( entry );
+    if (object) horizon_sync_notify_object_locked( object, 0 );
+    /* What waits on a socket, pipe, or device that is closed ends, as wineserver ends it. */
+    if (object && (object->type == HORIZON_SERVER_OBJECT_SOCK ||
+                   object->type == HORIZON_SERVER_OBJECT_NAMED_PIPE ||
+                   object->type == HORIZON_SERVER_OBJECT_DEVICE) && horizon_asyncs.head &&
+        horizon_async_cancel_for_pid( &horizon_asyncs, entry->owner_pid, handle, 0, 0,
+                                      horizon_async_now(), 1 ))
+        horizon_sync_notify_async_locked();
+    /* server/completion.c's close_handle: closing a port's last handle
+     * abandons the waits on it. */
+    if (object && object->type == HORIZON_SERVER_OBJECT_COMPLETION &&
+        !horizon_server_object_has_handles_locked( object ))
+    {
+        object->completion_closed = 1;
+        horizon_sync_notify_object_locked( object, 1 );
+    }
+    if (object && object->reg_key)
+        horizon_reg_handle_closed( &horizon_registry, object->reg_key, handle );
+    if (object && object->refs && !--object->refs)
+    {
+        /* DeleteFileW opens with DELETE_ON_CLOSE, then closes. Defer until
+         * the last duplicate handle releases this file object. */
+        if (object->type == HORIZON_SERVER_OBJECT_FILE &&
+            ((object->file_options & 0x00001000u) || object->file_delete) && object->file_name)
+        {
+            int ret, error;
+            /* Horizon's filesystem cannot delete an open file. Release
+             * this object's descriptor before removing its path. */
+            if (object->file_fd != -1)
+            {
+                ret = close( object->file_fd );
+                object->file_fd = -1;
+                if (ret == -1) status = horizon_server_errno_status( errno );
+            }
+            ret = object->file_is_dir ? rmdir( object->file_name ) : unlink( object->file_name );
+            error = ret == -1 ? errno : 0;
+            if (error && error != ENOENT) status = horizon_server_errno_status( error );
+            horizon_trace( "[HZFILE] delete result=%d errno=%d", ret, error );
+            horizon_trace( "[HZFILE] delete-on-close path=%s status=%08x",
+                           object->file_name, status );
+        }
+        horizon_server_free_object( object );
+    }
+    free( entry );
+    return status;
+}
+
+/* A guest child process that ends closes every handle it still holds, as
+ * wineserver's process_killed does through close_process_handles. */
+static void horizon_server_close_all_handles_for_pid_locked( unsigned int pid )
+{
+    if (!pid || pid == horizon_server_root_pid) return;
+    for (;;)
+    {
+        struct horizon_server_handle_entry *entry;
+        struct horizon_server_handle_entry *victim = NULL;
+
+        for (entry = horizon_server_handles; entry; entry = entry->next)
+        {
+            if (entry->owner_pid == pid)
+            {
+                victim = entry;
+                break;
+            }
+        }
+        if (!victim) break;
+        horizon_server_close_handle_entry_locked( victim );
+    }
+}
+
 static unsigned int horizon_server_close_object_handle( unsigned int handle )
 {
     struct horizon_server_handle_entry *entry;
-    struct horizon_server_object *object;
-    unsigned int status = HORIZON_STATUS_SUCCESS;
+    unsigned int status = HORIZON_STATUS_INVALID_HANDLE;
 
     if (!handle) return HORIZON_STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if ((entry = horizon_server_find_handle_locked( handle )))
-    {
-        object = entry->object;
-        horizon_server_unlink_handle_locked( entry );
-        if (object) horizon_sync_notify_object_locked( object, 0 );
-        /* What waits on a socket, pipe, or device that is closed ends, as wineserver ends it. */
-        if (object && (object->type == HORIZON_SERVER_OBJECT_SOCK ||
-                       object->type == HORIZON_SERVER_OBJECT_NAMED_PIPE ||
-                       object->type == HORIZON_SERVER_OBJECT_DEVICE) && horizon_asyncs.head &&
-            horizon_async_cancel( &horizon_asyncs, handle, 0, 0, horizon_async_now(), 1 ))
-            horizon_sync_notify_async_locked();
-        /* server/completion.c's close_handle: closing a port's last handle
-         * abandons the waits on it. */
-        if (object && object->type == HORIZON_SERVER_OBJECT_COMPLETION &&
-            !horizon_server_object_has_handles_locked( object ))
-        {
-            object->completion_closed = 1;
-            horizon_sync_notify_object_locked( object, 1 );
-        }
-        if (object && object->reg_key)
-            horizon_reg_handle_closed( &horizon_registry, object->reg_key, handle );
-        if (object && object->refs && !--object->refs)
-        {
-            /* DeleteFileW opens with DELETE_ON_CLOSE, then closes. Defer until
-             * the last duplicate handle releases this file object. */
-            if (object->type == HORIZON_SERVER_OBJECT_FILE &&
-                ((object->file_options & 0x00001000u) || object->file_delete) && object->file_name)
-            {
-                int ret, error;
-                /* Horizon's filesystem cannot delete an open file. Release
-                 * this object's descriptor before removing its path. */
-                if (object->file_fd != -1)
-                {
-                    ret = close( object->file_fd );
-                    object->file_fd = -1;
-                    if (ret == -1) status = horizon_server_errno_status( errno );
-                }
-                ret = object->file_is_dir ? rmdir( object->file_name ) : unlink( object->file_name );
-                error = ret == -1 ? errno : 0;
-                if (error && error != ENOENT) status = horizon_server_errno_status( error );
-                horizon_trace( "[HZFILE] delete result=%d errno=%d", ret, error );
-                horizon_trace( "[HZFILE] delete-on-close path=%s status=%08x",
-                               object->file_name, status );
-            }
-            horizon_server_free_object( object );
-        }
-        free( entry );
-        pthread_mutex_unlock( &horizon_server_objects_mutex );
-        return status;
-    }
+        status = horizon_server_close_handle_entry_locked( entry );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
-    return HORIZON_STATUS_INVALID_HANDLE;
+    return status;
 }
 
 /* Generic mapping and implied rights from server/process.c. */
@@ -5712,12 +5838,31 @@ unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mas
     return status;
 }
 
-static unsigned int horizon_server_duplicate_object_handle( unsigned int handle, unsigned int access,
-                                                             unsigned int options, unsigned int *new_handle )
+static unsigned int horizon_server_resolve_process_pid_locked( unsigned int caller_pid, unsigned int process_handle )
 {
     struct horizon_server_handle_entry *entry;
+
+    if (!process_handle || process_handle == HORIZON_CURRENT_PROCESS_HANDLE)
+        return caller_pid ? caller_pid : horizon_server_root_pid;
+    entry = horizon_server_find_handle_for_pid_locked( caller_pid, process_handle );
+    if (!entry || !entry->object || entry->object->type != HORIZON_SERVER_OBJECT_PROCESS)
+        return 0;
+    if (entry->object->process.is_child)
+        return entry->object->process.pid;
+    return horizon_server_root_pid;
+}
+
+static unsigned int horizon_server_duplicate_object_handle_ex( unsigned int caller_pid,
+                                                               unsigned int src_process,
+                                                               unsigned int dst_process,
+                                                               unsigned int handle, unsigned int access,
+                                                               unsigned int attributes,
+                                                               unsigned int options, unsigned int *new_handle )
+{
+    struct horizon_server_handle_entry *entry = NULL;
     struct horizon_server_handle_entry *duplicate;
     unsigned int source_access = HORIZON_THREAD_ALL_ACCESS;
+    unsigned int src_pid, dst_pid;
 
     *new_handle = 0;
     if (!handle) return HORIZON_STATUS_INVALID_HANDLE;
@@ -5726,12 +5871,31 @@ static unsigned int horizon_server_duplicate_object_handle( unsigned int handle,
     if (!duplicate) return HORIZON_STATUS_NO_MEMORY;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
+    src_pid = horizon_server_resolve_process_pid_locked( caller_pid, src_process );
+    dst_pid = horizon_server_resolve_process_pid_locked( caller_pid, dst_process );
+    if (!src_pid || !dst_pid)
+    {
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        free( duplicate );
+        return HORIZON_STATUS_INVALID_HANDLE;
+    }
     if (handle == HORIZON_CURRENT_PROCESS_HANDLE)
     {
-        /* Process objects carry no state yet; a fresh one is equivalent. */
-        if ((entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_PROCESS )))
+        struct horizon_server_object *child = NULL;
+
+        if (src_pid != horizon_server_root_pid)
+        {
+            for (child = horizon_server_processes; child; child = child->process.next)
+                if (child->process.pid == src_pid) break;
+        }
+        if (child)
+            entry = horizon_server_create_handle_for_object_pid_locked( dst_pid, child );
+        else
+            entry = horizon_server_create_handle_for_pid_locked( dst_pid, HORIZON_SERVER_OBJECT_PROCESS );
+        if (entry)
         {
             entry->access = options & 2 ? HORIZON_PROCESS_ALL_ACCESS : horizon_process_map_access( access );
+            entry->inherit = !!(attributes & 2);
             *new_handle = entry->handle;
         }
         pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -5743,7 +5907,7 @@ static unsigned int horizon_server_duplicate_object_handle( unsigned int handle,
     {
         duplicate->object = horizon_server_current->thread;
     }
-    else if (!(entry = horizon_server_find_handle_locked( handle )))
+    else if (!(entry = horizon_server_find_handle_for_pid_locked( src_pid, handle )))
     {
         pthread_mutex_unlock( &horizon_server_objects_mutex );
         free( duplicate );
@@ -5756,13 +5920,18 @@ static unsigned int horizon_server_duplicate_object_handle( unsigned int handle,
     }
 
     if (duplicate->object->type == HORIZON_SERVER_OBJECT_THREAD)
-        duplicate->access = options & 2 /* DUPLICATE_SAME_ACCESS */ ? source_access :
-                                   horizon_thread_map_access( access );
+        duplicate->access = options & 2 ? source_access : horizon_thread_map_access( access );
     else if (duplicate->object->type == HORIZON_SERVER_OBJECT_PROCESS)
         duplicate->access = options & 2 ? source_access : horizon_process_map_access( access );
+    else
+        duplicate->access = options & 2 ? source_access : access;
     duplicate->handle = horizon_server_alloc_handle();
+    duplicate->owner_pid = dst_pid;
+    duplicate->inherit = !!(attributes & 2);
     duplicate->object->refs++;
     horizon_server_link_handle_locked( duplicate );
+    if ((options & 1) && entry)
+        horizon_server_close_handle_entry_locked( entry );
     *new_handle = duplicate->handle;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return HORIZON_STATUS_SUCCESS;
@@ -8017,6 +8186,7 @@ static int horizon_server_object_is_signaled( const struct horizon_server_object
         return horizon_completion_wait_signaled( object->wait_port ? &object->wait_port->completion : NULL,
                                                  object->wait_port && object->wait_port->completion_closed );
     case HORIZON_SERVER_OBJECT_PROCESS:
+        return object->process.is_child ? object->process.terminated : 1;
     case HORIZON_SERVER_OBJECT_RESERVE:
     case HORIZON_SERVER_OBJECT_KEYED_EVENT:
         return 1;
@@ -8112,16 +8282,74 @@ static void horizon_server_end_completion_wait_locked( struct horizon_server_con
     if (!--wait->refs) horizon_server_free_object( wait );
 }
 
+static void horizon_guest_process_finalize_locked( struct horizon_server_object *proc )
+{
+    struct horizon_guest_exited_thread *exited;
+    unsigned int ctx_id, child_pid;
+
+    if (!proc || !proc->process.is_child || proc->process.terminated) return;
+    child_pid = proc->process.pid;
+    ctx_id = proc->process.guest_ctx_id;
+    if (!ctx_id) return;
+    proc->process.guest_ctx_id = 0;
+    exited = proc->process.exited_threads;
+    proc->process.exited_threads = NULL;
+    proc->refs++;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+
+#ifndef HORIZON_STANDALONE_SYNTAX
+    {
+        extern void wine_nx_thread_join_and_free_guest_data( void *thread_data ) __attribute__((weak));
+        extern unsigned int wine_nx_virtual_release_guest_context( unsigned int ctx_id ) __attribute__((weak));
+
+        while (exited)
+        {
+            struct horizon_guest_exited_thread *next = exited->next;
+            if (&wine_nx_thread_join_and_free_guest_data && exited->thread_data)
+                wine_nx_thread_join_and_free_guest_data( exited->thread_data );
+            free( exited );
+            exited = next;
+        }
+        if (ctx_id && &wine_nx_virtual_release_guest_context)
+            wine_nx_virtual_release_guest_context( ctx_id );
+    }
+#else
+    while (exited)
+    {
+        struct horizon_guest_exited_thread *next = exited->next;
+        free( exited );
+        exited = next;
+    }
+#endif
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (wine_nx_destroy_guest_winprocs) wine_nx_destroy_guest_winprocs( child_pid );
+    horizon_server_close_all_handles_for_pid_locked( child_pid );
+    if (!proc->process.terminated)
+    {
+        proc->process.terminated = 1;
+        horizon_sync_notify_object_locked( proc, 0 );
+        horizon_server_signal_changed_locked();
+        if (proc->refs) proc->refs--;
+    }
+    if (!--proc->refs) horizon_server_free_object( proc );
+}
+
 /* The client's request pipe closed: it can no longer run Windows code. Mark it
  * terminated (waiters wake), abandon its mutexes and drop the connection's
  * reference. Callers hold horizon_server_objects_mutex. */
 static void horizon_server_end_thread_locked( struct horizon_server_connection *connection )
 {
     struct horizon_server_object *thread = connection->thread;
+    struct horizon_server_object *proc = NULL;
     struct horizon_server_handle_entry *entry;
+    unsigned int thread_pid;
+    unsigned int thread_exit_code;
 
     horizon_server_end_completion_wait_locked( connection );
     if (!thread) return;
+    thread_pid = thread->thread.pid;
+    thread_exit_code = thread->thread.exit_code;
     connection->thread = NULL;
     if (horizon_thread_mark_terminated( &thread->thread, horizon_server_now() ))
         horizon_server_running_threads--;
@@ -8136,6 +8364,25 @@ static void horizon_server_end_thread_locked( struct horizon_server_connection *
     horizon_sync_notify_object_locked( thread, 1 );
     horizon_server_signal_changed_locked();
     if (!--thread->refs) horizon_server_free_object( thread );
+
+    if (thread_pid && thread_pid != horizon_server_root_pid)
+    {
+        for (proc = horizon_server_processes; proc; proc = proc->process.next)
+            if (proc->process.pid == thread_pid) break;
+        if (proc && proc->process.is_child)
+        {
+            if (proc->process.live_threads) proc->process.live_threads--;
+            if (proc->process.armed && !proc->process.live_threads && !proc->process.terminated)
+            {
+                if (!proc->process.exiting)
+                {
+                    proc->process.exiting = 1;
+                    proc->process.exit_code = thread_exit_code;
+                }
+                horizon_guest_process_finalize_locked( proc );
+            }
+        }
+    }
 }
 
 static unsigned int horizon_server_signal_object_locked( unsigned int handle )
@@ -8227,6 +8474,7 @@ static int horizon_server_handle_init_first_thread( struct horizon_server_connec
     reply.session_id = 1;
     connection->pid = reply.pid;
     connection->tid = reply.tid;
+    __atomic_store_n( &horizon_server_root_pid, reply.pid, __ATOMIC_RELAXED );
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!connection->thread &&
@@ -8317,12 +8565,27 @@ static int horizon_server_handle_close_handle( struct horizon_server_connection 
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
-static int horizon_server_handle_set_handle_info( struct horizon_server_connection *connection )
+static int horizon_server_handle_set_handle_info( struct horizon_server_connection *connection,
+                                                  const unsigned char *message )
 {
+    const struct horizon_set_handle_info_request *request = (const void *)message;
     struct horizon_set_handle_info_reply reply;
+    struct horizon_server_handle_entry *entry;
 
     memset( &reply, 0, sizeof(reply) );
-    reply.header.error = HORIZON_STATUS_SUCCESS;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    entry = horizon_server_find_handle_for_pid_locked( connection->pid, request->handle );
+    if (!entry)
+    {
+        reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
+    }
+    else
+    {
+        reply.old_flags = entry->inherit ? 1 : 0;
+        if (request->mask & 1) entry->inherit = !!(request->flags & 1);
+        reply.header.error = HORIZON_STATUS_SUCCESS;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
@@ -8333,8 +8596,10 @@ static int horizon_server_handle_dup_handle( struct horizon_server_connection *c
     struct horizon_dup_handle_reply reply;
 
     memset( &reply, 0, sizeof(reply) );
-    reply.header.error = horizon_server_duplicate_object_handle( request->src_handle, request->access,
-                                                                request->options, &reply.handle );
+    reply.header.error = horizon_server_duplicate_object_handle_ex(
+        connection->pid, request->src_process, request->dst_process,
+        request->src_handle, request->access, request->attributes,
+        request->options, &reply.handle );
 
     TRACE( "Horizon server dup_handle src %08x -> %08x status %08x.\n",
            request->src_handle, reply.handle, reply.header.error );
@@ -8399,7 +8664,21 @@ static int horizon_server_handle_open_process( struct horizon_server_connection 
     struct horizon_server_handle_entry *entry;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (request->pid != connection->pid) reply.header.error = HORIZON_STATUS_INVALID_CID;
+    if (request->pid != connection->pid)
+    {
+        struct horizon_server_object *child = NULL;
+
+        for (child = horizon_server_processes; child; child = child->process.next)
+            if (child->process.pid == request->pid) break;
+        if (!child) reply.header.error = HORIZON_STATUS_INVALID_CID;
+        else if (!(entry = horizon_server_create_handle_for_object_locked( child )))
+            reply.header.error = HORIZON_STATUS_NO_MEMORY;
+        else
+        {
+            entry->access = horizon_process_map_access( request->access );
+            reply.handle = entry->handle;
+        }
+    }
     else if (!(entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_PROCESS )))
         reply.header.error = HORIZON_STATUS_NO_MEMORY;
     else
@@ -8409,6 +8688,396 @@ static int horizon_server_handle_open_process( struct horizon_server_connection 
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+static void horizon_guest_process_stop_threads_locked( unsigned int child_pid, unsigned int exclude_tid,
+                                                       unsigned int exit_code );
+
+static struct horizon_server_object *horizon_guest_process_find_locked( unsigned int child_pid )
+{
+    struct horizon_server_object *object;
+
+    if (!child_pid) return NULL;
+    for (object = horizon_server_processes; object; object = object->process.next)
+        if (object->process.pid == child_pid) return object;
+    return NULL;
+}
+
+static unsigned int *horizon_process_winstation_slot_locked( unsigned int pid )
+{
+    struct horizon_server_object *proc;
+
+    if (pid == horizon_server_root_pid) return &horizon_process_winstation;
+    proc = horizon_guest_process_find_locked( pid );
+    return proc ? &proc->process.winstation : NULL;
+}
+
+static unsigned int *horizon_process_desktop_slot_locked( unsigned int pid )
+{
+    struct horizon_server_object *proc;
+
+    if (pid == horizon_server_root_pid) return &horizon_thread_desktop;
+    proc = horizon_guest_process_find_locked( pid );
+    return proc ? &proc->process.desktop : NULL;
+}
+
+static unsigned int horizon_winstation_locked( unsigned int pid )
+{
+    unsigned int *slot = horizon_process_winstation_slot_locked( pid );
+    return slot ? *slot : 0;
+}
+
+static unsigned int horizon_desktop_locked( const struct horizon_server_connection *connection )
+{
+    unsigned int *slot;
+
+    if (connection && connection->thread && connection->thread->thread_desktop)
+        return connection->thread->thread_desktop;
+    slot = horizon_process_desktop_slot_locked( horizon_server_current_pid() );
+    return slot ? *slot : 0;
+}
+
+unsigned int horizon_guest_process_create( unsigned int parent_pid, unsigned int guest_ctx_id,
+                                           unsigned short machine, unsigned long long peb_addr,
+                                           unsigned int access, unsigned int *handle_out,
+                                           unsigned int *pid_out )
+{
+    struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *object;
+    unsigned int child_pid;
+
+    if (!handle_out || !pid_out) return HORIZON_STATUS_INVALID_PARAMETER;
+    *handle_out = 0;
+    *pid_out = 0;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!parent_pid) parent_pid = horizon_server_root_pid;
+    child_pid = (unsigned int)__sync_add_and_fetch( &horizon_server_next_pid, 4 );
+    if (child_pid == parent_pid || child_pid == horizon_server_root_pid || !child_pid)
+        child_pid = (unsigned int)__sync_add_and_fetch( &horizon_server_next_pid, 4 );
+    if (wine_nx_create_guest_winprocs && !wine_nx_create_guest_winprocs( child_pid ))
+    {
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        return HORIZON_STATUS_NO_MEMORY;
+    }
+    entry = horizon_server_create_handle_for_pid_locked( parent_pid, HORIZON_SERVER_OBJECT_PROCESS );
+    if (!entry)
+    {
+        if (wine_nx_destroy_guest_winprocs) wine_nx_destroy_guest_winprocs( child_pid );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        return HORIZON_STATUS_NO_MEMORY;
+    }
+
+    object = entry->object;
+    entry->access = horizon_process_map_access( access );
+    object->refs++;
+    object->process.pid = child_pid;
+    object->process.ppid = parent_pid;
+    object->process.exit_code = 0x00000103u;
+    object->process.guest_ctx_id = guest_ctx_id;
+    object->process.live_threads = 0;
+    object->process.machine = machine;
+    object->process.is_child = 1;
+    object->process.armed = 0;
+    object->process.exiting = 0;
+    object->process.terminated = 0;
+    object->process.peb = peb_addr;
+    object->process.exited_threads = NULL;
+    object->process.next = horizon_server_processes;
+    horizon_server_processes = object;
+
+    *handle_out = entry->handle;
+    *pid_out = child_pid;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return HORIZON_STATUS_SUCCESS;
+}
+
+static unsigned int horizon_guest_process_inherit_one_locked( unsigned int parent_pid, unsigned int child_pid,
+                                                              unsigned int handle, int require_exists )
+{
+    struct horizon_server_handle_entry *src, *dst;
+
+    if (!handle || handle == HORIZON_CURRENT_PROCESS_HANDLE || handle == HORIZON_CURRENT_THREAD_HANDLE)
+        return HORIZON_STATUS_SUCCESS;
+    if (horizon_server_find_handle_for_pid_locked( child_pid, handle ))
+        return HORIZON_STATUS_SUCCESS;
+    src = horizon_server_find_handle_for_pid_locked( parent_pid, handle );
+    if (!src) return require_exists ? HORIZON_STATUS_INVALID_HANDLE : HORIZON_STATUS_SUCCESS;
+    dst = calloc( 1, sizeof(*dst) );
+    if (!dst) return HORIZON_STATUS_NO_MEMORY;
+    dst->handle = src->handle;
+    dst->owner_pid = child_pid;
+    dst->access = src->access;
+    dst->inherit = src->inherit;
+    dst->object = src->object;
+    dst->object->refs++;
+    if (dst->object->type == HORIZON_SERVER_OBJECT_COMPLETION) dst->object->completion_closed = 0;
+    horizon_server_link_handle_locked( dst );
+    return HORIZON_STATUS_SUCCESS;
+}
+
+unsigned int horizon_guest_process_inherit_handles( unsigned int parent_pid, unsigned int child_pid,
+                                                    unsigned int process_flags,
+                                                    const unsigned int *handles, unsigned int handle_count,
+                                                    const unsigned int *std_handles, unsigned int std_count )
+{
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+    unsigned int i;
+    struct horizon_server_object *child;
+    unsigned int *desktop, station;
+
+    if (!child_pid || child_pid == horizon_server_root_pid) return HORIZON_STATUS_INVALID_PARAMETER;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!parent_pid) parent_pid = horizon_server_root_pid;
+    child = horizon_guest_process_find_locked( child_pid );
+    if (!child)
+    {
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        return HORIZON_STATUS_INVALID_PARAMETER;
+    }
+    station = horizon_winstation_locked( parent_pid );
+    desktop = horizon_process_desktop_slot_locked( parent_pid );
+    if (station && horizon_server_find_handle_for_pid_locked( parent_pid, station ))
+    {
+        status = horizon_guest_process_inherit_one_locked( parent_pid, child_pid, station, 1 );
+        if (!status) child->process.winstation = station;
+    }
+    if (!status && desktop && *desktop && horizon_server_find_handle_for_pid_locked( parent_pid, *desktop ))
+    {
+        status = horizon_guest_process_inherit_one_locked( parent_pid, child_pid, *desktop, 1 );
+        if (!status) child->process.desktop = *desktop;
+    }
+    if (status || !(process_flags & 0x00000004u))
+    {
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        return status;
+    }
+    if (handles && handle_count)
+    {
+        for (i = 0; i < handle_count; i++)
+        {
+            status = horizon_guest_process_inherit_one_locked( parent_pid, child_pid, handles[i], 1 );
+            if (status) break;
+        }
+    }
+    else
+    {
+        struct horizon_server_handle_entry *entry;
+        unsigned int count = 0, cap = 0;
+        unsigned int *list = NULL;
+
+        for (entry = horizon_server_handles; entry; entry = entry->next)
+        {
+            if (entry->owner_pid == parent_pid && entry->inherit)
+            {
+                if (count == cap)
+                {
+                    unsigned int next_cap = cap ? cap * 2 : 16;
+                    unsigned int *next_list = realloc( list, next_cap * sizeof(*next_list) );
+                    if (!next_list)
+                    {
+                        status = HORIZON_STATUS_NO_MEMORY;
+                        break;
+                    }
+                    list = next_list;
+                    cap = next_cap;
+                }
+                list[count++] = entry->handle;
+            }
+        }
+        for (i = 0; !status && i < count; i++)
+            status = horizon_guest_process_inherit_one_locked( parent_pid, child_pid, list[i], 0 );
+        free( list );
+        for (i = 0; !status && std_handles && i < std_count; i++)
+            status = horizon_guest_process_inherit_one_locked( parent_pid, child_pid, std_handles[i], 0 );
+    }
+
+    if (status)
+        horizon_server_close_all_handles_for_pid_locked( child_pid );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return status;
+}
+
+void horizon_guest_process_arm( unsigned int child_pid )
+{
+    struct horizon_server_object *proc;
+
+    if (!child_pid) return;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    proc = horizon_guest_process_find_locked( child_pid );
+    if (proc && proc->process.is_child)
+    {
+        proc->process.armed = 1;
+        if (!proc->process.live_threads && !proc->process.terminated)
+            horizon_guest_process_finalize_locked( proc );
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+
+void horizon_guest_process_destroy_failed( unsigned int child_pid, unsigned int exit_code )
+{
+    struct horizon_server_object *proc;
+
+    if (!child_pid) return;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_close_all_handles_for_pid_locked( child_pid );
+    proc = horizon_guest_process_find_locked( child_pid );
+    if (proc && proc->process.is_child)
+    {
+        if (wine_nx_destroy_guest_winprocs) wine_nx_destroy_guest_winprocs( child_pid );
+        proc->process.armed = 0;
+        proc->process.exiting = 1;
+        proc->process.guest_ctx_id = 0;
+        if (!proc->process.terminated)
+        {
+            proc->process.exit_code = exit_code;
+            proc->process.terminated = 1;
+            horizon_sync_notify_object_locked( proc, 0 );
+            horizon_server_signal_changed_locked();
+            if (!--proc->refs) horizon_server_free_object( proc );
+        }
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+
+int horizon_guest_process_queue_exited_thread( unsigned int child_pid, void *thread_data )
+{
+    struct horizon_server_object *proc;
+    struct horizon_guest_exited_thread *node;
+
+    if (!child_pid || !thread_data) return 0;
+    node = malloc( sizeof(*node) );
+    if (!node) return 0;
+    node->thread_data = thread_data;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    proc = horizon_guest_process_find_locked( child_pid );
+    if (!proc || !proc->process.is_child)
+    {
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        free( node );
+        return 0;
+    }
+    node->next = proc->process.exited_threads;
+    proc->process.exited_threads = node;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return 1;
+}
+
+int horizon_guest_process_is_exiting( unsigned int child_pid, unsigned int *exit_code_out )
+{
+    struct horizon_server_object *proc;
+    int exiting = 0;
+
+    if (!child_pid) return 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    proc = horizon_guest_process_find_locked( child_pid );
+    if (proc && proc->process.is_child && (proc->process.exiting || proc->process.terminated))
+    {
+        exiting = 1;
+        if (exit_code_out) *exit_code_out = proc->process.exit_code;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return exiting;
+}
+
+int horizon_guest_process_terminate_others( unsigned int child_pid, unsigned int exclude_tid,
+                                            unsigned int exit_code )
+{
+    struct horizon_server_object *proc;
+    int found = 0;
+
+    if (!child_pid) return 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    proc = horizon_guest_process_find_locked( child_pid );
+    if (proc && proc->process.is_child)
+    {
+        if (!proc->process.exiting)
+        {
+            proc->process.exiting = 1;
+            proc->process.exit_code = exit_code;
+        }
+        horizon_guest_process_stop_threads_locked( child_pid, exclude_tid, proc->process.exit_code );
+        found = 1;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return found;
+}
+
+int horizon_guest_process_begin_exit( unsigned int child_pid, unsigned int exclude_tid,
+                                      unsigned int exit_code )
+{
+    struct horizon_server_object *proc;
+    int found = 0;
+
+    if (!child_pid) return 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    proc = horizon_guest_process_find_locked( child_pid );
+    if (proc && proc->process.is_child)
+    {
+        proc->process.exiting = 1;
+        proc->process.exit_code = exit_code;
+        horizon_guest_process_stop_threads_locked( child_pid, exclude_tid, exit_code );
+        found = 1;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return found;
+}
+
+unsigned int horizon_guest_process_query( unsigned int caller_pid, unsigned int handle, unsigned int *pid_out,
+                                          unsigned int *ppid_out, unsigned int *exit_code_out,
+                                          unsigned long long *peb_out, unsigned short *machine_out )
+{
+    struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *object = NULL;
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!caller_pid) caller_pid = horizon_server_root_pid;
+    entry = horizon_server_find_handle_for_pid_locked( caller_pid, handle );
+    if (!entry) status = HORIZON_STATUS_INVALID_HANDLE;
+    else if (!entry->object || entry->object->type != HORIZON_SERVER_OBJECT_PROCESS ||
+             !entry->object->process.is_child)
+        status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    else object = entry->object;
+    if (!status)
+    {
+        if (pid_out) *pid_out = object->process.pid;
+        if (ppid_out) *ppid_out = object->process.ppid;
+        if (exit_code_out) *exit_code_out = object->process.exit_code;
+        if (peb_out) *peb_out = object->process.peb;
+        if (machine_out) *machine_out = object->process.machine;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return status;
+}
+
+int horizon_guest_process_terminate_handle( unsigned int caller_pid, unsigned int handle, unsigned int exit_code )
+{
+    struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *object = NULL;
+    int terminated = 0;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!caller_pid) caller_pid = horizon_server_root_pid;
+    entry = horizon_server_find_handle_for_pid_locked( caller_pid, handle );
+    if (entry && entry->object && entry->object->type == HORIZON_SERVER_OBJECT_PROCESS &&
+        entry->object->process.is_child)
+    {
+        object = entry->object;
+        if (!object->process.terminated)
+        {
+            object->process.exiting = 1;
+            object->process.exit_code = exit_code;
+            horizon_guest_process_stop_threads_locked( object->process.pid, 0, exit_code );
+            if (!object->process.live_threads)
+                horizon_guest_process_finalize_locked( object );
+        }
+        terminated = 1;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return terminated;
 }
 
 static int horizon_server_handle_open_named_object( struct horizon_server_connection *connection,
@@ -8621,7 +9290,7 @@ static int horizon_server_handle_get_process_winstation( struct horizon_server_c
 
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    reply.handle = horizon_process_winstation;
+    reply.handle = horizon_winstation_locked( connection->pid );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
@@ -8631,11 +9300,13 @@ static int horizon_server_handle_set_process_winstation( struct horizon_server_c
 {
     const struct horizon_set_process_winstation_request *request = (const void *)message;
     unsigned int status = HORIZON_STATUS_SUCCESS;
+    unsigned int *slot;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!horizon_server_find_handle_object_locked( request->handle, HORIZON_SERVER_OBJECT_WINSTATION ))
+    slot = horizon_process_winstation_slot_locked( connection->pid );
+    if (!slot || !horizon_server_find_handle_object_locked( request->handle, HORIZON_SERVER_OBJECT_WINSTATION ))
         status = HORIZON_STATUS_INVALID_HANDLE;
-    else horizon_process_winstation = request->handle;
+    else *slot = request->handle;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_status( connection->reply_fd, status );
 }
@@ -8738,7 +9409,7 @@ static int horizon_server_handle_set_winstation_monitors( struct horizon_server_
         memcpy( horizon_monitors, data, count * sizeof(struct horizon_monitor_info) );
         horizon_monitor_count = count;
     }
-    if (!(winstation = horizon_server_find_handle_object_locked( horizon_process_winstation,
+    if (!(winstation = horizon_server_find_handle_object_locked( horizon_winstation_locked( connection->pid ),
                                                                  HORIZON_SERVER_OBJECT_WINSTATION )))
         reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
     else
@@ -8767,7 +9438,7 @@ static unsigned int horizon_server_create_desktop_locked( const struct horizon_o
     unsigned int status;
 
     *handle = 0;
-    if (!horizon_process_winstation) return HORIZON_STATUS_INVALID_HANDLE;
+    if (!name->rootdir) return HORIZON_STATUS_INVALID_HANDLE;
     if (!name->name_len) return HORIZON_STATUS_INVALID_HANDLE;
 
     status = horizon_server_create_named_object_handle_locked( HORIZON_SERVER_OBJECT_DESKTOP, name, &entry );
@@ -8784,7 +9455,7 @@ static unsigned int horizon_server_create_desktop_locked( const struct horizon_o
         return status;
 
     entry->object->desktop_locator = locator;
-    entry->object->desktop_winstation = horizon_process_winstation;
+    entry->object->desktop_winstation = name->rootdir;
     entry->object->user_flags = flags;
     if (!horizon_input_desktop) horizon_input_desktop = entry->handle;
     return HORIZON_STATUS_SUCCESS;
@@ -8804,8 +9475,15 @@ static int horizon_server_handle_create_desktop( struct horizon_server_connectio
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!reply.header.error)
     {
-        name.rootdir = horizon_process_winstation;
-        reply.header.error = horizon_server_create_desktop_locked( &name, request->flags, &reply.handle );
+        struct horizon_server_object *winstation = horizon_server_find_handle_object_locked(
+            name.rootdir ? name.rootdir : horizon_winstation_locked( connection->pid ), HORIZON_SERVER_OBJECT_WINSTATION );
+
+        if (!winstation) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
+        else
+        {
+            name.rootdir = winstation->id;
+            reply.header.error = horizon_server_create_desktop_locked( &name, request->flags, &reply.handle );
+        }
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
@@ -8818,14 +9496,19 @@ static int horizon_server_handle_open_desktop( struct horizon_server_connection 
     const struct horizon_open_desktop_request *request = (const void *)message;
     struct horizon_winstation_handle_reply reply;
     struct horizon_object_name name;
+    struct horizon_server_object *winstation;
 
     memset( &reply, 0, sizeof(reply) );
     memset( &name, 0, sizeof(name) );
-    name.rootdir = request->winsta ? request->winsta : horizon_process_winstation;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    winstation = horizon_server_find_handle_object_locked(
+        request->winsta ? request->winsta : horizon_winstation_locked( connection->pid ), HORIZON_SERVER_OBJECT_WINSTATION );
+    name.rootdir = winstation ? winstation->id : 0;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
     name.name = data;
     name.name_len = data_size;
-    reply.header.error = horizon_server_open_named_object_handle( HORIZON_SERVER_OBJECT_DESKTOP,
-                                                                  &name, &reply.handle );
+    reply.header.error = name.rootdir ? horizon_server_open_named_object_handle( HORIZON_SERVER_OBJECT_DESKTOP,
+                                                                  &name, &reply.handle ) : HORIZON_STATUS_INVALID_HANDLE;
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
@@ -8874,7 +9557,7 @@ static int horizon_server_handle_get_thread_desktop( struct horizon_server_conne
     (void)request;
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    reply.handle = horizon_thread_desktop;
+    reply.handle = horizon_desktop_locked( connection );
     if (reply.handle &&
         (desktop = horizon_server_find_handle_object_locked( reply.handle, HORIZON_SERVER_OBJECT_DESKTOP )))
         reply.locator = desktop->desktop_locator;
@@ -8888,6 +9571,7 @@ static int horizon_server_handle_set_thread_desktop( struct horizon_server_conne
     const struct horizon_set_thread_desktop_request *request = (const void *)message;
     struct horizon_set_thread_desktop_reply reply;
     struct horizon_server_object *desktop;
+    unsigned int *slot;
 
     memset( &reply, 0, sizeof(reply) );
     (void)request;
@@ -8896,7 +9580,9 @@ static int horizon_server_handle_set_thread_desktop( struct horizon_server_conne
         reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
     else
     {
-        horizon_thread_desktop = request->handle;
+        if (connection->thread) connection->thread->thread_desktop = request->handle;
+        slot = horizon_process_desktop_slot_locked( connection->pid );
+        if (slot && !*slot) *slot = request->handle;
         reply.locator = desktop->desktop_locator;
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -9272,7 +9958,7 @@ static unsigned int horizon_server_create_window_locked( unsigned int parent_han
     struct horizon_user_class *class;
     struct horizon_shared_object *shared;
     struct horizon_obj_locator locator;
-    unsigned int desktop_handle = horizon_thread_desktop;
+    unsigned int desktop_handle = horizon_desktop_locked( horizon_server_current );
     unsigned int status, handle;
 
     *ret = NULL;
@@ -9866,7 +10552,7 @@ static int horizon_server_handle_get_window_list( struct horizon_server_connecti
     else if (request->desktop || !window)  /* top-level windows */
     {
         desktop = horizon_server_find_handle_object_locked( request->desktop ? request->desktop :
-                                                            horizon_thread_desktop,
+                                                            horizon_desktop_locked( connection ),
                                                             HORIZON_SERVER_OBJECT_DESKTOP );
         if (request->desktop && !desktop) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
         else if (desktop && desktop->desktop_top_window && !(request->desktop && request->children))
@@ -9880,7 +10566,7 @@ static int horizon_server_handle_get_window_list( struct horizon_server_connecti
     else
     {
         horizon_server_append_window_locked( window, request->tid, handles, &count, max_count );
-        desktop = horizon_server_find_handle_object_locked( horizon_thread_desktop,
+        desktop = horizon_server_find_handle_object_locked( horizon_desktop_locked( connection ),
                                                             HORIZON_SERVER_OBJECT_DESKTOP );
         if (desktop && desktop->desktop_top_window == window->handle &&
             (msg_window = horizon_server_find_window_locked( desktop->desktop_msg_window )))
@@ -12897,9 +13583,8 @@ static int horizon_server_handle_get_desktop_window( struct horizon_server_conne
     (void)message;
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!horizon_thread_desktop ||
-        !(desktop = horizon_server_find_handle_object_locked( horizon_thread_desktop,
-                                                              HORIZON_SERVER_OBJECT_DESKTOP )))
+    if (!(desktop = horizon_server_find_handle_object_locked( horizon_desktop_locked( connection ),
+                                                             HORIZON_SERVER_OBJECT_DESKTOP )))
         reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
     else
     {
@@ -13268,7 +13953,8 @@ static int horizon_server_handle_set_fd_name_info( struct horizon_server_connect
              * object (get_handle_fd lends it): it forgets it first, and asks
              * for the reopened one next time. */
             for (entry = horizon_server_handles; entry; entry = entry->next)
-                if (entry->object == object) horizon_client_forget_fd( entry->handle );
+                if (entry->owner_pid == horizon_server_root_pid && entry->object == object)
+                    horizon_client_forget_fd( entry->handle );
             close( object->file_fd );
             object->file_fd = -1;
         }
@@ -13874,9 +14560,31 @@ static int horizon_server_handle_new_thread( struct horizon_server_connection *c
     thread_connection->tid = __sync_add_and_fetch( &horizon_server_next_tid, 4 );
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if ((object = horizon_server_alloc_thread_locked( thread_connection->tid, connection->pid )) &&
+    if (request->process && request->process != HORIZON_CURRENT_PROCESS_HANDLE)
+    {
+        struct horizon_server_object *proc_obj = NULL;
+
+        if (!horizon_server_find_typed_object_locked( request->process, HORIZON_SERVER_OBJECT_PROCESS, &proc_obj ) &&
+            proc_obj && proc_obj->process.is_child)
+            thread_connection->pid = proc_obj->process.pid;
+    }
+    {
+        struct horizon_server_object *proc = horizon_guest_process_find_locked( thread_connection->pid );
+        if (proc && proc->process.is_child && (proc->process.exiting || proc->process.terminated))
+        {
+            pthread_mutex_unlock( &horizon_server_objects_mutex );
+            close( request_fd );
+            free( thread_connection );
+            reply.header.error = HORIZON_STATUS_ACCESS_DENIED;
+            return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+        }
+    }
+    if ((object = horizon_server_alloc_thread_locked( thread_connection->tid, thread_connection->pid )) &&
         (entry = horizon_server_create_handle_for_object_locked( object )))
     {
+        struct horizon_server_object *child_proc = horizon_guest_process_find_locked( thread_connection->pid );
+        if (child_proc && child_proc->process.is_child)
+            child_proc->process.live_threads++;
         object->refs++; /* the connection's reference, dropped when its pipe closes */
         object->thread.suspend = (request->flags & HORIZON_THREAD_CREATE_SUSPENDED) ? 1 : 0;
         object->thread.is_system = request->is_system;
@@ -14150,6 +14858,29 @@ static int horizon_server_handle_set_thread_context( struct horizon_server_conne
     return horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_NOT_SUPPORTED );
 }
 #endif
+
+static void horizon_guest_process_stop_threads_locked( unsigned int child_pid, unsigned int exclude_tid,
+                                                       unsigned int exit_code )
+{
+    struct horizon_server_object *thread;
+
+    for (thread = horizon_server_threads; thread; thread = thread->thread_next)
+    {
+        if (thread->thread.pid != child_pid || thread->thread.terminated) continue;
+        if (exclude_tid && thread->thread.tid == exclude_tid) continue;
+        horizon_thread_set_exit_code( &thread->thread, exit_code );
+        __atomic_store_n( &thread->ending, 1, __ATOMIC_RELEASE );
+        thread->thread.suspend = 0;
+#ifndef HORIZON_STANDALONE_SYNTAX
+        horizon_server_stop_request_locked( thread, HORIZON_STOP_END, HORIZON_STOP_SUSPEND, exit_code, NULL );
+        horizon_server_set_suspend_doorbell_locked( thread, 0 );
+        horizon_server_thaw_locked( thread );
+        horizon_server_release_locked( thread );
+        NtAlertThreadByThreadId( ULongToHandle( thread->thread.tid ) );
+#endif
+    }
+    horizon_server_signal_changed_locked();
+}
 
 static int horizon_server_handle_terminate_thread( struct horizon_server_connection *connection,
                                                    const unsigned char *message )
@@ -14578,16 +15309,22 @@ static unsigned int horizon_ws_sockaddr_from_unix_as( const struct sockaddr_in *
 }
 
 /* Look up an Afd handle and return its fd (or -1 before WINE_CREATE). */
-static unsigned int horizon_server_find_sock_locked( unsigned int handle,
+static unsigned int horizon_server_find_sock_for_pid_locked( unsigned int pid, unsigned int handle,
                                                      struct horizon_server_object **object )
 {
-    struct horizon_server_handle_entry *entry = horizon_server_find_handle_locked( handle );
+    struct horizon_server_handle_entry *entry = horizon_server_find_handle_for_pid_locked( pid, handle );
 
     *object = NULL;
     if (!entry) return HORIZON_STATUS_INVALID_HANDLE;
     if (entry->object->type != HORIZON_SERVER_OBJECT_SOCK) return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
     *object = entry->object;
     return HORIZON_STATUS_SUCCESS;
+}
+
+static unsigned int horizon_server_find_sock_locked( unsigned int handle,
+                                                     struct horizon_server_object **object )
+{
+    return horizon_server_find_sock_for_pid_locked( horizon_server_current_pid(), handle, object );
 }
 
 /* The family a socket was opened with, for the client's recvfrom, which
@@ -14650,6 +15387,7 @@ static struct horizon_async *horizon_server_async_create_locked( struct horizon_
     if (!(async = calloc( 1, sizeof(*async) ))) return NULL;
     async->id = horizon_async_new_id( &horizon_asyncs );
     async->owner_tid = connection->tid;
+    async->owner_pid = connection->pid;
     async->sock = data->handle;
     async->direction = direction;
     async->kind = kind;
@@ -14687,12 +15425,12 @@ static unsigned int horizon_sock_watch_generation;
 /* A socket accept() made, with what the listening one has: its blocking mode
  * and its WSAEventSelect, as server/sock.c's accept_socket gives it. */
 static struct horizon_server_handle_entry *horizon_server_accepted_sock_locked( struct horizon_server_object *listener,
-                                                                                int fd )
+                                                                                int fd, unsigned int pid )
 {
     struct horizon_server_handle_entry *entry;
     struct horizon_server_object *sock;
 
-    if (!(entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_SOCK ))) return NULL;
+    if (!(entry = horizon_server_create_handle_for_pid_locked( pid, HORIZON_SERVER_OBJECT_SOCK ))) return NULL;
     sock = entry->object;
     sock->file_access = listener->file_access;
     sock->file_options = listener->file_options;
@@ -14782,7 +15520,7 @@ static int horizon_sock_accept_async_locked( struct horizon_server_object *liste
     int fd;
 
     if (async->kind == HORIZON_ASYNC_ACCEPT_INTO &&
-        (horizon_server_find_sock_locked( async->accept_into, &target ) || target->file_fd == -1))
+        (horizon_server_find_sock_for_pid_locked( async->owner_pid, async->accept_into, &target ) || target->file_fd == -1))
     {
         horizon_async_ready( &horizon_asyncs, async, HORIZON_STATUS_INVALID_HANDLE, horizon_async_now() );
         return 1;
@@ -14799,7 +15537,7 @@ static int horizon_sock_accept_async_locked( struct horizon_server_object *liste
         if (async->kind == HORIZON_ASYNC_ACCEPT)
         {
             if (!(async->out = malloc( sizeof(handle) )) ||
-                !(entry = horizon_server_accepted_sock_locked( listener, fd )))
+                !(entry = horizon_server_accepted_sock_locked( listener, fd, async->owner_pid )))
             {
                 close( fd );
                 free( async->out );
@@ -14820,7 +15558,10 @@ static int horizon_sock_accept_async_locked( struct horizon_server_object *liste
         target->sock_bound = 1;
         target->sock_pending_events = 0;
         horizon_sock_watch_generation++;
-        horizon_client_forget_fd( async->accept_into );
+        /* Only the root process caches descriptors (server.c use_fd_cache). */
+        for (entry = horizon_server_handles; entry; entry = entry->next)
+            if (entry->owner_pid == horizon_server_root_pid && entry->object == target)
+                horizon_client_forget_fd( entry->handle );
         async->accepted = 1;
     }
     return horizon_sock_accept_output_locked( async, target );
@@ -14829,13 +15570,13 @@ static int horizon_sock_accept_async_locked( struct horizon_server_object *liste
 /* The operations waiting on one socket, oldest first in each direction: a
  * recv or send whose socket is ready goes to its thread to be done, an accept
  * is done here. Returns whether any became ready. */
-static int horizon_sock_poll_asyncs_locked( unsigned int handle, struct horizon_server_object *sock )
+static int horizon_sock_poll_asyncs_locked( unsigned int pid, unsigned int handle, struct horizon_server_object *sock )
 {
     int direction, changed = 0;
 
     for (direction = HORIZON_ASYNC_READ; direction <= HORIZON_ASYNC_WRITE; direction++)
     {
-        struct horizon_async *async = horizon_async_next_queued( &horizon_asyncs, handle, direction );
+        struct horizon_async *async = horizon_async_next_queued_for_pid( &horizon_asyncs, pid, handle, direction );
         struct horizon_server_object *target;
         struct pollfd pfd;
 
@@ -14844,7 +15585,7 @@ static int horizon_sock_poll_asyncs_locked( unsigned int handle, struct horizon_
         /* AcceptEx that asked for the first data waits for it on the socket
          * the connection went into. */
         if (async->kind == HORIZON_ASYNC_ACCEPT_INTO && async->accepted &&
-            !horizon_server_find_sock_locked( async->accept_into, &target ))
+            !horizon_server_find_sock_for_pid_locked( async->owner_pid, async->accept_into, &target ))
             pfd.fd = target->file_fd;
         if (pfd.fd == -1) continue;
         pfd.events = direction == HORIZON_ASYNC_READ ? POLLIN : POLLOUT;
@@ -14894,7 +15635,8 @@ static int horizon_sock_poll_all_asyncs_locked(void)
 {
     struct horizon_server_object *sock;
     struct horizon_async *async;
-    unsigned int handles[64], count = 0, i;
+    struct { unsigned int pid, handle; } objects[64];
+    unsigned int count = 0, i;
     unsigned long long now = horizon_async_now();
     int changed = 0;
 
@@ -14907,13 +15649,18 @@ static int horizon_sock_poll_all_asyncs_locked(void)
             changed = 1;
             continue;
         }
-        if (count == ARRAY_SIZE(handles)) continue;
-        for (i = 0; i < count; i++) if (handles[i] == async->sock) break;
-        if (i == count) handles[count++] = async->sock;
+        if (count == ARRAY_SIZE(objects)) continue;
+        for (i = 0; i < count; i++)
+            if (objects[i].pid == async->owner_pid && objects[i].handle == async->sock) break;
+        if (i == count)
+        {
+            objects[count].pid = async->owner_pid;
+            objects[count++].handle = async->sock;
+        }
     }
     for (i = 0; i < count; i++)
-        if (!horizon_server_find_io_object_locked( handles[i], &sock ) && sock->file_fd != -1 &&
-            horizon_sock_poll_asyncs_locked( handles[i], sock ))
+        if (!horizon_server_find_io_object_for_pid_locked( objects[i].pid, objects[i].handle, &sock ) &&
+            sock->file_fd != -1 && horizon_sock_poll_asyncs_locked( objects[i].pid, objects[i].handle, sock ))
             changed = 1;
     return changed;
 }
@@ -16016,7 +16763,7 @@ static unsigned int horizon_sock_ioctl_accept( struct horizon_server_connection 
         else if ((fd = accept( listener->file_fd, NULL, NULL )) != -1)
         {
             fcntl( fd, F_SETFL, O_NONBLOCK );
-            if ((entry = horizon_server_accepted_sock_locked( listener, fd )))
+            if ((entry = horizon_server_accepted_sock_locked( listener, fd, connection->pid )))
             {
                 memcpy( out, &entry->handle, sizeof(entry->handle) );
                 *out_size = sizeof(entry->handle);
@@ -16844,7 +17591,7 @@ static int horizon_server_handle_cancel_async( struct horizon_server_connection 
     unsigned int status = HORIZON_STATUS_NOT_FOUND;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (horizon_async_cancel( &horizon_asyncs, request->handle, request->iosb,
+    if (horizon_async_cancel_for_pid( &horizon_asyncs, connection->pid, request->handle, request->iosb,
                               request->only_thread ? connection->tid : 0, horizon_async_now(), 0 ))
     {
         status = HORIZON_STATUS_SUCCESS;
@@ -17425,7 +18172,7 @@ static void horizon_server_remove_image_view_locked( unsigned int pid, unsigned 
 
     for (ptr = &horizon_image_views; (view = *ptr); ptr = &view->next)
     {
-        if (view->pid != pid || view->base != base) continue;
+        if ((pid && view->pid != pid) || view->base != base) continue;
         *ptr = view->next;
         if (!--view->mapping->refs) horizon_server_free_object( view->mapping );
         free( view );
@@ -17476,8 +18223,13 @@ static int horizon_server_handle_map_image_view( struct horizon_server_connectio
         entry->object->mapping_image.map_size = request->size;
         entry->object->mapping_image.entry_point = request->entry;
         entry->object->mapping_image.machine = request->machine;
-        if (request->machine != horizon_process_machine && request->machine != HORIZON_IMAGE_FILE_MACHINE_ARM64)
-            status = HORIZON_STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
+        {
+            struct horizon_server_object *proc = horizon_guest_process_find_locked( connection->pid );
+            unsigned short expected_machine = (proc && proc->process.is_child)
+                ? proc->process.machine : horizon_process_machine;
+            if (request->machine != expected_machine && request->machine != HORIZON_IMAGE_FILE_MACHINE_ARM64)
+                status = HORIZON_STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
+        }
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
@@ -17565,23 +18317,37 @@ static int horizon_server_handle_map_view( struct horizon_server_connection *con
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
-static int horizon_server_handle_unmap_view( struct horizon_server_connection *connection,
-                                             const unsigned char *message )
+static void horizon_server_unmap_view_locked( unsigned int pid, unsigned long long base )
 {
-    const struct horizon_unmap_view_request *request = (const void *)message;
     struct horizon_section_view **ptr, *view;
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    horizon_server_remove_session_view_locked( request->base );
-    horizon_server_remove_image_view_locked( connection->pid, request->base );
+    horizon_server_remove_session_view_locked( base );
+    horizon_server_remove_image_view_locked( pid, base );
     for (ptr = &horizon_section_views; (view = *ptr); ptr = &view->next)
     {
-        if (view->base != request->base) continue;
+        if (view->base != base) continue;
         *ptr = view->next;
         horizon_memfile_unref( view->memfile );
         free( view );
         break;
     }
+}
+
+void horizon_guest_unmap_view( unsigned long long base );
+void horizon_guest_unmap_view( unsigned long long base )
+{
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_unmap_view_locked( 0, base );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+
+static int horizon_server_handle_unmap_view( struct horizon_server_connection *connection,
+                                             const unsigned char *message )
+{
+    const struct horizon_unmap_view_request *request = (const void *)message;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_unmap_view_locked( connection->pid, request->base );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_SUCCESS );
 }
@@ -17868,6 +18634,28 @@ static int horizon_server_handle_query_completion( struct horizon_server_connect
     if (reply.header.error == HORIZON_STATUS_SUCCESS) reply.depth = port->completion.depth;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+/* The I/O objects of one guest process: the socket poller serves them all,
+ * and has no current process of its own. */
+static unsigned int horizon_server_find_io_object_for_pid_locked( unsigned int pid, unsigned int handle,
+                                                                  struct horizon_server_object **object )
+{
+    struct horizon_server_handle_entry *entry = horizon_server_find_handle_for_pid_locked( pid, handle );
+
+    *object = NULL;
+    if (!entry || !entry->object) return HORIZON_STATUS_INVALID_HANDLE;
+    switch (entry->object->type)
+    {
+    case HORIZON_SERVER_OBJECT_FILE:
+    case HORIZON_SERVER_OBJECT_SOCK:
+    case HORIZON_SERVER_OBJECT_NSI:
+    case HORIZON_SERVER_OBJECT_NAMED_PIPE:
+    case HORIZON_SERVER_OBJECT_DEVICE:
+        *object = entry->object;
+        return HORIZON_STATUS_SUCCESS;
+    }
+    return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
 }
 
 static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object )
@@ -18543,6 +19331,7 @@ static int horizon_sync_queue_locked( struct horizon_sync_waiter *waiter )
         case HORIZON_SERVER_OBJECT_TIMER:
         case HORIZON_SERVER_OBJECT_DEVICE:
         case HORIZON_SERVER_OBJECT_THREAD:
+        case HORIZON_SERVER_OBJECT_PROCESS:
         case HORIZON_SERVER_OBJECT_MSG_QUEUE:
         case HORIZON_SERVER_OBJECT_COMPLETION:
             break;
@@ -19334,7 +20123,7 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             status = horizon_server_handle_close_handle( connection, message );
             break;
         case HORIZON_REQ_SET_HANDLE_INFO:
-            status = horizon_server_handle_set_handle_info( connection );
+            status = horizon_server_handle_set_handle_info( connection, message );
             break;
         case HORIZON_REQ_DUP_HANDLE:
             status = horizon_server_handle_dup_handle( connection, message );

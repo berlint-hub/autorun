@@ -80,6 +80,8 @@ static struct horizon_server_object desktop;
 static struct horizon_atom_entry message_atom = {32770};
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned horizon_thread_desktop = 5, desktop_pid, message_pid;
+/* The root process's desktop, as horizon_desktop_locked answers for it (Carafe 0189). */
+static unsigned horizon_desktop_locked(const struct horizon_server_connection *c) { (void)c; return horizon_thread_desktop; }
 static WND main_win = {0x10020}, child_win = {0x10038}, popup_win = {0x10020};
 static void *horizon_server_find_handle_object_locked(unsigned h, int t) { return &desktop; }
 static void *horizon_server_find_atom_name_locked(const unsigned char *n, unsigned len) { return &message_atom; }

@@ -1019,6 +1019,7 @@ static NTSTATUS create_cross_process_work_list( WOW64INFO *wow64info )
 static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **context )
 {
     PEB32 *peb32;
+    static WOW64INFO wow64info_storage;
     HMODULE module;
     UNICODE_STRING str = RTL_CONSTANT_STRING( L"ntdll.dll" );
     SYSTEM_BASIC_INFORMATION info;
@@ -1032,7 +1033,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     highest_user_address = (ULONG_PTR)info.HighestUserAddress;
     default_zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
     NtQueryInformationProcess( GetCurrentProcess(), ProcessWow64Information, &peb32, sizeof(peb32), NULL );
-    wow64info = (WOW64INFO *)(peb32 + 1);
+    wow64info = &wow64info_storage;
     wow64info->NativeSystemPageSize = 0x1000;
     wow64info->NativeMachineType    = native_machine;
     wow64info->EmulatedMachineType  = current_machine;
@@ -1083,7 +1084,13 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     *p__wine_syscall_dispatcher = PtrToUlong( pBTCpuGetBopCode() );
     *p__wine_unix_call_dispatcher = PtrToUlong( p__wine_get_unix_opcode() );
 
-    if (wow64info->CpuFlags & WOW64_CPUFLAGS_SOFTWARE) create_cross_process_work_list( wow64info );
+#ifdef __aarch64__
+    if (!__wine_switch_cpu_dll)
+#endif
+    {
+        if (wow64info->CpuFlags & WOW64_CPUFLAGS_SOFTWARE) create_cross_process_work_list( wow64info );
+        if (peb32) *(WOW64INFO *)(peb32 + 1) = *wow64info;
+    }
 
     if (current_machine == IMAGE_FILE_MACHINE_I386)
     {
@@ -1104,10 +1111,35 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
  */
 static NTSTATUS thread_init(void)
 {
+    /* A guest child's first thread enters the child's own x86 ntdll, which the
+     * runtime names in the last two TLS slots. The CPU DLL keeps its own state
+     * in those slots (FEX: its entry context and control word), so they are
+     * taken and cleared before it sets the thread up. */
+    ULONG child_ldr = PtrToUlong( NtCurrentTeb()->TlsSlots[WOW64_TLS_MAX_NUMBER - 1] );
+    HMODULE child_ntdll = NtCurrentTeb()->TlsSlots[WOW64_TLS_MAX_NUMBER - 2];
     NTSTATUS status;
 
+    NtCurrentTeb()->TlsSlots[WOW64_TLS_MAX_NUMBER - 1] = NULL;
+    NtCurrentTeb()->TlsSlots[WOW64_TLS_MAX_NUMBER - 2] = NULL;
     NtCurrentTeb32()->WOW32Reserved = PtrToUlong( pBTCpuGetBopCode() );
-    NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO] = wow64info;
+    if (NtCurrentTeb32()->Peb)
+    {
+        PEB32 *peb32 = ULongToPtr( NtCurrentTeb32()->Peb );
+        WOW64INFO *child_info = (WOW64INFO *)(peb32 + 1);
+        if (!child_info->NativeSystemPageSize)
+        {
+            *child_info = *wow64info;
+#ifdef __aarch64__
+            if (__wine_switch_cpu_dll && (child_info->CpuFlags & WOW64_CPUFLAGS_SOFTWARE) &&
+                (status = create_cross_process_work_list( child_info ))) return status;
+            if (__wine_switch_cpu_dll && pBTCpuFlushInstructionCache2)
+                pBTCpuFlushInstructionCache2( NULL, 0 );
+#endif
+        }
+        NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO] = child_info;
+    }
+    else
+        NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO] = wow64info;
     if (pBTCpuThreadInit) pBTCpuThreadInit();
 
     /* update initial context to jump to 32-bit LdrInitializeThunk (cf. 32-bit call_init_thunk) */
@@ -1128,8 +1160,15 @@ static NTSTATUS thread_init(void)
             *(--stack) = 0;
             *(--stack) = PtrToUlong( ctx_ptr );
             *(--stack) = 0xdeadbabe;
+            if (child_ntdll)
+            {
+                ULONG *child_sys = RtlFindExportedRoutineByName( child_ntdll, "__wine_syscall_dispatcher" );
+                ULONG *child_unix = RtlFindExportedRoutineByName( child_ntdll, "__wine_unix_call_dispatcher" );
+                if (child_sys) *child_sys = PtrToUlong( pBTCpuGetBopCode() );
+                if (child_unix) *child_unix = PtrToUlong( p__wine_get_unix_opcode() );
+            }
             ctx.Esp = PtrToUlong( stack );
-            ctx.Eip = pLdrSystemDllInitBlock->pLdrInitializeThunk;
+            ctx.Eip = child_ldr ? child_ldr : pLdrSystemDllInitBlock->pLdrInitializeThunk;
             if ((status = pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx ))) return status;
         }
         break;
@@ -1537,13 +1576,25 @@ NTSTATUS WINAPI Wow64KiUserCallbackDispatcher( ULONG id, void *args, ULONG len,
 /**********************************************************************
  *           Wow64LdrpInitialize  (wow64.@)
  */
-void WINAPI Wow64LdrpInitialize( CONTEXT *context )
+static NTSTATUS init_process_once(void)
 {
     static RTL_RUN_ONCE init_done;
+
+    return RtlRunOnceExecuteOnce( &init_done, process_init, NULL, NULL );
+}
+
+#ifdef __aarch64__
+NTSTATUS WINAPI __wine_switch_init_wow64_process(void)
+{
+    return init_process_once();
+}
+#endif
+
+void WINAPI Wow64LdrpInitialize( CONTEXT *context )
+{
     NTSTATUS status;
 
-    RtlRunOnceExecuteOnce( &init_done, process_init, NULL, NULL );
-    if ((status = thread_init()))
+    if ((status = init_process_once()) || (status = thread_init()))
     {
         ERR( "CPU thread initialization failed, status %#lx\n", status );
         RtlRaiseStatus( status );
@@ -1617,7 +1668,10 @@ void WINAPI Wow64PassExceptionToGuest( EXCEPTION_POINTERS *ptrs )
  */
 void WINAPI Wow64ProcessPendingCrossProcessItems(void)
 {
-    CROSS_PROCESS_WORK_LIST *list = (void *)wow64info->CrossProcessWorkList;
+    /* The list is the one of this thread's process: thread_init points the
+     * slot at the WOW64INFO of its PEB32, where the list was made. */
+    WOW64INFO *info = NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO];
+    CROSS_PROCESS_WORK_LIST *list = (void *)(info ? info : wow64info)->CrossProcessWorkList;
     CROSS_PROCESS_WORK_ENTRY *entry;
     BOOLEAN flush = FALSE;
     UINT next;

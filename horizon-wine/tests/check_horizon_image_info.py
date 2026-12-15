@@ -57,7 +57,11 @@ struct horizon_server_object
 {{
     struct horizon_pe_image_info mapping_image;
     unsigned int type, mapping_has_image, refs;
+    struct {{ int is_child; unsigned short machine; }} process;
 }};
+/* Carafe 0152: a guest child maps images of its own machine; the program here
+ * is the root, which has no process object of that kind. */
+static struct horizon_server_object *horizon_guest_process_find_locked( unsigned int pid ) {{ (void)pid; return NULL; }}
 static unsigned short horizon_process_machine = HORIZON_IMAGE_FILE_MACHINE_I386;
 static unsigned int horizon_server_errno_status( int error ) {{ return 0xc0000000u | (unsigned int)error; }}
 {block('static unsigned int horizon_server_read_exact_at(')}

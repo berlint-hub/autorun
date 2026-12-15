@@ -54,6 +54,7 @@ struct horizon_server_object {
     int type, file_fd, file_peer_fd, completion_closed;
     struct horizon_server_object *thread_next;
     struct horizon_thread_state thread;
+    struct { unsigned pid; int is_child; struct horizon_server_object *next; } process;  /* Carafe 0147 */
 };
 ''' + structures + r'''
 struct horizon_server_connection { int reply_fd; unsigned pid; struct horizon_server_object *thread; };
@@ -64,6 +65,20 @@ static struct horizon_server_handle_entry *horizon_server_handles;
 static struct horizon_server_handle_entry *horizon_server_handle_hash[HORIZON_SERVER_HANDLE_HASH_SIZE];
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned next_handle = 0x100;
+/* The program is the root process; guest children are on horizon_server_processes. */
+static unsigned horizon_server_root_pid = 1;
+static struct horizon_server_object *horizon_server_processes;
+/* Closing a duplicate's source (DUPLICATE_CLOSE_SOURCE), as horizon_server_close_object_handle does
+ * for these objects, which hold no descriptor. */
+static void horizon_server_unlink_handle_locked(struct horizon_server_handle_entry *entry);
+static unsigned horizon_server_close_handle_entry_locked(struct horizon_server_handle_entry *entry) {
+    horizon_server_unlink_handle_locked(entry);
+    entry->object->refs--;
+    free(entry);
+    return 0;
+}
+/* Only the root caches descriptors (Carafe 0173); the program here is the root. */
+static BOOL use_fd_cache(void) { return TRUE; }
 static ULONG_PTR horizon_get_system_affinity_mask(void) { return 7; }
 static unsigned horizon_server_alloc_handle(void) { return next_handle += 4; }
 static union generic_reply wire_reply;
@@ -91,17 +106,22 @@ static unsigned server_queue_process_apc(HANDLE handle, const union apc_call *ca
 }
 '''
 helpers = '\n'.join(block(source, name) for name in (
+    'static unsigned int horizon_server_current_pid(',
     'static struct horizon_server_handle_entry **horizon_server_handle_bucket(',
+    'static struct horizon_server_handle_entry *horizon_server_find_handle_for_pid_locked(',
     'static struct horizon_server_handle_entry *horizon_server_find_handle_locked(',
     'static void horizon_server_link_handle_locked(',
     'static void horizon_server_unlink_handle_locked(',
+    'static struct horizon_server_handle_entry *horizon_server_create_handle_for_pid_locked(',
     'static struct horizon_server_handle_entry *horizon_server_create_handle_locked(',
+    'static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_pid_locked(',
     'static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_locked(',
     'static unsigned int horizon_server_find_typed_object_locked(',
     'static struct horizon_server_object *horizon_server_get_thread_locked(',
     'static unsigned int horizon_process_map_access(',
     'unsigned int horizon_query_process_affinity(',
-    'static unsigned int horizon_server_duplicate_object_handle(',
+    'static unsigned int horizon_server_resolve_process_pid_locked(',
+    'static unsigned int horizon_server_duplicate_object_handle_ex(',
     'static struct horizon_server_object *horizon_server_find_handle_object_locked(',
     'static unsigned int horizon_server_compare_object_handles(',
     'static int horizon_server_handle_dup_handle(',
@@ -330,11 +350,21 @@ static void test_next_thread(void) {
     entry = horizon_server_create_handle_for_object_locked(&process);
     process_handle = wine_server_ptr_handle(entry->handle);
     assert(NtGetNextThread(NtCurrentProcess(), process_handle, 0, 0, 0, &next) == STATUS_OBJECT_TYPE_MISMATCH);
+    /* Handles are a process's own (Carafe 0147): pid 2 does not see pid 1's,
+     * and its own handle of a process enumerates none of pid 1's threads. */
     connection.pid = 2;
+    assert(NtGetNextThread(process_handle, 0, 0, 0, 0, &next) == STATUS_INVALID_HANDLE);
+    horizon_server_unlink_handle_locked(entry);
+    entry->object->refs--;
+    free(entry);
+    entry = horizon_server_create_handle_for_object_locked(&process);
+    assert(entry->owner_pid == 2);
+    process_handle = wine_server_ptr_handle(entry->handle);
     assert(NtGetNextThread(process_handle, 0, 0, 0, 0, &next) == STATUS_NO_MORE_ENTRIES);
     horizon_server_unlink_handle_locked(entry);
     entry->object->refs--;
     free(entry);
+    connection.pid = 1;
     for (i = 0; i < 3; i++) {
         entry = horizon_server_find_handle_locked(wine_server_obj_handle(handles[i]));
         horizon_server_unlink_handle_locked(entry);
