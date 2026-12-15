@@ -3024,6 +3024,17 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
         }
         SERVER_END_REQ;
 
+#ifdef __SWITCH__
+        /* Carafe: Windows never reports an empty region. When the server has no
+         * committed range for this view (it does not know the view, or refuses the
+         * offset), describe the rest of the view from the page bits, as for views
+         * without SEC_RESERVE, so a VirtualQuery walk keeps moving. */
+        if (!size && offset < view->size)
+        {
+            size = min( view->size - offset, max_size );
+            return get_vprot_range_size( base, size, vprot_mask, vprot );
+        }
+#endif
         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
     }
     else size = min( view->size - offset, max_size );
@@ -4006,6 +4017,13 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     {
         base = wine_server_get_ptr( image_info->base );
         if ((ULONG_PTR)base != image_info->base) base = NULL;
+#ifdef __SWITCH__
+        /* Carafe: wineserver gives every DYNAMIC_BASE DLL a high map address before it
+         * is mapped; the Horizon server does not. Without one, Wine's own x86 DLLs
+         * (all linked at 0x10000000) took 0x10000000 first, which programs expect to
+         * be free as on Windows. Place them top-down instead. */
+        if (top_down && image_info->machine == IMAGE_FILE_MACHINE_I386) base = NULL;
+#endif
     }
 #ifdef __SWITCH__
     horizon_trace( "[IV] map_image_view size=0x%lx map_addr=0x%llx base=0x%llx try_base=%p top_down=%d",
