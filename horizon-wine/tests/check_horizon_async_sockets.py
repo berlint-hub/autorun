@@ -51,8 +51,11 @@ select = definition('horizon_server_handle_select')
 assert select.index('horizon_server_async_result_locked') < select.index('for (;;)')
 assert select.index('horizon_server_async_apc_locked') < select.index('HORIZON_SELECT_ALERTABLE')
 assert select.index('horizon_server_signal_object_locked') < select.index('horizon_server_async_apc_locked')
-# Closing a socket cancels what waits on it; the ioctl handler tells what ends at once.
-assert 'horizon_async_cancel( &horizon_asyncs, handle' in definition('horizon_server_close_object_handle')
+# Closing a socket cancels what waits on it, in the process that held the
+# handle; the ioctl handler tells what ends at once.
+assert 'horizon_server_close_handle_entry_locked' in definition('horizon_server_close_object_handle')
+assert 'horizon_async_cancel_for_pid( &horizon_asyncs, entry->owner_pid, handle' in \
+    definition('horizon_server_close_handle_entry_locked')
 ioctl = definition('horizon_server_handle_ioctl')
 assert 'horizon_server_ioctl_start' in ioctl and 'horizon_server_ioctl_done' in ioctl
 for code in ('LISTEN', 'WINE_ACCEPT', 'WINE_ACCEPT_INTO', 'WINE_SET_SO_REUSEADDR', 'WINE_SET_TCP_NODELAY'):
@@ -144,8 +147,15 @@ struct horizon_server_object
     struct { unsigned int tid; } thread;
     struct horizon_server_object *thread_next;
 };
-struct horizon_server_handle_entry { unsigned int handle; struct horizon_server_object *object; };
-struct horizon_server_connection { unsigned int tid; int reply_fd; };
+struct horizon_server_handle_entry
+{
+    unsigned int handle, owner_pid;
+    struct horizon_server_object *object;
+    struct horizon_server_handle_entry *next;
+};
+/* The program's own connections are the root process's: pid 0 here, which
+ * the lookups below take for the root, as horizon_server_find_handle_for_pid_locked does. */
+struct horizon_server_connection { unsigned int tid; int reply_fd; unsigned int pid; };
 
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct horizon_async_list horizon_asyncs;
@@ -154,6 +164,8 @@ static struct horizon_server_object *horizon_server_threads;
 static struct horizon_server_object objects[32];
 static struct horizon_server_handle_entry entries[32];
 static unsigned int next_handle = 1;
+static unsigned int horizon_server_root_pid;
+static struct horizon_server_handle_entry *horizon_server_handles;
 static unsigned int horizon_sock_watch_generation;
 static unsigned long long fake_now = 1000000;
 static int woken, freed, forgotten[8], nforgotten;
@@ -189,18 +201,28 @@ static void horizon_sync_notify_object_locked(struct horizon_server_object *o, i
 static void horizon_server_free_object( struct horizon_server_object *object ) { (void)object; freed++; }
 static void horizon_client_forget_fd( unsigned int handle ) { forgotten[nforgotten++] = handle; }
 
-static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
+static struct horizon_server_handle_entry *horizon_server_find_handle_for_pid_locked( unsigned int pid,
+                                                                                     unsigned int handle )
 {
     if (!handle || handle >= next_handle || !entries[handle].object) return NULL;
+    if (entries[handle].owner_pid != pid) return NULL;
     return &entries[handle];
 }
 
-static struct horizon_server_handle_entry *horizon_server_create_handle_locked( int type )
+static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
+{
+    return horizon_server_find_handle_for_pid_locked( horizon_server_root_pid, handle );
+}
+
+static struct horizon_server_handle_entry *horizon_server_create_handle_for_pid_locked( unsigned int pid, int type )
 {
     unsigned int handle = next_handle++;
 
     entries[handle].handle = handle;
+    entries[handle].owner_pid = pid;
     entries[handle].object = &objects[handle];
+    entries[handle].next = horizon_server_handles;
+    horizon_server_handles = &entries[handle];
     memset( &objects[handle], 0, sizeof(objects[handle]) );
     objects[handle].type = type;
     objects[handle].refs = 1;
@@ -208,15 +230,32 @@ static struct horizon_server_handle_entry *horizon_server_create_handle_locked( 
     return &entries[handle];
 }
 
-static unsigned int horizon_server_find_sock_locked( unsigned int handle, struct horizon_server_object **object )
+static struct horizon_server_handle_entry *horizon_server_create_handle_locked( int type )
 {
-    struct horizon_server_handle_entry *entry = horizon_server_find_handle_locked( handle );
+    return horizon_server_create_handle_for_pid_locked( horizon_server_root_pid, type );
+}
+
+static unsigned int horizon_server_find_sock_for_pid_locked( unsigned int pid, unsigned int handle,
+                                                             struct horizon_server_object **object )
+{
+    struct horizon_server_handle_entry *entry = horizon_server_find_handle_for_pid_locked( pid, handle );
 
     *object = NULL;
     if (!entry) return HORIZON_STATUS_INVALID_HANDLE;
     if (entry->object->type != HORIZON_SERVER_OBJECT_SOCK) return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
     *object = entry->object;
     return HORIZON_STATUS_SUCCESS;
+}
+
+static unsigned int horizon_server_find_sock_locked( unsigned int handle, struct horizon_server_object **object )
+{
+    return horizon_server_find_sock_for_pid_locked( horizon_server_root_pid, handle, object );
+}
+
+static unsigned int horizon_server_find_io_object_for_pid_locked( unsigned int pid, unsigned int handle,
+                                                                  struct horizon_server_object **object )
+{
+    return horizon_server_find_sock_for_pid_locked( pid, handle, object );
 }
 
 static unsigned int horizon_server_find_io_object_locked( unsigned int handle, struct horizon_server_object **object )
@@ -316,7 +355,7 @@ static int poll_ready( unsigned int handle )
 
     for (i = 0; i < 200; i++)
     {
-        if (horizon_sock_poll_asyncs_locked( handle, entries[handle].object )) return 1;
+        if (horizon_sock_poll_asyncs_locked( entries[handle].owner_pid, handle, entries[handle].object )) return 1;
         usleep( 1000 );
     }
     return 0;
@@ -368,7 +407,7 @@ int main( void )
     async = horizon_async_find_user( &horizon_asyncs, 0xa1 );
     assert( async && async->state == HORIZON_ASYNC_QUEUED && async->pending && async->port == port );
     assert( port->refs == 3 );
-    assert( !horizon_sock_poll_asyncs_locked( listener_h, listener ) );
+    assert( !horizon_sock_poll_asyncs_locked( horizon_server_root_pid, listener_h, listener ) );
     client = connect_to( &listen_addr, &client_port );
     assert( poll_ready( listener_h ) );
     assert( async->state == HORIZON_ASYNC_READY && async->status == HORIZON_STATUS_ALERTED );
@@ -406,7 +445,7 @@ int main( void )
     assert( async->id && async->state == HORIZON_ASYNC_DIRECT && !entries[event_h].object->signaled );
     async->state = HORIZON_ASYNC_QUEUED;   /* set_async_direct_result( STATUS_PENDING ) */
     async->pending = 1;
-    assert( !horizon_sock_poll_asyncs_locked( target_h, entries[target_h].object ) );
+    assert( !horizon_sock_poll_asyncs_locked( horizon_server_root_pid, target_h, entries[target_h].object ) );
     assert( send( client, "hello", 5, 0 ) == 5 );
     assert( poll_ready( target_h ) );
     apc = horizon_server_async_apc_locked( &owner, call );
@@ -458,7 +497,7 @@ int main( void )
     async->pending = 1;
     assert( send( client, "dev", 3, 0 ) == 3 );
     usleep( 20000 );
-    assert( !horizon_sock_poll_asyncs_locked( target_h, entries[target_h].object ) );
+    assert( !horizon_sock_poll_asyncs_locked( horizon_server_root_pid, target_h, entries[target_h].object ) );
     assert( async->state == HORIZON_ASYNC_QUEUED && !async->out );
     horizon_async_remove( &horizon_asyncs, async );
     horizon_server_async_free_locked( async );
@@ -486,7 +525,7 @@ int main( void )
     async = horizon_async_find_user( &horizon_asyncs, 0xe1 );
     client2 = connect_to( &listen_addr, &client_port );
     usleep( 20000 );
-    assert( !horizon_sock_poll_asyncs_locked( listener_h, listener ) );
+    assert( !horizon_sock_poll_asyncs_locked( horizon_server_root_pid, listener_h, listener ) );
     assert( async->accepted && async->state == HORIZON_ASYNC_QUEUED && nforgotten == 2 );
     assert( send( client2, "ABCDEFGHIJ", 10, 0 ) == 10 );
     assert( poll_ready( listener_h ) );
@@ -800,7 +839,7 @@ int main( void )
         assert( !horizon_server_handle_set_async_direct_result( &owner, (unsigned char *)&result ) );
         {
             unsigned int generation = horizon_sock_watch_generation;
-            struct horizon_server_handle_entry *accepted = horizon_server_accepted_sock_locked( sock, dup(sock->file_fd) );
+            struct horizon_server_handle_entry *accepted = horizon_server_accepted_sock_locked( sock, dup(sock->file_fd), horizon_server_root_pid );
             assert( accepted && accepted->object->sock_rcvtimeo == 0xffffffff && accepted->object->sock_sndtimeo == 25 );
             /* It may have the listener's WSAEventSelect: the poller walks again. */
             assert( horizon_sock_watch_generation != generation );

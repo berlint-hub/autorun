@@ -168,7 +168,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
         wait_suspend( &resume );
         context = &resume;
     }
-    if (is_arm64ec())
+    if (is_arm64ec() && (!NtCurrentTeb() || !NtCurrentTeb()->WowTebOffset))
     {
         void *start, *end;
 
@@ -378,6 +378,9 @@ void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
 }
 
+static __thread const TEB *child_exception_teb;
+static __thread void *child_exception_dispatcher;
+
 NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_RECORD *rec, CONTEXT *context )
 {
     struct
@@ -391,10 +394,16 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     ULONG_PTR stack;
     SIZE_T written;
     NTSTATUS status;
+    extern void *wine_nx_wow64_exception_dispatcher;
+    void *dispatcher = pKiUserExceptionDispatcher;
 
     C_ASSERT( offsetof(typeof(frame), rec) == 0x3b0 );
     C_ASSERT( sizeof(frame) == 0x470 );
-    if (!data || !data->teb || !rec || !context || !pKiUserExceptionDispatcher ||
+    if (data && data->teb && data->teb->WowTebOffset && is_arm64ec())
+        dispatcher = __atomic_load_n( &wine_nx_wow64_exception_dispatcher, __ATOMIC_ACQUIRE );
+    else if (data && child_exception_teb && data->teb == child_exception_teb)
+        dispatcher = child_exception_dispatcher;
+    if (!data || !data->teb || !rec || !context || !dispatcher ||
         (context->ContextFlags & CONTEXT_ARM64_FULL) != CONTEXT_ARM64_FULL)
         return STATUS_INVALID_PARAMETER;
     if (context->Sp < sizeof(frame) + 16) return STATUS_INVALID_ADDRESS;
@@ -421,7 +430,7 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
         if (written != sizeof(frame)) return STATUS_PARTIAL_COPY;
     }
     resume.Sp = stack;
-    resume.Pc = (ULONG_PTR)pKiUserExceptionDispatcher;
+    resume.Pc = (ULONG_PTR)dispatcher;
     resume.X18 = (ULONG_PTR)data->teb;
     return signal_set_full_context( &resume );
 }
@@ -617,6 +626,39 @@ void signal_init_process( TEB *teb )
 
 /* Installed by the opt-in runtime after native WoW64 initialization. */
 void (*wine_nx_wow64_thread_start)( PRTL_THREAD_START_ROUTINE, void *, BOOL, TEB * );
+BOOL (*wine_nx_child_thread_start)( PRTL_THREAD_START_ROUTINE, void *, BOOL, TEB * );
+
+void DECLSPEC_NORETURN wine_nx_start_arm64ec_child_thread( PRTL_THREAD_START_ROUTINE entry, void *arg,
+                                                           BOOL suspend, TEB *teb,
+                                                           void *ldr_init, void *rtl_user_thread_start,
+                                                           void *exception_dispatcher )
+{
+    extern void horizon_continue_context( const CONTEXT *context );
+    CONTEXT initial = {0}, *saved;
+
+    child_exception_dispatcher = exception_dispatcher;
+    child_exception_teb = teb;
+    wine_nx_set_active_pe_teb( teb );
+    initial.ContextFlags = CONTEXT_ARM64_FULL;
+    initial.X0 = (ULONG_PTR)entry;
+    initial.X1 = (ULONG_PTR)arg;
+    initial.X18 = (ULONG_PTR)teb;
+    initial.Sp = (ULONG_PTR)teb->Tib.StackBase & ~(ULONG_PTR)15;
+    initial.Pc = (ULONG_PTR)rtl_user_thread_start;
+    if (suspend)
+    {
+        initial.ContextFlags |= CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
+        wait_suspend( &initial );
+        initial.ContextFlags = CONTEXT_ARM64_FULL;
+    }
+    saved = (CONTEXT *)(initial.Sp & ~(ULONG_PTR)15) - 1;
+    *saved = initial;
+    initial.Sp = (ULONG_PTR)saved;
+    initial.X0 = (ULONG_PTR)saved;
+    initial.Pc = (ULONG_PTR)ldr_init;
+    horizon_continue_context( &initial );
+    for (;;) sleep( 3600 );
+}
 
 void DECLSPEC_NORETURN wine_nx_start_arm64ec_thread( PRTL_THREAD_START_ROUTINE entry, void *arg,
                                                   BOOL suspend, TEB *teb )
@@ -650,6 +692,8 @@ void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, voi
 {
     BOOL suspend = get_thread_data()->suspend;
 
+    if (wine_nx_child_thread_start && wine_nx_child_thread_start( entry, arg, suspend, teb ))
+        for (;;) sleep( 3600 );
     if (is_arm64ec()) wine_nx_start_arm64ec_thread( entry, arg, suspend, teb );
     if (get_wow_teb( teb ))
     {

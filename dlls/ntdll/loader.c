@@ -4398,7 +4398,7 @@ static WINE_MODREF *wine_nx_build_main_module( const UNICODE_STRING *nt_name )
     void *module = NtCurrentTeb()->Peb->ImageBaseAddress;
 
     NtQueryInformationProcess( GetCurrentProcess(), ProcessImageInformation, &info, sizeof(info), NULL );
-    if (info.Machine == IMAGE_FILE_MACHINE_I386)
+    if (info.Machine == IMAGE_FILE_MACHINE_I386 || NtCurrentTeb()->WowTebOffset)
     {
         /* The native loader records the guest image without rewriting PE32
          * headers or binding its imports using ARM64 thunks. */
@@ -4454,7 +4454,7 @@ NTSTATUS wine_nx_loader_bootstrap( const UNICODE_STRING *main_nt_name )
 }
 
 /* Load only native modules here. The x86 ntdll loader owns guest imports/TLS. */
-NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, void **initialize, BOOL fex )
+NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, void **initialize, void **initialize_process, BOOL fex )
 {
     const WCHAR *names[] = { L"ntdll.dll", L"wow64.dll", L"wow64win.dll",
                             fex ? L"libwow64fex.dll" : L"winebox64.dll" };
@@ -4481,6 +4481,11 @@ NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, void **initialize,
         *native_ntdll = loaded[0]->ldr.DllBase;
         *initialize = RtlFindExportedRoutineByName( loaded[1]->ldr.DllBase, "Wow64LdrpInitialize" );
         if (!*initialize) status = STATUS_PROCEDURE_NOT_FOUND;
+        if (initialize_process)
+        {
+            *initialize_process = RtlFindExportedRoutineByName( loaded[1]->ldr.DllBase, "__wine_switch_init_wow64_process" );
+            if (!*initialize_process) status = STATUS_PROCEDURE_NOT_FOUND;
+        }
         {
             void **prepare = RtlFindExportedRoutineByName( loaded[0]->ldr.DllBase, "pWow64PrepareForException" );
             void *prepare_fn = RtlFindExportedRoutineByName( loaded[1]->ldr.DllBase, "Wow64PrepareForException" );

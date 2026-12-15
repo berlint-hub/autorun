@@ -2,7 +2,9 @@
 """Exercise the actual Horizon close handler with host files and a handle fixture,
 and the handle table it goes through: the list and hash of
 horizon_server_link_handle_locked, horizon_server_unlink_handle_locked and
-horizon_server_find_handle_locked."""
+horizon_server_find_handle_locked. Handles belong to a guest process (Carafe
+0147): one number in two processes is two handles, and a guest process that
+ends closes what it holds and nothing of the root's."""
 from pathlib import Path
 import re
 import subprocess
@@ -56,13 +58,16 @@ fixture = r'''
 /* Closing a socket ends what waits on it (check_horizon_async_sockets.py); no socket here. */
 static struct { void *head; } horizon_asyncs;
 static unsigned long long horizon_async_now(void) { return 0; }
-static unsigned horizon_async_cancel(void *list, unsigned sock, unsigned long long iosb, unsigned tid,
-                                     unsigned long long now, int closing) {
-    (void)list; (void)sock; (void)iosb; (void)tid; (void)now; (void)closing; return 0; }
+static unsigned horizon_async_cancel_for_pid(void *list, unsigned pid, unsigned sock, unsigned long long iosb,
+                                             unsigned tid, unsigned long long now, int closing) {
+    (void)list; (void)pid; (void)sock; (void)iosb; (void)tid; (void)now; (void)closing; return 0; }
 #define horizon_trace(...) ((void)0)
 struct horizon_server_object { unsigned refs, type, file_options, handle_count; char *file_name; int file_is_dir, file_fd, file_delete, completion_closed; void *reg_key; };
-struct horizon_server_handle_entry { unsigned handle; struct horizon_server_object *object; struct horizon_server_handle_entry *next, **pprev, *hash_next; };
+struct horizon_server_handle_entry { unsigned handle, owner_pid; struct horizon_server_object *object; struct horizon_server_handle_entry *next, **pprev, *hash_next; };
 static struct horizon_server_handle_entry *horizon_server_handles;
+static unsigned horizon_server_root_pid = 0x20;
+static unsigned current_pid = 0x20;
+static unsigned horizon_server_current_pid(void) { return current_pid; }
 ''' + hash_table + r'''
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int horizon_registry;
@@ -82,6 +87,7 @@ static int checked_unlink(const char *path) {
 '''
 helpers = '\n'.join(function(name) for name in (
     'static struct horizon_server_handle_entry **horizon_server_handle_bucket(',
+    'static struct horizon_server_handle_entry *horizon_server_find_handle_for_pid_locked(',
     'static struct horizon_server_handle_entry *horizon_server_find_handle_locked(',
     'static void horizon_server_link_handle_locked(',
     'static void horizon_server_unlink_handle_locked(',
@@ -106,11 +112,12 @@ static unsigned check_table(void)
 
     for (e = horizon_server_handles; e; pprev = &e->next, e = e->next, count++) {
         assert(e->pprev == pprev);
-        assert(horizon_server_find_handle_locked(e->handle) == e);
+        assert(horizon_server_find_handle_for_pid_locked(e->owner_pid, e->handle) == e);
     }
     for (i = 0; i < HORIZON_SERVER_HANDLE_HASH_SIZE; i++)
         for (e = horizon_server_handle_hash[i]; e; e = e->hash_next, bucketed++)
-            assert((struct horizon_server_handle_entry **)&horizon_server_handle_hash[i] == horizon_server_handle_bucket(e->handle));
+            assert((struct horizon_server_handle_entry **)&horizon_server_handle_hash[i] ==
+                   horizon_server_handle_bucket(e->owner_pid, e->handle));
     assert(count == bucketed);
     return count;
 }
@@ -149,12 +156,46 @@ static void stress_table(void)
     for (i = 0; i < SLOTS; i++) if (live[i]) { horizon_server_unlink_handle_locked(live[i]); free(live[i]); }
     assert(!horizon_server_handles && check_table() == 0 && !object.handle_count);
 }
+
 '''
 tests = r'''
+/* A child's handle 4 and the root's handle 4 are two entries; the child's end
+ * closes its own and leaves the root's. */
+static void per_process_handles(void)
+{
+    struct horizon_server_object *root_obj = calloc(1, sizeof(*root_obj)), *child_obj = calloc(1, sizeof(*child_obj));
+    struct horizon_server_handle_entry *root_h = calloc(1, sizeof(*root_h)), *child_h = calloc(1, sizeof(*child_h));
+    struct horizon_server_handle_entry *child_h2 = calloc(1, sizeof(*child_h2));
+
+    root_obj->refs = 1; root_obj->file_fd = -1;
+    child_obj->refs = 2; child_obj->file_fd = -1;
+    root_h->handle = 4; root_h->object = root_obj; horizon_server_link_handle_locked(root_h);
+    assert(root_h->owner_pid == 0x20);
+    current_pid = 0x40;
+    child_h->handle = 4; child_h->object = child_obj; horizon_server_link_handle_locked(child_h);
+    child_h2->handle = 8; child_h2->object = child_obj; horizon_server_link_handle_locked(child_h2);
+    assert(child_h->owner_pid == 0x40);
+    assert(horizon_server_find_handle_locked(4) == child_h);
+    assert(horizon_server_find_handle_for_pid_locked(0x20, 4) == root_h);
+    assert(horizon_server_find_handle_for_pid_locked(0, 4) == root_h);
+    assert(!horizon_server_find_handle_for_pid_locked(0x20, 8));
+    current_pid = 0x20;
+    assert(horizon_server_find_handle_locked(4) == root_h);
+    assert(check_table() == 3);
+    horizon_server_close_all_handles_for_pid_locked(0x40);
+    assert(check_table() == 1 && horizon_server_find_handle_locked(4) == root_h);
+    /* The root's own handles are never closed this way. */
+    horizon_server_close_all_handles_for_pid_locked(0x20);
+    horizon_server_close_all_handles_for_pid_locked(0);
+    assert(check_table() == 1);
+    assert(!horizon_server_close_object_handle(4) && check_table() == 0);
+}
+
 int main(void)
 {
     char path[] = "/tmp/wine-nx-delete-XXXXXX";
     stress_table();
+    per_process_handles();
     int fd = mkstemp(path); assert(fd >= 0); close(fd);
     setup(path, 0, 0, 1);
     assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == 0);
@@ -169,13 +210,15 @@ int main(void)
     setup(path, 0x1000, 1, 1);
     assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == -1);
     assert(check_table() == 0);
-    puts("Horizon close: handle table under random opens and closes, normal close, final duplicate deletion, error propagation and directory deletion passed");
+    puts("Horizon close: handle table under random opens and closes, handles of each guest process, normal close, final duplicate deletion, error propagation and directory deletion passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='wine-nx-delete-test-') as tmp:
     c = Path(tmp) / 'test.c'
     exe = Path(tmp) / 'test'
     c.write_text('#include <sys/stat.h>\n' + fixture + helpers + setup +
+                 function('static unsigned int horizon_server_close_handle_entry_locked(') + '\n' +
+                 function('static void horizon_server_close_all_handles_for_pid_locked(') + '\n' +
                  function('static unsigned int horizon_server_close_object_handle(') + '\n' + tests)
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

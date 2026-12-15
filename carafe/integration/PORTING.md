@@ -79,7 +79,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 5 | Carafe's FEX and DXVK patches, dxwrapper, Wine Mono, WinRT classes, and with them `carafe_fex_stats.c`, the FEX and DXVK options and the five missing menu rows | FEX for 32-bit programs and DXVK: **done**, downloaded from this repository's releases. The rest is open, see below |
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
-| 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | Groups 1, 2 and 3 **done**; group 5 follows, tried on a console first |
+| 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | All four groups **done**; group 5 not yet tried on a console |
 
 ### Stage 1, done
 
@@ -713,7 +713,7 @@ taken one at a time:
 | 1. FEX, DXVK and small runtime fixes | FEX `0028`, `0029`; DXVK `0015`; `0197`, `0198`, `0205`, `0206`, `0207` | **done**, below |
 | 2. Windows and input | `0178` to `0184` (painting child controls), `0186`, `0208` to `0212` (`WM_SHOWWINDOW`, `AttachThreadInput`, `WindowFromPoint`, mouse messages to other threads' child windows, `GetAsyncKeyState`'s pressed bit for mouse buttons) | **done**, below |
 | 3. Files, logs, pipes | `0139`, `0140`, `0181` (directory masks, Wine's name rules, resuming an enumeration), `0141`, `0142`, `0143` (the `NUL` device), `0187` (a byte budget for the logs), `0188` (overlapped named pipes) | **done**, below; `0142` and `0188` not needed |
-| 5. Programs that start other programs | `0144` to `0196`, Wine DLL patches `0006` to `0009`, FEX `0024` to `0026` | next: some 50 patches through ntdll, the loader, WoW64 and FEX, and rebuilt DLLs |
+| 5. Programs that start other programs | `0144` to `0196`, Wine DLL patches `0006` to `0009`, FEX `0024` to `0026` | **done**, below; `0177` and parts of `0152` not needed |
 
 Not taken: `0199` and `0200` (the arrow over Vulkan swapchains: this fork
 draws it already, `vulkan.c` `want_mode == 2`), `0201` to `0204` (gyro aiming;
@@ -791,6 +791,70 @@ an entry that did not fit comes again; the end; a restart; a mask), and
 `check_resource_forks.py` follows the listing's new shape, and the harnesses
 of `check_horizon_byte_pipes.py`, `check_horizon_thread_fds.py` and
 `check_lent_file_fds.py` know the new fields. Not run on a console.
+
+Group 5 runs a program a Windows program starts (`CreateProcess`) inside the
+runtime, as Carafe's decision 69 has it: the Switch has no `fork`, and here
+every `NtCreateUserProcess` ended at `fork()` and failed. The child gets a
+process id, a memory context of its own, a handle table and its first thread,
+for its machine (x86 through WoW64, or ARM64EC); parent and child share the
+Horizon process and the in-process server, which hands inherited handles over
+and closes what the child holds when it ends. Carafe tried it with its Probe
+workers, which reached their first step; nothing more is known of it there.
+
+| Patches | Where | What |
+|---|---|---|
+| `0144` | `process.c` | `NtCreateUserProcess`, `NtTerminateProcess` and `NtQueryInformationProcess` for a guest child, through the runtime |
+| `0145`, `0159`, `0167`, `0171`, `0174`, `0194` | `virtual.c` | A guest memory context for each child: views are the context's, unmapped before it is deleted, checked against their owner, and FEX code a child made goes with it |
+| `0146`, `0153`, `0154`, `0156`, `0160`, `0161`, `0168`, `0172`, `0192` | `runtime.c` | Loading the child's image and its own x86 `ntdll`, WoW64 set up on demand for the first x86 child (`__wine_switch_init_wow64_process`), its first thread started for its machine |
+| `0147`, `0164`, `0170`, `0175`, `0176`, `0189` | `horizon.c` | Process objects, handles owned by a process (one number in two processes is two handles), asyncs and sockets of a process, its window station and desktop, and its cleanup; `0152` checks a mapped image against the child's machine |
+| `0148`, `0157`, `0166`, `0149`, `0158`, `0169`, `0150`, `0151` | `unix/loader.c`, `signal_arm64.c`, `thread.c`, `system.c` | The child's `ntdll`, its entry and exception dispatcher, its threads and machine |
+| `0155`, `0191` | `dlls/ntdll/loader.c` | The WoW64 bootstrap of a child; this file is built into the runtime here (`horizon-wine/CMakeLists.txt`), under `__SWITCH__`, so no DLL changes |
+| `0162`, `0163`, `0165` | `win32u` | Built-in window procedures for each process |
+| `0173` | `server.c` | Only the root process caches descriptors by handle: a child's handle numbers are its own |
+| `0190`, `0196` | `env.c` | The current guest's process id; NLS mapped under the guest's address limit |
+| `0193`, `0195` | `fex_unix.c` | FEX's ARM64EC code owned by a guest, and its engine's memory allocated outside any child (`WINE_NX_FEX_ENGINE_VIEW`) |
+| Wine `0006` to `0009` | `dlls/wow64` | A child's first thread enters its own `LdrInitializeThunk` and gets its own `WOW64INFO`; the shared process init is exported. Rebuilt `wow64.dll` in the DLL repository |
+| FEX `0024` to `0026` | `carafe/dlls/fex` | FEX asks the runtime for its engine's memory |
+
+What is not as in Carafe:
+
+- `0147` and `0176` were ported by hand where this fork differs: closing a
+  handle (`horizon_server_close_handle_entry_locked`) keeps this fork's end of
+  the waits on pipes and devices, and the socket poller looks I/O objects up
+  per process with pipes, devices and timeouts
+  (`horizon_server_find_io_object_for_pid_locked`). The root's cached
+  descriptors are forgotten when an accept or a rename replaces them, and only
+  the root's.
+- `0152`'s `FSCTL_PIPE_PEEK` is not taken: every named pipe ioctl goes to this
+  fork's own pipe handler first, which peeks. `0152` and `0177` make pipe and
+  socket descriptors uncacheable; not taken either: with `0173` only the root
+  caches, and it forgets a descriptor that changes.
+- Wine `0006` read the two TLS slots after the CPU DLL's thread init, where
+  FEX keeps its entry context and control word (and had just set a bit of the
+  word): here they are read and cleared before it.
+- With Wine `0008` the cross-process work list is made in the `WOW64INFO` of
+  each process's PEB32, but `Wow64ProcessPendingCrossProcessItems` read the
+  static copy, which has none: here it reads the thread's own.
+- FEX `0030`: FEX asks for `WINE_NX_FEX_ABI_ENGINE_VIEWS` first and, on a
+  runtime from before it, allocates as before. A card starts the newest FEX
+  build at a game's start whatever runtime it has, and an older runtime has no
+  unix call 16 (its table is not bounds-checked). The runtime accepts both
+  versions, so a FEX build chosen by hand from before keeps working.
+
+The FEX builds are `2611-7`. The new `wow64.dll` (version 3) also carries
+Carafe's earlier `0002`, which this tree had and the console's `wow64.dll` did
+not: a 32-bit thread is suspended through FEX (`BTCpuSuspendLocalThread`). It
+works with this runtime and the one before; this runtime with the `wow64.dll`
+before starts no x86 child (`STATUS_PROCEDURE_NOT_FOUND`) and runs the rest as
+before.
+
+Checks: `check_delete_on_close.py` runs handles of two processes (a child's
+end closes its own and leaves the root's); the harnesses of
+`check_horizon_async_sockets.py`, `check_horizon_byte_pipes.py`,
+`check_desktop_ancestry.py`, `check_display_expose_cursor.py`,
+`check_horizon_image_info.py`, `check_horizon_thread_fds.py` and
+`check_lent_file_fds.py` follow the handles and processes. `wow64.dll` and
+both FEX builds were built on a computer. Not run on a console.
 
 ## Left out, and why
 

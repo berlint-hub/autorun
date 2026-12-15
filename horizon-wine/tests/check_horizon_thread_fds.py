@@ -38,8 +38,10 @@ struct horizon_server_request_header { int req; unsigned request_size, reply_siz
 struct horizon_server_reply_header { unsigned error, reply_size; };
 #include "horizon_completion.h"
 enum { HORIZON_SERVER_OBJECT_THREAD, HORIZON_SERVER_OBJECT_FILE, HORIZON_SERVER_OBJECT_TIMER,
-       HORIZON_SERVER_OBJECT_MSG_QUEUE, HORIZON_SERVER_OBJECT_DEVICE };
+       HORIZON_SERVER_OBJECT_MSG_QUEUE, HORIZON_SERVER_OBJECT_DEVICE, HORIZON_SERVER_OBJECT_PROCESS };
 struct horizon_user_apc { struct horizon_user_apc *next; };
+/* Carafe's 0147: a guest child process and the threads it saw end. */
+struct horizon_guest_exited_thread { struct horizon_guest_exited_thread *next; };
 struct horizon_server_object {
     unsigned id, refs, queue_tid;
     int type, file_fd, file_peer_fd;
@@ -51,7 +53,9 @@ struct horizon_server_object {
     void *reg_key, *frozen_context, *held_contexts, *mapping_version, *device_file;
     char *file_name, *dir_mask, *name;
     DIR *dir_stream;   /* Carafe's 0181: a listing kept open */
+    struct { int is_child; struct horizon_guest_exited_thread *exited_threads; struct horizon_server_object *next; } process;
 };
+static struct horizon_server_object *horizon_server_processes;
 static struct horizon_server_object *horizon_server_threads;
 static unsigned horizon_server_running_threads;
 static struct { unsigned thread_objects; } horizon_lifecycle;

@@ -3491,21 +3491,26 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     return params;
 }
 
+static void runtime_init_peb_for_image( PEB *target_peb, void *module,
+                                        RTL_USER_PROCESS_PARAMETERS *params,
+                                        const SECTION_IMAGE_INFORMATION *info )
+{
+    target_peb->ImageBaseAddress           = module;
+    target_peb->ProcessParameters          = params;
+    target_peb->NumberOfProcessors         = cpu_count;
+    target_peb->OSMajorVersion             = 10;
+    target_peb->OSMinorVersion             = 0;
+    target_peb->OSBuildNumber              = 19045;
+    target_peb->OSPlatformId               = VER_PLATFORM_WIN32_NT;
+    target_peb->ImageSubSystem             = info->SubSystemType;
+    target_peb->ImageSubSystemMajorVersion = info->MajorSubsystemVersion;
+    target_peb->ImageSubSystemMinorVersion = info->MinorSubsystemVersion;
+}
+
 static void runtime_init_peb_process( TEB *teb, void *module,
                                       RTL_USER_PROCESS_PARAMETERS *params )
 {
-    PEB *peb = teb->Peb;
-
-    peb->ImageBaseAddress           = module;
-    peb->ProcessParameters          = params;
-    peb->NumberOfProcessors         = cpu_count;
-    peb->OSMajorVersion             = 10;
-    peb->OSMinorVersion             = 0;
-    peb->OSBuildNumber              = 19045;
-    peb->OSPlatformId               = VER_PLATFORM_WIN32_NT;
-    peb->ImageSubSystem             = main_image_info.SubSystemType;
-    peb->ImageSubSystemMajorVersion = main_image_info.MajorSubsystemVersion;
-    peb->ImageSubSystemMinorVersion = main_image_info.MinorSubsystemVersion;
+    runtime_init_peb_for_image( teb->Peb, module, params, &main_image_info );
 }
 
 static int dll_name_matches( const char *loaded, const char *wanted )
@@ -3537,13 +3542,15 @@ static IMAGE_NT_HEADERS64 *runtime_nt_headers( void *module )
     return (IMAGE_NT_HEADERS64 *)((char *)module + dos->e_lfanew);
 }
 
-static unsigned int map_pe_image( const char *path, void **module, SIZE_T *view_size )
+static unsigned int map_pe_image_with_limit( const char *path, ULONG_PTR zero_bits,
+                                             void **module, SIZE_T *view_size, BOOL *relocated_out )
 {
     HANDLE file = 0, section = 0;
     unsigned int status;
 
     *module = NULL;
     *view_size = 0;
+    if (relocated_out) *relocated_out = FALSE;
 
     status = runtime_open_exe( path, &file );
     if (status) return status;
@@ -3552,13 +3559,37 @@ static unsigned int map_pe_image( const char *path, void **module, SIZE_T *view_
                               NULL, NULL, PAGE_EXECUTE_READ, SEC_IMAGE, file );
     if (!status)
     {
-        status = NtMapViewOfSection( section, NtCurrentProcess(), module, 0, 0, NULL,
+        status = NtMapViewOfSection( section, NtCurrentProcess(), module, zero_bits, 0, NULL,
                                      view_size, ViewShare, 0, PAGE_EXECUTE_READ );
-        if (status == STATUS_IMAGE_NOT_AT_BASE) status = STATUS_SUCCESS;
+        if (status == STATUS_IMAGE_NOT_AT_BASE)
+        {
+            if (relocated_out) *relocated_out = TRUE;
+            status = STATUS_SUCCESS;
+        }
+        else if (status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH)
+        {
+            if (relocated_out && *module)
+            {
+                IMAGE_NT_HEADERS64 *nt = runtime_nt_headers( *module );
+                if (nt && nt->Signature == IMAGE_NT_SIGNATURE)
+                {
+                    ULONGLONG preferred = (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+                        ? ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase
+                        : nt->OptionalHeader.ImageBase;
+                    if ((ULONG_PTR)(*module) != (ULONG_PTR)preferred) *relocated_out = TRUE;
+                }
+            }
+            status = STATUS_SUCCESS;
+        }
         close_handle_object( section );
     }
     close_handle_object( file );
     return status;
+}
+
+static unsigned int map_pe_image( const char *path, void **module, SIZE_T *view_size )
+{
+    return map_pe_image_with_limit( path, 0, module, view_size, NULL );
 }
 
 static struct runtime_module *register_module( const char *path, void *base, SIZE_T size, int is_main )
@@ -3902,9 +3933,10 @@ static int launcher_machine( const char *path, unsigned short *machine )
 #ifdef WINE_NX_BOX64_INTERPRETER
 extern NTSTATUS wine_nx_init_wow64_peb( RTL_USER_PROCESS_PARAMETERS *, void * );
 extern NTSTATUS wine_nx_prepare_wow64_ntdll( HMODULE, HMODULE );
-extern NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *, void **, BOOL );
+extern NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *, void **, void **, BOOL );
 
 static void *runtime_wow64_initialize;
+static void *runtime_wow64_process_initialize;
 extern void (*wine_nx_wow64_thread_start)( PRTL_THREAD_START_ROUTINE, void *, BOOL, TEB * );
 
 static NTSTATUS runtime_init_x86_context( TEB *teb, void *entry, void *arg )
@@ -3957,7 +3989,7 @@ static NTSTATUS runtime_start_wow64( void *module, void *entry,
     status = wine_nx_loader_bootstrap( main_nt_name );
     log_line( "[WOW64] native loader bootstrap status=%08x", status );
     if (status) return status;
-    status = wine_nx_loader_prepare_wow64( &native, &initialize, runtime_fex );
+    status = wine_nx_loader_prepare_wow64( &native, &initialize, NULL, runtime_fex );
     log_line( "[WOW64] native DLLs status=%08x", status );
     if (status) return status;
     status = map_pe_image( WINE_NX_RUNTIME_SYSWOW64 "/ntdll.dll", (void **)&guest, &size );
@@ -4170,45 +4202,65 @@ static NTSTATUS runtime_prepare_arm64ec(void)
 }
 #endif
 
-static int runtime_describe_image( void *module, SIZE_T size, void **entry )
+static int runtime_describe_image_info( void *module, SIZE_T size, void **entry,
+                                        SECTION_IMAGE_INFORMATION *info )
 {
     IMAGE_NT_HEADERS64 *nt = runtime_nt_headers( module );
     IMAGE_NT_HEADERS32 *nt32 = (IMAGE_NT_HEADERS32 *)nt;
-    IMAGE_DATA_DIRECTORY *imports;
     BOOL guest32;
 
+    (void)size;
     if (!nt || nt->Signature != IMAGE_NT_SIGNATURE ||
         (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
          nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC))
+        return 0;
+
+    guest32 = nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+#define IMAGE_FIELD(name) (guest32 ? nt32->OptionalHeader.name : nt->OptionalHeader.name)
+    *entry = (char *)module + IMAGE_FIELD(AddressOfEntryPoint);
+
+    memset( info, 0, sizeof(*info) );
+    info->TransferAddress = *entry;
+    info->MaximumStackSize = IMAGE_FIELD(SizeOfStackReserve);
+    info->CommittedStackSize = IMAGE_FIELD(SizeOfStackCommit);
+    info->SubSystemType = IMAGE_FIELD(Subsystem);
+    info->MajorSubsystemVersion = IMAGE_FIELD(MajorSubsystemVersion);
+    info->MinorSubsystemVersion = IMAGE_FIELD(MinorSubsystemVersion);
+    info->MajorOperatingSystemVersion = IMAGE_FIELD(MajorOperatingSystemVersion);
+    info->MinorOperatingSystemVersion = IMAGE_FIELD(MinorOperatingSystemVersion);
+    info->ImageCharacteristics = nt->FileHeader.Characteristics;
+    info->DllCharacteristics = IMAGE_FIELD(DllCharacteristics);
+    info->Machine = nt->FileHeader.Machine;
+    info->ImageContainsCode = TRUE;
+    info->ImageFlags = 0;
+    if (IMAGE_FIELD(DllCharacteristics) & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE)
+        info->ImageDynamicallyRelocated = 1;
+    info->LoaderFlags = IMAGE_FIELD(LoaderFlags);
+    info->ImageFileSize = IMAGE_FIELD(SizeOfImage);
+    info->CheckSum = IMAGE_FIELD(CheckSum);
+#undef IMAGE_FIELD
+    return 1;
+}
+
+static int runtime_describe_image( void *module, SIZE_T size, void **entry )
+{
+    IMAGE_NT_HEADERS64 *nt;
+    IMAGE_NT_HEADERS32 *nt32;
+    IMAGE_DATA_DIRECTORY *imports;
+    BOOL guest32;
+
+    if (!runtime_describe_image_info( module, size, entry, &main_image_info ))
     {
         log_line( "[FAIL] mapped image has no recognized PE optional header" );
         return 0;
     }
 
+    nt = runtime_nt_headers( module );
+    nt32 = (IMAGE_NT_HEADERS32 *)nt;
     guest32 = nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC;
 #define IMAGE_FIELD(name) (guest32 ? nt32->OptionalHeader.name : nt->OptionalHeader.name)
     imports = guest32 ? &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] :
                         &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    *entry = (char *)module + IMAGE_FIELD(AddressOfEntryPoint);
-
-    main_image_info.TransferAddress = *entry;
-    main_image_info.MaximumStackSize = IMAGE_FIELD(SizeOfStackReserve);
-    main_image_info.CommittedStackSize = IMAGE_FIELD(SizeOfStackCommit);
-    main_image_info.SubSystemType = IMAGE_FIELD(Subsystem);
-    main_image_info.MajorSubsystemVersion = IMAGE_FIELD(MajorSubsystemVersion);
-    main_image_info.MinorSubsystemVersion = IMAGE_FIELD(MinorSubsystemVersion);
-    main_image_info.MajorOperatingSystemVersion = IMAGE_FIELD(MajorOperatingSystemVersion);
-    main_image_info.MinorOperatingSystemVersion = IMAGE_FIELD(MinorOperatingSystemVersion);
-    main_image_info.ImageCharacteristics = nt->FileHeader.Characteristics;
-    main_image_info.DllCharacteristics = IMAGE_FIELD(DllCharacteristics);
-    main_image_info.Machine = nt->FileHeader.Machine;
-    main_image_info.ImageContainsCode = TRUE;
-    main_image_info.ImageFlags = 0;
-    if (IMAGE_FIELD(DllCharacteristics) & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE)
-        main_image_info.ImageDynamicallyRelocated = 1;
-    main_image_info.LoaderFlags = IMAGE_FIELD(LoaderFlags);
-    main_image_info.ImageFileSize = IMAGE_FIELD(SizeOfImage);
-    main_image_info.CheckSum = IMAGE_FIELD(CheckSum);
 
     /* The dynarec sizes its first code arena from this: the heap has a large
      * block to give now, and will not have one later (wow64_box64_dynarec.c). */
@@ -4246,6 +4298,883 @@ static int runtime_describe_image( void *module, SIZE_T size, void **entry )
     }
     return 1;
 #undef IMAGE_FIELD
+}
+
+struct wine_nx_guest_va_peb
+{
+    unsigned int ctx_id;
+    DWORD        child_pid;
+    USHORT       machine;
+    USHORT       image_characteristics;
+    void        *main_module;
+    SIZE_T       main_module_size;
+    void        *entry_point;
+    void        *teb_block;
+    size_t       teb_block_size;
+    void        *initial_teb;
+    PEB         *peb;
+    WOW_PEB     *wow_peb;
+    ULONG_PTR    user_space_wow_limit;
+    void        *user_space_limit;
+    void        *working_set_limit;
+    void        *ntdll_module;
+    void        *child_ldr_init;
+    void        *child_rtl_user_thread_start;
+    void        *child_exception_dispatcher;
+};
+
+struct runtime_guest_child_launch
+{
+    TEB         *teb;
+    unsigned int ctx_id;
+    DWORD        child_pid;
+    USHORT       machine;
+    void        *ntdll_module;
+    void        *child_ldr_init;
+    void        *child_rtl_user_thread_start;
+    void        *child_exception_dispatcher;
+};
+
+extern unsigned int wine_nx_virtual_set_guest_ctx( unsigned int ctx_id );
+extern DWORD wine_nx_set_current_guest_child_pid( DWORD child_pid );
+extern NTSTATUS wine_nx_virtual_alloc_guest_peb_block( struct wine_nx_guest_va_peb *ctx );
+extern NTSTATUS wine_nx_virtual_register_guest_context( const struct wine_nx_guest_va_peb *ctx );
+extern unsigned int wine_nx_virtual_get_teb_guest_ctx( const TEB *teb, DWORD *child_pid_out,
+                                                       USHORT *machine_out, void **ldr_init_out,
+                                                       void **rtl_start_out, void **ntdll_out,
+                                                       void **exception_dispatcher_out );
+extern unsigned int wine_nx_virtual_release_guest_context( unsigned int ctx_id );
+extern NTSTATUS wine_nx_prepare_arm64ec_child_ntdll( HMODULE module, void *ec_code_bitmap,
+                                                     void **ldr_init_out, void **rtl_user_thread_start_out,
+                                                     void **exception_dispatcher_out );
+extern NTSTATUS wine_nx_prepare_wow64_native_ntdll_local( HMODULE native, HMODULE guest );
+extern NTSTATUS wine_nx_prepare_wow64_child_ntdll( HMODULE native_ntdll, HMODULE guest, ULONG *ldr_init_out,
+                                                   ULONG *rtl_user_thread_start_out );
+extern void DECLSPEC_NORETURN wine_nx_start_arm64ec_child_thread( PRTL_THREAD_START_ROUTINE entry, void *arg,
+                                                                  BOOL suspend, TEB *teb,
+                                                                  void *ldr_init, void *rtl_user_thread_start,
+                                                                  void *exception_dispatcher );
+extern BOOL (*wine_nx_child_thread_start)( PRTL_THREAD_START_ROUTINE, void *, BOOL, TEB * );
+extern NTSTATUS wine_nx_thread_spawn_guest_child( HANDLE process_handle, DWORD child_pid,
+                                                  const void *guest_ctx, unsigned int ctx_id,
+                                                  void *entry_point, void *arg,
+                                                  ACCESS_MASK thread_access, OBJECT_ATTRIBUTES *thread_attr,
+                                                  ULONG thread_flags, SIZE_T stack_reserve, SIZE_T stack_commit,
+                                                  ULONG_PTR stack_limit, HANDLE *thread_handle_out,
+                                                  ULONG *thread_id_out );
+extern unsigned int horizon_guest_process_create( unsigned int parent_pid, unsigned int guest_ctx_id,
+                                                  unsigned short machine, unsigned long long peb_addr,
+                                                  unsigned int access, unsigned int *handle_out,
+                                                  unsigned int *pid_out );
+extern unsigned int horizon_guest_process_inherit_handles( unsigned int parent_pid, unsigned int child_pid,
+                                                           unsigned int process_flags,
+                                                           const unsigned int *handles, unsigned int handle_count,
+                                                           const unsigned int *std_handles, unsigned int std_count );
+extern void horizon_guest_process_arm( unsigned int child_pid );
+extern void horizon_guest_process_destroy_failed( unsigned int child_pid, unsigned int exit_code );
+extern int horizon_guest_process_is_exiting( unsigned int child_pid, unsigned int *exit_code_out );
+extern int horizon_guest_process_begin_exit( unsigned int child_pid, unsigned int exclude_tid,
+                                             unsigned int exit_code );
+
+static unsigned int runtime_guest_ctx_seq;
+static pthread_mutex_t runtime_guest_launch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct runtime_guest_child_launch runtime_guest_launches[64];
+#ifdef WINE_NX_BOX64_INTERPRETER
+static pthread_mutex_t runtime_wow64_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static HMODULE runtime_wow64_native_ntdll;
+static PEB *runtime_wow64_ldr_peb;
+#endif
+
+static void runtime_dup_unicode_string_64( const UNICODE_STRING *src, WCHAR **dst, UNICODE_STRING *out )
+{
+    SIZE_T max_bytes = src->MaximumLength ? src->MaximumLength : (src->Length ? src->Length + sizeof(WCHAR) : 0);
+
+    out->Length = src->Length;
+    out->MaximumLength = max_bytes;
+    if (src->Buffer && max_bytes)
+    {
+        out->Buffer = *dst;
+        if (src->Length) memcpy( *dst, src->Buffer, src->Length );
+        if (max_bytes > src->Length) memset( (char *)(*dst) + src->Length, 0, max_bytes - src->Length );
+        *dst = (WCHAR *)((char *)(*dst) + ((max_bytes + 1) & ~(SIZE_T)1));
+    }
+    else
+    {
+        out->Buffer = NULL;
+    }
+}
+
+static void runtime_dup_unicode_string_32( const UNICODE_STRING *src, WCHAR **dst, UNICODE_STRING32 *out )
+{
+    SIZE_T max_bytes = src->MaximumLength ? src->MaximumLength : (src->Length ? src->Length + sizeof(WCHAR) : 0);
+
+    out->Length = src->Length;
+    out->MaximumLength = max_bytes;
+    if (src->Buffer && max_bytes)
+    {
+        out->Buffer = PtrToUlong( *dst );
+        if (src->Length) memcpy( *dst, src->Buffer, src->Length );
+        if (max_bytes > src->Length) memset( (char *)(*dst) + src->Length, 0, max_bytes - src->Length );
+        *dst = (WCHAR *)((char *)(*dst) + ((max_bytes + 1) & ~(SIZE_T)1));
+    }
+    else
+    {
+        out->Buffer = 0;
+    }
+}
+
+static SIZE_T runtime_unicode_copy_bytes( const UNICODE_STRING *s )
+{
+    SIZE_T max_bytes = s->MaximumLength ? s->MaximumLength : (s->Length ? s->Length + sizeof(WCHAR) : 0);
+    return (s->Buffer && max_bytes) ? ((max_bytes + 1) & ~(SIZE_T)1) : 0;
+}
+
+static RTL_USER_PROCESS_PARAMETERS *runtime_clone_process_params( const RTL_USER_PROCESS_PARAMETERS *src )
+{
+    RTL_USER_PROCESS_PARAMETERS *dst = NULL;
+    WCHAR *cursor;
+    SIZE_T size;
+    NTSTATUS status;
+
+    if (!src) return NULL;
+    size = sizeof(*dst)
+        + runtime_unicode_copy_bytes( &src->CurrentDirectory.DosPath )
+        + runtime_unicode_copy_bytes( &src->DllPath )
+        + runtime_unicode_copy_bytes( &src->ImagePathName )
+        + runtime_unicode_copy_bytes( &src->CommandLine )
+        + runtime_unicode_copy_bytes( &src->WindowTitle )
+        + runtime_unicode_copy_bytes( &src->Desktop )
+        + runtime_unicode_copy_bytes( &src->ShellInfo )
+        + runtime_unicode_copy_bytes( &src->RuntimeInfo )
+        + (src->Environment ? src->EnvironmentSize : 0);
+
+    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&dst, 0, &size,
+                                      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+    if (status || !dst) return NULL;
+    memset( dst, 0, size );
+    dst->AllocationSize           = size;
+    dst->Size                     = size;
+    dst->Flags                    = src->Flags | PROCESS_PARAMS_FLAG_NORMALIZED;
+    dst->DebugFlags               = src->DebugFlags;
+    dst->ConsoleHandle            = src->ConsoleHandle;
+    dst->ConsoleFlags             = src->ConsoleFlags;
+    dst->hStdInput                = src->hStdInput;
+    dst->hStdOutput               = src->hStdOutput;
+    dst->hStdError                = src->hStdError;
+    dst->CurrentDirectory.Handle  = src->CurrentDirectory.Handle;
+    dst->dwX                      = src->dwX;
+    dst->dwY                      = src->dwY;
+    dst->dwXSize                  = src->dwXSize;
+    dst->dwYSize                  = src->dwYSize;
+    dst->dwXCountChars            = src->dwXCountChars;
+    dst->dwYCountChars            = src->dwYCountChars;
+    dst->dwFillAttribute          = src->dwFillAttribute;
+    dst->dwFlags                  = src->dwFlags;
+    dst->wShowWindow              = src->wShowWindow;
+    dst->ProcessGroupId           = src->ProcessGroupId;
+
+    cursor = (WCHAR *)(dst + 1);
+    runtime_dup_unicode_string_64( &src->CurrentDirectory.DosPath, &cursor, &dst->CurrentDirectory.DosPath );
+    runtime_dup_unicode_string_64( &src->DllPath, &cursor, &dst->DllPath );
+    runtime_dup_unicode_string_64( &src->ImagePathName, &cursor, &dst->ImagePathName );
+    runtime_dup_unicode_string_64( &src->CommandLine, &cursor, &dst->CommandLine );
+    runtime_dup_unicode_string_64( &src->WindowTitle, &cursor, &dst->WindowTitle );
+    runtime_dup_unicode_string_64( &src->Desktop, &cursor, &dst->Desktop );
+    runtime_dup_unicode_string_64( &src->ShellInfo, &cursor, &dst->ShellInfo );
+    runtime_dup_unicode_string_64( &src->RuntimeInfo, &cursor, &dst->RuntimeInfo );
+    if (src->Environment && src->EnvironmentSize)
+    {
+        dst->Environment = cursor;
+        dst->EnvironmentSize = src->EnvironmentSize;
+        memcpy( cursor, src->Environment, src->EnvironmentSize );
+    }
+    return dst;
+}
+
+static RTL_USER_PROCESS_PARAMETERS32 *runtime_build_wow64_child_params( const RTL_USER_PROCESS_PARAMETERS *src )
+{
+    RTL_USER_PROCESS_PARAMETERS32 *dst = NULL;
+    WCHAR *cursor;
+    SIZE_T size;
+    NTSTATUS status;
+
+    if (!src) return NULL;
+    size = sizeof(*dst)
+        + runtime_unicode_copy_bytes( &src->CurrentDirectory.DosPath )
+        + runtime_unicode_copy_bytes( &src->DllPath )
+        + runtime_unicode_copy_bytes( &src->ImagePathName )
+        + runtime_unicode_copy_bytes( &src->CommandLine )
+        + runtime_unicode_copy_bytes( &src->WindowTitle )
+        + runtime_unicode_copy_bytes( &src->Desktop )
+        + runtime_unicode_copy_bytes( &src->ShellInfo )
+        + runtime_unicode_copy_bytes( &src->RuntimeInfo )
+        + (src->Environment ? src->EnvironmentSize : 0);
+
+    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&dst, 0x7fffffff, &size,
+                                      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+    if (status || !dst) return NULL;
+    memset( dst, 0, size );
+    dst->AllocationSize           = (ULONG)size;
+    dst->Size                     = (ULONG)size;
+    dst->Flags                    = src->Flags | PROCESS_PARAMS_FLAG_NORMALIZED;
+    dst->DebugFlags               = src->DebugFlags;
+    dst->ConsoleHandle            = HandleToULong( src->ConsoleHandle );
+    dst->ConsoleFlags             = src->ConsoleFlags;
+    dst->hStdInput                = HandleToULong( src->hStdInput );
+    dst->hStdOutput               = HandleToULong( src->hStdOutput );
+    dst->hStdError                = HandleToULong( src->hStdError );
+    dst->CurrentDirectory.Handle  = HandleToULong( src->CurrentDirectory.Handle );
+    dst->dwX                      = src->dwX;
+    dst->dwY                      = src->dwY;
+    dst->dwXSize                  = src->dwXSize;
+    dst->dwYSize                  = src->dwYSize;
+    dst->dwXCountChars            = src->dwXCountChars;
+    dst->dwYCountChars            = src->dwYCountChars;
+    dst->dwFillAttribute          = src->dwFillAttribute;
+    dst->dwFlags                  = src->dwFlags;
+    dst->wShowWindow              = src->wShowWindow;
+    dst->ProcessGroupId           = src->ProcessGroupId;
+
+    cursor = (WCHAR *)(dst + 1);
+    runtime_dup_unicode_string_32( &src->CurrentDirectory.DosPath, &cursor, &dst->CurrentDirectory.DosPath );
+    runtime_dup_unicode_string_32( &src->DllPath, &cursor, &dst->DllPath );
+    runtime_dup_unicode_string_32( &src->ImagePathName, &cursor, &dst->ImagePathName );
+    runtime_dup_unicode_string_32( &src->CommandLine, &cursor, &dst->CommandLine );
+    runtime_dup_unicode_string_32( &src->WindowTitle, &cursor, &dst->WindowTitle );
+    runtime_dup_unicode_string_32( &src->Desktop, &cursor, &dst->Desktop );
+    runtime_dup_unicode_string_32( &src->ShellInfo, &cursor, &dst->ShellInfo );
+    runtime_dup_unicode_string_32( &src->RuntimeInfo, &cursor, &dst->RuntimeInfo );
+    if (src->Environment && src->EnvironmentSize)
+    {
+        dst->Environment = PtrToUlong( cursor );
+        dst->EnvironmentSize = (ULONG)src->EnvironmentSize;
+        memcpy( cursor, src->Environment, src->EnvironmentSize );
+    }
+    return dst;
+}
+
+static int runtime_register_guest_launch( const struct runtime_guest_child_launch *entry )
+{
+    unsigned int i;
+    int stored = 0;
+
+    pthread_mutex_lock( &runtime_guest_launch_mutex );
+    for (i = 0; i < ARRAY_SIZE(runtime_guest_launches); i++)
+    {
+        if (!runtime_guest_launches[i].teb)
+        {
+            runtime_guest_launches[i] = *entry;
+            stored = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock( &runtime_guest_launch_mutex );
+    return stored;
+}
+
+static int runtime_take_guest_launch( TEB *teb, struct runtime_guest_child_launch *out )
+{
+    unsigned int i;
+    int found = 0;
+
+    pthread_mutex_lock( &runtime_guest_launch_mutex );
+    for (i = 0; i < ARRAY_SIZE(runtime_guest_launches); i++)
+    {
+        if (runtime_guest_launches[i].teb == teb)
+        {
+            *out = runtime_guest_launches[i];
+            memset( &runtime_guest_launches[i], 0, sizeof(runtime_guest_launches[i]) );
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock( &runtime_guest_launch_mutex );
+    return found;
+}
+
+static void runtime_remove_guest_launch( TEB *teb )
+{
+    struct runtime_guest_child_launch unused;
+    runtime_take_guest_launch( teb, &unused );
+}
+
+static int runtime_image_has_base_relocs( void *module )
+{
+    IMAGE_NT_HEADERS64 *nt = runtime_nt_headers( module );
+    IMAGE_NT_HEADERS32 *nt32 = (IMAGE_NT_HEADERS32 *)nt;
+    const IMAGE_DATA_DIRECTORY *relocs;
+    DWORD dir_count;
+
+    if (!nt || nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    if (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) return 0;
+    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        dir_count = nt32->OptionalHeader.NumberOfRvaAndSizes;
+        relocs = &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    }
+    else if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        dir_count = nt->OptionalHeader.NumberOfRvaAndSizes;
+        relocs = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    }
+    else
+    {
+        return 0;
+    }
+    return dir_count > IMAGE_DIRECTORY_ENTRY_BASERELOC && relocs->VirtualAddress != 0 && relocs->Size != 0;
+}
+
+#ifdef WINE_NX_BOX64_INTERPRETER
+static void runtime_copy_wow64_loader_peb( PEB *dst, const PEB *src )
+{
+    if (!dst || !src || dst == src) return;
+    dst->LdrData            = src->LdrData;
+    dst->FastPebLock        = src->FastPebLock;
+    dst->TlsBitmap          = src->TlsBitmap;
+    dst->TlsExpansionBitmap = src->TlsExpansionBitmap;
+    dst->LoaderLock         = src->LoaderLock;
+    dst->ProcessHeap        = src->ProcessHeap;
+    if (src->KernelCallbackTable)
+        dst->KernelCallbackTable = src->KernelCallbackTable;
+}
+
+static NTSTATUS runtime_ensure_wow64_initialized( struct wine_nx_guest_va_peb *ctx,
+                                                  const UNICODE_STRING *image_name )
+{
+    extern void *wine_nx_current_teb( void );
+    extern void wine_nx_set_active_pe_teb( TEB *teb );
+    NTSTATUS status = STATUS_SUCCESS;
+    unsigned int prev_ctx;
+    struct thread_data *data;
+    TEB *saved_teb;
+    TEB *saved_active_pe_teb;
+    HMODULE native = NULL, shared_guest = NULL;
+    void *initialize = NULL, *initialize_process = NULL;
+    SIZE_T guest_size = 0;
+    static void *wow64_bootstrap_block;
+    static RTL_USER_PROCESS_PARAMETERS wow64_bootstrap_params;
+    static WCHAR wow64_bootstrap_dll_path[1024];
+    RTL_USER_PROCESS_PARAMETERS *src_params;
+    const SIZE_T teb_offset = (sizeof(TEB) + 0xfff) & ~(SIZE_T)0xfff;
+    const SIZE_T teb32_size = (sizeof(WOW_TEB) + 0xfff) & ~(SIZE_T)0xfff;
+    const SIZE_T teb_block_size = teb_offset + teb32_size + page_size;
+    SIZE_T block_size = 2 * teb_block_size;
+    TEB *bootstrap_teb;
+    WOW_TEB *bootstrap_teb32;
+    PEB *bootstrap_peb;
+    WOW_PEB *bootstrap_wow_peb;
+
+    if (!ctx || !ctx->peb || !ctx->initial_teb || !image_name) return STATUS_INVALID_PARAMETER;
+
+    pthread_mutex_lock( &runtime_wow64_init_mutex );
+    if (runtime_wow64_initialize)
+    {
+        if (runtime_wow64_ldr_peb)
+            runtime_copy_wow64_loader_peb( ctx->peb, runtime_wow64_ldr_peb );
+        else if (NtCurrentTeb() && NtCurrentTeb()->Peb && NtCurrentTeb()->WowTebOffset)
+            runtime_copy_wow64_loader_peb( ctx->peb, NtCurrentTeb()->Peb );
+        pthread_mutex_unlock( &runtime_wow64_init_mutex );
+        return STATUS_SUCCESS;
+    }
+
+    data = get_thread_data();
+    saved_teb = data->teb;
+    saved_active_pe_teb = (TEB *)wine_nx_current_teb();
+    prev_ctx = wine_nx_virtual_set_guest_ctx( 0 );
+    if (!wow64_bootstrap_block)
+    {
+        SIZE_T alloc_size = block_size;
+        status = NtAllocateVirtualMemory( NtCurrentProcess(), &wow64_bootstrap_block, 0x7fffffff,
+                                          &alloc_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+        if (status || !wow64_bootstrap_block)
+        {
+            wine_nx_virtual_set_guest_ctx( prev_ctx );
+            log_line( "[WOW64] on-demand bootstrap block alloc failed status=%08x", (unsigned)status );
+            pthread_mutex_unlock( &runtime_wow64_init_mutex );
+            return status ? status : STATUS_NO_MEMORY;
+        }
+    }
+
+    memset( wow64_bootstrap_block, 0, block_size );
+    memset( &wow64_bootstrap_params, 0, sizeof(wow64_bootstrap_params) );
+    bootstrap_teb = (TEB *)wow64_bootstrap_block;
+    bootstrap_teb32 = (WOW_TEB *)((char *)bootstrap_teb + teb_offset);
+    bootstrap_peb = (PEB *)((char *)bootstrap_teb + teb_block_size);
+    bootstrap_wow_peb = (WOW_PEB *)((char *)bootstrap_peb + page_size);
+    *bootstrap_peb = *ctx->peb;
+    bootstrap_peb->EcCodeBitMap = NULL;
+    if (ctx->wow_peb) *bootstrap_wow_peb = *ctx->wow_peb;
+    src_params = ctx->peb->ProcessParameters;
+    if (src_params)
+        wow64_bootstrap_params = *src_params;
+    {
+        static const char fallback_dll_path[] = "C:\\windows\\system32;C:\\windows;C:\\";
+        const WCHAR *src_dll_path = NULL;
+        SIZE_T copy_bytes = 0;
+
+        if (src_params && src_params->DllPath.Buffer && src_params->DllPath.Length)
+        {
+            src_dll_path = src_params->DllPath.Buffer;
+            copy_bytes = src_params->DllPath.Length;
+        }
+        else if (saved_teb && saved_teb->Peb && saved_teb->Peb->ProcessParameters &&
+                 saved_teb->Peb->ProcessParameters->DllPath.Buffer &&
+                 saved_teb->Peb->ProcessParameters->DllPath.Length)
+        {
+            src_dll_path = saved_teb->Peb->ProcessParameters->DllPath.Buffer;
+            copy_bytes = saved_teb->Peb->ProcessParameters->DllPath.Length;
+        }
+        if (src_dll_path && copy_bytes)
+        {
+            if (copy_bytes >= sizeof(wow64_bootstrap_dll_path))
+                copy_bytes = sizeof(wow64_bootstrap_dll_path) - sizeof(WCHAR);
+            memcpy( wow64_bootstrap_dll_path, src_dll_path, copy_bytes );
+        }
+        else
+        {
+            SIZE_T i;
+            copy_bytes = (sizeof(fallback_dll_path) - 1) * sizeof(WCHAR);
+            for (i = 0; i < sizeof(fallback_dll_path) - 1; i++)
+                wow64_bootstrap_dll_path[i] = (unsigned char)fallback_dll_path[i];
+        }
+        wow64_bootstrap_dll_path[copy_bytes / sizeof(WCHAR)] = 0;
+        wow64_bootstrap_params.DllPath.Buffer = wow64_bootstrap_dll_path;
+        wow64_bootstrap_params.DllPath.Length = (USHORT)copy_bytes;
+        wow64_bootstrap_params.DllPath.MaximumLength = (USHORT)(copy_bytes + sizeof(WCHAR));
+        bootstrap_peb->ProcessParameters = &wow64_bootstrap_params;
+    }
+
+    bootstrap_teb32->Peb = PtrToUlong( bootstrap_wow_peb );
+    bootstrap_teb32->Tib.Self = PtrToUlong( bootstrap_teb32 );
+    bootstrap_teb32->Tib.ExceptionList = ~0u;
+    bootstrap_teb32->Tib.FiberData = 0x1e00;
+    bootstrap_teb32->ClientId.UniqueProcess = saved_teb ? HandleToULong( saved_teb->ClientId.UniqueProcess ) : 0;
+    bootstrap_teb32->ClientId.UniqueThread = saved_teb ? HandleToULong( saved_teb->ClientId.UniqueThread ) : 0;
+    bootstrap_teb32->ActivationContextStackPointer = PtrToUlong( &bootstrap_teb32->ActivationContextStack );
+    bootstrap_teb32->ActivationContextStack.FrameListCache.Flink =
+        bootstrap_teb32->ActivationContextStack.FrameListCache.Blink =
+            PtrToUlong( &bootstrap_teb32->ActivationContextStack.FrameListCache );
+    bootstrap_teb32->StaticUnicodeString.Buffer = PtrToUlong( bootstrap_teb32->StaticUnicodeBuffer );
+    bootstrap_teb32->StaticUnicodeString.MaximumLength = sizeof(bootstrap_teb32->StaticUnicodeBuffer);
+    bootstrap_teb32->RealClientId = bootstrap_teb32->ClientId;
+    bootstrap_teb32->GdiBatchCount = PtrToUlong( bootstrap_teb );
+    bootstrap_teb32->WowTebOffset = -(LONG)teb_offset;
+
+    bootstrap_teb->Peb = bootstrap_peb;
+    bootstrap_teb->Tib.Self = &bootstrap_teb->Tib;
+    bootstrap_teb->Tib.ExceptionList = (void *)bootstrap_teb32;
+    bootstrap_teb->Tib.FiberData = (void *)0x1e00;
+    if (saved_teb)
+    {
+        bootstrap_teb->Tib.StackBase = saved_teb->Tib.StackBase;
+        bootstrap_teb->Tib.StackLimit = saved_teb->Tib.StackLimit;
+        bootstrap_teb->ChpeV2CpuAreaInfo = saved_teb->ChpeV2CpuAreaInfo;
+    }
+    bootstrap_teb->WowTebOffset = (LONG)teb_offset;
+    bootstrap_teb->ClientId = saved_teb ? saved_teb->ClientId : make_client_id( 0, 0 );
+    bootstrap_teb->RealClientId = bootstrap_teb->ClientId;
+    bootstrap_teb->ActivationContextStackPointer = &bootstrap_teb->ActivationContextStack;
+    bootstrap_teb->ActivationContextStack.FrameListCache.Flink =
+        bootstrap_teb->ActivationContextStack.FrameListCache.Blink =
+            &bootstrap_teb->ActivationContextStack.FrameListCache;
+    bootstrap_teb->StaticUnicodeString.Buffer = bootstrap_teb->StaticUnicodeBuffer;
+    bootstrap_teb->StaticUnicodeString.MaximumLength = sizeof(bootstrap_teb->StaticUnicodeBuffer);
+
+    data->teb = bootstrap_teb;
+    wine_nx_set_active_pe_teb( bootstrap_teb );
+    status = wine_nx_loader_bootstrap( image_name );
+    if (!status)
+        status = wine_nx_loader_prepare_wow64( &native, &initialize, &initialize_process, runtime_fex );
+    data->teb = saved_teb;
+    wine_nx_set_active_pe_teb( saved_active_pe_teb );
+    bootstrap_teb->ChpeV2CpuAreaInfo = NULL;
+
+    if (!status)
+    {
+        status = map_pe_image_with_limit( WINE_NX_RUNTIME_SYSWOW64 "/ntdll.dll", 0x7fffffff,
+                                          (void **)&shared_guest, &guest_size, NULL );
+        if (!status) status = virtual_relocate_module( shared_guest );
+        if (!status && ((ULONG_PTR)shared_guest > 0xffffffff ||
+                        guest_size > 0x100000000ULL - (ULONG_PTR)shared_guest))
+            status = STATUS_INVALID_ADDRESS;
+        if (!status)
+            status = wine_nx_prepare_wow64_native_ntdll_local( native, shared_guest );
+    }
+    wine_nx_virtual_set_guest_ctx( prev_ctx );
+
+    if (!status)
+    {
+        runtime_wow64_ldr_peb = bootstrap_peb;
+        runtime_copy_wow64_loader_peb( ctx->peb, runtime_wow64_ldr_peb );
+        runtime_wow64_native_ntdll = native;
+        runtime_wow64_process_initialize = initialize_process;
+        runtime_wow64_initialize = initialize;
+        wine_nx_wow64_thread_start = runtime_start_x86_thread;
+        log_line( "[WOW64] on-demand child init ready native=%p guest=%p init=%p",
+                  native, shared_guest, initialize );
+    }
+    else
+    {
+        log_line( "[WOW64] on-demand child init failed status=%08x", (unsigned)status );
+    }
+    pthread_mutex_unlock( &runtime_wow64_init_mutex );
+    return status;
+}
+#endif
+
+static BOOL runtime_guest_child_thread_start( PRTL_THREAD_START_ROUTINE entry, void *arg,
+                                              BOOL suspend, TEB *teb )
+{
+    struct runtime_guest_child_launch launch;
+    unsigned int exit_code = STATUS_UNSUCCESSFUL;
+
+    if (!runtime_take_guest_launch( teb, &launch ))
+    {
+        memset( &launch, 0, sizeof(launch) );
+        launch.ctx_id = wine_nx_virtual_get_teb_guest_ctx( teb, &launch.child_pid, &launch.machine,
+                                                           &launch.child_ldr_init,
+                                                           &launch.child_rtl_user_thread_start,
+                                                           &launch.ntdll_module,
+                                                           &launch.child_exception_dispatcher );
+        if (!launch.ctx_id) return FALSE;
+        launch.teb = teb;
+    }
+
+    wine_nx_virtual_set_guest_ctx( launch.ctx_id );
+    wine_nx_set_current_guest_child_pid( launch.child_pid );
+    wine_nx_thread_register( 'w', HandleToULong( teb->ClientId.UniqueThread ), teb );
+
+    if (horizon_guest_process_is_exiting( launch.child_pid, &exit_code ))
+    {
+        NtTerminateThread( GetCurrentThread(), (LONG)exit_code );
+        return TRUE;
+    }
+
+#ifdef WINE_NX_AMD64
+    if (launch.machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        wine_nx_start_arm64ec_child_thread( entry, arg, suspend, teb,
+                                            launch.child_ldr_init, launch.child_rtl_user_thread_start,
+                                            launch.child_exception_dispatcher );
+    }
+#endif
+#ifdef WINE_NX_BOX64_INTERPRETER
+    if (launch.machine == IMAGE_FILE_MACHINE_I386 && runtime_wow64_initialize)
+    {
+        I386_CONTEXT *ctx = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
+        WOW_TEB *wow_teb = get_wow_teb( teb );
+        XMM_SAVE_AREA32 fx = {0};
+
+        if (ctx && wow_teb && (ULONG_PTR)entry <= 0xffffffff && (ULONG_PTR)arg <= 0xffffffff)
+        {
+            memset( ctx, 0, sizeof(*ctx) );
+            ctx->ContextFlags = CONTEXT_I386_ALL;
+            ctx->Eax = PtrToUlong( entry );
+            ctx->Ebx = PtrToUlong( arg );
+            ctx->Esp = wow_teb->Tib.StackBase - 16;
+            ctx->Eip = PtrToUlong( launch.child_rtl_user_thread_start );
+            ctx->SegCs = 0x23;
+            ctx->SegDs = ctx->SegEs = ctx->SegGs = ctx->SegSs = 0x2b;
+            ctx->SegFs = 0x53;
+            ctx->EFlags = 0x202;
+            ctx->FloatSave.ControlWord = 0x27f;
+            ctx->FloatSave.TagWord = 0xffff;
+            fx.ControlWord = 0x27f;
+            fx.MxCsr = 0x1f80;
+            memcpy( ctx->ExtendedRegisters, &fx, sizeof(fx) );
+            teb->TlsSlots[WOW64_TLS_MAX_NUMBER - 2] = launch.ntdll_module;
+            teb->TlsSlots[WOW64_TLS_MAX_NUMBER - 1] = launch.child_ldr_init;
+            if (runtime_wow64_process_initialize)
+            {
+                unsigned int prev_ctx = wine_nx_virtual_set_guest_ctx( 0 );
+                exit_code = call_pe_entry_point( runtime_wow64_process_initialize );
+                wine_nx_virtual_set_guest_ctx( prev_ctx );
+            }
+            if (!runtime_wow64_process_initialize || !exit_code) call_pe_entry_point( runtime_wow64_initialize );
+        }
+    }
+#endif
+
+    horizon_guest_process_begin_exit( launch.child_pid,
+                                      HandleToULong( teb->ClientId.UniqueThread ),
+                                      exit_code ? exit_code : STATUS_UNSUCCESSFUL );
+    NtTerminateThread( GetCurrentThread(), exit_code ? exit_code : STATUS_UNSUCCESSFUL );
+    return TRUE;
+}
+
+NTSTATUS wine_nx_runtime_prepare_guest_child_context( const char *unix_path,
+                                                      USHORT machine,
+                                                      RTL_USER_PROCESS_PARAMETERS *params,
+                                                      struct wine_nx_guest_va_peb *out_ctx,
+                                                      SECTION_IMAGE_INFORMATION *out_info )
+{
+    unsigned int ctx_id;
+    unsigned int prev_ctx;
+    void *module = NULL;
+    void *entry = NULL;
+    void *child_ntdll = NULL;
+    SIZE_T view_size = 0, ntdll_size = 0;
+    ULONG_PTR zero_bits;
+    BOOL relocated = FALSE;
+    SECTION_IMAGE_INFORMATION child_info;
+    RTL_USER_PROCESS_PARAMETERS *cloned_params;
+    NTSTATUS status;
+
+    if (!unix_path || !unix_path[0] || !out_ctx || !params) return STATUS_INVALID_PARAMETER;
+    if (machine != IMAGE_FILE_MACHINE_I386 && machine != IMAGE_FILE_MACHINE_AMD64)
+        return STATUS_INVALID_IMAGE_FORMAT;
+#ifndef WINE_NX_BOX64_INTERPRETER
+    if (machine == IMAGE_FILE_MACHINE_I386)
+        return STATUS_NOT_SUPPORTED;
+#endif
+
+    ctx_id = __atomic_add_fetch( &runtime_guest_ctx_seq, 1, __ATOMIC_RELAXED );
+    if (!ctx_id) ctx_id = __atomic_add_fetch( &runtime_guest_ctx_seq, 1, __ATOMIC_RELAXED );
+
+    zero_bits = (machine == IMAGE_FILE_MACHINE_I386) ? 0x7fffffff : 0;
+    prev_ctx = wine_nx_virtual_set_guest_ctx( ctx_id );
+    status = map_pe_image_with_limit( unix_path, zero_bits, &module, &view_size, &relocated );
+    wine_nx_virtual_set_guest_ctx( prev_ctx );
+    if (status)
+    {
+        wine_nx_virtual_release_guest_context( ctx_id );
+        return status;
+    }
+
+    if (!runtime_describe_image_info( module, view_size, &entry, &child_info ) ||
+        child_info.Machine != machine)
+    {
+        wine_nx_virtual_release_guest_context( ctx_id );
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    if (relocated && !runtime_image_has_base_relocs( module ))
+    {
+        log_line( "[CHILD] rejecting fixed-base mapping conflict path=%s mapped=%p", unix_path, module );
+        wine_nx_virtual_release_guest_context( ctx_id );
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+
+    if (machine == IMAGE_FILE_MACHINE_I386 &&
+        ((ULONG_PTR)module > 0xffffffff || view_size > 0x100000000ULL - (ULONG_PTR)module))
+    {
+        wine_nx_virtual_release_guest_context( ctx_id );
+        return STATUS_INVALID_ADDRESS;
+    }
+
+    memset( out_ctx, 0, sizeof(*out_ctx) );
+    out_ctx->ctx_id                = ctx_id;
+    out_ctx->machine               = machine;
+    out_ctx->image_characteristics = child_info.ImageCharacteristics;
+    out_ctx->main_module           = module;
+    out_ctx->main_module_size      = view_size;
+    out_ctx->entry_point           = entry;
+
+    status = wine_nx_virtual_alloc_guest_peb_block( out_ctx );
+    if (status)
+    {
+        wine_nx_virtual_release_guest_context( ctx_id );
+        memset( out_ctx, 0, sizeof(*out_ctx) );
+        return status;
+    }
+
+    prev_ctx = wine_nx_virtual_set_guest_ctx( ctx_id );
+    cloned_params = runtime_clone_process_params( params );
+    if (!cloned_params)
+    {
+        wine_nx_virtual_set_guest_ctx( prev_ctx );
+        wine_nx_virtual_release_guest_context( ctx_id );
+        memset( out_ctx, 0, sizeof(*out_ctx) );
+        return STATUS_NO_MEMORY;
+    }
+
+    runtime_init_peb_for_image( out_ctx->peb, module, cloned_params, &child_info );
+    if (out_ctx->wow_peb)
+    {
+        RTL_USER_PROCESS_PARAMETERS32 *wow_params = runtime_build_wow64_child_params( cloned_params );
+        if (!wow_params)
+        {
+            wine_nx_virtual_set_guest_ctx( prev_ctx );
+            wine_nx_virtual_release_guest_context( ctx_id );
+            memset( out_ctx, 0, sizeof(*out_ctx) );
+            return STATUS_NO_MEMORY;
+        }
+        out_ctx->wow_peb->ImageBaseAddress           = PtrToUlong( module );
+        out_ctx->wow_peb->ProcessParameters          = PtrToUlong( wow_params );
+        out_ctx->wow_peb->NumberOfProcessors         = cpu_count;
+        out_ctx->wow_peb->OSMajorVersion             = 10;
+        out_ctx->wow_peb->OSMinorVersion             = 0;
+        out_ctx->wow_peb->OSBuildNumber              = 19045;
+        out_ctx->wow_peb->OSPlatformId               = VER_PLATFORM_WIN32_NT;
+        out_ctx->wow_peb->ImageSubSystem             = child_info.SubSystemType;
+        out_ctx->wow_peb->ImageSubSystemMajorVersion = child_info.MajorSubsystemVersion;
+        out_ctx->wow_peb->ImageSubSystemMinorVersion = child_info.MinorSubsystemVersion;
+    }
+
+    if (machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        status = map_pe_image_with_limit( WINE_SYSTEM_DIR "/ntdll.dll", 0, &child_ntdll, &ntdll_size, NULL );
+        if (!status) status = virtual_relocate_module( child_ntdll );
+        if (!status)
+            status = wine_nx_prepare_arm64ec_child_ntdll( (HMODULE)child_ntdll, out_ctx->peb->EcCodeBitMap,
+                                                          &out_ctx->child_ldr_init,
+                                                          &out_ctx->child_rtl_user_thread_start,
+                                                          &out_ctx->child_exception_dispatcher );
+    }
+    else
+    {
+#ifdef WINE_NX_BOX64_INTERPRETER
+        ULONG ldr32 = 0, start32 = 0;
+
+        wine_nx_virtual_set_guest_ctx( prev_ctx );
+        status = runtime_ensure_wow64_initialized( out_ctx, &cloned_params->ImagePathName );
+        prev_ctx = wine_nx_virtual_set_guest_ctx( ctx_id );
+        if (!status)
+            status = map_pe_image_with_limit( WINE_NX_RUNTIME_SYSWOW64 "/ntdll.dll", 0x7fffffff,
+                                              &child_ntdll, &ntdll_size, NULL );
+        if (!status) status = virtual_relocate_module( child_ntdll );
+        if (!status && ((ULONG_PTR)child_ntdll > 0xffffffff ||
+                        ntdll_size > 0x100000000ULL - (ULONG_PTR)child_ntdll))
+            status = STATUS_INVALID_ADDRESS;
+        if (!status)
+            status = wine_nx_prepare_wow64_child_ntdll( runtime_wow64_native_ntdll, (HMODULE)child_ntdll,
+                                                        &ldr32, &start32 );
+        if (!status)
+        {
+            out_ctx->child_ldr_init = ULongToPtr( ldr32 );
+            out_ctx->child_rtl_user_thread_start = ULongToPtr( start32 );
+        }
+#else
+        status = STATUS_NOT_SUPPORTED;
+#endif
+    }
+    wine_nx_virtual_set_guest_ctx( prev_ctx );
+
+    if (status)
+    {
+        wine_nx_virtual_release_guest_context( ctx_id );
+        memset( out_ctx, 0, sizeof(*out_ctx) );
+        return status;
+    }
+
+    out_ctx->ntdll_module = child_ntdll;
+    if (out_info) *out_info = child_info;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS wine_nx_runtime_spawn_guest_child( const char *unix_path,
+                                            USHORT machine,
+                                            RTL_USER_PROCESS_PARAMETERS *params,
+                                            ACCESS_MASK process_access,
+                                            ACCESS_MASK thread_access,
+                                            OBJECT_ATTRIBUTES *thread_attr,
+                                            ULONG process_flags,
+                                            ULONG thread_flags,
+                                            const unsigned int *inherit_handles,
+                                            unsigned int inherit_handle_count,
+                                            HANDLE *process_handle_out,
+                                            HANDLE *thread_handle_out,
+                                            ULONG *process_id_out,
+                                            ULONG *thread_id_out )
+{
+    struct wine_nx_guest_va_peb child_ctx;
+    struct runtime_guest_child_launch launch;
+    SECTION_IMAGE_INFORMATION child_info;
+    unsigned int proc_handle_val = 0, child_pid = 0, parent_pid = 0;
+    unsigned int std_handles[5];
+    HANDLE proc_handle = 0, thread_handle = 0;
+    ULONG thread_id = 0;
+    NTSTATUS status;
+
+    if (!process_handle_out || !thread_handle_out || !process_id_out || !thread_id_out)
+        return STATUS_INVALID_PARAMETER;
+
+    status = wine_nx_runtime_prepare_guest_child_context( unix_path, machine, params, &child_ctx, &child_info );
+    if (status) return status;
+
+    parent_pid = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
+    status = horizon_guest_process_create(
+        parent_pid, child_ctx.ctx_id, machine, (unsigned long long)(ULONG_PTR)child_ctx.peb,
+        process_access, &proc_handle_val, &child_pid );
+    if (status)
+    {
+        wine_nx_virtual_release_guest_context( child_ctx.ctx_id );
+        return status;
+    }
+
+    proc_handle = wine_server_ptr_handle( proc_handle_val );
+    child_ctx.child_pid = child_pid;
+
+    std_handles[0] = wine_server_obj_handle( params->hStdInput );
+    std_handles[1] = wine_server_obj_handle( params->hStdOutput );
+    std_handles[2] = wine_server_obj_handle( params->hStdError );
+    std_handles[3] = wine_server_obj_handle( params->ConsoleHandle );
+    std_handles[4] = wine_server_obj_handle( params->CurrentDirectory.Handle );
+    status = horizon_guest_process_inherit_handles(
+        parent_pid, child_pid, process_flags, inherit_handles, inherit_handle_count,
+        std_handles, ARRAY_SIZE(std_handles) );
+    if (status)
+    {
+        wine_nx_virtual_release_guest_context( child_ctx.ctx_id );
+        horizon_guest_process_destroy_failed( child_pid, status );
+        NtClose( proc_handle );
+        return status;
+    }
+
+    status = wine_nx_virtual_register_guest_context( &child_ctx );
+    if (status)
+    {
+        wine_nx_virtual_release_guest_context( child_ctx.ctx_id );
+        horizon_guest_process_destroy_failed( child_pid, status );
+        NtClose( proc_handle );
+        return status;
+    }
+
+    memset( &launch, 0, sizeof(launch) );
+    launch.teb = (TEB *)child_ctx.initial_teb;
+    launch.ctx_id = child_ctx.ctx_id;
+    launch.child_pid = child_pid;
+    launch.machine = machine;
+    launch.ntdll_module = child_ctx.ntdll_module;
+    launch.child_ldr_init = child_ctx.child_ldr_init;
+    launch.child_rtl_user_thread_start = child_ctx.child_rtl_user_thread_start;
+    launch.child_exception_dispatcher = child_ctx.child_exception_dispatcher;
+
+    wine_nx_child_thread_start = runtime_guest_child_thread_start;
+    if (!runtime_register_guest_launch( &launch ))
+    {
+        wine_nx_virtual_release_guest_context( child_ctx.ctx_id );
+        horizon_guest_process_destroy_failed( child_pid, STATUS_NO_MEMORY );
+        NtClose( proc_handle );
+        return STATUS_NO_MEMORY;
+    }
+
+    status = wine_nx_thread_spawn_guest_child(
+        proc_handle, child_pid, &child_ctx, child_ctx.ctx_id,
+        child_ctx.entry_point,
+        (machine == IMAGE_FILE_MACHINE_I386) ? (void *)child_ctx.wow_peb : (void *)child_ctx.peb,
+        thread_access, thread_attr, thread_flags,
+        child_info.MaximumStackSize, child_info.CommittedStackSize,
+        (machine == IMAGE_FILE_MACHINE_I386) ? child_ctx.user_space_wow_limit : 0,
+        &thread_handle, &thread_id );
+    if (status)
+    {
+        runtime_remove_guest_launch( (TEB *)child_ctx.initial_teb );
+        wine_nx_virtual_release_guest_context( child_ctx.ctx_id );
+        horizon_guest_process_destroy_failed( child_pid, status );
+        NtClose( proc_handle );
+        return status;
+    }
+
+    horizon_guest_process_arm( child_pid );
+    *process_handle_out = proc_handle;
+    *thread_handle_out = thread_handle;
+    *process_id_out = child_pid;
+    *thread_id_out = thread_id;
+    log_line( "[CHILD] spawned pid=%u tid=%u machine=0x%x base=%p entry=%p peb=%p",
+              child_pid, (unsigned)thread_id, machine, child_ctx.main_module,
+              child_ctx.entry_point, child_ctx.peb );
+    return STATUS_SUCCESS;
 }
 
 /***********************************************************************
