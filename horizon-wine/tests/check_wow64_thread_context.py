@@ -94,8 +94,28 @@ static SYSTEM_DLL_INIT_BLOCK init_block, *pLdrSystemDllInitBlock = &init_block;
 static NTSTATUS get_error, set_error;
 static unsigned thread_inits, get_calls, set_calls;
 static void *pBTCpuGetBopCode(void) { return (void *)0x110000; }
-static void cpu_thread_init(void) { thread_inits++; }
+static void *WINAPI get_unix_opcode(void) { return (void *)0x120000; }
+static void *(WINAPI *p__wine_get_unix_opcode)(void) = get_unix_opcode;
+/* FEX keeps its entry context and control word in the last two slots, and
+ * sets a bit of the word as it sets the thread up: the slots a guest child's
+ * thread brings its ntdll in are empty by then. */
+static void cpu_thread_init(void) {
+    thread_inits++;
+    assert(!teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 1] && !teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 2]);
+    teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 2] = (void *)4;
+}
 static void (*pBTCpuThreadInit)(void) = cpu_thread_init;
+/* A guest child's x86 ntdll, as the runtime hands it to the thread (Carafe's 0006). */
+static IMAGE_DOS_HEADER child_ntdll;
+static ULONG child_syscall_dispatcher, child_unix_dispatcher;
+static unsigned child_lookups;
+void * WINAPI RtlFindExportedRoutineByName(HMODULE module, const char *name) {
+    assert(module == (HMODULE)&child_ntdll);
+    child_lookups++;
+    if (!strcmp(name, "__wine_syscall_dispatcher")) return &child_syscall_dispatcher;
+    if (!strcmp(name, "__wine_unix_call_dispatcher")) return &child_unix_dispatcher;
+    return NULL;
+}
 static NTSTATUS pBTCpuGetContext(HANDLE thread, HANDLE process, void *unknown, void *ctx) {
     assert(thread == GetCurrentThread() && process == GetCurrentProcess() && !unknown);
     get_calls++;
@@ -111,6 +131,11 @@ static NTSTATUS pBTCpuSetContext(HANDLE thread, HANDLE process, void *unknown, v
 #define ERR(...) ((void)0)
 '''
 tests = r'''
+/* Each thread starts on a TEB of its own: what FEX set in the last one's is not in it. */
+static NTSTATUS new_thread(void) {
+    if (teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 2] == (void *)4) teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 2] = NULL;
+    return thread_init();
+}
 int main(void) {
     I386_CONTEXT ctx = {0}, before;
     void *stack;
@@ -173,36 +198,47 @@ int main(void) {
     teb.TlsSlots[WOW64_TLS_CPURESERVED] = &cpu;
 
     get_error = STATUS_NOT_IMPLEMENTED;
-    assert(thread_init() == get_error && get_calls == 1 && !set_calls);
+    assert(new_thread() == get_error && get_calls == 1 && !set_calls);
     get_error = 0;
     saved.Esp = 0;
-    assert(thread_init() == STATUS_BAD_INITIAL_STACK && !set_calls);
+    assert(new_thread() == STATUS_BAD_INITIAL_STACK && !set_calls);
     saved.Esp = sizeof(I386_CONTEXT);
-    assert(thread_init() == STATUS_BAD_INITIAL_STACK && !set_calls);
+    assert(new_thread() == STATUS_BAD_INITIAL_STACK && !set_calls);
     stack = mmap((void *)0x17000000, 65536, PROT_READ | PROT_WRITE,
                  MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
     assert(stack == (void *)0x17000000);
     saved.Esp = PtrToUlong((char *)stack + 65536);
     before = saved;
     init_block.pLdrInitializeThunk = 0x210000;
-    assert(!thread_init() && set_calls == 1);
+    assert(!new_thread() && set_calls == 1);
     assert(saved.Eip == init_block.pLdrInitializeThunk);
     assert(saved.Esp == before.Esp - sizeof(I386_CONTEXT) - 5 * sizeof(ULONG));
     assert(*(ULONG *)ULongToPtr(saved.Esp) == 0xdeadbabe);
     assert(!memcmp((I386_CONTEXT *)ULongToPtr(before.Esp) - 1, &before, sizeof(before)));
     assert(cpu.Flags & WOW64_CPURESERVED_FLAG_RESET_STATE);
     assert(teb32.WOW32Reserved == 0x110000 && teb.TlsSlots[WOW64_TLS_WOW64INFO] == wow64info);
+    assert(!child_lookups);
+    /* A guest child's first thread enters the child's own loader thunk, and its
+     * ntdll's dispatchers are the CPU's. */
     saved = before;
+    teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 1] = (void *)0x230000;
+    teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 2] = &child_ntdll;
+    assert(!new_thread() && set_calls == 2);
+    assert(saved.Eip == 0x230000 && child_lookups == 2);
+    assert(child_syscall_dispatcher == 0x110000 && child_unix_dispatcher == 0x120000);
+    assert(!teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 1]);
+    saved = before;
+    teb.TlsSlots[WOW64_TLS_MAX_NUMBER - 2] = NULL;
     set_error = STATUS_ACCESS_DENIED;
-    assert(thread_init() == set_error && set_calls == 2);
+    assert(new_thread() == set_error && set_calls == 3);
     assert(!memcmp(&before, &saved, sizeof(saved)));
     munmap(stack, 65536);
     current_machine = IMAGE_FILE_MACHINE_ARMNT;
     get_error = STATUS_NOT_IMPLEMENTED;
-    assert(thread_init() == get_error);
+    assert(new_thread() == get_error);
     current_machine = 0;
-    assert(thread_init() == STATUS_INVALID_IMAGE_FORMAT);
-    puts("WoW64 context: self aliases, access rights, rejected remote handles and checked loader frame passed");
+    assert(new_thread() == STATUS_INVALID_IMAGE_FORMAT);
+    puts("WoW64 context: self aliases, access rights, rejected remote handles, checked loader frame and a guest child's loader passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='wow64-context-') as directory:
