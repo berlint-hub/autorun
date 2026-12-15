@@ -457,9 +457,7 @@ Every run leaves its logs in `switch/wine/logs` on the SD card:
 - `stdout.txt`, `stderr.txt` and `stdin.txt` - the program's standard output,
   error and input.
 
-When reporting a problem in
-[Issues](https://github.com/berlint-hub/autorun/issues), include the game's log
-and say what you saw. **Verbose traces** in the game's options gives more
+When reporting a problem, include the game's log and say what you saw. **Verbose traces** in the game's options gives more
 detail, at some speed cost.
 
 ## Limits
