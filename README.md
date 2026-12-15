@@ -183,8 +183,8 @@ The touchscreen works everywhere too.
   automatic by the output, or neutral), also from the settings menu while it
   runs, heard at once;
 - pick which OpenAL its sound goes through: its own, or the OpenAL Soft the
-  Windows DLLs carry, with sounds placed for headphones (HRTF) or without;
-  for now OpenAL Soft is there for 32-bit games only;
+  Windows DLLs carry, for 32-bit and 64-bit games, with sounds placed for
+  headphones (HRTF) or without;
 - pick how its graphics are drawn (Wine's Direct3D or DXVK), how a picture
   smaller than the screen is enlarged (FSR 1.0, also for an OpenGL game set to
   a lower resolution, or whole-pixel steps for pixel art), anti-aliasing
