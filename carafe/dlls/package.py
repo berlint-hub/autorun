@@ -4,6 +4,7 @@
     package.py fex  <libwow64fex.dll> <FEX checkout> <output folder>
     package.py fex-experimental <libwow64fex.dll> <FEX checkout> <output folder>
     package.py dxvk <DXVK build folder> <DXVK checkout> <output folder>
+    package.py sarek <Sarek build folder> <Sarek checkout> <output folder>
 
 Each makes <name>-carafe-<version>.tar.gz, laid out like a DXVK release:
 <name>-carafe-<version>/x32/*.dll for 32-bit programs and, for DXVK, x64/*.dll
@@ -11,6 +12,8 @@ for 64-bit ones. The version is the one in versions.txt, and the launcher
 (horizon-wine/source/dxvk_releases.c) looks for a release tagged
 <name>-carafe-<version> that holds an asset of that name. The experimental FEX
 (build-fex.sh ... experimental) is fex-experimental-<version> throughout.
+DXVK-Sarek (build-sarek.sh) is dxvk-sarek-<version> throughout, with ddraw.dll
+for 32-bit programs only.
 """
 import gzip
 import hashlib
@@ -29,6 +32,8 @@ ROOT = HERE.parents[1]
 FEX_REVISION = '4f9c1f1e36443d22d7655477e34f51b95b685bf1'
 DXVK_REVISION = 'b1a1c99ab52b687cf950d62c88bc2fa316b41663'
 DXVK_DLLS = ('d3d8.dll', 'd3d9.dll', 'd3d10core.dll', 'd3d11.dll', 'dxgi.dll')
+SAREK_REPOSITORY = 'berlint-hub/dxvk-sarek'
+SAREK_DLLS = {'x32': ('ddraw.dll',) + DXVK_DLLS, 'x64': DXVK_DLLS}
 MACHINES = {'x32': (0x014c, 0x10b), 'x64': (0x8664, 0x20b), 'arm64': (0xaa64, 0x20b)}
 
 
@@ -39,7 +44,7 @@ def versions():
         if line:
             key, value = line.split('=', 1)
             found[key.strip()] = value.strip()
-    for key in ('fex', 'fex-experimental', 'dxvk'):
+    for key in ('fex', 'fex-experimental', 'dxvk', 'sarek'):
         if not re.fullmatch(r'\d+(\.\d+)*-\d+', found.get(key, '')):
             sys.exit(f'versions.txt: {key} must look like 1.2.3-4')
     return found
@@ -181,15 +186,43 @@ def pack_dxvk(build, source, output):
     return write_archive(output, f'dxvk-carafe-{version}', files)
 
 
+def pack_sarek(build, source, output):
+    version = versions()['sarek']
+    revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+    release = (Path(source) / 'RELEASE').read_text().strip()
+    if not version.startswith(release + '-'):
+        sys.exit(f'versions.txt: sarek {version} is not a build of the Sarek {release} it was made from')
+    files = {}
+    listed = {}
+    for arch, names in SAREK_DLLS.items():
+        for name in names:
+            component = 'd3d10' if name == 'd3d10core.dll' else name[:-4]
+            data = check_image(Path(build) / arch / 'src' / component / name, arch)
+            files[f'{arch}/{name}'] = data
+            listed[f'{arch}/{name}'] = digest(data)
+    manifest = {
+        'name': 'dxvk-sarek', 'version': version, 'sarek': release,
+        'repository': SAREK_REPOSITORY, 'revision': revision,
+        'built_from': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
+        'files': listed,
+    }
+    files['dxvk-sarek-manifest.json'] = (json.dumps(manifest, indent=2) + '\n').encode()
+    files['licenses/DXVK-Sarek-zlib.txt'] = (Path(source) / 'LICENSE').read_bytes()
+    return write_archive(output, f'dxvk-sarek-{version}', files)
+
+
 def main():
-    if len(sys.argv) == 2 and sys.argv[1] in ('fex-version', 'fex-experimental-version', 'dxvk-version'):
+    if len(sys.argv) == 2 and sys.argv[1] in ('fex-version', 'fex-experimental-version', 'dxvk-version',
+                                               'sarek-version'):
         print(versions()[sys.argv[1][:-len('-version')]])
         return
-    if len(sys.argv) != 5 or sys.argv[1] not in ('fex', 'fex-experimental', 'dxvk'):
+    if len(sys.argv) != 5 or sys.argv[1] not in ('fex', 'fex-experimental', 'dxvk', 'sarek'):
         sys.exit(__doc__)
     what, built, source, output = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
     if what == 'dxvk':
         pack_dxvk(built, source, output)
+    elif what == 'sarek':
+        pack_sarek(built, source, output)
     else:
         pack_fex(built, source, output, experimental=what == 'fex-experimental')
 
