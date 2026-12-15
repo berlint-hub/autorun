@@ -165,10 +165,11 @@ runtime; the full package now ships the Mesa 26 one.
   `openal_search_path`). Both of
   OpenAL Soft's builds are called `OpenAL32.dll`, so the directory goes by
   the program's machine: `C:\openal-soft` for i386, `C:\openal-soft64` for
-  AMD64. The DLL repository carries the 32-bit one only so far; a 64-bit
-  program keeps its own OpenAL, and `[AUDIO] OpenAL Soft for ... is not
-  installed` says so. What the DLL repository needs for the 64-bit one is in
-  [openal-soft-64-bit.md](../docs/openal-soft-64-bit.md).
+  AMD64. The DLL repository carries both; the DLL manager knows
+  `drive_c/openal-soft64` from `autorun-403`, and a card on an earlier build
+  leaves the 64-bit one out. Without it a 64-bit program keeps its own
+  OpenAL, and `[AUDIO] OpenAL Soft for ... is not installed` says so. How the
+  two are built is in [openal-soft-64-bit.md](../docs/openal-soft-64-bit.md).
 - **Input.** Single-finger and two-finger 40px scroll touchscreen input, docked
   USB mouse (`hidGetMouseStates` with left/right/middle buttons and wheel delta
   deduplication), raw mouse/wheel LL hooks in `horizon.c`/`server/queue.c`,
@@ -231,7 +232,8 @@ card's root, and mounted USB volumes are D: through H:.
 
 The Windows modules -- `drive_c/windows/system32` and `syswow64`, the
 bundled DXVK and VKD3D-Proton in `drive_c/dxvk`, `dxvk64` and `vkd3d64`,
-OpenAL Soft in `drive_c/openal-soft` and the PhysX system software in
+OpenAL Soft in `drive_c/openal-soft` and `openal-soft64`, and the PhysX
+system software in
 `drive_c/physx` -- come from the DLL repository, not from a release. The launcher reads the
 repository's manifest when it starts, and Settings > System > Windows DLLs
 downloads what is new or changed (`source/launcher_dlls.c`, over
