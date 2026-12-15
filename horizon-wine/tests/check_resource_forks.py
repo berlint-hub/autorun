@@ -30,10 +30,12 @@ def function(source, name):
     return source[start:end]
 
 # The listing the server hands out is the one that skips a fork, and it skips it
-# before the entry is counted, so a scan that stops and resumes stays in step.
+# before the entry is kept as the next to hand out (dir_pending) and counted, so
+# a scan that stops and resumes on its open directory stays in step.
 handler = function(horizon, 'static int horizon_server_handle_query_directory_file')
 skip = handler.index('horizon_dir_entry_is_resource_fork( object->file_name, de->d_name )')
-assert handler.index('if (!strcmp( de->d_name, "." )') < skip < handler.index('raw_index++')
+assert handler.index('if (!strcmp( de->d_name, "." )') < skip < handler.index('object->dir_pending = de;')
+assert handler.index('object->dir_pending = de;') < handler.index('object->dir_enum_index++;')
 assert 'horizon_report_resource_fork' in handler
 
 fixture = r'''

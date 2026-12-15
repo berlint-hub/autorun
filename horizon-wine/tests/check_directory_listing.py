@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""A directory's listing (horizon.c horizon_server_handle_query_directory_file),
+run on a computer as the server has it, over a real directory. Since Carafe's
+0181 the directory stays open between queries (object->dir_stream) and each
+query goes on where the last one stopped, instead of reopening it and reading
+it again from the start up to the entry asked for, which made a listing of n
+files read n*n/2 of them. What a program sees must not change: ".", ".." and
+every file once, in one pass; an entry that did not fit the reply comes again;
+the end is STATUS_NO_MORE_FILES (STATUS_NO_SUCH_FILE when nothing at all came);
+restart_scan starts over; and a macOS resource fork (._NAME) whose file is
+there is kept out."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
+horizon = (root / 'dlls/ntdll/unix/horizon.c').read_text()
+access = (root / 'dlls/ntdll/unix/horizon_file_access.h').read_text()
+
+
+def function(source, start_text):
+    start = source.index(start_text)
+    pos, depth = source.index('{', start) + 1, 1
+    while depth:
+        depth += (source[pos] == '{') - (source[pos] == '}')
+        pos += 1
+    return source[start:pos] + '\n'
+
+
+def struct(name):
+    start = horizon.index('struct ' + name + '\n{')
+    return horizon[start:horizon.index('\n};', start) + 3] + '\n'
+
+
+statuses = '\n'.join(re.findall(r'^#define HORIZON_STATUS_(?:SUCCESS|INVALID_HANDLE|INVALID_PARAMETER|NO_MEMORY|'
+                                r'OBJECT_TYPE_MISMATCH|INFO_LENGTH_MISMATCH) .*$', horizon, re.M))
+harness = r'''
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+typedef unsigned short WCHAR;
+typedef unsigned int DWORD;
+#define horizon_trace(...) ((void)sizeof(printf( __VA_ARGS__ )))
+''' + statuses + '\n' + struct('horizon_server_request_header') + struct('horizon_server_reply_header') + \
+    struct('horizon_directory_file_entry') + struct('horizon_query_directory_file_request') + \
+    struct('horizon_query_directory_file_reply') + r'''
+enum { HORIZON_SERVER_OBJECT_OTHER, HORIZON_SERVER_OBJECT_FILE };
+struct horizon_server_object
+{
+    int type;
+    int file_is_dir;
+    char *file_name;
+    unsigned int dir_enum_index;
+    int dir_queried;
+    DIR *dir_stream;
+    struct dirent *dir_pending;
+    int dir_exhausted;
+    WCHAR *dir_mask;
+    unsigned int dir_mask_len;
+};
+struct horizon_server_handle_entry { struct horizon_server_object *object; };
+struct horizon_server_connection { int reply_fd; };
+static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct horizon_server_object object;
+static struct horizon_server_handle_entry entry = { &object };
+static unsigned int opens, reported_forks;
+static unsigned int last_error, last_total;
+static char last_name[256];
+
+static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
+{ return handle == 1 ? &entry : NULL; }
+static unsigned int horizon_server_errno_status( int error ) { return 0xc0010000u | error; }
+static void wine_nx_runtime_trace( const char *line ) { (void)line; }
+/* ASCII is enough for the names this makes. */
+static int RtlUTF8ToUnicodeN( WCHAR *dst, DWORD dst_bytes, DWORD *bytes, const char *src, DWORD src_len )
+{
+    DWORD i;
+    for (i = 0; i < src_len && (!dst || (i + 1) * 2 <= dst_bytes); i++) if (dst) dst[i] = (unsigned char)src[i];
+    *bytes = src_len * 2;
+    return 0;
+}
+static int RtlUnicodeToUTF8N( char *dst, DWORD dst_bytes, DWORD *bytes, const WCHAR *src, DWORD src_bytes )
+{
+    DWORD i;
+    for (i = 0; i < src_bytes / 2 && i < dst_bytes; i++) dst[i] = (char)src[i];
+    *bytes = i;
+    return 0;
+}
+/* A mask of "*" and "?" only, enough to see that the mask is used. */
+static int match( const WCHAR *name, unsigned int len, const WCHAR *mask, unsigned int mask_len )
+{
+    if (!mask_len) return !len;
+    if (*mask == '*') return match( name, len, mask + 1, mask_len - 1 ) || (len && match( name + 1, len - 1, mask, mask_len ));
+    return len && (*mask == '?' || *mask == *name) && match( name + 1, len - 1, mask + 1, mask_len - 1 );
+}
+int horizon_directory_name_matches( const WCHAR *name, unsigned int length, const WCHAR *mask, unsigned int mask_bytes )
+{ return match( name, length, mask, mask_bytes / 2 ); }
+static int horizon_server_write_reply( int fd, const void *reply, unsigned int size, const void *data, unsigned int data_size )
+{
+    const struct horizon_query_directory_file_reply *r = reply;
+    unsigned int i, len;
+    (void)fd; (void)size;
+    last_error = r->header.error;
+    last_total = r->total_len;
+    last_name[0] = 0;
+    if (data && data_size)
+    {
+        len = *(const unsigned int *)data / 2;
+        for (i = 0; i < len && i < sizeof(last_name) - 1; i++)
+            last_name[i] = (char)((const WCHAR *)((const char *)data + sizeof(unsigned int)))[i];
+        last_name[i] = 0;
+    }
+    return 0;
+}
+#define opendir( name ) (opens++, opendir( name ))
+''' + function(access, 'static inline unsigned int horizon_dir_scan_end_status') + \
+    function(access, 'static inline char *horizon_dir_entry_path') + \
+    function(horizon, 'static unsigned int horizon_server_utf16_name_len') + \
+    function(horizon, 'static void horizon_server_write_utf16_name') + \
+    function(horizon, 'static WCHAR *horizon_server_dir_mask_from_utf16') + \
+    function(horizon, 'static int horizon_dir_entry_is_resource_fork') + \
+    function(horizon, 'static void horizon_report_resource_fork').replace(
+        'if (reported) return;', 'reported_forks++; if (reported) return;') + \
+    function(horizon, 'static int horizon_server_handle_query_directory_file') + r'''
+#define FILES 300
+static unsigned int query( int restart, unsigned int reply_size, const char *mask )
+{
+    struct horizon_query_directory_file_request request = { { 0, 0, reply_size }, 1, (unsigned int)restart, {0} };
+    struct horizon_server_connection connection = { -1 };
+    unsigned char wide[64];
+    unsigned int n = mask ? strlen( mask ) : 0, i;
+    for (i = 0; i < n; i++) { wide[2 * i] = (unsigned char)mask[i]; wide[2 * i + 1] = 0; }
+    horizon_server_handle_query_directory_file( &connection, (const unsigned char *)&request, wide, n * 2 );
+    return last_error;
+}
+
+int main( int argc, char **argv )
+{
+    static int seen[FILES];
+    unsigned int i, got = 0, opens_before;
+    char path[512];
+    FILE *f;
+
+    assert( argc == 2 );
+    for (i = 0; i < FILES; i++)
+    {
+        snprintf( path, sizeof(path), "%s/file%03u.dat", argv[1], i );
+        assert( (f = fopen( path, "w" )) );
+        fclose( f );
+    }
+    snprintf( path, sizeof(path), "%s/._file007.dat", argv[1] );   /* its file is there: kept out */
+    assert( (f = fopen( path, "w" )) );
+    fclose( f );
+    object.type = HORIZON_SERVER_OBJECT_FILE;
+    object.file_is_dir = 1;
+    object.file_name = argv[1];
+
+    /* ".", "..", then every file once; the directory is opened once. */
+    assert( query( 0, 512, NULL ) == HORIZON_STATUS_SUCCESS && !strcmp( last_name, "." ) );
+    assert( query( 0, 512, NULL ) == HORIZON_STATUS_SUCCESS && !strcmp( last_name, ".." ) );
+    for (;;)
+    {
+        unsigned int status = query( 0, 512, NULL ), n;
+        if (status) { assert( status == 0x80000006u ); break; }
+        assert( sscanf( last_name, "file%3u.dat", &n ) == 1 && n < FILES && !seen[n] );
+        seen[n] = 1;
+        got++;
+        /* An entry that does not fit comes again, whole, at the next query. */
+        if (got == 100)
+        {
+            char held[256];
+            assert( query( 0, 4, NULL ) == HORIZON_STATUS_INFO_LENGTH_MISMATCH && last_total );
+            assert( query( 0, 512, NULL ) == HORIZON_STATUS_SUCCESS );
+            strcpy( held, last_name );
+            assert( sscanf( held, "file%3u.dat", &n ) == 1 && !seen[n] );
+            seen[n] = 1;
+            got++;
+        }
+    }
+    assert( got == FILES && opens == 1 && reported_forks == 1 );
+    assert( !object.dir_stream && object.dir_exhausted );
+    /* Asked again after the end: still the end, nothing reopened. */
+    assert( query( 0, 512, NULL ) == 0x80000006u && opens == 1 );
+
+    /* restart_scan starts over, with a mask this time. */
+    opens_before = opens;
+    assert( query( 1, 512, "file01?.dat" ) == HORIZON_STATUS_SUCCESS && !strncmp( last_name, "file01", 6 ) );
+    for (got = 1; !query( 0, 512, NULL ); got++) assert( !strncmp( last_name, "file01", 6 ) );
+    assert( got == 10 && opens == opens_before + 1 );
+    if (object.dir_stream) closedir( object.dir_stream );
+    free( object.dir_mask );
+    printf( "%u files once each in one pass over one open directory; a held entry, the end, a restart and a mask\n",
+            FILES );
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='directory-listing-') as temp:
+    source, exe, listed = Path(temp) / 'listing.c', Path(temp) / 'listing', Path(temp) / 'dir'
+    listed.mkdir()
+    source.write_text(harness)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                    '-fsanitize=address,undefined', '-pthread', str(source), '-o', str(exe)], check=True)
+    out = subprocess.run([str(exe), str(listed)], check=True, capture_output=True, text=True).stdout.strip()
+print('directory listing: ' + out)

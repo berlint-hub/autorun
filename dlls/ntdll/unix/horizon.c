@@ -3436,10 +3436,18 @@ struct horizon_server_object
      * next one's sharing check looks at instead of every handle there is. */
     struct horizon_server_object *shared_file_next, **shared_file_pprev;
     int file_is_dir;
+    int file_is_null;
     unsigned int pipe_flags;
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
-    char *dir_mask;
+    /* The listing so far, kept open between queries (Carafe's 0181): the next
+     * query goes on from here instead of reopening the directory and reading
+     * it again up to dir_enum_index. */
+    DIR *dir_stream;
+    struct dirent *dir_pending;     /* read, not yet handed out (it did not fit) */
+    int dir_exhausted;
+    WCHAR *dir_mask;
+    unsigned int dir_mask_len;
     int sock_nonblocking;
     unsigned int sock_rcvtimeo, sock_sndtimeo;
     int sock_bound;                 /* bind() succeeded; Windows fails a second bind */
@@ -5554,6 +5562,7 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     if (object->file_peer_fd != -1) close( object->file_peer_fd );
     free( object->file_name );
     free( object->mapping_version );
+    if (object->dir_stream) closedir( object->dir_stream );
     free( object->dir_mask );
     free( object->name );
     free( object );
@@ -6331,15 +6340,18 @@ done:
 
 static unsigned int horizon_server_utf16_name_len( const char *name )
 {
-    return name ? strlen( name ) * sizeof(unsigned short) : 0;
+    DWORD bytes = 0;
+
+    if (name) RtlUTF8ToUnicodeN( NULL, 0, &bytes, name, strlen( name ) );
+    return bytes;
 }
 
 static void horizon_server_write_utf16_name( unsigned char *dst, const char *name )
 {
-    unsigned short *wide = (unsigned short *)dst;
+    DWORD bytes;
 
-    for (; name && *name; name++, wide++)
-        *wide = (unsigned char)*name;
+    if (name) RtlUTF8ToUnicodeN( (WCHAR *)dst, horizon_server_utf16_name_len( name ),
+                               &bytes, name, strlen( name ) );
 }
 
 static unsigned int horizon_server_file_open_flags( const struct horizon_create_file_request *request,
@@ -13370,7 +13382,7 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
     }
     else
     {
-        reply.type = HORIZON_FD_TYPE_FILE;
+        reply.type = entry->object->file_is_null ? HORIZON_FD_TYPE_CHAR : HORIZON_FD_TYPE_FILE;
         reply.cacheable = 0;
         reply.access = entry->object->file_access;
         reply.options = entry->object->file_options;
@@ -13380,61 +13392,15 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
     return horizon_server_sync_reply( connection, &reply, sizeof(reply), NULL, 0 );
 }
 
-static char horizon_server_ascii_lower( char ch )
-{
-    return (ch >= 'A' && ch <= 'Z') ? ch + 'a' - 'A' : ch;
-}
+extern int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                           const WCHAR *mask, unsigned int mask_bytes );
 
-static int horizon_server_wildcard_match_tail( const char *mask, const char *name )
+static WCHAR *horizon_server_dir_mask_from_utf16( const unsigned char *data, unsigned int data_size )
 {
-    while (*mask)
-    {
-        if (*mask == '*' || *mask == '<')
-        {
-            while (*mask == '*' || *mask == '<') mask++;
-            if (!*mask) return 1;
-            while (*name)
-            {
-                if (horizon_server_wildcard_match_tail( mask, name )) return 1;
-                name++;
-            }
-            return horizon_server_wildcard_match_tail( mask, name );
-        }
-        if (*mask == '?' || *mask == '>' || *mask == '"')
-        {
-            if (!*name) return 0;
-            mask++;
-            name++;
-            continue;
-        }
-        if (horizon_server_ascii_lower( *mask ) != horizon_server_ascii_lower( *name )) return 0;
-        mask++;
-        name++;
-    }
-    return !*name;
-}
+    WCHAR *mask;
 
-static int horizon_server_wildcard_match( const char *mask, const char *name )
-{
-    if (!mask || !mask[0]) return 1;
-    if (!strcmp( mask, "*" ) || !strcmp( mask, "*.*" )) return 1;
-    return horizon_server_wildcard_match_tail( mask, name );
-}
-
-static char *horizon_server_dir_mask_from_utf16( const unsigned char *data, unsigned int data_size )
-{
-    unsigned int i, len = data_size / sizeof(unsigned short);
-    char *mask;
-
-    if (!data_size) return NULL;
-    if (data_size & 1) return NULL;
-    if (!(mask = malloc( len + 1 ))) return NULL;
-    for (i = 0; i < len; i++)
-    {
-        unsigned int ch = data[i * 2] | (data[i * 2 + 1] << 8);
-        mask[i] = ch < 0x80 ? ch : '?';
-    }
-    mask[len] = 0;
+    if (!(mask = malloc( data_size ))) return NULL;
+    memcpy( mask, data, data_size );
     return mask;
 }
 
@@ -13487,9 +13453,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     char trace_name[256] = "<none>";
     char trace_mask[128] = "<all>";
     unsigned int trace_index = 0;
-    char *new_mask = NULL;
-    DIR *dir = NULL;
-    unsigned int raw_index = 0;
+    WCHAR *new_mask = NULL;
     int mask_changed = 0;
     int ret;
 
@@ -13497,12 +13461,12 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
 
     if (data_size)
     {
-        if (data_size & 1) reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+        if ((data_size & 1) || data_size > USHRT_MAX)
+            reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
         else if (!(new_mask = horizon_server_dir_mask_from_utf16( data, data_size )))
             reply.header.error = HORIZON_STATUS_NO_MEMORY;
         else mask_changed = 1;
     }
-    else if (request->restart_scan) mask_changed = 1;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!reply.header.error)
@@ -13517,48 +13481,94 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
 
     if (!reply.header.error)
     {
-        if (request->restart_scan) object->dir_enum_index = 0;
-        if (mask_changed)
+        if (request->restart_scan)
+        {
+            if (object->dir_stream) closedir( object->dir_stream );
+            object->dir_stream = NULL;
+            object->dir_pending = NULL;
+            object->dir_exhausted = 0;
+            object->dir_enum_index = 0;
+        }
+        if (mask_changed && (!object->dir_queried || request->restart_scan))
         {
             free( object->dir_mask );
             object->dir_mask = new_mask;
+            object->dir_mask_len = data_size;
             new_mask = NULL;
         }
 
-        if (!(dir = opendir( object->file_name ))) reply.header.error = horizon_server_errno_status( errno );
+        if (!object->dir_stream && !object->dir_exhausted &&
+            !(object->dir_stream = opendir( object->file_name )))
+            reply.header.error = horizon_server_errno_status( errno );
     }
 
     while (!reply.header.error)
     {
         const char *name = NULL;
-        struct dirent *de = NULL;
+        struct dirent *de;
 
-        if (raw_index == 0) name = ".";
-        else if (raw_index == 1) name = "..";
-        else
+        if (object->dir_enum_index == 0) name = ".";
+        else if (object->dir_enum_index == 1) name = "..";
+        else if (!object->dir_exhausted)
         {
-            while ((de = readdir( dir )))
+            for (;;)
             {
-                if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
-                if (horizon_dir_entry_is_resource_fork( object->file_name, de->d_name ))
+                if (!(de = object->dir_pending))
                 {
-                    horizon_report_resource_fork( object->file_name, de->d_name );
-                    continue;
+                    errno = 0;
+                    if (!(de = readdir( object->dir_stream )))
+                    {
+                        if (errno) reply.header.error = horizon_server_errno_status( errno );
+                        break;
+                    }
+                    if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+                    if (horizon_dir_entry_is_resource_fork( object->file_name, de->d_name ))
+                    {
+                        horizon_report_resource_fork( object->file_name, de->d_name );
+                        continue;
+                    }
                 }
+                object->dir_pending = de;
                 name = de->d_name;
                 break;
             }
             if (!name)
             {
-                reply.header.error = horizon_dir_scan_end_status( !object->dir_queried );
-                break;
+                if (reply.header.error) break;
+                closedir( object->dir_stream );
+                object->dir_stream = NULL;
+                object->dir_exhausted = 1;
             }
         }
-
-        if (raw_index++ < object->dir_enum_index) continue;
-        if (!horizon_server_wildcard_match( object->dir_mask, name )) continue;
+        if (!name)
+        {
+            reply.header.error = horizon_dir_scan_end_status( !object->dir_queried );
+            break;
+        }
 
         name_len = horizon_server_utf16_name_len( name );
+        if (object->dir_mask)
+        {
+            WCHAR *wide_name;
+            int matches;
+
+            if (!(wide_name = malloc( name_len + sizeof(WCHAR) )))
+            {
+                reply.header.error = HORIZON_STATUS_NO_MEMORY;
+                break;
+            }
+            horizon_server_write_utf16_name( (unsigned char *)wide_name, name );
+            wide_name[name_len / sizeof(WCHAR)] = 0;
+            matches = horizon_directory_name_matches( wide_name, name_len / sizeof(WCHAR),
+                                                       object->dir_mask, object->dir_mask_len );
+            free( wide_name );
+            if (!matches)
+            {
+                object->dir_pending = NULL;
+                object->dir_enum_index++;
+                continue;
+            }
+        }
         entry_size = (sizeof(dir_entry) + name_len + 3) & ~3;
         reply.total_len = name_len;
         if (entry_size > request->header.reply_size)
@@ -13578,7 +13588,8 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         reply.header.reply_size = entry_size;
         out_size = entry_size;
         snprintf( trace_name, sizeof(trace_name), "%s", name );
-        object->dir_enum_index = raw_index;
+        object->dir_pending = NULL;
+        object->dir_enum_index++;
         break;
     }
 
@@ -13586,9 +13597,15 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     {
         object->dir_queried = 1;
         trace_index = object->dir_enum_index;
-        if (object->dir_mask) snprintf( trace_mask, sizeof(trace_mask), "%s", object->dir_mask );
+        if (object->dir_mask)
+        {
+            DWORD bytes = 0;
+
+            RtlUnicodeToUTF8N( trace_mask, sizeof(trace_mask) - 1, &bytes,
+                               object->dir_mask, object->dir_mask_len );
+            trace_mask[bytes] = 0;
+        }
     }
-    if (dir) closedir( dir );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZDIR] query handle=%08x restart=%u mask=%s name=%s idx=%u err=%08x\n",
                    request->handle, request->restart_scan, trace_mask, trace_name,
@@ -15311,6 +15328,80 @@ static int horizon_server_handle_set_named_pipe_info( struct horizon_server_conn
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+static int horizon_null_open( struct _reent *r, void *state, const char *path, int flags, int mode )
+{
+    return 0;
+}
+
+static int horizon_null_close( struct _reent *r, void *state )
+{
+    return 0;
+}
+
+static ssize_t horizon_null_read( struct _reent *r, void *state, char *buffer, size_t size )
+{
+    return 0;
+}
+
+static ssize_t horizon_null_write( struct _reent *r, void *state, const char *buffer, size_t size )
+{
+    return size;
+}
+
+static int horizon_null_fstat( struct _reent *r, void *state, struct stat *st )
+{
+    memset( st, 0, sizeof(*st) );
+    st->st_mode = S_IFCHR | 0666;
+    st->st_nlink = 1;
+    return 0;
+}
+
+static const devoptab_t horizon_null_devoptab =
+{
+    .name = "winenull",
+    .structSize = 1,
+    .open_r = horizon_null_open,
+    .close_r = horizon_null_close,
+    .read_r = horizon_null_read,
+    .write_r = horizon_null_write,
+    .fstat_r = horizon_null_fstat,
+};
+
+static int horizon_null_device;
+
+static void horizon_null_init( void )
+{
+    horizon_null_device = AddDevice( &horizon_null_devoptab );
+}
+
+static int horizon_null_name( const unsigned char *data, unsigned int size, const char *name )
+{
+    unsigned int i;
+    if (size != strlen( name ) * sizeof(unsigned short)) return 0;
+    for (i = 0; i < size / sizeof(unsigned short); i++)
+    {
+        unsigned short c;
+        memcpy( &c, data + i * sizeof(c), sizeof(c) );
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != name[i]) return 0;
+    }
+    return 1;
+}
+
+static int horizon_null_open_fd( unsigned int access )
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    const int read_access = access & FILE_READ_DATA;
+    const int write_access = access & (FILE_WRITE_DATA | FILE_APPEND_DATA);
+    pthread_once( &once, horizon_null_init );
+    if (horizon_null_device < 0)
+    {
+        errno = ENODEV;
+        return -1;
+    }
+    return open( "winenull:", write_access ? (read_access ? O_RDWR : O_WRONLY) : O_RDONLY );
+}
+
 static int horizon_server_handle_open_file_object( struct horizon_server_connection *connection,
                                                    const unsigned char *message,
                                                    const unsigned char *data, unsigned int data_size )
@@ -15324,6 +15415,34 @@ static int horizon_server_handle_open_file_object( struct horizon_server_connect
     void *device_file = carafeHidOpen && !(data_size & 1) ? carafeHidOpen( (const void *)data, data_size ) : NULL;
 
     memset( &reply, 0, sizeof(reply) );
+    if (horizon_null_name( data, data_size, "\\??\\nul" ) ||
+        horizon_null_name( data, data_size, "\\device\\null" ))
+    {
+        const unsigned int access = horizon_file_map_access( request->access );
+        struct horizon_server_handle_entry *entry;
+        int fd;
+
+        if ((request->options & HORIZON_FILE_DIRECTORY_FILE) || (request->options & FILE_DELETE_ON_CLOSE))
+            reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
+        else if ((fd = horizon_null_open_fd( access )) == -1)
+            reply.header.error = horizon_server_errno_status( errno );
+        else
+        {
+            pthread_mutex_lock( &horizon_server_objects_mutex );
+            if ((entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_FILE )))
+            {
+                entry->object->file_fd = fd;
+                entry->object->file_access = access;
+                entry->object->file_options = request->options;
+                entry->object->file_is_null = 1;
+                reply.handle = entry->handle;
+            }
+            else reply.header.error = HORIZON_STATUS_NO_MEMORY;
+            pthread_mutex_unlock( &horizon_server_objects_mutex );
+            if (!reply.handle) close( fd );
+        }
+        return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+    }
 
     if (device_file)
     {

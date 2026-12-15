@@ -79,7 +79,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 5 | Carafe's FEX and DXVK patches, dxwrapper, Wine Mono, WinRT classes, and with them `carafe_fex_stats.c`, the FEX and DXVK options and the five missing menu rows | FEX for 32-bit programs and DXVK: **done**, downloaded from this repository's releases. The rest is open, see below |
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
-| 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | Groups 1 and 2 **done**; the others follow, one at a time, each tried on a console first |
+| 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | Groups 1, 2 and 3 **done**; group 5 follows, tried on a console first |
 
 ### Stage 1, done
 
@@ -712,8 +712,8 @@ taken one at a time:
 |---|---|---|
 | 1. FEX, DXVK and small runtime fixes | FEX `0028`, `0029`; DXVK `0015`; `0197`, `0198`, `0205`, `0206`, `0207` | **done**, below |
 | 2. Windows and input | `0178` to `0184` (painting child controls), `0186`, `0208` to `0212` (`WM_SHOWWINDOW`, `AttachThreadInput`, `WindowFromPoint`, mouse messages to other threads' child windows, `GetAsyncKeyState`'s pressed bit for mouse buttons) | **done**, below |
-| 3. Files, logs, pipes | `0139`, `0140`, `0181` (directory masks, Wine's name rules, resuming an enumeration), `0141`, `0142`, `0143` (the `NUL` device), `0187` (a byte budget for the logs), `0188` (overlapped named pipes) | next |
-| 5. Programs that start other programs | `0144` to `0196`, Wine DLL patches `0006` to `0009`, FEX `0024` to `0026` | to come: some 50 patches through ntdll, the loader, WoW64 and FEX, and rebuilt DLLs |
+| 3. Files, logs, pipes | `0139`, `0140`, `0181` (directory masks, Wine's name rules, resuming an enumeration), `0141`, `0142`, `0143` (the `NUL` device), `0187` (a byte budget for the logs), `0188` (overlapped named pipes) | **done**, below; `0142` and `0188` not needed |
+| 5. Programs that start other programs | `0144` to `0196`, Wine DLL patches `0006` to `0009`, FEX `0024` to `0026` | next: some 50 patches through ntdll, the loader, WoW64 and FEX, and rebuilt DLLs |
 
 Not taken: `0199` and `0200` (the arrow over Vulkan swapchains: this fork
 draws it already, `vulkan.c` `want_mode == 2`), `0201` to `0204` (gyro aiming;
@@ -763,6 +763,34 @@ holds every `HORIZON_REQ_*` number to its place in `server_protocol.h`'s
 `attach_thread_input` (188) is checked there too. `tests/check_thread_input.py`
 now runs the attach and detach functions themselves, and the window checks that
 extract functions `0183` and `0209` call into stub them. Not run on a console.
+
+Group 3, what each does here (all in `dlls/ntdll/unix/horizon.c` unless named):
+
+| Patch | What |
+|---|---|
+| `0139` | A directory query's mask stays UTF-16, as the program gave it, and is kept across a continuation and a restart without a new one; names are converted with Wine's own converter |
+| `0140` (`file.c`) | The mask is matched by Wine's rules (case, DOS wildcards, short names), shared with the server through `horizon_directory_name_matches` instead of the server's own wildcard matcher |
+| `0181` | A listing keeps its directory open between queries (`dir_stream`, `dir_pending`, `dir_exhausted`) and goes on where it stopped, where every query reopened the directory and read it again up to the entry asked for: n entries cost n*n/2 reads. By hand, around this fork's own filters (`.`, `..`, macOS `._` forks) |
+| `0141` (`file.c`) | `FSCTL_GET_OBJECT_ID` answers `STATUS_NOT_SUPPORTED` for a file with no inode number, as every file on the card has (`st_ino` 0). Every file had the same object id, so `CopyFile` onto an existing file took the two for one and failed with `ERROR_SHARING_VIOLATION` |
+| `0143` | `\??\NUL` and `\Device\Null` open a device of their own that reads nothing and takes every write, reported as a character device |
+| `0187` (`runtime.c`) | `autorun_runtime.log` and the program's own log keep within 512 MiB together, 256 MiB each: ordinary lines stop first with one `[LOG]` note, urgent lines (`[EXC]`, `[FAIL]` ...) have a tail of their own, and the closing lines (`[EXIT]`, `[LIFECYCLE] final` and `verdict`) one more |
+
+Not taken: `0142` (a Wine DLL change to `CopyFile` comparing names where there
+is no object id): with `0141` the copy goes ahead, and a copy of a file onto
+itself is still refused, by the sharing of the source, which is opened without
+write sharing. `0188` (overlapped byte-mode named pipes, `register_async`,
+`FSCTL_PIPE_LISTEN`): this fork has its own, fuller named pipes
+(`horizon_byte_pipe.h`: message mode, peek, listen, pending reads and writes
+completed by the socket poller, IOCP), and `0188` is built on Carafe's child
+process work (`owner_pid`) that this fork does not have.
+
+New checks: `tests/check_directory_listing.py` runs the query handler itself
+over a directory of 300 files (each once, in one pass over one open directory;
+an entry that did not fit comes again; the end; a restart; a mask), and
+`tests/check_log_budget.py` the budgeted writer with a 2 MiB budget.
+`check_resource_forks.py` follows the listing's new shape, and the harnesses
+of `check_horizon_byte_pipes.py`, `check_horizon_thread_fds.py` and
+`check_lent_file_fds.py` know the new fields. Not run on a console.
 
 ## Left out, and why
 

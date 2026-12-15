@@ -3024,6 +3024,35 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 
 #ifdef __SWITCH__
 
+static unsigned int horizon_directory_short_name( const WCHAR *name, unsigned int length, WCHAR *short_name )
+{
+    unsigned int short_length = 0;
+
+    if (length && !is_legal_8dot3_name( name, length ))
+        short_length = hash_short_file_name( name, length, short_name );
+    short_name[short_length] = 0;
+    wcsupr( short_name );
+    return short_length;
+}
+
+int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                    const WCHAR *mask, unsigned int mask_bytes );
+
+int horizon_directory_name_matches( const WCHAR *name, unsigned int length,
+                                    const WCHAR *mask, unsigned int mask_bytes )
+{
+    UNICODE_STRING pattern;
+    WCHAR short_name[13];
+    unsigned int short_length;
+
+    if (!mask || !mask_bytes) return TRUE;
+    pattern.Buffer = (WCHAR *)mask;
+    pattern.Length = pattern.MaximumLength = mask_bytes;
+    if (match_filename( name, length, &pattern )) return TRUE;
+    short_length = horizon_directory_short_name( name, length, short_name );
+    return short_length && match_filename( short_name, short_length, &pattern );
+}
+
 static char *horizon_dir_entry_unix_name( const char *dir, const WCHAR *name, unsigned int name_chars )
 {
     char *utf8, *path;
@@ -3044,7 +3073,7 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
                                               FILE_INFORMATION_CLASS info_class, BOOLEAN restart_scan,
                                               const UNICODE_STRING *mask )
 {
-    static const WCHAR empty_name[1];
+    WCHAR short_name[13];
     const ULONG entry_size = sizeof(struct directory_file_entry) + (MAX_DIR_ENTRY_LEN + 1) * sizeof(WCHAR);
     union file_directory_info *last_info = NULL;
     struct directory_file_entry *entry;
@@ -3094,7 +3123,8 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
 
         memset( &data, 0, sizeof(data) );
         names.long_name = long_name;
-        names.short_name = empty_name;
+        horizon_directory_short_name( long_name, name_chars, short_name );
+        names.short_name = short_name;
         names.unix_name = unix_name;
         data.names = &names;
         data.size = data.count = 1;
@@ -7337,8 +7367,10 @@ NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         {
             status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL );
             if (status) break;
-            fstat( fd, &st );
+            if (fstat( fd, &st ) == -1) status = errno_to_status( errno );
+            else if (!st.st_ino) status = STATUS_NOT_SUPPORTED;
             if (needs_close) close( fd );
+            if (status) break;
             memset( info, 0, sizeof(*info) );
             memcpy( info->ObjectId, &st.st_dev, sizeof(st.st_dev) );
             memcpy( info->ObjectId + 8, &st.st_ino, sizeof(st.st_ino) );
@@ -7347,6 +7379,43 @@ NTSTATUS WINAPI NtFsControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         else status = STATUS_BUFFER_TOO_SMALL;
         break;
     }
+
+#ifdef __SWITCH__
+    case 0x00092004:
+    {
+        extern int carafeOverlayCompareFiles( const char *, const char *, int * ) __attribute__((weak));
+        ULONG other;
+        HANDLE handles[2];
+        char *paths[2] = { NULL, NULL };
+        unsigned int i;
+        int same;
+        if (in_size != sizeof(other) || out_size < sizeof(ULONG) || !in_buffer || !out_buffer)
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        memcpy( &other, in_buffer, sizeof(other) );
+        handles[0] = handle;
+        handles[1] = ULongToHandle( other );
+        for (i = 0; i < 2; ++i)
+            if ((status = server_get_unix_name( handles[i], &paths[i] ))) break;
+        if (!status && !carafeOverlayCompareFiles) status = STATUS_NOT_SUPPORTED;
+        if (!status)
+        {
+            int error = carafeOverlayCompareFiles( paths[0], paths[1], &same );
+            if (error) status = errno_to_status( error );
+            else
+            {
+                ULONG result = same;
+                memcpy( out_buffer, &result, sizeof(result) );
+                size = sizeof(result);
+            }
+        }
+        free( paths[0] );
+        free( paths[1] );
+        break;
+    }
+#endif
 
     case FSCTL_SET_SPARSE:
         TRACE("FSCTL_SET_SPARSE: Ignoring request\n");
