@@ -7,8 +7,13 @@ import tempfile
 from check_horizon_async_sockets import definition, fixture, root, source, struct
 
 fixture = fixture.replace('int main(', 'int socket_test_main(')
+# The NUL device's branch of open_file_object (Carafe's 0143) names the file type.
+assert fixture.count('       HORIZON_SERVER_OBJECT_NAMED_PIPE };') == 1
+fixture = fixture.replace('       HORIZON_SERVER_OBJECT_NAMED_PIPE };',
+                          '       HORIZON_SERVER_OBJECT_NAMED_PIPE, HORIZON_SERVER_OBJECT_FILE };')
 fixture = fixture.replace('int type, refs, signaled, file_fd;', '''int type, refs, signaled, file_fd;
     int file_peer_fd;
+    int file_is_null;   /* Carafe's 0143 */
     unsigned int file_sharing, pipe_flags, rootdir, name_len;
     unsigned char *name;
     void *device_file;''')
@@ -112,6 +117,14 @@ static int horizon_server_write_status(int fd, unsigned int status)
     return horizon_server_write_reply(fd, &reply, sizeof(reply), NULL, 0);
 }
 static int horizon_nsi_device_name(const unsigned char *name, unsigned int size) { (void)name; (void)size; return 0; }
+/* Carafe's 0143: NUL opens through a device of its own, which a computer lacks; never asked here. */
+#define HORIZON_FILE_DIRECTORY_FILE 0x00000001u
+#ifndef FILE_DELETE_ON_CLOSE
+#define FILE_DELETE_ON_CLOSE 0x00001000
+#endif
+static int horizon_null_name(const unsigned char *data, unsigned int size, const char *name)
+{ (void)data; (void)size; (void)name; return 0; }
+static int horizon_null_open_fd(unsigned int access) { (void)access; return -1; }
 
 #define close byte_close
 @FUNCTIONS@

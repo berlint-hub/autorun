@@ -30,6 +30,7 @@ fixture = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <dirent.h>
 #include "horizon_threads.h"
 #include "horizon_msg_queue.h"
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -49,6 +50,7 @@ struct horizon_server_object {
     struct horizon_completion_queue completion;
     void *reg_key, *frozen_context, *held_contexts, *mapping_version, *device_file;
     char *file_name, *dir_mask, *name;
+    DIR *dir_stream;   /* Carafe's 0181: a listing kept open */
 };
 static struct horizon_server_object *horizon_server_threads;
 static unsigned horizon_server_running_threads;

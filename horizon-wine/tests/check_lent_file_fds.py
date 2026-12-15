@@ -117,7 +117,7 @@ enum { HORIZON_SERVER_OBJECT_FILE = 1, HORIZON_SERVER_OBJECT_MAPPING, HORIZON_SE
 ''' + struct(horizon, 'horizon_server_request_header') + struct(horizon, 'horizon_server_reply_header') + \
     struct(horizon, 'horizon_get_handle_fd_request') + struct(horizon, 'horizon_get_handle_fd_reply') + \
     struct(horizon, 'horizon_set_fd_name_info_request') + r'''
-struct horizon_server_object { int type, file_fd, file_is_dir; unsigned int file_access, file_options; char *file_name; };
+struct horizon_server_object { int type, file_fd, file_is_dir, file_is_null; unsigned int file_access, file_options; char *file_name; };
 struct horizon_server_handle_entry { unsigned int handle; struct horizon_server_object *object;
                                      struct horizon_server_handle_entry *next; };
 static struct horizon_server_handle_entry *horizon_server_handles;
