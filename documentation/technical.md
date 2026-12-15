@@ -2,8 +2,9 @@
 
 Autorun (previously Wine-NX) is Wine for the Nintendo Switch. A homebrew NRO
 runs Windows programs on Horizon through libnx: 32-bit x86 programs through
-Wine's WoW64, x86-64 programs through Wine's ARM64EC loader, both with Box64
-as the CPU backend, and ARM64 programs natively. The Wine server, memory
+Wine's WoW64, x86-64 programs through Wine's ARM64EC loader, both with FEX as
+the CPU backend (Box64 for a game set to it, and in the x86-only runtime), and
+ARM64 programs natively. The Wine server, memory
 management, exceptions and the display and input drivers are reimplemented for
 Horizon and run inside the same process.
 
@@ -40,7 +41,15 @@ runtime; the full package now ships the Mesa 26 one.
 
 ## What is in place
 
-- **x86 and x86-64 execution.** `dlls/winebox64` is the WoW64 CPU DLL, while
+- **x86 and x86-64 execution.** Two CPU translators, chosen per program by
+  its **CPU translator** option (`cpu=box64` in its settings file picks
+  Box64; without it, FEX). FEX is the default in the AMD64 runtime: its CPU
+  modules, `libwow64fex.dll` for WoW64 and `libarm64ecfex.dll` for ARM64EC,
+  come from the DLL repository, built from a FEX release with Autorun's
+  Horizon patch (`horizon-wine/fex`, see Building); a 32-bit program can run
+  Carafe's FEX build instead, which the runtime puts in `system32` before it
+  starts (`source/fex_build.c`). Box64 is the other, and the only one in the
+  x86-only runtime: `dlls/winebox64` is the WoW64 CPU DLL, while
   `dlls/winebox64ec` connects AMD64 Wine code to ARM64EC. Both use Box64's
   ARM64 dynarec with separate writable and executable code mappings, as Horizon
   requires, including Box64's call/return optimization. System calls and unix
@@ -144,6 +153,22 @@ runtime; the full package now ships the Mesa 26 one.
   60 Hz unless display sync sets it; `[FPSLOCKER] automatic refresh rate` lines
   say each change and why.
 - **Audio.** `winenxaudio.drv` plays through audout, for mmdevapi and DirectSound.
+  A game's **OpenAL** option (`openal=soft-hrtf` or `openal=soft` in its
+  settings file; Automatic, the game's own `OpenAL32.dll` or Wine's, without
+  it) puts OpenAL Soft's directory on the DLL search path, after the program's
+  own directory and ahead of `system32`: in `DllPath`, where static imports
+  are found, and in `PATH` and `WINE_NX_GRAPHICS_PATH`, which ntdll's
+  `get_dll_load_path` takes for `LoadLibrary`, the way most games load
+  OpenAL. It writes `alsoft.ini` beside the DLL with HRTF on or off and names
+  it in the program's `ALSOFT_CONF`, since OpenAL Soft reads only
+  `%APPDATA%`'s, the `.exe`'s and that one (`source/runtime.c`,
+  `openal_search_path`). Both of
+  OpenAL Soft's builds are called `OpenAL32.dll`, so the directory goes by
+  the program's machine: `C:\openal-soft` for i386, `C:\openal-soft64` for
+  AMD64. The DLL repository carries the 32-bit one only so far; a 64-bit
+  program keeps its own OpenAL, and `[AUDIO] OpenAL Soft for ... is not
+  installed` says so. What the DLL repository needs for the 64-bit one is in
+  [openal-soft-64-bit.md](../docs/openal-soft-64-bit.md).
 - **Input.** Single-finger and two-finger 40px scroll touchscreen input, docked
   USB mouse (`hidGetMouseStates` with left/right/middle buttons and wheel delta
   deduplication), raw mouse/wheel LL hooks in `horizon.c`/`server/queue.c`,
@@ -204,9 +229,10 @@ Everything lives in `sdmc:/switch/wine`: the runtime `wine-nx-runtime.nro`,
 Wine's files, and `drive_c` with the programs. C: is `drive_c`, Z: is the
 card's root, and mounted USB volumes are D: through H:.
 
-The Windows modules -- `drive_c/windows/system32` and `syswow64`, and the
-bundled DXVK and VKD3D-Proton in `drive_c/dxvk`, `dxvk64` and `vkd3d64` -- come
-from the DLL repository, not from a release. The launcher reads the
+The Windows modules -- `drive_c/windows/system32` and `syswow64`, the
+bundled DXVK and VKD3D-Proton in `drive_c/dxvk`, `dxvk64` and `vkd3d64`,
+OpenAL Soft in `drive_c/openal-soft` and the PhysX system software in
+`drive_c/physx` -- come from the DLL repository, not from a release. The launcher reads the
 repository's manifest when it starts, and Settings > System > Windows DLLs
 downloads what is new or changed (`source/launcher_dlls.c`, over
 `source/horizon_dlls.c`): each file into a `.part` beside where it goes, checked
@@ -259,7 +285,7 @@ files sit next to its executable, named after it:
 
 | File | Content |
 |---|---|
-| `NAME.wine-nx.txt` | Title, hidden from the library, verbose traces, profiler, `windows` (compositor or framebuffer), `d3d=dxvk`, address space, own controls |
+| `NAME.wine-nx.txt` | Title, hidden from the library, verbose traces, profiler, `windows` (compositor or framebuffer), `d3d=dxvk`, `cpu=box64`, `openal`, address space, own controls, and the game's other options |
 | `NAME.args.txt` | Its command-line arguments |
 | `NAME.keys.txt` | Its own controls, over `config/keys.txt` |
 | `NAME.box64.txt` | Box64 code generation options, one `BOX64_DYNAREC_*=value` per line |
@@ -466,13 +492,19 @@ time, which FEX's disk cache (`FEX_DISKCACHE`) keeps for the next start.
 
 Requirements:
 
+- Linux, x86-64 or ARM64: `build.sh` stops on any other system, as
+  llvm-mingw has no download for it there. GitHub Actions builds the same
+  way.
 - Docker with the [switch-dev](https://github.com/autorunhq/switch-dev) image
   named in `horizon-wine/switch-dev.txt`, for the Switch build and the Box64
   tests. It is devkitA64 with a newer libnx, mesa-switch (Mesa 26: OpenGL and
   NVK Vulkan), LSFG-VK's Horizon port and libusbhsfs with UASP in portlibs,
   each from a pinned revision.
-- LLVM-MinGW 20260505 in `horizon-wine/toolchains/llvm-mingw-20260505-ucrt-macos-universal`,
-  and bison (Homebrew's), for Wine's PE modules.
+- git, Python 3, make, curl and bison.
+- LLVM-MinGW 20260505 for the machine's Linux
+  (`llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64` or `-aarch64`, in
+  `horizon-wine/toolchains`), for Wine's PE modules; `build.sh` downloads it
+  when it is missing.
 
 Autorun builds the runtime; the Windows modules it runs are the DLL
 repository's, [autorun-horizon-dlls](https://github.com/autorunhq/autorun-horizon-dlls),
@@ -516,7 +548,7 @@ round at 100% with nothing on the screen.
 docker run --rm -v "$PWD:/work" -w /work -e DEVKITPRO=/opt/devkitpro-release "$(cat horizon-wine/switch-dev.txt)" \
     sh horizon-wine/build-boot-bundle.sh         # Atmosphere 1.12.2 and HOC boot payloads, once
 sh horizon-wine/build-mesa-switch.sh              # mesa-switch newer than the image's, once per pinned commit
-WINE_NX_LLVM_MINGW="$PWD/horizon-wine/toolchains/llvm-mingw-20260505-ucrt-macos-universal" \
+WINE_NX_LLVM_MINGW="$PWD/horizon-wine/toolchains/llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64" \
 WINE_NX_FEX=1 WINE_NX_DXVK=1 WINE_NX_VKD3D=1 \
 WINE_NX_MESA_SWITCH_DIR=/work/horizon-wine/vendor/mesa-switch/pkg/lib \
     sh horizon-wine/build-amd64-components.sh    # the AMD64 NRO, and the build-wine-amd64-pe tree
@@ -598,9 +630,11 @@ CI (`.github/workflows/build.yml`) runs `check-runtime-console.sh`,
 host, the submodules, `vendor/` nor FFmpeg (the job runtime (host checks)), and
 `check-launcher-host.sh` with only the game fixes submodule, where a bare
 32-bit image made by the script stands in for the DLL repository's Notepad
-(launcher (host test)); the media job runs its own and `check-audio.sh`, with
-COM headers its widl makes, and the Carafe job its own. The DLL and game fix
-scripts need both submodules and are run by hand, on macOS or Linux.
+(launcher (host test)); the same runtime job runs `check-horizon-dlls.sh`
+against a shallow checkout of the DLL repository submodule; the media job runs
+its own and `check-audio.sh`, with COM headers its widl makes, and the Carafe
+job its own. The game fix script needs both submodules and is run by hand, on
+macOS or Linux.
 
 Box64 is pinned in `horizon-wine/vendor/box64` (fetched by
 `tools/bootstrap-box64-core.sh`) and never edited:
@@ -613,7 +647,8 @@ changes, and fails if the pinned text moves.
 |---|---|
 | `dlls/ntdll/unix/horizon*` | Horizon server, memory, sections, sockets, exception handling |
 | `dlls/win32u/winnx_drv.c`, `winnx_vulkan.c` | Display, input and Vulkan surface driver |
-| `dlls/winebox64`, `dlls/winebox64ec` | x86 WoW64 and AMD64 ARM64EC CPU DLLs |
+| `dlls/winebox64`, `dlls/winebox64ec` | Box64's x86 WoW64 and AMD64 ARM64EC CPU DLLs |
+| `horizon-wine/fex` | FEX's Horizon patches and the headers its CPU modules share with the runtime; the modules themselves are the DLL repository's |
 | `horizon-wine/source` | Runtime: startup, launcher, compositor, Box64 engine, profiler, audio and XInput backends, forwarder installer |
 | `horizon-wine/tests` | Host, PE32 and PE32+ tests |
 | `horizon-wine/tools` | Packagers and game setups |
@@ -744,8 +779,11 @@ changes, and fails if the pinned text moves.
 - AMD64 programs require the 39-bit application forwarder and remain
   experimental.
 - One program at a time; one controller.
-- Missing DLLs: the card only holds what earlier programs needed. The log names
-  what is missing, and the overlay packager builds it.
+- Missing DLLs: the DLL repository carries all of Wine's `system32` and
+  `syswow64`, but a game may still ask for a module Wine does not have, or one
+  a newer card's DLLs bring and this one has not downloaded yet. The log names
+  it (`[NXLDR]`, and Wine's `err:` lines); **Settings > System > Windows DLLs**
+  brings the card up to date.
 
 ## Credits
 
@@ -754,8 +792,14 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | Project | Authors | License | Used for |
 |---|---|---|---|
 | [Wine](https://www.winehq.org) | The Wine project authors | LGPL-2.1-or-later | The Windows API, loader, WoW64, and the Direct3D, OpenGL and Vulkan layers; this repository is a Wine fork |
-| [Box64](https://github.com/ptitSeb/box64) | ptitSeb and contributors | MIT | x86 and x86-64 execution through its interpreter and ARM64 dynarec (`horizon-wine/vendor/box64`) |
+| [FEX](https://github.com/FEX-Emu/FEX) | The FEX-Emu authors | MIT | x86 and x86-64 execution, the default CPU translator: its WoW64 and ARM64EC CPU modules, with Autorun's Horizon patch (`horizon-wine/fex`) |
+| [Box64](https://github.com/ptitSeb/box64) | ptitSeb and contributors | MIT | x86 and x86-64 execution through its interpreter and ARM64 dynarec, the second CPU translator and the x86-only runtime's (`horizon-wine/vendor/box64`) |
 | [DXVK](https://github.com/doitsujin/dxvk) | Philip Rebohle, Joshua Ashton, Robin Kertels, Jeffrey Ellison and contributors | zlib/libpng | Direct3D over Vulkan, for programs set to `d3d=dxvk` |
+| [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton) | Hans-Kristian Arntzen and contributors | LGPL-2.1-or-later | Direct3D 12 over Vulkan |
+| [OpenAL Soft](https://github.com/kcat/openal-soft) | Chris Robinson and contributors | LGPL-2.0-or-later | A game's **OpenAL** option, with HRTF for headphones, from the DLL repository's build |
+| [LSFG-VK](https://git.lsfg-vk.dev/lsfg-vk-archive.git) | PancakeTAS and contributors | GPL-3.0-or-later | Frame generation for Vulkan games, with the player's own Lossless Scaling |
+| [libusbhsfs](https://github.com/ITotalJustice/libusbhsfs) | DarkMatterCore and contributors | ISC | USB drives as D: to H: |
+| [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) and [Horizon-OC](https://github.com/Horizon-OC/Horizon-OC) | SciresM and contributors; the Horizon-OC authors | GPL-2.0 | The boot changes Quick setup installs (`horizon-wine/build-boot-bundle.sh`) |
 | [Mesa](https://mesa3d.org) | The Mesa authors | MIT (mostly) | OpenGL through nvc0 and Vulkan through NVK |
 | [mesa-switch](https://github.com/danfromtico/mesa-switch) | danfromtico, NaGaa95 and contributors | Mesa's licenses | The Switch port of Mesa 26 (nvc0 and NVK) that the runtime links |
 | Switch ports of Mesa 20.1 and libdrm_nouveau | fincs, Subv, Jules Blok | MIT | The earlier OpenGL path, from devkitPro's packages |

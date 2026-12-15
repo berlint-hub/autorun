@@ -17,7 +17,7 @@ copies to the SD card and start them from Autorun's library.
 
 - **32-bit and 64-bit games.** [FEX](https://github.com/FEX-Emu/FEX) translates
   both x86 and x64 code; [Box64](https://github.com/ptitSeb/box64) is there as a
-  second translator for 32-bit programs.
+  second translator, chosen in a game's options.
 - **The Switch's GPU.** OpenGL and Vulkan come from Mesa 26
   ([mesa-switch](https://github.com/danfromtico/mesa-switch)), and Direct3D 8
   to 11 run through [DXVK](https://github.com/doitsujin/dxvk), Direct3D 12
@@ -86,7 +86,7 @@ the same way.
 > Autorun and its settings in one archive) aren't made by this project, and we
 > don't support or endorse them. They usually carry a game shared without its
 > publisher's permission, and often an old or modified Autorun. Get Autorun only
-> from its [releases](https://github.com/autorunhq/autorun/releases), and put
+> from its [releases](https://github.com/berlint-hub/autorun/releases), and put
 > your own copy of the game on the card yourself.
 
 ## What you need
@@ -98,15 +98,19 @@ the same way.
 
 ## Installing
 
-1. Download the latest `autorun-NNN.zip` from
-   [Releases](https://github.com/autorunhq/autorun/releases/latest).
+1. Download `autorun.zip` from the latest
+   [release](https://github.com/berlint-hub/autorun/releases/latest) of this
+   repository, the one its updater follows.
 2. Unzip it to the **root** of your SD card. Everything goes into
    `switch/wine`.
 3. Start **Autorun** from the Homebrew Menu. **Quick setup** runs the first
    time:
    - puts Autorun on the HOME menu, so games get the console's full memory;
-   - downloads the Windows DLLs from
-     [autorun-horizon-dlls](https://github.com/autorunhq/autorun-horizon-dlls);
+   - downloads the Windows DLLs from this fork's
+     [autorun-horizon-dlls](https://github.com/berlint-hub/autorun-horizon-dlls),
+     whose modules match this runtime (**Settings -> System -> Windows DLLs**,
+     Source, switches to
+     [Autorun's](https://github.com/autorunhq/autorun-horizon-dlls));
    - installs the boot changes some games need: a Mesosphere build that lets a
      game run at low memory addresses, with the stock loader or
      [Horizon-OC](https://github.com/Horizon-OC/Horizon-OC)'s for overclocking.
@@ -178,6 +182,9 @@ The touchscreen works everywhere too.
 - pick its audio profile (headphones with crossfeed, the handheld's speakers,
   automatic by the output, or neutral), also from the settings menu while it
   runs, heard at once;
+- pick which OpenAL its sound goes through: its own, or the OpenAL Soft the
+  Windows DLLs carry, with sounds placed for headphones (HRTF) or without;
+  for now OpenAL Soft is there for 32-bit games only;
 - pick how its graphics are drawn (Wine's Direct3D or DXVK), how a picture
   smaller than the screen is enlarged (FSR 1.0, also for an OpenGL game set to
   a lower resolution, or whole-pixel steps for pixel art), anti-aliasing
@@ -450,9 +457,7 @@ Every run leaves its logs in `switch/wine/logs` on the SD card:
 - `stdout.txt`, `stderr.txt` and `stdin.txt` - the program's standard output,
   error and input.
 
-When reporting a problem in
-[Issues](https://github.com/autorunhq/autorun/issues), include the game's log
-and say what you saw. **Verbose traces** in the game's options gives more
+When reporting a problem, include the game's log and say what you saw. **Verbose traces** in the game's options gives more
 detail, at some speed cost.
 
 ## Limits
@@ -474,8 +479,9 @@ sh build.sh
 
 builds Autorun in the [switch-dev](https://github.com/autorunhq/switch-dev)
 Docker image and writes the SD card archive to
-`horizon-wine/build-autorun/autorun-NNN.zip`. It needs Docker, git, Python 3
-and, on a Mac, Homebrew's bison. `sh build.sh --help` lists the options. How
+`horizon-wine/build-autorun/autorun-NNN.zip`. It runs on Linux (x86-64 or
+ARM64), as GitHub Actions does, and needs Docker, git, Python 3, make, curl and
+bison. `sh build.sh --help` lists the options. How
 Autorun works, its tests and its file layout are in
 [documentation/technical.md](documentation/technical.md).
 
@@ -492,6 +498,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL-2.1-or-later | Direct3D 12 over Vulkan |
 | [Mesa](https://mesa3d.org) and [mesa-switch](https://github.com/danfromtico/mesa-switch) | MIT (mostly) | OpenGL and Vulkan on the Switch's GPU |
 | [LSFG-VK](https://git.lsfg-vk.dev/lsfg-vk-archive.git) | GPL-3.0-or-later | Frame generation |
+| [OpenAL Soft](https://github.com/kcat/openal-soft) | LGPL-2.0-or-later | A game's OpenAL option, with HRTF for headphones |
 | [Carafe](https://github.com/carafe-nx/carafe) | LGPL-2.1-or-later (runtime overlay and Autorun patches); GPL-3.0-or-later (the thread orchestrator, `horizon-wine/source/orchestrator*.c`, and the settings menu's texts in fourteen languages, `horizon-wine/tools/carafe-menu-texts.json`) | The in-game settings menu, the loading and error screens, the registry overlay, video playback through FFmpeg, the thread orchestrator and runtime fixes; see [carafe/integration/PORTING.md](carafe/integration/PORTING.md) |
 | [libusbhsfs](https://github.com/ITotalJustice/libusbhsfs) | ISC | USB drives |
 | [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) and [Horizon-OC](https://github.com/Horizon-OC/Horizon-OC) | GPL-2.0 | The boot changes Quick setup installs |

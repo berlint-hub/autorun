@@ -52,6 +52,10 @@ const char *const horizon_dlls_folders[] =
     "drive_c/dxvk",
     "drive_c/dxvk64",
     "drive_c/openal-soft",
+    /* OpenAL Soft's 64-bit build, where the runtime looks for it
+     * (RUNTIME_OPENAL_DIR64): known before the repository carries it, so
+     * that a card does not leave it out as a folder of a later Autorun. */
+    "drive_c/openal-soft64",
     "drive_c/vkd3d64",
     "drive_c/physx/Engine/v2.7.1",
     "drive_c/physx/Engine/v2.7.2",

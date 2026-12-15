@@ -112,7 +112,7 @@ int main( void )
      * are called OpenAL32.dll; on the path only when asked for, ahead of
      * system32 and behind the program's own directory. */
     {
-        char path[64];
+        char path[64], conf[64];
         char root[512], dll[640], ini[1024], text[128];
         FILE *file;
         size_t read;
@@ -131,12 +131,12 @@ int main( void )
         runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
         assert( !openal_soft_directory( ARM64 ) );
         path[0] = 'x';
-        assert( !openal_search_path( ARM64, path, sizeof(path) ) && path[0] == 'x' );
+        assert( !openal_search_path( ARM64, path, sizeof(path), conf, sizeof(conf) ) && path[0] == 'x' );
 
         /* Neither build installed yet. */
-        assert( !openal_search_path( I386, path, sizeof(path) ) );
+        assert( !openal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) );
         assert( strstr( logged, "OpenAL Soft for 32-bit programs is not installed" ) );
-        assert( !openal_search_path( AMD64, path, sizeof(path) ) );
+        assert( !openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) );
         assert( strstr( logged, "OpenAL Soft for 64-bit programs is not installed" ) );
 
         /* The 32-bit build alone: a 32-bit program gets it, a 64-bit one does
@@ -146,25 +146,29 @@ int main( void )
         fclose( file );
         assert( openal_soft_installed( I386, dll, sizeof(dll) ) );
         assert( !openal_soft_installed( AMD64, dll, sizeof(dll) ) );
-        assert( openal_search_path( I386, path, sizeof(path) ) );
+        assert( openal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) );
         assert( !strcmp( path, "C:\\" RUNTIME_OPENAL_DIR32 ";" ) );
-        assert( !openal_search_path( AMD64, path, sizeof(path) ) );
+        assert( !strcmp( conf, "C:\\" RUNTIME_OPENAL_DIR32 "\\alsoft.ini" ) );
+        assert( !openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) );
 
         /* Both, and each program of the right one. */
         snprintf( dll, sizeof(dll), "%s/" RUNTIME_OPENAL_DIR64 "/" RUNTIME_OPENAL_DLL, WINE_DRIVE_C );
         assert( (file = fopen( dll, "wb" )) );
         fclose( file );
-        assert( openal_search_path( AMD64, path, sizeof(path) ) );
+        assert( openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) );
         assert( !strcmp( path, "C:\\" RUNTIME_OPENAL_DIR64 ";" ) );
+        /* OpenAL Soft reads %APPDATA%'s, the .exe's and ALSOFT_CONF's
+         * alsoft.ini, not the one beside its DLL: the program is told. */
+        assert( !strcmp( conf, "C:\\" RUNTIME_OPENAL_DIR64 "\\alsoft.ini" ) );
 
         /* Left alone, nothing is added: the caller clears what it passed. */
         runtime_openal = LAUNCHER_OPENAL_DEFAULT;
         path[0] = 'x';
-        assert( !openal_search_path( AMD64, path, sizeof(path) ) && path[0] == 'x' );
+        assert( !openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) && path[0] == 'x' );
 
         /* OpenAL Soft's settings sit beside the DLL they belong to. */
         runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
-        assert( openal_search_path( AMD64, path, sizeof(path) ) && strstr( logged, "HRTF" ) );
+        assert( openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) && strstr( logged, "HRTF" ) );
         snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR64 "/alsoft.ini", WINE_DRIVE_C );
         assert( (file = fopen( ini, "rb" )) );
         read = fread( text, 1, sizeof(text), file );
@@ -176,13 +180,14 @@ int main( void )
         assert( !access( ini, F_OK ) );
 
         runtime_openal = LAUNCHER_OPENAL_SOFT;
-        assert( openal_search_path( AMD64, path, sizeof(path) ) );
+        assert( openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) );
         snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR64 "/alsoft.ini", WINE_DRIVE_C );
         assert( (file = fopen( ini, "rb" )) );
         read = fread( text, 1, sizeof(text), file );
         fclose( file );
         assert( !strncmp( text, "[general]\nhrtf = false", 22 ) );
-        puts( "openal: each machine its own build, on the path beside the program's own, HRTF in alsoft.ini" );
+        puts( "openal: each machine its own build, on the path beside the program's own, HRTF in the alsoft.ini "
+              "ALSOFT_CONF names" );
     }
     return 0;
 }
@@ -198,6 +203,34 @@ with tempfile.TemporaryDirectory(prefix='audio-profile-') as temp:
                    check=True)
     print(subprocess.run([str(exe)], check=True, capture_output=True, text=True,
                          env={**os.environ, 'AUDIO_PROFILE_ROOT': str(card)}).stdout.strip())
+
+# OpenAL Soft where LoadLibrary looks as well as where static imports do: in
+# graphics_path, which goes into DllPath, PATH and WINE_NX_GRAPHICS_PATH
+# (ntdll's get_dll_load_path), and ALSOFT_CONF naming its alsoft.ini.
+params = runtime[runtime.index('if (!openal_search_path( main_image_info.Machine'):]
+params = params[:params.index('params->EnvironmentSize')]
+assert 'strcat( graphics_path, openal_path );' in params
+dll_path = params[params.index('snprintf( dll_path, sizeof(dll_path),'):]
+dll_path = dll_path[:dll_path.index(');') + 2]
+assert 'C:\\\\windows\\\\system32' in dll_path and re.search(r'current_dir, graphics_path \);$', dll_path), \
+    'DllPath takes OpenAL Soft through graphics_path, before system32'
+assert 'openal_path' not in dll_path
+assert 'chars += strlen( alsoft_conf );' in params
+assert 'if (!strncmp( entry, "ALSOFT_CONF=", 12 ))' in params and 'value = alsoft_conf;' in params
+assert 'if (!alsoft_conf[0]) continue;' in params
+block = runtime[runtime.index('static const char runtime_environment[] ='):]
+block = block[:block.index(';\n')]
+assert '"ALSOFT_CONF=\\0"' in block
+assert block.index('"ALLUSERSPROFILE=') < block.index('"ALSOFT_CONF=') < block.index('"APPDATA=')
+loader = (root / 'dlls/ntdll/loader.c').read_text()
+assert 'RTL_CONSTANT_STRING( L"WINE_NX_GRAPHICS_PATH" )' in loader
+dlls = (wine / 'source/horizon_dlls.c').read_text()
+folders = dlls[dlls.index('const char *const horizon_dlls_folders[] ='):]
+folders = folders[:folders.index('NULL')]
+for name in ('RUNTIME_OPENAL_DIR32', 'RUNTIME_OPENAL_DIR64'):
+    folder = re.search(r'#define ' + name + r' "([^"]+)"', runtime).group(1)
+    assert f'"drive_c/{folder}"' in folders, f'the DLL manager leaves drive_c/{folder} out'
+print('openal: on the LoadLibrary path and in DllPath, ALSOFT_CONF in the environment, both folders downloaded')
 
 # At the program's start, its own profile over the launcher's.
 start = runtime[runtime.index('wine_nx_gl_postfx_configure( settings.anti_aliasing'):]

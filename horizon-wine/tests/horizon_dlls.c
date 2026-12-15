@@ -234,30 +234,41 @@ static void rejects( const char *manifest )
 }
 
 /* OpenAL Soft lives outside the Windows system directories, but the runtime
- * loads its i386 DLL from C:\openal-soft. Keep a focused fixture so that
- * neither the repository's folder list nor its payload can mask a regression. */
+ * loads its i386 DLL from C:\openal-soft and its x86_64 one from
+ * C:\openal-soft64. Keep a focused fixture so that neither the repository's
+ * folder list nor its payload can mask a regression: a build that did not know
+ * drive_c/openal-soft left the file out and called the card up to date. */
 static int phase_openal( void )
 {
+    static const char *const folders[] = { "drive_c/openal-soft", "drive_c/openal-soft64" };
+    static const char *const arches[] = { "i386", "x86_64" };
     const struct horizon_dll_file *f;
     char path[1024], *downloaded, *source;
     size_t downloaded_size, source_size;
+    unsigned int i, k;
 
     CHECK( check( 0 ) == HORIZON_DLLS_OK );
-    CHECK( remote.count == 1 && remote.skipped == 0 && plan.pending == 1 && plan.unsupported == 0 );
-    f = named( "OpenAL32.dll" );
-    CHECK( f && !strcmp( horizon_dlls_folders[f->folder], "drive_c/openal-soft" ) );
-    CHECK( !strcmp( f->arch, "i386" ) && !strcmp( remote.categories[f->category].key, "audio" ) );
+    /* Both builds are offered; the folder no Autorun knows is left out and
+     * counted. */
+    CHECK( remote.count == 2 && remote.skipped == 1 && plan.pending == 2 && plan.unsupported == 0 );
     CHECK( update() == HORIZON_DLLS_OK );
-    CHECK( check( 0 ) == HORIZON_DLLS_OK && plan.pending == 0 && plan.current == 1 );
-    f = named( "OpenAL32.dll" );
-    card_path( path, sizeof(path), f );
-    downloaded = read_all( path, &downloaded_size );
-    snprintf( path, sizeof(path), "%s/switch/wine/drive_c/openal-soft/OpenAL32.dll", repo );
-    source = read_all( path, &source_size );
-    CHECK( downloaded && source && downloaded_size == source_size && !memcmp( downloaded, source, source_size ) );
-    free( downloaded );
-    free( source );
-    printf( "openal: i386 OpenAL32.dll parsed in drive_c/openal-soft (not skipped), offered under audio and downloaded\n" );
+    CHECK( check( 0 ) == HORIZON_DLLS_OK && plan.pending == 0 && plan.current == 2 );
+    for (k = 0; k < 2; k++)
+    {
+        for (i = 0, f = NULL; i < remote.count && !f; i++)
+            if (!strcmp( horizon_dlls_folders[remote.files[i].folder], folders[k] )) f = &remote.files[i];
+        CHECK( f && !strcmp( f->name, "OpenAL32.dll" ) && !strcmp( f->arch, arches[k] ) );
+        CHECK( !strcmp( remote.categories[f->category].key, "audio" ) );
+        card_path( path, sizeof(path), f );
+        downloaded = read_all( path, &downloaded_size );
+        snprintf( path, sizeof(path), "%s/switch/wine/%s/OpenAL32.dll", repo, folders[k] );
+        source = read_all( path, &source_size );
+        CHECK( downloaded && source && downloaded_size == source_size && !memcmp( downloaded, source, source_size ) );
+        free( downloaded );
+        free( source );
+    }
+    printf( "openal: OpenAL32.dll in drive_c/openal-soft (i386) and drive_c/openal-soft64 (x86_64) offered under "
+            "audio and downloaded; a folder no Autorun knows left out and counted\n" );
     return 0;
 }
 
