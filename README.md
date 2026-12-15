@@ -86,7 +86,7 @@ the same way.
 > Autorun and its settings in one archive) aren't made by this project, and we
 > don't support or endorse them. They usually carry a game shared without its
 > publisher's permission, and often an old or modified Autorun. Get Autorun only
-> from its [releases](https://github.com/autorunhq/autorun/releases), and put
+> from its [releases](https://github.com/berlint-hub/autorun/releases), and put
 > your own copy of the game on the card yourself.
 
 ## What you need
@@ -458,7 +458,7 @@ Every run leaves its logs in `switch/wine/logs` on the SD card:
   error and input.
 
 When reporting a problem in
-[Issues](https://github.com/autorunhq/autorun/issues), include the game's log
+[Issues](https://github.com/berlint-hub/autorun/issues), include the game's log
 and say what you saw. **Verbose traces** in the game's options gives more
 detail, at some speed cost.
 
