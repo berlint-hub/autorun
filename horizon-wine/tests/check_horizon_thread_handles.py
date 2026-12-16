@@ -68,6 +68,12 @@ static unsigned next_handle = 0x100;
 /* The program is the root process; guest children are on horizon_server_processes. */
 static unsigned horizon_server_root_pid = 1;
 static struct horizon_server_object *horizon_server_processes;
+/* A guest child by its pid (open_process gives a child that opens itself its own object). */
+static struct horizon_server_object *horizon_guest_process_find_locked(unsigned pid) {
+    for (struct horizon_server_object *o = horizon_server_processes; o; o = o->process.next)
+        if (o->process.pid == pid) return o;
+    return NULL;
+}
 /* Closing a duplicate's source (DUPLICATE_CLOSE_SOURCE), as horizon_server_close_object_handle does
  * for these objects, which hold no descriptor. */
 static void horizon_server_unlink_handle_locked(struct horizon_server_handle_entry *entry);

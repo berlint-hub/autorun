@@ -1734,15 +1734,27 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         {
             if (info)
             {
-                struct pe_image_info pe_info;
 #ifdef __SWITCH__
-                if (handle == NtCurrentProcess())
+                ret = STATUS_SUCCESS;
+                if (handle != NtCurrentProcess())  /* its own process through a handle (upstream ed5404b) */
                 {
-                    memcpy( info, &main_image_info, sizeof(main_image_info) );
-                    ret = STATUS_SUCCESS;
-                    break;
+                    TEB *caller_teb = NtCurrentTeb();
+                    unsigned int pid = 0;
+
+                    SERVER_START_REQ( get_process_info )
+                    {
+                        req->handle = wine_server_obj_handle( handle );
+                        if (!(ret = wine_server_call( req ))) pid = reply->pid;
+                    }
+                    SERVER_END_REQ;
+                    /* A guest child's image is not this one's. */
+                    if (!ret && caller_teb && pid != HandleToULong( caller_teb->ClientId.UniqueProcess ))
+                        ret = STATUS_NOT_SUPPORTED;
                 }
-#endif
+                if (!ret) memcpy( info, &main_image_info, sizeof(main_image_info) );
+#else
+                struct pe_image_info pe_info;
+
                 SERVER_START_REQ( get_process_info )
                 {
                     req->handle = wine_server_obj_handle( handle );
@@ -1751,6 +1763,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                         virtual_fill_image_information( &pe_info, info );
                 }
                 SERVER_END_REQ;
+#endif
             }
             else ret = STATUS_ACCESS_VIOLATION;
         }
