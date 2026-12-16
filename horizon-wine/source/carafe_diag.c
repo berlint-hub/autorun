@@ -281,10 +281,17 @@ static void runBenches(unsigned int mhz) {
 
 static u64 g_gpu_load_sum;
 static u64 g_gpu_load_count;
+/* The sampler and the benchmarks run on threads of their own, which libnx gives
+ * the stack back for only when they are joined: one left behind keeps heap pages
+ * lent, and the console went to the HOME menu instead of the launcher.
+ * carafeDiagStop ends and joins them at the program's end. */
+static volatile int g_diag_stopping;
+static pthread_t g_gpu_sampler, g_bench_thread;
+static volatile int g_gpu_sampler_running, g_bench_running, g_bench_done;
 
 static void* sampleGpuLoad(void* arg) {
     u32 fd = (u32)(uintptr_t)arg;
-    for (;;) {
+    while (!__atomic_load_n(&g_diag_stopping, __ATOMIC_ACQUIRE)) {
         u32 load = 0;
         if (R_FAILED(nvIoctl(fd, GPU_LOAD_IOCTL, &load))) {
             break;
@@ -293,6 +300,8 @@ static void* sampleGpuLoad(void* arg) {
         __atomic_add_fetch(&g_gpu_load_count, 1, __ATOMIC_RELAXED);
         svcSleepThread(GPU_SAMPLE_NS);
     }
+    nvClose(fd);
+    nvExit();
     return NULL;
 }
 
@@ -306,14 +315,13 @@ static bool startGpuSampler(void) {
         nvExit();
         return false;
     }
-    pthread_t thread;
     if (R_FAILED(nvIoctl(fd, GPU_LOAD_IOCTL, &load))
-        || __real_pthread_create(&thread, NULL, sampleGpuLoad, (void*)(uintptr_t)fd) != 0) {
+        || __real_pthread_create(&g_gpu_sampler, NULL, sampleGpuLoad, (void*)(uintptr_t)fd) != 0) {
         nvClose(fd);
         nvExit();
         return false;
     }
-    pthread_detach(thread);
+    g_gpu_sampler_running = 1;
     return true;
 }
 
@@ -379,14 +387,35 @@ static void* benchMain(void* arg) {
     carafeBenchMemory(g_bench_mhz, tracePieces);
     carafeBenchBranches(g_bench_mhz, tracePieces);
     carafeBenchCode(g_bench_mhz, tracePieces);
+    __atomic_store_n(&g_bench_done, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
 static void startBenches(unsigned int mhz) {
-    pthread_t thread;
     g_bench_mhz = mhz;
-    if (pthread_create(&thread, NULL, benchMain, NULL) == 0) {
-        pthread_detach(thread);
+    if (!g_bench_running && pthread_create(&g_bench_thread, NULL, benchMain, NULL) == 0) {
+        g_bench_running = 1;
+    }
+}
+
+/* At the program's end (runtime.c), before the graphics driver is closed: the
+ * sampler notices within a tenth of a second. The benchmarks are joined once
+ * they have finished, within a few seconds; one still running is left. */
+void carafeDiagStop(void);
+void carafeDiagStop(void) {
+    __atomic_store_n(&g_diag_stopping, 1, __ATOMIC_RELEASE);
+    if (g_gpu_sampler_running) {
+        pthread_join(g_gpu_sampler, NULL);
+        g_gpu_sampler_running = 0;
+    }
+    if (g_bench_running) {
+        for (int i = 0; i < 60 && !__atomic_load_n(&g_bench_done, __ATOMIC_ACQUIRE); i++) {
+            svcSleepThread(50000000ULL);
+        }
+        if (__atomic_load_n(&g_bench_done, __ATOMIC_ACQUIRE)) {
+            pthread_join(g_bench_thread, NULL);
+            g_bench_running = 0;
+        }
     }
 }
 

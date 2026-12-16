@@ -64,6 +64,10 @@ static ViDisplay ll_display;
 static int ll_display_open;
 static Event ll_vsync_event;
 static Thread ll_vsync_thread, ll_fence_thread;
+/* Set at the program's end: both threads leave their loops, so that they can be
+ * closed and the heap pages of their stacks given back (wine_nx_low_latency_stop). */
+static volatile int ll_stopping;
+static int ll_vsync_started, ll_fence_started;
 
 static Mutex ll_lock;
 static CondVar ll_fence_wake;    /* a frame for the fence thread */
@@ -170,7 +174,7 @@ static void ll_trace( const char *line )
 static void ll_vsync_main( void *arg )
 {
     (void)arg;
-    for (;;)
+    while (!__atomic_load_n( &ll_stopping, __ATOMIC_ACQUIRE ))
     {
         Result rc = eventWait( &ll_vsync_event, 100000000ull );
 
@@ -199,7 +203,13 @@ static void ll_fence_main( void *arg )
         int tries;
 
         mutexLock( &ll_lock );
-        while (ll_head == ll_tail) condvarWait( &ll_fence_wake, &ll_lock );
+        while (ll_head == ll_tail && !__atomic_load_n( &ll_stopping, __ATOMIC_ACQUIRE ))
+            condvarWait( &ll_fence_wake, &ll_lock );
+        if (__atomic_load_n( &ll_stopping, __ATOMIC_ACQUIRE ))
+        {
+            mutexUnlock( &ll_lock );
+            return;
+        }
         index = ll_tail;
         frame = ll_ring[index % LOW_LATENCY_RING];
         mutexUnlock( &ll_lock );
@@ -249,7 +259,9 @@ static int ll_start(void)
         eventClose( &ll_vsync_event );
         return -1;
     }
-    if (R_FAILED( rc = ll_thread( &ll_fence_thread, ll_fence_main ) ))
+    ll_vsync_started = 1;
+    if (R_SUCCEEDED( rc = ll_thread( &ll_fence_thread, ll_fence_main ) )) ll_fence_started = 1;
+    else
     {
         /* The refreshes alone say nothing of when frames are ready: off. The
          * thread that hears of them goes on, at no cost. */
@@ -410,4 +422,31 @@ int wine_nx_low_latency_report( char *line, size_t size )
     ll_queued = ll_behind = 0;
     mutexUnlock( &ll_lock );
     return written;
+}
+
+/* At the program's end (runtime.c): a thread that is never closed keeps the
+ * heap pages of its stack lent to the kernel, and with a page lent the loader
+ * cannot take the process back, so the console went to the HOME menu instead of
+ * the launcher. Each thread notices within a tenth of a second (the vsync wait's
+ * timeout) or at once (the fence thread's wake), or after its fence wait. */
+void wine_nx_low_latency_stop( void );
+void wine_nx_low_latency_stop( void )
+{
+    __atomic_store_n( &ll_stopping, 1, __ATOMIC_RELEASE );
+    if (ll_fence_started)
+    {
+        mutexLock( &ll_lock );
+        condvarWakeAll( &ll_fence_wake );
+        mutexUnlock( &ll_lock );
+        threadWaitForExit( &ll_fence_thread );
+        threadClose( &ll_fence_thread );
+        ll_fence_started = 0;
+    }
+    if (ll_vsync_started)
+    {
+        threadWaitForExit( &ll_vsync_thread );
+        threadClose( &ll_vsync_thread );
+        eventClose( &ll_vsync_event );
+        ll_vsync_started = 0;
+    }
 }

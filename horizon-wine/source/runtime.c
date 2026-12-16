@@ -6144,6 +6144,19 @@ static int return_to_launcher( void )
     wine_nx_saltynx_stop();
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
+    {
+        /* low_latency.c's two threads and carafe_diag.c's GPU sampler and
+         * benchmarks: never closed, their stacks stayed lent to the kernel,
+         * two of 44 KB and up to two of 156 KB in Prince of Persia's quits, and
+         * the console went to the HOME menu instead of the launcher. */
+        extern void wine_nx_low_latency_stop( void ) __attribute__((weak));
+        extern void carafeDiagStop( void ) __attribute__((weak));
+
+        if (&wine_nx_low_latency_stop) wine_nx_low_latency_stop();
+        if (&carafeDiagStop) carafeDiagStop();
+        log_line( "[QUIT] the low-latency and the diagnostics' threads ended: %d regions lent",
+                  memory_left_behind( 0 ) );
+    }
 #ifdef WINE_NX_USB_STORAGE
     {
         extern int wine_nx_usb_stop(void);
