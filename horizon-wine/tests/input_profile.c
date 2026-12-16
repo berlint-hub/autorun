@@ -77,6 +77,15 @@ static void mapping( void )
     launcher_kv_set(&kv, "mouse-speed", "9999");   /* out of range: the value in hand stays */
     input_profile_apply(&p, &kv);
     assert(p.mouse_speed == 200);
+    /* Mouse acceleration: on unless the file says 0. */
+    assert(p.mouse_acceleration == 1);
+    launcher_kv_set(&kv, "mouse-acceleration", "0");
+    input_profile_apply(&p, &kv);
+    assert(p.mouse_acceleration == 0);
+    launcher_kv_set(&kv, "mouse-acceleration", "2");   /* not a value it has: the one in hand stays */
+    input_profile_apply(&p, &kv);
+    assert(p.mouse_acceleration == 0);
+    launcher_kv_set(&kv, "mouse-acceleration", NULL);
     assert(p.keys[12].code[0] == 0x57 && p.keys[16].code[0] == 0x57 && !p.keys[0].count);
     launcher_kv_set(&kv, "vibration-button", "1");
     launcher_kv_set(&kv, "vibration-type", "2");

@@ -4,7 +4,8 @@
  * The stick sets a velocity rather than a position. Past a radial dead zone
  * that hides resting drift, the speed grows with the square of the remaining
  * deflection: a slight tilt places the cursor precisely and a full tilt
- * crosses the 1280-pixel screen in about a second. Win32u polls at an
+ * crosses the 1280-pixel screen in about a second. With `linear` (mouse
+ * acceleration off) the speed is in proportion to the deflection instead. Win32u polls at an
  * irregular rate, so each step is scaled by the time since the previous one,
  * capped so that a stalled message loop cannot fling the cursor away.
  *
@@ -33,6 +34,7 @@ struct pointer_cursor
     double motion_x, motion_y; /* movement not yet handed over, sub-pixel */
     int width, height; /* screen size */
     double speed;      /* pixels per second at full tilt; 0 means the default */
+    int linear;        /* speed in proportion to the tilt, not to its square (no acceleration) */
     int custom_deadzone; /* nonzero to use `deadzone` (including 0) instead of the built-in dead zone */
     double deadzone;   /* radial stick dead zone in libnx counts (0..POINTER_CURSOR_STICK_MAX) */
     uint32_t under[POINTER_CURSOR_W * POINTER_CURSOR_H];
@@ -88,7 +90,7 @@ static inline int pointer_cursor_step( struct pointer_cursor *c, int stick_x, in
     if (tilt > 1) tilt = 1;
     /* The caller's speed, or the built-in one when it left it at zero. */
     speed = c->speed > 0 ? c->speed : POINTER_CURSOR_SPEED;
-    distance = speed * tilt * tilt * (double)elapsed_ns / 1e9;
+    distance = speed * (c->linear ? tilt : tilt * tilt) * (double)elapsed_ns / 1e9;
     dx = dx / deflection * distance;
     dy = dy / deflection * distance;
     c->motion_x += dx;

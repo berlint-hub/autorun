@@ -541,6 +541,12 @@ static void test_settings( const char *dir )
     load_text( &kv, "low-latency=1\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.low_latency == 1 );
+    /* Video memory: DXVK is told the same figure, after the launcher's other lines. */
+    assert( launcher_dxvk_config( &settings, config, sizeof(config) ) && !strstr( config, "maxDeviceMemory" ) );
+    settings.video_memory_mb = 512;
+    assert( launcher_dxvk_config( &settings, config, sizeof(config) ) );
+    assert( strstr( config, "dxgi.maxDeviceMemory = 512\nd3d9.maxAvailableMemory = 512\n" ) );
+    settings.video_memory_mb = 0;
     /* Cut short: refused, not half written. */
     assert( !launcher_dxvk_config( &settings, config, 60 ) );
 

@@ -260,6 +260,20 @@ static int log_write_budgeted( FILE *file, unsigned long long *used, int *noted,
     if (priority >= 2)
     {
         unsigned int bit = 1u << (priority - 2);
+        const unsigned long long room = CARAFE_LOG_SINK_BYTES > CARAFE_LOG_FINAL_TAIL + CARAFE_LOG_URGENT_TAIL ?
+                                        CARAFE_LOG_SINK_BYTES - CARAFE_LOG_FINAL_TAIL - CARAFE_LOG_URGENT_TAIL : 0;
+
+        /* Every [EXIT] step is written while the log is within its budget: once
+         * each kind was written, the later steps of the way out (which one it
+         * took, a step that did not finish) never reached the log. Only in the
+         * final tail is each kind written once. */
+        if (priority == 2 && *used <= room && len <= room - *used)
+        {
+            /* The tail keeps its one [EXIT] line for when the budget is spent. */
+            wrote = fwrite( data, 1, len, file );
+            *used += wrote;
+            return wrote == len;
+        }
         if ((*final_seen & bit) || len > 1024 || *used > limit || len > limit - *used) return 0;
         wrote = fwrite( data, 1, len, file );
         *used += wrote;
@@ -377,7 +391,7 @@ static Thread stall_watch_thread;
 /* Flushing each line to the SD card serialized every thread behind the file
  * lock. Buffer instead and flush often enough that a hang loses under 200 ms.
  * The same thread emits idle partial output lines and reports interpreter speed. */
-static int log_flusher_quit;
+static int log_flusher_quit, log_flusher_ended;
 static pthread_t log_flusher_thread;
 static int runtime_profile;
 static volatile int wine_nx_overlay_poll_armed;
@@ -439,6 +453,7 @@ static void *log_flusher( void *arg )
          * reach it as soon as they did when every write went straight out. */
         wine_nx_sd_cache_flush();
     }
+    __atomic_store_n( &log_flusher_ended, 1, __ATOMIC_RELEASE );
     return NULL;
 }
 
@@ -459,11 +474,23 @@ static void stop_stall_watch( void )
 
 static void stop_log_flusher( void )
 {
+    int i;
+
     stop_stall_watch();
     if (!log_flusher_running) return;
     __atomic_store_n( &log_flusher_quit, 1, __ATOMIC_RELAXED );
-    pthread_join( log_flusher_thread, NULL );
+    /* Bounded: a tick that does not come back (the registry's or the card's
+     * writes, the menu's) would otherwise hold the way out for ever, with the
+     * screen as it was. Its stack then stays lent, and the log says so. */
+    for (i = 0; i < 60 && !__atomic_load_n( &log_flusher_ended, __ATOMIC_ACQUIRE ); i++)
+        svcSleepThread( 50000000LL );
     log_flusher_running = 0;
+    if (!__atomic_load_n( &log_flusher_ended, __ATOMIC_ACQUIRE ))
+    {
+        log_line( "[EXIT] the log's flusher did not end in 3 s; its stack stays lent out" );
+        return;
+    }
+    pthread_join( log_flusher_thread, NULL );
 }
 
 /* Logging must not be able to stop the program. The flusher holds this lock
@@ -2056,8 +2083,10 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         output.wheels = mapped.wheels;
         output.mouse_x = mapped.mouse_x;
         output.mouse_y = mapped.mouse_y;
-        /* The profile's mouse-speed scales the built-in cursor speed. */
+        /* The profile's mouse-speed scales the built-in cursor speed, and its
+         * mouse-acceleration chooses the curve. */
         wine_nx_pointer.speed = POINTER_CURSOR_SPEED * profile.mouse_speed / 100.0;
+        wine_nx_pointer.linear = !profile.mouse_acceleration;
         moved |= pointer_cursor_step( &wine_nx_pointer, output.mouse_x, output.mouse_y, elapsed );
     }
     for (unsigned int i = 0; i < INPUT_KEY_WORDS; i++) output.keys[i] |= shortcut_keys[i];
@@ -3175,6 +3204,45 @@ static HANDLE runtime_open_std_file( const char *path, ACCESS_MASK access, ULONG
 
 static int runtime_gears_startup;
 
+/* Windows' pointer acceleration, as the program is told it: SPI_GETMOUSE and
+ * the registry's Control Panel\Mouse (dlls/win32u/sysparams.c reads them when
+ * the program first asks). Wine's defaults say it is on (MouseSpeed 1,
+ * thresholds 6 and 10), and games that apply it to the mouse themselves (the
+ * Half-Life and Quake engines among them) did so whatever the controls said.
+ * Written at each start, on or off, so that turning it back on takes. */
+extern int wine_nx_registry_lock( void ) __attribute__((weak));
+extern void wine_nx_registry_unlock( void ) __attribute__((weak));
+extern unsigned int wine_nx_registry_set( int hive, const unsigned short *path, unsigned int path_len,
+                                          const unsigned short *name, unsigned int name_len,
+                                          unsigned int type, const void *data, unsigned int size )
+    __attribute__((weak));
+
+static unsigned int runtime_wide_bytes( const unsigned short *text )
+{
+    unsigned int len = 0;
+
+    while (text[len]) len++;
+    return len * sizeof(*text);
+}
+
+static void runtime_mouse_acceleration( int on )
+{
+    static const unsigned short path[] = u"Control Panel\\Mouse";
+    static const unsigned short *const names[3] = { u"MouseSpeed", u"MouseThreshold1", u"MouseThreshold2" };
+    const unsigned short *values[3] = { on ? u"1" : u"0", on ? u"6" : u"0", on ? u"10" : u"0" };
+    unsigned int status = 0, i;
+
+    if (!&wine_nx_registry_lock || !&wine_nx_registry_set || wine_nx_registry_lock()) return;
+    for (i = 0; i < 3 && !status; i++)
+        status = wine_nx_registry_set( 1 /* HKEY_CURRENT_USER */, path, runtime_wide_bytes( path ),
+                                       names[i], runtime_wide_bytes( names[i] ),
+                                       1 /* REG_SZ */, values[i], runtime_wide_bytes( values[i] ) + sizeof(values[i][0]) );
+    wine_nx_registry_unlock();
+    log_line( "[POINTER] mouse acceleration %s: the stick %s, Windows reports %s%s", on ? "on" : "off",
+              on ? "speeds up with its tilt" : "moves the pointer in proportion to its tilt",
+              on ? "its usual pointer acceleration" : "none", status ? " (the registry refused it)" : "" );
+}
+
 static NTSTATUS runtime_patch_image( void *module, size_t rva, const void *data, SIZE_T size )
 {
     void *address = (char *)module + rva, *protect_base = address;
@@ -3401,6 +3469,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
             input_profile_program( RUNTIME_DIR, target, swkbd_auto,
                                    &profile, &kv, input_path, sizeof(input_path) );
         wine_nx_input_profile_set( &profile );
+        runtime_mouse_acceleration( profile.mouse_acceleration );
         if (!loaded) log_line( "[INPUT] could not read controller settings" );
         __atomic_store_n( &wine_nx_swkbd_auto_enabled, profile.keyboard_auto, __ATOMIC_RELEASE );
     }
@@ -5577,6 +5646,11 @@ static int run_closing_step( void (*run)( void ), int seconds, const char *what 
     return 1;
 }
 
+static void close_sockets( void )
+{
+    socketExit();
+}
+
 /* Closing the last nvdrv session is what makes nvservices give a process's
  * buffers back, and it is also what returns the driver's own 8 MB transfer
  * memory, which comes out of this heap. libnx counts the opens -- the text
@@ -6030,6 +6104,23 @@ static int return_to_launcher( void )
     int i, still_lent = 0;
 
     __atomic_store_n( &wine_nx_overlay_poll_armed, 0, __ATOMIC_RELEASE );
+    /* The log's flusher and the stall watch end first. Every 100 ms the flusher
+     * also ran the overlay's poll, Carafe's loading screen (which redraws
+     * through the compositor and puts the cursor back) and its menu, the
+     * thread balance, and the registry's and the card's writes: all of it went
+     * on while this took the compositor, Mesa, the fonts and the program's
+     * memory away, and every log of a quit stopped somewhere in here. From now
+     * on each line is written and flushed as it is logged, so the log shows
+     * how far the way out got. What the flusher would still have written is
+     * written here. */
+    stop_log_flusher();
+    {
+        extern int horizon_registry_flush( void );
+
+        horizon_registry_flush();
+    }
+    wine_nx_sd_cache_flush();
+    log_line( "[QUIT] the log's flusher and the stall watch ended; the registry and the card's writes flushed" );
     /* Only reached with the program's threads already gone. Both of these wait
      * for the thread they end: a thread of the runtime's own has no quit point
      * to stop at, and while it runs it holds the heap pages of its stack. */
@@ -6131,7 +6222,8 @@ static int return_to_launcher( void )
 
         if (&wine_nx_mesa_log_copy) wine_nx_mesa_log_copy( NULL );
     }
-    socketExit();
+    /* Bounded, as a session a thread still waits in may not close. */
+    run_closing_step( close_sockets, 3, "closing the sockets" );
     stop_log_flusher();
 #ifdef WINE_NX_SWAP_POC
     if (game_swap_open)
@@ -6245,6 +6337,17 @@ static int return_to_launcher( void )
     if (!still_lent && !runtime_components_run && own_nro[0] && carafeErrorRelaunch &&
         carafeErrorRelaunch( own_nro, wine_nx_program_exit_code ))
         return 0;
+    /* The registry and the card's held writes, once more, before the loader
+     * or the menu takes over: nothing writes after this. */
+    {
+        extern int horizon_registry_flush( void );
+
+        horizon_registry_flush();
+    }
+    wine_nx_sd_cache_flush();
+    log_line( "[QUIT] the way out: %s%s%s%s", still_lent ? "pages still lent, " : "",
+              envHasNextLoad() ? "the loader can start this program again" : "no loader to start it again",
+              own_nro[0] ? "" : ", no path of its own", runtime_reopen_launcher ? ", the launcher wanted" : "" );
     /* A program waiting in run-next.txt (after the components setup) is started
      * by the runtime started again, whether or not the launcher would be. */
     if (!still_lent && (runtime_reopen_launcher || !access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) &&

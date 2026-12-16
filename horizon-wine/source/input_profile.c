@@ -68,6 +68,7 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     p->mode = INPUT_CONTROLLER;
     p->deadzone[0] = p->deadzone[1] = 5;
     p->mouse_speed = INPUT_MOUSE_SPEED_DEFAULT;
+    p->mouse_acceleration = 1;
     for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)
     {
         p->vibration_button[i] = INPUT_VIBRATION_BUTTON_NONE;
@@ -508,6 +509,7 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
     p->deadzone[0] = setting( kv, "left-deadzone", p->deadzone[0], 0, 25 );
     p->deadzone[1] = setting( kv, "right-deadzone", p->deadzone[1], 0, 25 );
     p->keyboard_auto = setting( kv, "keyboard-auto", p->keyboard_auto, 0, 1 );
+    p->mouse_acceleration = setting( kv, "mouse-acceleration", p->mouse_acceleration, 0, 1 );
     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );
     for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)

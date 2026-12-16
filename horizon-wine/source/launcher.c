@@ -2771,7 +2771,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                  "Wine's Direct3D report, which some games pick their texture detail by (Doom 3) or will not "
                  "start below. The console's memory is the CPU's and the GPU's both, so nothing is set aside "
                  "and nothing gets faster: only what the game is told changes. Auto reports 1 GB. A DXVK game "
-                 "is told by DXVK options, dxgi.maxDeviceMemory." );
+                 "is told the same through DXVK (dxgi.maxDeviceMemory, d3d9.maxAvailableMemory), unless its DXVK "
+                 "options say otherwise. A game that does not ask, as most OpenGL ones, does not change." );
         row->adjustable = 1;
         memory_text( p->settings.video_memory_mb, row->value, sizeof(row->value) );
 

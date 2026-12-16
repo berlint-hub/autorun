@@ -422,6 +422,18 @@ static inline int launcher_dxvk_config( const struct launcher_settings *settings
                               launcher_frame_limits[settings->frame_limit],
                               launcher_frame_limits[settings->frame_limit] );
         if (extra < 0 || (size_t)extra >= size - length) return 0;
+        length += extra;
+    }
+    /* The Video memory setting told only Windows, OpenGL and Wine's Direct3D:
+     * DXVK reports its own, from the Vulkan heap. The same figure for it, which
+     * a dxgi.maxDeviceMemory or d3d9.maxAvailableMemory among the game's DXVK
+     * options, coming later, still overrides. */
+    if (settings->video_memory_mb > 0)
+    {
+        int extra = snprintf( out + length, size - length, "dxgi.maxDeviceMemory = %d\nd3d9.maxAvailableMemory = %d\n",
+                              settings->video_memory_mb, settings->video_memory_mb );
+        if (extra < 0 || (size_t)extra >= size - length) return 0;
+        length += extra;
     }
     return 1;
 }
