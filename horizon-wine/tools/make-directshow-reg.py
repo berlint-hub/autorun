@@ -7,10 +7,10 @@ runtime registers at every start.
 
 On Windows a filter is registered by its DLL's DllRegisterServer. Here
 autorun-setup.exe (tools/autorun_setup.c) calls that for quartz.dll and its
-neighbours once per card, but not for winegstreamer.dll, so the one splitter
-that plays a file through the runtime's own parser
-(horizon-wine/source/media_unix.c) was in no filter graph's reach, and nothing
-at all was registered on a card whose setup had not run yet.
+neighbours once per card, and since its version 2 for winegstreamer.dll as
+well. Before that the one splitter that plays a file through the runtime's own
+parser (horizon-wine/source/media_unix.c) was in no filter graph's reach, and
+nothing at all is registered on a card whose setup has not run yet.
 
 The entries are that splitter, the two categories a graph enumerates, and the
 quartz filters between a file and the screen, as winegstreamer and quartz
@@ -61,7 +61,9 @@ def pin(flags, *types):
 # (CLSID, name, merit, pins), every one in CLSID_LegacyAmFilterCategory.
 FILTERS = (
     # winegstreamer: reg_decodebin_parser
-    ('f9d8d64e-a144-47dc-8ee0-f53498372c29', 'GStreamer splitter filter', MERIT_NORMAL - 1,
+    # Before quartz's splitters for one kind of file each (upstream 929ceff):
+    # they leave the video to decoder filters, of which there are few here.
+    ('f9d8d64e-a144-47dc-8ee0-f53498372c29', 'GStreamer splitter filter', MERIT_NORMAL + 1,
      (pin(0, (MEDIATYPE_Stream, GUID_NULL)),
       pin(REG_PINFLAG_B_OUTPUT, (MEDIATYPE_Audio, GUID_NULL)),
       pin(REG_PINFLAG_B_OUTPUT, (MEDIATYPE_Video, GUID_NULL)))),

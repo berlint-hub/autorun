@@ -670,10 +670,16 @@ changes, and fails if the pinned text moves.
   program on a card: the MP3 decoder under Drivers32 and DllRegisterServer for
   the DirectShow and DMO DLLs, which lay out their own filter data. The
   splitter that plays a file through the runtime's FFmpeg parser is
-  winegstreamer's, which that setup does not register; the runtime loads its
-  entry itself at every start (`dlls/ntdll/unix/horizon_directshow_reg.h`). The
-  program waits in `run-next.txt` and starts when the runtime starts again; the
-  mark is `registry/components-1.done`, so a reset registry runs it again.
+  winegstreamer's: the setup registers it since its version 2, and the runtime
+  loads its entry itself at every start, for a card whose setup has not run
+  (`dlls/ntdll/unix/horizon_directshow_reg.h`). Its merit puts it before
+  quartz's splitters for one kind of file each, which leave the video to
+  decoder filters, of which there are few here; it does not open a file whose
+  picture FFmpeg cannot decode, which is then quartz's own AVI splitter's, for
+  the codec the game brings (upstream `929ceff`). The program waits in
+  `run-next.txt` and starts when the runtime starts again; the mark is
+  `registry/components-2.done`, so a reset registry runs it again, and so does a
+  build that adds a step and raises the number.
 - A 32-bit address space leaves a program about 2 GiB of addresses and caps the
   whole process at 2 GiB of memory.
 - With display mode emulation off, the screen's OpenGL surface takes the size
