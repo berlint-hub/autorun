@@ -40,6 +40,17 @@ static const struct console_language console_languages[] =
     { "Korean", "ko-KR", { "ko" } },
     { "Chinese (Simplified)", "zh-CN", { "zh-Hans", "zh-CN" } },
     { "Chinese (Traditional)", "zh-TW", { "zh-Hant", "zh-TW" } },
+    /* Languages a Switch cannot be set to, for a program's settings alone: a
+     * game in one of them without Unicode shows its text through its code
+     * page (1250 for Central Europe, 1251, 1253, 1254), which US or British
+     * English would read as 1252. */
+    { "Czech", "cs-CZ", { NULL } },
+    { "Slovak", "sk-SK", { NULL } },
+    { "Polish", "pl-PL", { NULL } },
+    { "Hungarian", "hu-HU", { NULL } },
+    { "Ukrainian", "uk-UA", { NULL } },
+    { "Greek", "el-GR", { NULL } },
+    { "Turkish", "tr-TR", { NULL } },
 };
 
 enum { CONSOLE_LANGUAGE_COUNT = sizeof(console_languages) / sizeof(console_languages[0]) };
