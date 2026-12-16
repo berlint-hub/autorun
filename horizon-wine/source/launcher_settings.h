@@ -304,6 +304,10 @@ struct launcher_settings
      * 10x anisotropy. */
     int anisotropy;
     int texture_hq;
+    /* 1 for a negative LOD bias of the program's samplers made 0
+     * (NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS), as DXVK's clampNegativeLodBias, for
+     * OpenGL and Vulkan alike. */
+    int texture_clamp_lod_bias;
     /* The voicing of the program's sound (audio_unix.c): 0 the launcher's
      * setting for every program, else launcher_audio_profile_values'. */
     int audio_profile;
@@ -722,6 +726,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         for (int i = 1; i < LAUNCHER_ANISOTROPY_COUNT; i++)
             if (!strcasecmp( value, launcher_anisotropy_values[i] )) settings->anisotropy = i;
     settings->texture_hq = launcher_setting_state( kv, "texture-optimizations" ) == 0;
+    settings->texture_clamp_lod_bias = launcher_setting_state( kv, "clamp-negative-lod-bias" ) == 1;
     settings->audio_profile = 0;
     if (launcher_kv_get( kv, "audio-profile", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_AUDIO_PROFILE_COUNT; i++)
@@ -828,6 +833,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "render-resolution", launcher_render_resolution_values[settings->render_resolution] ) &&
            launcher_kv_set( kv, "anisotropic-filtering", launcher_anisotropy_values[settings->anisotropy] ) &&
            launcher_kv_set( kv, "texture-optimizations", settings->texture_hq ? "0" : NULL ) &&
+           launcher_kv_set( kv, "clamp-negative-lod-bias", settings->texture_clamp_lod_bias ? "1" : NULL ) &&
            launcher_kv_set( kv, "audio-profile", settings->audio_profile ?
                             launcher_audio_profile_values[settings->audio_profile] : NULL ) &&
            launcher_kv_set( kv, "openal", settings->openal ?

@@ -1811,7 +1811,7 @@ enum program_row
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
     ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
-    ROW_TEXTURE_OPTIMIZATIONS,
+    ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
@@ -2991,6 +2991,15 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->on = !p->settings.texture_hq;
         snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled (high quality)" );
 
+        ADD_ROW( ROW_CLAMP_LOD_BIAS, SECTION_GRAPHICS, "Clamp negative LOD bias",
+                 "A game that sharpens its textures with a negative LOD bias gets 0 instead, as DXVK's "
+                 "clampNegativeLodBias does, but for OpenGL, Wine's Direct3D, DXVK and Vulkan alike: "
+                 "distant floors and fences no longer shimmer, and look a little softer. A bias a "
+                 "shader gives its own texture lookups stays." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.texture_clamp_lod_bias;
+        snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled" );
+
 #ifdef WINE_NX_MESA_SWITCH
         ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation",
                  "Makes a frame between each two of an OpenGL game's from the motion between them, Autorun's own, "
@@ -3587,6 +3596,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_TEXTURE_OPTIMIZATIONS:
             p->settings.texture_hq = action == UI_ACTION_RESET ? 0 : !p->settings.texture_hq;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_CLAMP_LOD_BIAS:
+            p->settings.texture_clamp_lod_bias = action == UI_ACTION_RESET ? 0 : !p->settings.texture_clamp_lod_bias;
             save_program_settings( l, p );
             break;
 

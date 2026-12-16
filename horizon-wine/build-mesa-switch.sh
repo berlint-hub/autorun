@@ -32,8 +32,9 @@
 # program's (gl_framegen.h); glBufferData's large data through
 # glthread's upload buffer; and queues that signal only a waiting thread. And
 # nvc0's and NVK's samplers take the program's texture filtering settings
-# (forced anisotropy, no trilinear optimization) from NOUVEAU_SWITCH_TEX_ANISO
-# and NOUVEAU_SWITCH_TEX_HQ (runtime.c), as nxvk-patches/0006 gives nxvk's NVK.
+# (forced anisotropy, no trilinear optimization, a negative LOD bias clamped to
+# 0) from NOUVEAU_SWITCH_TEX_ANISO, NOUVEAU_SWITCH_TEX_HQ and
+# NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS (runtime.c).
 #
 # One option differs from the image's recipe: Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -45,7 +46,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=0d3499aede1416adc431ed80f2c8b2d1d73c9013
+commit=bed92db05ad4a775c737bd0aff9cd822a011fd6d
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"

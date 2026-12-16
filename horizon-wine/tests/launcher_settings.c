@@ -429,7 +429,13 @@ static void test_settings( const char *dir )
      * trilinear optimization unless the file says otherwise. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.anisotropy == 0 && !settings.texture_hq );
+    assert( settings.anisotropy == 0 && !settings.texture_hq && !settings.texture_clamp_lod_bias );
+    load_text( &kv, "clamp-negative-lod-bias=1\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.texture_clamp_lod_bias && !settings.texture_hq );
+    load_text( &kv, "clamp-negative-lod-bias=maybe\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.texture_clamp_lod_bias );
     load_text( &kv, "anisotropic-filtering=16X\ntexture-optimizations=0\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.anisotropy == 5 && launcher_anisotropy_levels[settings.anisotropy] == 16 );
@@ -442,12 +448,16 @@ static void test_settings( const char *dir )
     assert( settings.anisotropy == 0 && !settings.texture_hq );
     settings.anisotropy = 3;
     settings.texture_hq = 1;
+    settings.texture_clamp_lod_bias = 1;
     assert( launcher_settings_write( &kv, &settings ) );
     assert( strstr( kv.text, "anisotropic-filtering=4x" ) && strstr( kv.text, "texture-optimizations=0" ) );
+    assert( strstr( kv.text, "clamp-negative-lod-bias=1" ) );
     settings.anisotropy = 0;
     settings.texture_hq = 0;
+    settings.texture_clamp_lod_bias = 0;
     assert( launcher_settings_write( &kv, &settings ) );
     assert( !strstr( kv.text, "anisotropic-filtering=" ) && !strstr( kv.text, "texture-optimizations=" ) );
+    assert( !strstr( kv.text, "clamp-negative-lod-bias=" ) );
     settings.anisotropy = LAUNCHER_ANISOTROPY_COUNT;
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.anisotropy = 0;
