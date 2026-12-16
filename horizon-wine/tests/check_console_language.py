@@ -134,6 +134,17 @@ int main( int argc, char **argv )
         start( locale );
     }
     assert( !console_language_find( "" ) && !console_language_find( "ja" ) );
+    /* newlib's C locale on the console has a name, C.UTF-8, that
+     * unix_to_win_locale turns into "C": the runtime's choice still wins. */
+    setenv( "LC_ALL", "C.UTF-8", 1 );
+    start( "en-GB" );
+    start( "ja-JP" );
+    unsetenv( "LC_ALL" );
+    /* A game's own language, one a console is never set to: its code page. */
+    assert( start( "cs-CZ" )->idefaultansicodepage == 1250 && start( "pl-PL" )->idefaultansicodepage == 1250 );
+    assert( start( "uk-UA" )->idefaultansicodepage == 1251 && start( "el-GR" )->idefaultansicodepage == 1253 );
+    assert( start( "tr-TR" )->idefaultansicodepage == 1254 );
+    assert( !strcmp( console_language_locale( 0, "cs" ), "en-US" ) );  /* not a code the console has */
     printf( "Console language: %u codes and %d languages start with their own locale and code pages\n",
             (unsigned int)ARRAY_SIZE(codes), CONSOLE_LANGUAGE_COUNT - 1 );
     return 0;

@@ -198,7 +198,10 @@ The touchscreen works everywhere too.
   optimization turned off for the highest quality, and **Frame Generation**;
 - pick the CPU translator (FEX or Box64), and give it its own controls;
 - pick its language. Games start in the console's language; one that has no
-  files for it may want English, and an old Japanese game needs Japanese;
+  files for it may want English, an old Japanese game needs Japanese, and an
+  old Czech, Polish or Russian one its own language too, which the list has
+  beside the console's (Czech, Slovak, Polish, Hungarian, Ukrainian, Greek,
+  Turkish);
 - **Run another program** from the game's folder, such as its configuration
   tool or its setup (see below);
 - **Edit a text file** of the game's, such as an `.ini` or a `.cfg` (see below).

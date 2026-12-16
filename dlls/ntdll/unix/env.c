@@ -832,15 +832,18 @@ static void init_locale(void)
         /* newlib has no locale but C: the runtime asks the console, or takes
          * the program's own setting (runtime.c, upstream 6e6cf36), for the
          * system and the user locale both. Carafe's 0095, which this was,
-         * gave the system locale alone and kept the user's US English. */
+         * gave the system locale alone and kept the user's US English.
+         * Whatever setlocale said above is newlib's C locale, whose name on
+         * the console (C.UTF-8) unix_to_win_locale makes "C": the runtime's
+         * choice replaces it, as Carafe's did, rather than fill in a blank. */
         extern const char *wine_nx_windows_locale(void) __attribute__((weak));
         extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
         char line[96];
 
         if (&wine_nx_windows_locale)
         {
-            if (!system_locale[0]) snprintf( system_locale, sizeof(system_locale), "%s", wine_nx_windows_locale() );
-            if (!user_locale[0]) snprintf( user_locale, sizeof(user_locale), "%s", wine_nx_windows_locale() );
+            snprintf( system_locale, sizeof(system_locale), "%s", wine_nx_windows_locale() );
+            snprintf( user_locale, sizeof(user_locale), "%s", wine_nx_windows_locale() );
         }
         snprintf( line, sizeof(line), "[NLS] system locale %s, user locale %s", system_locale, user_locale );
         if (&wine_nx_runtime_trace) wine_nx_runtime_trace( line );
