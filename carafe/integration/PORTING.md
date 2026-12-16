@@ -80,7 +80,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
 | 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | All four groups **done**; group 5 not yet tried on a console |
-| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 to U3 **done**; the rest follow, each tried on a console first |
+| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 to U4 **done**; U5 follows, tried on a console first |
 
 ### Stage 1, done
 
@@ -871,7 +871,7 @@ this fork's commits: the changes are taken here instead, by group.
 | U1 | `ed5404b` (a handle to the process itself), `52d3388` and `f104423` (a reader gets a copy of a file open for writing), `f424f2b` (UTF-8 launch paths); `e0cf127` is Carafe's `0061`, here since stage 1 | **done**, below |
 | U2 | `929ceff` (movies through FFmpeg's splitter first), `0856069` (`GetOsSafeBootMode`), and the DLL repository's `ntdll.dll`, `dinput.dll` and `dinput8.dll` rebuilt with Carafe's Wine `0003` and `0004`, which this tree has and the card's DLLs do not | **done**, below |
 | U3 | `87b4d96` (a key held on the controller repeats), `6e6cf36` (the user locale and a game's `language=`), the touch magnifier (`3917368`, `38e4fb3`, `eb8abdf`) | **done**, below |
-| U4 | `8d15962` (Box64 v0.4.5-2) | to come |
+| U4 | `8d15962` (Box64 v0.4.5-2) | **done**: applied as it is; `BOX64_DYNAREC_SEP` and `BOX64_DYNAREC_WEAKBARRIER` are gone from the options, a saved one is ignored |
 | U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | to come: the 30 patches of `carafe/dlls/fex` carried to it, and FEX's new unix calls |
 
 Not taken: `4ae5842` (the controls loaded before the registry: here the HID
