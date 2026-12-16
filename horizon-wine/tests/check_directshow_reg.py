@@ -98,7 +98,7 @@ gstreamer = (root / 'dlls/winegstreamer/main.c').read_text()
 for expected in ('L"Video Renderer"', 'L"AVI Decompressor"', 'L"File Source (Async.)"', 'L"ACM Wrapper"',
                  '.dwMerit = MERIT_PREFERRED + 1', '.dwMerit = MERIT_NORMAL - 16', '.dwMerit = MERIT_UNLIKELY'):
     assert expected in quartz, expected
-assert 'L"GStreamer splitter filter"' in gstreamer and '.dwMerit = MERIT_NORMAL - 1' in gstreamer
+assert 'L"GStreamer splitter filter"' in gstreamer and '.dwMerit = MERIT_NORMAL + 1' in gstreamer
 
 print(f'DirectShow registry: {len(generator.FILTERS)} filters and {len(generator.CATEGORIES)} categories '
       'match the generator and read back as quartz reads them')

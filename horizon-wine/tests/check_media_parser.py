@@ -358,10 +358,10 @@ def main():
                                ('riff.avi', b'RIFF\xff\xff\xff\x7fAVI LIST' + bytes(4096))):
                 (folder / name).write_bytes(data)
                 check('broken', folder / name)
-            # A stream there is no decoder for.
-            path = maker.make(MIXED)
-            told, _ = maker.expectations(MIXED, path, decoded=('a',))
-            check('play', path, told)
+            # A picture there is no decoder for: the file is another
+            # splitter's, whose decoders may know it (quartz's AVI splitter,
+            # for the codec a game brings), not a movie of sound alone.
+            check('broken', maker.make(MIXED))
             check('broken', maker.make(MOTION))
         if not names:
             # What no file can be told to hold.

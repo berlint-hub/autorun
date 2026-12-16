@@ -229,8 +229,8 @@ static void test_directshow_filters(void)
         u"Software\\Classes\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{6A08CF80-0E18-11CF-A24D-0020AFD79767}",
         u"Software\\Classes\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{CF49D4E0-1115-11CE-B03A-0020AF0BA770}",
     };
-    /* Version 2, MERIT_NORMAL - 1, three pins; the first takes a stream. */
-    static const unsigned char splitter_start[] = { 2,0,0,0, 0xff,0xff,0x5f,0, 3,0,0,0, 0,0,0,0, '0','p','i','3' };
+    /* Version 2, MERIT_NORMAL + 1 (before quartz's splitters), three pins; the first takes a stream. */
+    static const unsigned char splitter_start[] = { 2,0,0,0, 1,0,0x60,0, 3,0,0,0, 0,0,0,0, '0','p','i','3' };
     static const unsigned short merit[] = u"Merit", friendly[] = u"FriendlyName", clsid[] = u"CLSID", data[] = u"FilterData";
     static const unsigned short category_name[] = u"DirectShow Filters", splitter_name[] = u"GStreamer splitter filter";
     static const unsigned short splitter_clsid[] = u"{F9D8D64E-A144-47DC-8EE0-F53498372C29}";

@@ -80,7 +80,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
 | 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | All four groups **done**; group 5 not yet tried on a console |
-| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 **done**; the rest follow, each tried on a console first |
+| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 and U2 **done**; the rest follow, each tried on a console first |
 
 ### Stage 1, done
 
@@ -413,7 +413,7 @@ Still open in stage 5:
 |---|---|
 | FEX for 64-bit programs (`libarm64ecfex.dll`) | Carafe's patch set is built here for `wow64fex` only; the ARM64EC target was not tried |
 | Carafe's DXVK as the system Direct3D (`0105`, `0133`) | Here it is a source like the others, in a folder put in front of system32, which is what this fork does for every DXVK |
-| Carafe's four changes to Wine's own DLLs (`runtime/patches/wine-pe`: `wow64.dll`, both `ntdll.dll`, both `dinput.dll` and `dinput8.dll`) | This tree's Wine source has had them since the base commit, but a console runs the DLLs of `autorunhq/autorun-horizon-dlls`, which are built without them. Read in its files at `67e2303`: `wow64.dll` does not name `BTCpuSuspendLocalThread`, neither `ntdll.dll` holds `0x46555458`, and all four DirectInput DLLs still hold `nx_joystick_create_device`. So on a console `0126` and `0127` are never handed a wait to take out, a 32-bit thread is suspended without asking FEX, and DirectInput reads the pad through `joystick_nx.c`, not the HID gamepad of `0128` to `0131`. Nothing here builds or releases these seven DLLs yet |
+| Carafe's four changes to Wine's own DLLs (`runtime/patches/wine-pe`: `wow64.dll`, both `ntdll.dll`, both `dinput.dll` and `dinput8.dll`) | This tree's Wine source has had them since the base commit, but a console runs the DLLs of `autorunhq/autorun-horizon-dlls`, which are built without them. Read in its files at `67e2303`: `wow64.dll` does not name `BTCpuSuspendLocalThread`, neither `ntdll.dll` holds `0x46555458`, and all four DirectInput DLLs still hold `nx_joystick_create_device`. So on a console `0126` and `0127` are never handed a wait to take out, a 32-bit thread is suspended without asking FEX, and DirectInput reads the pad through `joystick_nx.c`, not the HID gamepad of `0128` to `0131`. The DLL repository's `wow64.dll` is built from this tree since stage 8 (group 5, version 3), and both `ntdll.dll`, `dinput.dll` and `dinput8.dll` since stage 9 (U2) |
 | dxwrapper | Carafe builds `elishacloud/dxwrapper` with its five patches using MSVC and the Windows SDK, fetched by `mstorsjo/msvc-wine` under Microsoft's licence; nothing here builds it |
 | Wine Mono | A ready archive, `wine-mono-11.3.0-arm64.tar.xz`, which `tools/wine_mono_payload.py` pins and stages; no build passes it to a card and the launcher has no download for it |
 | The WinRT classes | No new DLL: registry lines for DLLs system32 already has. `classes.reg` comes from the DLL repository, so the runtime would have to add the lines itself |
@@ -869,7 +869,7 @@ this fork's commits: the changes are taken here instead, by group.
 | Group | Upstream commits | State |
 |---|---|---|
 | U1 | `ed5404b` (a handle to the process itself), `52d3388` and `f104423` (a reader gets a copy of a file open for writing), `f424f2b` (UTF-8 launch paths); `e0cf127` is Carafe's `0061`, here since stage 1 | **done**, below |
-| U2 | `929ceff` (movies through FFmpeg's splitter first), `0856069` (`GetOsSafeBootMode`), and the DLL repository's `ntdll.dll`, `dinput.dll` and `dinput8.dll` rebuilt with Carafe's Wine `0003` and `0004`, which this tree has and the card's DLLs do not | to come |
+| U2 | `929ceff` (movies through FFmpeg's splitter first), `0856069` (`GetOsSafeBootMode`), and the DLL repository's `ntdll.dll`, `dinput.dll` and `dinput8.dll` rebuilt with Carafe's Wine `0003` and `0004`, which this tree has and the card's DLLs do not | **done**, below |
 | U3 | `87b4d96` (a key held on the controller repeats), `6e6cf36` (the user locale and a game's `language=`), the touch magnifier (`3917368`, `38e4fb3`, `eb8abdf`) | to come |
 | U4 | `8d15962` (Box64 v0.4.5-2) | to come |
 | U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | to come: the 30 patches of `carafe/dlls/fex` carried to it, and FEX's new unix calls |
@@ -893,6 +893,21 @@ Checks: `check_process_handles.py` (the process's own handles, a guest
 child's, rights, reads and writes), `check_open_file_copy.py`, the copy in
 `sd_cache_device.c`, `horizon_memfile.c` and `check_process_strings.py`, run by
 `check-runtime-console.sh`. Not run on a console.
+
+U2, what each does here:
+
+| Upstream | Where | What |
+|---|---|---|
+| `929ceff` | `quartz/parser.c`, `winegstreamer/main.c`, `media_unix.c`, `autorun_setup.c`, `runtime.c`, `make-directshow-reg.py` | winegstreamer's splitter, which plays every kind of file through the runtime's FFmpeg parser, comes before quartz's splitters for one kind of file each (`MERIT_NORMAL + 1`), in the entry the runtime seeds at every start as in what its `DllRegisterServer` writes: the components setup registers it since its version 2, and runs again once (`registry/components-2.done`). A file whose picture FFmpeg cannot decode is refused (`parser_create_streams`), and goes to quartz's own AVI splitter, which hands the stream as it is to the codec the game brings; quartz's AVI splitter no longer asks winegstreamer's first |
+| `0856069` | `kernelbase/memory.c`, `kernelbase.spec`, `sysinfoapi.h` | `GetOsSafeBootMode` answers a normal boot |
+| Carafe's Wine `0003` | `ntdll/sync.c` | The card's `ntdll.dll`, both, rebuilt: `RtlWaitOnAddress` hands its wait to the runtime (`0x46555458`), which takes it out when the thread ends (Carafe `0126`, `0127`) |
+| Carafe's Wine `0004`, upstream `b6b94c9f` | `dinput/dinput.c`, `joystick_nx.c` | The card's `dinput.dll` and `dinput8.dll`, both, rebuilt: DirectInput finds the controller among the HID devices (Carafe `0128` to `0131`), and `joystick_nx.c` only where the HID gamepad's instance key is not there, a runtime from before it, as upstream has it. They also bring the keyboard's hardware state (`dinput/keyboard.c`), here since November |
+
+The DLL repository's `quartz.dll`, `winegstreamer.dll`, `kernelbase.dll`,
+`ntdll.dll`, `dinput.dll` and `dinput8.dll` (system32 and syswow64) are built
+from this tree. Checks: `check_directshow_reg.py`, `check_media_parser.py`
+(the AVI with an MJPEG picture and PCM sound is refused). Not run on a
+console.
 
 ## Left out, and why
 
