@@ -8,20 +8,10 @@ cost 2 cycles an entry. Off by default.
 MIT, as the files it changes.
 
 diff -ruN -x cpp-optparse -x .git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
---- a/FEXCore/include/FEXCore/Core/Context.h
-+++ b/FEXCore/include/FEXCore/Core/Context.h
-@@ -82,6 +82,7 @@
-   FEX_DEFAULT_VISIBILITY virtual bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) = 0;
-   FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) = 0;
-   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) = 0;
-+  FEX_DEFAULT_VISIBILITY virtual void SyncBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
- 
-   ///< State reconstruction helpers
-   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -681,6 +681,15 @@
+@@ -750,6 +750,15 @@
            "after the block's code, so the hot code takes fewer instruction cache lines."
          ]
        },
@@ -37,10 +27,10 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Config/Config.json.
        "StallProcess": {
          "Type": "bool",
          "Default": "false",
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
-@@ -151,6 +151,8 @@
+@@ -150,6 +150,8 @@ public:
    bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) override;
    bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
    uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
@@ -49,10 +39,10 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Context/Context.h b
  
    uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
    uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -151,7 +151,66 @@
+@@ -160,7 +160,66 @@ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thr
    return InlineTail ? InlineTail->RIP : 0;
  }
  
@@ -119,23 +109,10 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Core.cpp b/FEX
    const auto Frame = Thread->CurrentFrame;
    const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
    auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
---- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
-+++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -676,7 +676,8 @@
- 
-   void EmitSuspendInterruptCheck();
- 
--  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
-+  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool StoreHeader);
-+  FEX_CONFIG_OPT(SlimReturnPoints, SLIMRETURNPOINTS);
- 
-   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
- 
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -835,11 +835,13 @@
+@@ -861,11 +861,13 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
  #endif
  }
  
@@ -152,7 +129,7 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/
  
    if (CheckTF) {
      EmitTFCheck();
-@@ -1026,7 +1028,8 @@
+@@ -1052,7 +1054,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
          DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
  
@@ -162,10 +139,34 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/
        }
  
        if (PendingCallReturnTargetLabel) {
-diff -ruN -x cpp-optparse -x .git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -696,7 +696,8 @@ private:
+ 
+   void EmitSuspendInterruptCheck();
+ 
+-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
++  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool StoreHeader);
++  FEX_CONFIG_OPT(SlimReturnPoints, SLIMRETURNPOINTS);
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -82,6 +82,7 @@ public:
+   FEX_DEFAULT_VISIBILITY virtual bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) = 0;
+   FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) = 0;
+   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) = 0;
++  FEX_DEFAULT_VISIBILITY virtual void SyncBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+ 
+   ///< State reconstruction helpers
+   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -909,6 +909,10 @@
+@@ -1068,6 +1068,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
    FEXCore::SHMStats::AccumulationBlock<uint64_t> SignalTime(
      Thread && Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedSignalTime : nullptr);
  

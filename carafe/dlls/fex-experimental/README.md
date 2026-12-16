@@ -1,7 +1,7 @@
 # The experimental FEX
 
 Patches tried out on top of Carafe's FEX for 32-bit programs. The build is
-FEX-2611.1, `horizon-wine/fex/horizon-2611.patch`, the series in `../fex`, and
+FEX-2612.1, `horizon-wine/fex/horizon-2612.patch`, the series in `../fex`, and
 then every `*.patch` in this folder in name order (`../build-fex.sh ...
 experimental`). With no patch here it is Carafe's build under another name.
 
@@ -12,7 +12,7 @@ set to it are not touched by anything here.
 
 ## What each version tries
 
-| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-8`) |
+| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-8`, then `fex=2612-1`) |
 | --- | --- |
 | `2609-1` | Nothing: Carafe's build under another name. Its release was removed once `2609-4` came, to keep the list short. |
 | `2609-2` | FEX's own code compiled for the console's CPU (`-mcpu=cortex-a57`). No patch: the translated code is the same, the translator and its helpers are tuned for the A57. (Link-time optimization was tried with it and does not link, see `../build-fex.sh`.) |
@@ -28,6 +28,7 @@ set to it are not touched by anything here.
 | `2611-6` | `2611-5` on top of Carafe's `fex=2611-6`, with Carafe's FEX `0028` (a memory call that faults on a page of code does not wait for itself) and `0029` (a page of code written to over and over gets full checks instead of a fault and a recompilation each time). |
 | `2611-7` | `2611-6` on top of Carafe's `fex=2611-7`: a thread's state in the process's virtual memory, where `SuspendThread` can protect its interrupt page (`0023`), and the shared engine's memory through the runtime (`0024` to `0026`, `0030`). |
 | `2611-8` | `2611-7` on top of Carafe's `fex=2611-8`, with `0031`: the L2 lookup cache keeps an entry for each four bytes of a guest page instead of each byte (16 KB a page instead of 64 KB, so four times the code fits its backing and a lookup touches fewer cache lines of the shared memory), commits each page of it in one call instead of by faults through the exception dispatch, and empties itself in place when it is full instead of being decommitted and faulted in again; the dynamic L1 grows with its entries moved instead of dropped. With the L2 on (FEX options, L2 cache), the faults of `2611-7`'s logs, hundreds a second at a new level, are gone. |
+| `2612-1` | `2611-8` carried to FEX-2612.1, on top of Carafe's `fex=2612-1` (upstream group U5): FEX's month of changes from 2611.1 (the CPU count a game sees, with CPUID's HTT bit: Dragon Age: Origins saw one core; the zero-extension of system call results; `int 0x81`; fixes to BSF and BSR with a REPNE prefix, MMX `PUNPCKL` from memory, a single step after SYSCALL or CPUID, SHUFPS with one source as PSHUFD, SHA1 peepholes), with this fork's WoW64 frontend kept: the x86 context is written to the CPU area only when something needs it, not around every system call and unix call as FEX-2612 does. `0002`, `0003` and `0004` are the same changes on FEX-2612.1. The disk cache starts over: FEX-2612 bumped its version. |
 
 A game with **FEX options, disk cache** on keeps translated code on the card.
 The cache does not know which FEX filled it, so from `2609-5` on the version is
@@ -38,7 +39,7 @@ To try something:
 
 1. Add a patch against the tree the Carafe series leaves, named like those
    (`0001-fex-what-it-does.patch`).
-2. Raise `fex-experimental` in `../versions.txt` (`2611-2`, `2611-3`, ...): a
+2. Raise `fex-experimental` in `../versions.txt` (`2612-2`, `2612-3`, ...): a
    card sees a new release only under a new version.
 3. Push. The `carafe dlls` workflow builds and releases it, and the launcher
    lists it under Experimental.

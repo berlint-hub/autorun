@@ -8,7 +8,7 @@ MIT, as the files it changes.
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -710,6 +710,15 @@
+@@ -712,6 +712,15 @@
            "jumps, inserts carry bits with fewer instructions and drops dead NZCV inserts and carry inversions."
          ]
        },
@@ -27,7 +27,7 @@ diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Int
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -324,6 +324,31 @@ void Dispatcher::EmitDispatcher() {
+@@ -325,6 +325,31 @@ void Dispatcher::EmitDispatcher() {
      br(TMP1);
    }
  
@@ -59,7 +59,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
    // Need to create the block
    {
      (void)Bind(&NoBlock);
-@@ -2693,6 +2718,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+@@ -2748,6 +2773,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
      Ptrs.DispatcherLoopTopEnterEC = AbsoluteLoopTopAddressEnterEC;
      Ptrs.DispatcherLoopTopEnterECFillSRA = AbsoluteLoopTopAddressEnterECFillSRA;
      Ptrs.ExitFunctionLinker = ExitFunctionLinkerAddress;
@@ -70,14 +70,14 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
-@@ -84,6 +84,7 @@ private:
-   uint64_t ThreadDispatchSyscallHandler {};
+@@ -85,6 +85,7 @@ private:
+   uint64_t ThreadDispatchCPUIDHandler {};
    uint64_t ThreadDispatchRemoveCodeEntry {};
    uint64_t ExitFunctionLinkerAddress {};
 +  uint64_t IndirectCallLinkerAddress {};
    uint64_t SignalHandlerReturnAddress {};
    uint64_t SignalHandlerReturnAddressRT {};
-   uint64_t GuestSignal_SIGILL {};
+   uint64_t GuestSignal_SynchronousFault {};
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
@@ -122,7 +122,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -623,6 +623,48 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+@@ -634,6 +634,48 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
    return HostCode;
  }
  
@@ -171,7 +171,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
  void Arm64JITCore::Op_NoOp(const IR::IROp_Header* IROp, IR::Ref Node) {}
  
  Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
-@@ -675,6 +717,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+@@ -686,6 +728,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
      }
      Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
      Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
@@ -179,7 +179,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
    }
  
    CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
-@@ -897,6 +940,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -911,6 +954,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
    JumpTargets.clear();
    CallReturnTargets.clear();
    PendingJumpThunks.clear();
@@ -187,7 +187,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
    JumpTargets.resize(IR->GetHeader()->BlockCount, {});
    Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
  
-@@ -1056,6 +1100,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -1070,6 +1114,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
      dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
    }
  
@@ -204,7 +204,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -110,6 +110,15 @@ private:
+@@ -114,6 +114,15 @@ private:
    };
    fextl::vector<PendingJumpThunk> PendingJumpThunks;
  
@@ -223,7 +223,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Inter
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
-@@ -377,6 +377,7 @@ struct JITPointers {
+@@ -385,6 +385,7 @@ struct JITPointers {
    uint64_t SyscallHandlerObj {};
    uint64_t SyscallHandlerFunc {};
    uint64_t ExitFunctionLink {};
@@ -231,7 +231,7 @@ diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/
    uint64_t MonoBackpatcherWrite {};
    uint64_t RDRANDFallback {};
    uint64_t ThunkCallbackRet {};
-@@ -403,6 +404,7 @@ struct JITPointers {
+@@ -411,6 +412,7 @@ struct JITPointers {
    uint64_t DispatcherLoopTopEnterEC {};
    uint64_t DispatcherLoopTopEnterECFillSRA {};
    uint64_t ExitFunctionLinker {};

@@ -8,9 +8,10 @@ the block costs nothing. FXAM still reads the stored tag of a register it has no
 does, that the program neither overflows the x87 stack nor reads registers it has popped. Off by default.
 MIT, as the files it changes.
 
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -614,6 +614,16 @@
+@@ -683,6 +683,16 @@
            "every float to integer conversion."
          ]
        },
@@ -27,6 +28,7 @@ MIT, as the files it changes.
        "StallProcess": {
          "Type": "bool",
          "Default": "false",
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
 --- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
 @@ -46,6 +46,7 @@ static void DeriveOp(Ref& RefV, IROps NewOp, IREmitter::IRPair<T> Expr) {

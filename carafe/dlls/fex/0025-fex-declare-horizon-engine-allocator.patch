@@ -1,6 +1,7 @@
 Carafe: declare the Horizon entry point for engine virtual memory.
 MIT, as the file it changes.
 
+diff --git a/FEXCore/include/FEXCore/Utils/Horizon.h b/FEXCore/include/FEXCore/Utils/Horizon.h
 --- a/FEXCore/include/FEXCore/Utils/Horizon.h
 +++ b/FEXCore/include/FEXCore/Utils/Horizon.h
 @@ -6,6 +6,7 @@

@@ -8,13 +8,12 @@ then one test sends it to a W-form divide of EAX alone, three instructions
 shorter, and on Cortex-A57 a 32-bit divide takes at most about half as long
 as a 64-bit one. The frontend keeps 32 bits of each result, so the low halves
 being the same is enough. From berlint-hub/FEX, arena/799d045b-fex
-(div-fast-path.patch), fitted to FEX-2609 and carried to FEX-2611.1.
+(div-fast-path.patch), fitted to FEX-2609 and carried to FEX-2611.1 and FEX-2612.1.
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
-index 1c10a6a..b47c840 100644
 --- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
-@@ -909,12 +909,33 @@ DEF_OP(Div) {
+@@ -1073,12 +1073,33 @@ DEF_OP(Div) {
      break;
    }
    case IR::OpSize::i32Bit: {
@@ -49,7 +48,7 @@ index 1c10a6a..b47c840 100644
      break;
    }
    case IR::OpSize::i64Bit: {
-@@ -993,6 +1014,15 @@ DEF_OP(UDiv) {
+@@ -1183,6 +1204,15 @@ DEF_OP(UDiv) {
      break;
    }
    case IR::OpSize::i32Bit: {
@@ -65,7 +64,7 @@ index 1c10a6a..b47c840 100644
      // We need to mask divisor if we have Upper bits, since the frontend does
      // not on the hope that we can optimize to use the path above.
      mov(ARMEmitter::Size::i32Bit, TMP2, Divisor);
-@@ -1002,6 +1032,13 @@ DEF_OP(UDiv) {
+@@ -1192,6 +1222,13 @@ DEF_OP(UDiv) {
      bfi(EmitSize, TMP1, Upper, 32, 32);
      udiv(EmitSize, Quotient, TMP1, TMP2);
      msub(EmitSize, Remainder, Quotient, TMP2, TMP1);

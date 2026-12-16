@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
   manager.SetCodeCacheLimit(64 * MiB);
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
+  fex_test_exit_on_hlt(*context);
   check(context->InitCore(), "initialization failed");
 
   FEXCore::Core::InternalThreadState* threads[2];
@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
     state.rip = rip;
     state.gregs[FEXCore::X86State::REG_RSP] = Guest + 0x8000 + index * 4096;
     context->SetFlagsFromCompactedEFLAGS(thread, 0x202);
-    context->ExecuteThread(thread);
+    fex_test_execute(*context, thread);
     check(state.gregs[FEXCore::X86State::REG_RAX] == result, "execution returned the wrong value");
   };
   auto invalidate = [&](uintptr_t rip) {

@@ -80,7 +80,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
 | 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | All four groups **done**; group 5 not yet tried on a console |
-| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 to U4 **done**; U5 follows, tried on a console first |
+| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 to U5 **done**; U5 not yet tried on a console |
 
 ### Stage 1, done
 
@@ -872,7 +872,7 @@ this fork's commits: the changes are taken here instead, by group.
 | U2 | `929ceff` (movies through FFmpeg's splitter first), `0856069` (`GetOsSafeBootMode`), and the DLL repository's `ntdll.dll`, `dinput.dll` and `dinput8.dll` rebuilt with Carafe's Wine `0003` and `0004`, which this tree has and the card's DLLs do not | **done**, below |
 | U3 | `87b4d96` (a key held on the controller repeats), `6e6cf36` (the user locale and a game's `language=`), the touch magnifier (`3917368`, `38e4fb3`, `eb8abdf`) | **done**, below |
 | U4 | `8d15962` (Box64 v0.4.5-2) | **done**: applied as it is; `BOX64_DYNAREC_SEP` and `BOX64_DYNAREC_WEAKBARRIER` are gone from the options, a saved one is ignored |
-| U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | **deferred**: `482b2e3` is Carafe's FEX `0001` to `0003`, `0005`, `0013`, `0024`, `0028` and `0029`, which `carafe/dlls/fex` has had since stages 5 and 8. `82a8f12` moves FEX to 2612.1, whose WOW64 module stops a 32-bit thread at the CPU area's doorbell and writes its registers there before every system call, with the runtime changed to take that for the suspension; this fork's `horizon-2611.patch` keeps the WOW64 module of before (its own suspension, `BTCpuSuspendLocalThread`, a thread's context read and written without the server), which the runtime and stage 8's group 5 rest on. Carrying it means that module ported to FEX-2612.1 or the 32-bit suspension rebuilt as upstream's, for a month of FEX's own changes |
+| U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | **done**, below: FEX-2612.1 with this fork's WoW64 frontend kept, and Carafe's FEX patches of `482b2e3` in the Horizon patch |
 
 Not taken: `4ae5842` (the controls loaded before the registry: here the HID
 gamepad is announced when the registry loads, and POP's log has it), `be5ddbe`
@@ -920,6 +920,17 @@ U3, what each does here:
 Checks: `input_profile.c`, `launcher_settings.c`, `check_console_language.py`,
 `touch_loupe.c` and `check_vulkan_loupe.py` (in `check-runtime-console.sh`),
 the launcher's host run. Not run on a console.
+
+U5, what each does here:
+
+| Upstream | Where | What |
+|---|---|---|
+| `82a8f12` | `horizon-wine/fex/horizon-2612.patch`, `carafe/dlls/build-fex.sh`, `package.py`, the DLL repository's `tools/build-fex.sh` | FEX-2612.1 (`89de3589`) in place of FEX-2611.1, for the DLL repository's modules and Carafe's and the experimental builds. The port is `horizon-2611.patch` carried over (`git cherry-pick` onto FEX-2612.1), not upstream's: upstream moved 32-bit threads to the CPU area's doorbell, as FEX did in 2610, and with it FEX writes the whole x86 context to the CPU area before every system call and unix call and reads it back after, each GL call of a 32-bit OpenGL game among them. This fork keeps FEX-2609's lazy context (`IN_JIT`, `PAUSED`, `WOW_CPU_AREA_DIRTY` and the interrupt fault page), and takes into it what FEX added since: the debug registers (breakpoints), the synchronous exception handler (FEX-2612 calls the frontend for a guest's `int3`, `ud2` or `hlt` instead of faulting), the forced assert, reserve-only allocations left untracked, and AVX state in a context that carries it, AVX itself staying off for 32-bit programs as upstream has it. Neither module suspends every other thread at the program's end (FEX's fix for Wine's `SIGQUIT`): the runtime lets each end itself. The runtime does not change: the suspension, the unix calls (ABI 3 and 4) and the exports are as they were, so a FEX build of before runs on this runtime and the new ones on the one before. Upstream's patch also lacks the RDRAND fallback's counter read (CNTPCT_EL0, `2de70ee1`): its modules read CNTVCT_EL0 while loading, as FEX-2611.1's trapped on a console |
+| `482b2e3` | `horizon-2612.patch` | Carafe's FEX `0001` to `0003`, `0005`, `0013`, `0024`, `0028` and `0029` are in the Horizon patch, so the DLL repository's modules have them too, the ARM64EC one for 64-bit programs among them (they were only in Carafe's 32-bit builds). `carafe/dlls/build-fex.sh` passes over them as already there. `0005`'s L1 hash is in FEX-2612's shared lookup after a system call or CPUID as well, which upstream's port left with the old index (only misses, as each entry holds its guest address) |
+
+Carafe's series and the experimental patches were rebased onto it with `git rebase`; `0017` (the system-call bridge leaves as a return) went into FEX-2612's shared lookup, for system calls only. `0028` is FEX's own `recursive_mutex` there. The FEX builds are `2612-1`.
+
+Checks: `check-fex-core.sh` (the lookup caches, code buffers, self-modifying code, POP's faults, CPU features) passed on the stock, Carafe's and the experimental trees, built with clang for aarch64-linux-gnu and run under qemu-user, which the script now does on a host that is not ARM64; `check_fex_exception_init.py`, `check_fex_unaligned.py` and `check_fex_heap.py` passed the same way; `check_fex_jit_bridge.py`, `check_fex_memory.py` and `check_fex_smc.py` on the Horizon patch. The four modules build with llvm-mingw 20260505 and pass `package.py`'s checks (no virtual counter access, imports, the exports `wow64.dll` asks for). Not run on a console.
 
 ### After stage 9: this fork's own FEX work
 

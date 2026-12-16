@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
   auto context = FEXCore::Context::Context::CreateNewContext(features);
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
+  fex_test_exit_on_hlt(*context);
   assert(context->InitCore());
   assert(context->RunCPUIDFunction(1, 0).ecx & (1u << 20));
   FEX::Windows::CPUFeatures windows(*context);
@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
         state.gregs[REG_RAX] = crc | (wide ? 0xabcdef1200000000ULL : 0);
         state.gregs[REG_RCX] = source;
         context->SetFlagsFromCompactedEFLAGS(thread, 0x246);
-        context->ExecuteThread(thread);
+        fex_test_execute(*context, thread);
         assert(state.gregs[REG_RAX] == reference_crc(crc, value, width));
         assert(context->ReconstructCompactedEFLAGS(thread, false, nullptr, 0) == 0x246);
         assert(state.gregs[REG_RCX] == source);

@@ -9,9 +9,10 @@ Checked in the study with FEX's ASM tests (32 and 64 bit, FlagM on and off) and 
 cut ARM64 by 1.4 % in DXVK's d3d9.dll and executed instructions by 3.5 % in flag-heavy code.
 MIT, as the files it changes.
 
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -634,6 +634,15 @@
+@@ -703,6 +703,15 @@
            "the thread state, so FSAVE, FXSAVE and MMX see the same layout."
          ]
        },
@@ -27,9 +28,10 @@ MIT, as the files it changes.
        "StallProcess": {
          "Type": "bool",
          "Default": "false",
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
-@@ -289,8 +289,13 @@ DEF_OP(CmpPairZ) {
+@@ -300,8 +300,13 @@ DEF_OP(CmpPairZ) {
  }
  
  DEF_OP(CarryInvert) {
@@ -45,7 +47,7 @@ MIT, as the files it changes.
  }
  
  DEF_OP(RmifNZCV) {
-@@ -487,7 +492,7 @@ DEF_OP(Ornror) {
+@@ -498,7 +503,7 @@ DEF_OP(Ornror) {
    auto Op = IROp->C<IR::IROp_Ornror>();
  
    const auto Dst = GetReg(Node);
@@ -54,9 +56,10 @@ MIT, as the files it changes.
  
    const auto Src2 = GetReg(Op->Src2);
    orn(ConvertSize(IROp), Dst, Src1, Src2, ARMEmitter::ShiftType::ROR, Op->BitShift);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -655,7 +655,9 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
+@@ -663,7 +663,9 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
  
  void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
    // Calculate flags early.
@@ -67,7 +70,7 @@ MIT, as the files it changes.
  
    BlockSetRIP = true;
  
-@@ -847,7 +849,9 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
+@@ -855,7 +857,9 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
  
  void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
    // Calculate flags early.
@@ -78,7 +81,7 @@ MIT, as the files it changes.
  
    BlockSetRIP = true;
  
-@@ -869,7 +873,9 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
+@@ -877,7 +881,9 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
      TargetRIP &= 0xFFFFFFFFU;
    }
  
@@ -89,7 +92,7 @@ MIT, as the files it changes.
    // This is just an unconditional relative literal jump
    if (Multiblock) {
      auto JumpBlock = JumpTargets.find(TargetRIP);
-@@ -2417,8 +2423,12 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
+@@ -2504,8 +2510,12 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
          Value = _Lshr(IR::SizeToOpSize(LshrSize), Value, BitSelect.Ref());
        }
  
@@ -104,9 +107,10 @@ MIT, as the files it changes.
      }
  
      switch (Action) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-@@ -1310,6 +1310,7 @@ private:
+@@ -1421,6 +1421,7 @@ private:
    FEX_CONFIG_OPT(ConversionRoundingMode, X87CONVERSIONROUNDING);
    FEX_CONFIG_OPT(FastStackMode, X87FASTSTACK);
    FEX_CONFIG_OPT(SinglePrecisionMode, X87SINGLEPRECISION);
@@ -114,7 +118,7 @@ MIT, as the files it changes.
  
    IR::OpSize X87StackSize() const {
      return SinglePrecisionMode() ? OpSize::i32Bit : OpSize::i64Bit;
-@@ -1753,7 +1754,7 @@ private:
+@@ -1889,7 +1890,7 @@ private:
        CachedNZCV = nullptr;
      } else {
        // Insert as GPR
@@ -123,7 +127,7 @@ MIT, as the files it changes.
          Value = _Bfe(OpSize::i64Bit, 1, FlagOffset, Value);
        }
  
-@@ -1778,7 +1779,7 @@ private:
+@@ -1914,7 +1915,7 @@ private:
    // operation reading carry or at the end of a block.
    void RectifyCarryInvert(bool RequiredInvert) {
      if (CFInverted != RequiredInvert) {
@@ -132,7 +136,7 @@ MIT, as the files it changes.
          // Invert as NZCV.
          _CarryInvert();
          CachedNZCV = nullptr;
-@@ -1805,6 +1806,12 @@ private:
+@@ -1941,6 +1942,12 @@ private:
    }
  
    void SetCFDirect(Ref Value, unsigned ValueOffset = 0, bool MustMask = false) {
@@ -145,9 +149,10 @@ MIT, as the files it changes.
      Value = _Xor(OpSize::i64Bit, Value, _InlineConstant(1ull << ValueOffset));
      SetRFLAG(Value, X86State::RFLAG_CF_RAW_LOC, ValueOffset, MustMask);
      CFInverted = true;
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
-@@ -1295,6 +1295,7 @@
+@@ -1318,6 +1318,7 @@
        "GPR = Ornror OpSize:#Size, GPR:$Src1, GPR:$Src2, u8:$BitShift": {
          "Desc": ["Integer binary or with NOT on second source and rotation right"
                  ],
@@ -155,6 +160,7 @@ MIT, as the files it changes.
          "DestSize": "Size",
          "EmitValidation": [
            "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 @@ -160,6 +160,8 @@ private:

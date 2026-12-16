@@ -3,9 +3,10 @@ older one the engine allocates as before 0024 to 0026, since a card may start th
 build on a runtime from before them.
 MIT, as the files it changes.
 
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
 --- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
 +++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
-@@ -52,8 +52,8 @@
+@@ -52,8 +52,8 @@ FEX_DEFAULT_VISIBILITY void ClearHooks();
  inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
  #ifdef FEX_HORIZON
    if (Execute) return Base || !Commit ? nullptr : HorizonAllocateJit(Size);
@@ -16,14 +17,15 @@ MIT, as the files it changes.
    // Allocate top-down to avoid polluting the lower VA space, as even on 64-bit some programs (i.e. LuaJIT) require allocations below 4GB.
    DWORD Flags = (Commit ? MEM_COMMIT : 0) | MEM_RESERVE | MEM_TOP_DOWN;
  #ifdef ARCHITECTURE_arm64ec
-@@ -67,7 +67,6 @@
+@@ -67,7 +67,6 @@ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Co
  #else
    return ::VirtualAlloc(Base, Size, Flags, Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
  #endif
 -#endif
  }
-
+ 
  inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
+diff --git a/FEXCore/include/FEXCore/Utils/Horizon.h b/FEXCore/include/FEXCore/Utils/Horizon.h
 --- a/FEXCore/include/FEXCore/Utils/Horizon.h
 +++ b/FEXCore/include/FEXCore/Utils/Horizon.h
 @@ -6,6 +6,7 @@
@@ -34,18 +36,19 @@ MIT, as the files it changes.
  void* HorizonAllocateEngineView(void* Base, size_t Size, bool Commit);
  void* HorizonAllocateJit(size_t Size);
  bool HorizonFreeJit(void* Pointer);
+diff --git a/Source/Windows/Common/Horizon.cpp b/Source/Windows/Common/Horizon.cpp
 --- a/Source/Windows/Common/Horizon.cpp
 +++ b/Source/Windows/Common/Horizon.cpp
-@@ -12,6 +12,7 @@
+@@ -12,6 +12,7 @@ namespace FEXCore::Allocator {
  namespace {
  WineNX::FEX::JitRegistry Mappings;
  std::mutex MappingLock;
 +bool EngineViews;
-
+ 
  NTSTATUS Call(unsigned Function, void* Args) {
    return FEX::Windows::UnixLib::Call(static_cast<FEXUnixLibFunctions>(Function), Args);
-@@ -20,10 +21,21 @@
-
+@@ -20,10 +21,21 @@ NTSTATUS Call(unsigned Function, void* Args) {
+ 
  bool HorizonInitialize() {
    if (!FEX::Windows::UnixLib::Available() && !FEX::Windows::UnixLib::Init(GetModuleHandleW(L"ntdll.dll"))) return false;
 -  wine_nx_fex_query Args {WINE_NX_FEX_ABI_VERSION, sizeof(Args)};
@@ -59,7 +62,7 @@ MIT, as the files it changes.
 +  Args = {WINE_NX_FEX_ABI_VERSION, sizeof(Args)};
    return Call(WINE_NX_FEX_QUERY, &Args) == 0;
  }
-
+ 
 +bool HorizonEngineViews() {
 +  return EngineViews;
 +}
@@ -67,9 +70,9 @@ MIT, as the files it changes.
  bool HorizonAttachThread() {
    return Call(WINE_NX_FEX_ATTACH_THREAD, nullptr) == 0;
  }
-@@ -34,11 +46,9 @@
+@@ -34,11 +46,9 @@ bool HorizonProtectCode(uint64_t Address, bool Enable) {
  }
-
+ 
  void* HorizonAllocateEngineView(void* Base, size_t Size, bool Commit) {
 -  struct { uint64_t Address, Size, Commit, Wide; } Args {
 -    reinterpret_cast<uintptr_t>(Base), Size, Commit, WineNX::FEX::WideHost()};
@@ -80,5 +83,5 @@ MIT, as the files it changes.
 +  if (Call(WINE_NX_FEX_ENGINE_VIEW, &Args)) return nullptr;
 +  return reinterpret_cast<void*>(Args.address);
  }
-
+ 
  void* HorizonAllocateJit(size_t Size) {

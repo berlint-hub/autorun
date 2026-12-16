@@ -7,7 +7,7 @@ MIT, as the files it changes.
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-@@ -1353,6 +1353,7 @@ private:
+@@ -1419,6 +1419,7 @@ private:
    FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
    FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);
    FEX_CONFIG_OPT(ConversionRoundingMode, X87CONVERSIONROUNDING);
@@ -30,7 +30,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/So
 diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
-@@ -2953,6 +2953,14 @@
+@@ -3033,6 +3033,14 @@
          "HasSideEffects": true,
          "DestSize": "OpSize::i64Bit"
        },

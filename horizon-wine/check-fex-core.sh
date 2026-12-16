@@ -1,25 +1,100 @@
 #!/bin/sh
+# The FEX core checks: the lookup caches, the code buffers, self-modifying code,
+# the faults of POP and the CPU features, on FEX-2612.1 with horizon-2612.patch
+# (another with WINE_NX_FEX_PATCH, in WINE_NX_FEX_DIR). With
+# WINE_NX_FEX_SERIES=carafe Carafe's series (carafe/dlls/fex) goes on top as
+# carafe/dlls/build-fex.sh puts it, and with WINE_NX_FEX_SERIES=experimental the
+# experimental patches too: the code of the builds a card downloads.
+#
+# On an ARM64 Linux host they run natively. Elsewhere they are built with clang
+# for aarch64-linux-gnu, against the libraries of g++-aarch64-linux-gnu and with
+# lld, and run under qemu-aarch64-static.
 set -eu
 horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-source_dir="${WINE_NX_FEX_DIR:-$horizon_wine/toolchains/fex-2609}"
-build="${WINE_NX_FEX_CORE_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-core-check}"
-host_cc="${WINE_NX_HOST_CC:-/usr/bin/clang}"
-host_cxx="${WINE_NX_HOST_CXX:-/usr/bin/clang++}"
-test "$(uname -s)" = Linux && test "$(uname -m)" = aarch64
-# FEX-2609's Horizon patch, or another with WINE_NX_FEX_PATCH (horizon-2611.patch
-# for FEX-2611.1 in WINE_NX_FEX_DIR).
-patch="$horizon_wine/fex/${WINE_NX_FEX_PATCH:-horizon.patch}"
-if git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
-    :
-elif [ -z "$(git -C "$source_dir" status --porcelain)" ]; then
+carafe_dlls="$horizon_wine/../carafe/dlls"
+source_dir="${WINE_NX_FEX_DIR:-$horizon_wine/toolchains/fex-2612.1}"
+build="${WINE_NX_FEX_CORE_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2612.1-core-check}"
+series="${WINE_NX_FEX_SERIES:-}"
+case "$series" in
+    ""|carafe|experimental) ;;
+    *) echo "WINE_NX_FEX_SERIES is carafe, experimental or nothing." >&2; exit 1;;
+esac
+test "$(uname -s)" = Linux
+cross_flags=""
+run=""
+toolchain=""
+if [ "$(uname -m)" = aarch64 ]; then
+    host_cc="${WINE_NX_HOST_CC:-/usr/bin/clang}"
+    host_cxx="${WINE_NX_HOST_CXX:-/usr/bin/clang++}"
+else
+    host_cc="${WINE_NX_HOST_CC:-clang}"
+    host_cxx="${WINE_NX_HOST_CXX:-clang++}"
+    cross_flags="--target=aarch64-linux-gnu -fuse-ld=lld"
+    run="qemu-aarch64-static -L /usr/aarch64-linux-gnu"
+    command -v qemu-aarch64-static >/dev/null || { echo "Missing qemu-aarch64-static (qemu-user-static)." >&2; exit 1; }
+    test -d /usr/aarch64-linux-gnu/lib || { echo "Missing g++-aarch64-linux-gnu's libraries." >&2; exit 1; }
+    mkdir -p "$build"
+    toolchain="$build/aarch64-linux.cmake"
+    cat > "$toolchain" <<EOF
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER $host_cc)
+set(CMAKE_CXX_COMPILER $host_cxx)
+set(CMAKE_C_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_CXX_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_ASM_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+EOF
+fi
+
+# The Horizon patch, then the series, each as build-fex.sh applies it; a tree
+# that already holds them all is used as it is.
+patch="$horizon_wine/fex/${WINE_NX_FEX_PATCH:-horizon-2612.patch}"
+patches="$patch"
+if [ -n "$series" ]; then
+    patches="$patches $(ls "$carafe_dlls"/fex/*.patch)"
+    if [ "$series" = experimental ]; then patches="$patches $(ls "$carafe_dlls"/fex-experimental/*.patch)"; fi
+fi
+applied=1
+for p in $patches; do
+    git -C "$source_dir" apply --reverse --check "$p" 2>/dev/null || { applied=0; break; }
+done
+if [ "$applied" = 0 ]; then
+    if [ -n "$(git -C "$source_dir" status --porcelain)" ]; then
+        echo "FEX has unexpected changes; no files were reset." >&2
+        exit 1
+    fi
     git -C "$source_dir" apply --check "$patch"
     git -C "$source_dir" apply "$patch"
-else
-    echo "FEX has unexpected changes; no files were reset." >&2
-    exit 1
+    if [ -n "$series" ]; then
+        for p in "$carafe_dlls"/fex/*.patch; do
+            if git -C "$source_dir" apply --check "$p" 2>/dev/null; then
+                git -C "$source_dir" apply "$p"
+            elif ! git -C "$source_dir" apply --reverse --check "$p" 2>/dev/null; then
+                echo "$(basename "$p") does not apply" >&2
+                exit 1
+            fi
+        done
+        if [ "$series" = experimental ]; then
+            for p in "$carafe_dlls"/fex-experimental/*.patch; do git -C "$source_dir" apply "$p"; done
+            printf '#pragma once\n#define FEX_EXPERIMENTAL_BUILD "check"\n' \
+                > "$source_dir/FEXCore/Source/Interface/Core/ExperimentalBuild.h"
+        fi
+    fi
 fi
-cmake -S "$source_dir" -B "$build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$host_cc" -DCMAKE_CXX_COMPILER="$host_cxx" \
+
+if [ -n "$toolchain" ]; then
+    set -- -DCMAKE_TOOLCHAIN_FILE="$toolchain"
+else
+    set -- -DCMAKE_C_COMPILER="$host_cc" -DCMAKE_CXX_COMPILER="$host_cxx"
+fi
+CMAKE_POLICY_VERSION_MINIMUM=3.5 cmake -S "$source_dir" -B "$build" -G Ninja "$@" \
+    -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF \
     -DENABLE_LTO=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DBUILD_STEAM_SUPPORT=ON \
     -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
@@ -29,7 +104,8 @@ cmake -S "$source_dir" -B "$build" -G Ninja \
 cmake --build "$build" --target FEXCore FEXCore_Base JemallocDummy fmt xxhash cephes_128bit softfloat_3e \
     -j "${WINE_NX_JOBS:-4}"
 for test in fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache; do
-    "$host_cxx" -std=c++20 -O2 -g -Wall -Wextra -Werror \
+    # shellcheck disable=SC2086 # cross_flags are several words
+    "$host_cxx" $cross_flags -std=c++20 -O2 -g -Wall -Wextra -Werror \
         -DARCHITECTURE_arm64=1 -DFEX_DISABLE_TELEMETRY=1 -DFEX_HORIZON_CACHE_TEST \
         -I"$horizon_wine/fex" -isystem "$source_dir/FEXCore/include" -isystem "$source_dir/FEXHeaderUtils" \
         -isystem "$source_dir/FEXCore/Source" -isystem "$source_dir/Source" \
@@ -42,15 +118,17 @@ for test in fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex
         "$build/External/xxhash/cmake_unofficial/libxxhash.a" "$build/External/cephes/libcephes_128bit.a" \
         "$build/External/SoftFloat-3e/libsoftfloat_3e.a" -Wl,--end-group -pthread -o "$build/$test"
 done
-"$build/fex_code_buffer"
+# shellcheck disable=SC2086 # run is a command and its arguments
+$run "$build/fex_code_buffer"
 for mode in 32 64; do
-    "$build/fex_segmented_cache" "$mode"
-    "$build/fex_writable_code" "$mode"
-    "$build/fex_writable_code" "$mode" permission
-    "$build/fex_pop_fault" "$mode"
-    "$build/fex_lookup_cache" "$mode" fixed stock
-    "$build/fex_lookup_cache" "$mode" dynamic stock
-    "$build/fex_lookup_cache" "$mode" fixed wide
-    "$build/fex_lookup_cache" "$mode" dynamic wide
+    $run "$build/fex_segmented_cache" "$mode"
+    $run "$build/fex_writable_code" "$mode"
+    $run "$build/fex_writable_code" "$mode" permission
+    $run "$build/fex_pop_fault" "$mode"
+    $run "$build/fex_lookup_cache" "$mode" fixed stock
+    $run "$build/fex_lookup_cache" "$mode" dynamic stock
+    $run "$build/fex_lookup_cache" "$mode" fixed wide
+    $run "$build/fex_lookup_cache" "$mode" dynamic wide
 done
-python3 "$horizon_wine/tests/check_fex_cpu_features.py"
+WINE_NX_FEX_DIR="$source_dir" WINE_NX_FEX_CORE_BUILD_DIR="$build" WINE_NX_HOST_CXX="$host_cxx" \
+    WINE_NX_HOST_FLAGS="$cross_flags" WINE_NX_RUN="$run" python3 "$horizon_wine/tests/check_fex_cpu_features.py"

@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
   syscalls.context = context.get();
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
+  fex_test_exit_on_hlt(*context);
   check(context->InitCore(), "core initialization failed");
   auto* thread = context->CreateThread();
   active_context = context.get();
@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
     state.rip = address;
     state.gregs[FEXCore::X86State::REG_RSP] = 0x110000;
     context->SetFlagsFromCompactedEFLAGS(thread, 0x202);
-    context->ExecuteThread(thread);
+    fex_test_execute(*context, thread);
   };
 
   const uint8_t data_write[] = {0x89, 0x03, 0xb8, 17, 0, 0, 0, 0xf4};
@@ -183,13 +183,13 @@ int main(int argc, char** argv) {
     second->CallRetStackBase = callret;
     second->CurrentFrame->State.rip = 0x100400;
     active_thread = second;
-    context->ExecuteThread(second);
+    fex_test_execute(*context, second);
     check(second->LookupCache->FindBlock(second, 0x100400) != 0, "second thread did not cache code");
     *reinterpret_cast<uint8_t*>(0x100401) = 37;
     check(thread->LookupCache->FindBlock(thread, 0x100400) == 0, "first thread retained stale code");
     check(second->LookupCache->FindBlock(second, 0x100400) == 0, "second thread retained stale code");
     second->CurrentFrame->State.rip = 0x100400;
-    context->ExecuteThread(second);
+    fex_test_execute(*context, second);
     check(second->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 37, "second thread executed stale code");
     active_thread = thread;
     threads.pop_back();
