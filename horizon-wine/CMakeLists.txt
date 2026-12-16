@@ -973,6 +973,16 @@ foreach(symbol wine_nx_threads_report_stalled wine_nx_thread_report pthread_crea
         horizon_futex_wait horizon_server_sync_call wine_nx_thread_balance)
     target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
 endforeach()
+# What lent each heap page still held at the end (source/lent_origins.c): a
+# page left lent keeps the loader from taking the process back, and the console
+# goes to the HOME menu instead of the launcher. The swap experiment wraps the
+# same kernel calls for its own purpose.
+if(NOT WINE_NX_SWAP_POC)
+    target_sources(wine-nx-runtime PRIVATE source/lent_origins.c)
+    foreach(symbol svcCreateTransferMemory svcCreateCodeMemory svcMapMemory svcMapProcessCodeMemory)
+        target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
+    endforeach()
+endif()
 # The time a thread waits for a libnx mutex (source/carafe_lock_boost.c). The
 # swap experiment wraps the same kernel call for its own purpose.
 if(NOT WINE_NX_SWAP_POC)

@@ -5366,14 +5366,23 @@ static int memory_left_behind_ex( int report, int *mine )
              * has to give back, and there is no telling beforehand how many. */
             if (report && (!loaders || lines < 8) && lines < 96)
             {
-                log_line( "[EXIT] still held: %010llx-%010llx %lluKB %s perm=%x attr=%x%s%s%s%s",
+                /* source/lent_origins.c: what lent it, and from where. */
+                extern int wine_nx_lent_origin( uint64_t addr, uint64_t size, char *out, size_t length )
+                    __attribute__((weak));
+                char origin[512] = "";
+
+                if (!loaders && &wine_nx_lent_origin &&
+                    !wine_nx_lent_origin( info.addr, info.size, origin + 2, sizeof(origin) - 2 ))
+                    snprintf( origin, sizeof(origin), "; not lent by a call this runtime saw" );
+                else if (origin[2]) memcpy( origin, "; ", 2 );
+                log_line( "[EXIT] still held: %010llx-%010llx %lluKB %s perm=%x attr=%x%s%s%s%s%s",
                           (unsigned long long)info.addr, (unsigned long long)(info.addr + info.size),
                           (unsigned long long)(info.size / 1024), type,
                           (unsigned)info.perm, (unsigned)info.attr,
                           info.attr & MemAttr_IsDeviceMapped ? " device" : "",
                           info.attr & MemAttr_IsBorrowed ? " borrowed" : "",
                           info.attr & MemAttr_IsUncached ? " uncached" : "",
-                          loaders ? " (the loader's)" : "" );
+                          loaders ? " (the loader's)" : "", origin );
                 lines++;
             }
             if (!loaders) ours++;
