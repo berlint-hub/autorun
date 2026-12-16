@@ -175,6 +175,48 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.mode_emulation = 0;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "mode-emulation" ) );
+    load_text( &kv, "language=ja-jp\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.language && !strcmp( console_languages[settings.language].locale, "ja-JP" ) );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "language=ja-JP\n" ) );
+    settings.language = 0;  /* the console's language leaves no line */
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "language=" ) );
+    load_text( &kv, "language=xx-XX\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.language );
+    settings.language = CONSOLE_LANGUAGE_COUNT;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.language = 0;
+    /* The touch magnifier (upstream 3917368, 38e4fb3): off unless a program's
+     * settings turn it on, and its delay and zoom only from their lists. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.touch_magnifier && settings.touch_magnifier_delay == TOUCH_LOUPE_DELAY_DEFAULT_MS );  /* off by default */
+    assert( settings.touch_magnifier_zoom == TOUCH_LOUPE_ZOOM_DEFAULT );
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "touch-magnifier" ) );  /* defaults leave no line */
+    load_text( &kv, "touch-magnifier=1\ntouch-magnifier-delay=750\ntouch-magnifier-zoom=2\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.touch_magnifier && settings.touch_magnifier_delay == 750 && settings.touch_magnifier_zoom == 2 );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "touch-magnifier=1" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.touch_magnifier && back.touch_magnifier_delay == 750 && back.touch_magnifier_zoom == 2 );
+    settings.touch_magnifier = 0;
+    settings.touch_magnifier_delay = TOUCH_LOUPE_DELAY_DEFAULT_MS;
+    settings.touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "touch-magnifier" ) );
+    load_text( &kv, "touch-magnifier=unknown\ntouch-magnifier-delay=5\n" );  /* unknown and out of range: the defaults */
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.touch_magnifier && settings.touch_magnifier_delay == TOUCH_LOUPE_DELAY_DEFAULT_MS );
+    load_text( &kv, "touch-magnifier-delay=99999\ntouch-magnifier-zoom=9\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.touch_magnifier_delay == TOUCH_LOUPE_DELAY_DEFAULT_MS );
+    assert( settings.touch_magnifier_zoom == TOUCH_LOUPE_ZOOM_DEFAULT );
+    settings.touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_MIN - 1;  /* nor can a zoom that the magnifier does not have */
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
+    settings.touch_magnifier_delay = TOUCH_LOUPE_DELAY_MAX_MS + 1;  /* a value that cannot be stored is refused */
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.touch_magnifier_delay = TOUCH_LOUPE_DELAY_DEFAULT_MS;
     load_text( &kv, "server-pool=yes\n" );
     launcher_settings_read( &kv, &settings );
     assert( !settings.server_pool );
@@ -544,6 +586,8 @@ static void test_settings( const char *dir )
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = 1;
+    settings.touch_magnifier_delay = TOUCH_LOUPE_DELAY_DEFAULT_MS;
+    settings.touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
     settings.vsync = settings.low_latency = settings.lsfg_performance = settings.lsfg_flow = 1;
     settings.verbose = settings.profile = settings.framebuffer = settings.picture_mode = -1;
     strcpy( settings.title, "Need for Speed" );
@@ -563,6 +607,8 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = 1;
+    settings.touch_magnifier_delay = TOUCH_LOUPE_DELAY_DEFAULT_MS;
+    settings.touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = settings.picture_mode = -1;
     settings.vsync = settings.low_latency = settings.lsfg_performance = settings.lsfg_flow = 1;

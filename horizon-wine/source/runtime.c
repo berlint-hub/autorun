@@ -48,6 +48,7 @@
 #include "pointer_cursor.h"
 #include "compositor.h"
 #include "osk.h"
+#include "touch_loupe.h"
 #include "std_stream_lines.h"
 #include "thread_profile.h"
 #include "saltynx.h"
@@ -747,43 +748,6 @@ void wine_nx_runtime_open_error_log( void )
     pthread_mutex_unlock( &log_mutex );
 }
 
-const char *wine_nx_console_locale( void )
-{
-    static const char *cached;
-    u64 code = 0;
-    SetLanguage lang = SetLanguage_ENUS;
-
-    if (cached) return cached;
-    cached = "en-US";
-    if (R_FAILED( setInitialize() )) return cached;
-    if (R_SUCCEEDED( setGetSystemLanguage( &code ) ) && R_SUCCEEDED( setMakeLanguage( code, &lang ) ))
-    {
-        switch (lang)
-        {
-        case SetLanguage_JA: cached = "ja-JP"; break;
-        case SetLanguage_FR: cached = "fr-FR"; break;
-        case SetLanguage_DE: cached = "de-DE"; break;
-        case SetLanguage_IT: cached = "it-IT"; break;
-        case SetLanguage_ES: cached = "es-ES"; break;
-        case SetLanguage_ZHCN:
-        case SetLanguage_ZHHANS: cached = "zh-CN"; break;
-        case SetLanguage_KO: cached = "ko-KR"; break;
-        case SetLanguage_NL: cached = "nl-NL"; break;
-        case SetLanguage_PT: cached = "pt-PT"; break;
-        case SetLanguage_RU: cached = "ru-RU"; break;
-        case SetLanguage_ZHTW:
-        case SetLanguage_ZHHANT: cached = "zh-TW"; break;
-        case SetLanguage_ENGB: cached = "en-GB"; break;
-        case SetLanguage_FRCA: cached = "fr-CA"; break;
-        case SetLanguage_ES419: cached = "es-MX"; break;
-        case SetLanguage_PTBR: cached = "pt-BR"; break;
-        default: break;
-        }
-    }
-    setExit();
-    return cached;
-}
-
 /* Per-operation traces (system calls, server requests, fonts, window painting)
  * are formatted and written to the SD card as they happen, which slows the
  * whole program down. Their call sites check this first; it is set from
@@ -815,6 +779,7 @@ int wine_nx_program_orchestrating( void )
     if (!__atomic_load_n( &runtime_program_settings_read, __ATOMIC_ACQUIRE )) return -1;
     return runtime_orchestrator != 0;
 }
+static int runtime_language;  /* of console_languages */
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
 static char runtime_dxvk_version[32];
@@ -1019,6 +984,13 @@ static struct pointer_buttons wine_nx_pointer_buttons;
 static int wine_nx_pointer_moved;
 /* A touch points at a place, and the place is what Wine is given. */
 static int wine_nx_pointer_placed;
+/* The finger's magnifier (touch_loupe.h): whether it may come up (a program's
+ * setting), and, while it is up, where the finger is. */
+static int wine_nx_loupe_allowed_state;  /* off until a program's setting turns it on */
+static int wine_nx_loupe_drawable_count;
+static int wine_nx_loupe_delay_ms = TOUCH_LOUPE_DELAY_DEFAULT_MS;
+static int wine_nx_loupe_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
+static int wine_nx_loupe_shown, wine_nx_loupe_x, wine_nx_loupe_y;
 /* A finger sending keys: where it went down, and how far it has gone since.
  * Half a centimetre of a 1280-pixel screen, so that a tap is not a direction. */
 /* The position Wine last had, from a take or the program's SetCursorPos. */
@@ -1659,6 +1631,7 @@ void wine_nx_keyboard_open( void )
 
 static struct input_key_edges runtime_key_edges;
 static uint64_t runtime_keys_delivered[INPUT_KEY_WORDS];
+static uint64_t runtime_key_repeat[INPUT_KEY_WORDS], runtime_key_repeat_due[INPUT_KEY_WORDS * 64];
 static int runtime_wheel[2];
 
 void wine_nx_leave_process( const char *why );
@@ -1669,6 +1642,31 @@ extern void wine_nx_menu_poll( u64 held ) __attribute__((weak));
 extern void carafeSettingsTick( void ) __attribute__((weak));
 extern void wine_nx_xinput_vibration_step( u64 held, int active, HidNpadIdType id ) __attribute__((weak));
 
+
+/* A swapchain that the magnifier can be drawn on exists (+1) or is gone (-1),
+ * told by dlls/win32u/vulkan.c. Without one the touch stays as it was: a
+ * magnifier that cannot be seen would only take the press away. */
+void wine_nx_loupe_drawable_add( int delta )
+{
+    __atomic_add_fetch( &wine_nx_loupe_drawable_count, delta, __ATOMIC_RELAXED );
+}
+
+/* Whether the magnifier is up, and the finger's place on the screen, for
+ * dlls/win32u/vulkan.c to draw it. */
+int wine_nx_loupe_state( int *x, int *y, int *width, int *height, int *zoom )
+{
+    int shown;
+
+    pthread_mutex_lock( &wine_nx_pointer_mutex );
+    shown = wine_nx_loupe_shown;
+    *x = wine_nx_loupe_x;
+    *y = wine_nx_loupe_y;
+    pthread_mutex_unlock( &wine_nx_pointer_mutex );
+    *width = WINE_NX_FB_W;
+    *height = WINE_NX_FB_H;
+    *zoom = wine_nx_loupe_zoom;
+    return shown;
+}
 
 int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
 {
@@ -1683,6 +1681,9 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     int controls_were_open = 0, tasks_were_open = 0, finger_down = 0;
     static int osk_combo;
     static int touch_press;          /* a finger is pressing, across frames */
+    int touching = 0, touch_left = 1, touch_x = 0, touch_y = 0;
+    static struct touch_loupe loupe_touch;
+    static int loupe_ignore;
     static u64 swallowed, quit_since, wheel_next;
     static unsigned int last_wheels;
 
@@ -1969,16 +1970,59 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         else scrolling = 0;
     }
 
-    if (!on_keyboard && !controls_open && !tasks_open &&
-        touch.count > 0 && (touch.count == 1 || touch_press))
+    /* One finger points, with the left button down unless the magnifier is
+     * still waiting for a decision (touch_loupe.h, upstream 3917368): a
+     * program whose settings turn it on, and only while a swapchain it can
+     * be drawn on exists. It follows one finger; two fingers that land
+     * together still scroll. */
+    if (!on_keyboard && !controls_open && !tasks_open && wine_nx_loupe_allowed_state &&
+        __atomic_load_n( &wine_nx_loupe_drawable_count, __ATOMIC_RELAXED ) > 0 &&
+        (loupe_touch.phase != TOUCH_LOUPE_IDLE || touch.count <= 1))
+    {
+        struct touch_loupe_output pressed = {0};
+        unsigned int ids[16];
+        int xs[16], ys[16], i, finger_x = 0, finger_y = 0, down;
+        int count = touch.count > 16 ? 16 : (int)touch.count;
+
+        for (i = 0; i < count; i++)
+        {
+            ids[i] = touch.touches[i].finger_id;
+            xs[i] = touch.touches[i].x;
+            ys[i] = touch.touches[i].y;
+        }
+        down = touch_loupe_track( &loupe_touch, ids, xs, ys, count, &finger_x, &finger_y );
+        touching = touch_loupe_step( &loupe_touch, down, finger_x, finger_y, armTicksToNs( now ),
+                                     (uint64_t)wine_nx_loupe_delay_ms * 1000000ull, &pressed );
+        touch_x = pressed.x;
+        touch_y = pressed.y;
+        touch_left = pressed.left;
+        wine_nx_loupe_shown = touching && pressed.loupe;
+        wine_nx_loupe_x = pressed.x;
+        wine_nx_loupe_y = pressed.y;
+    }
+    else
+    {
+        int down = !on_keyboard && !controls_open && !tasks_open &&
+                   touch.count > 0 && (touch.count == 1 || touch_press);
+
+        touching = touch_loupe_plain( &loupe_ignore, loupe_touch.phase != TOUCH_LOUPE_IDLE, down );
+        loupe_touch.phase = TOUCH_LOUPE_IDLE;
+        wine_nx_loupe_shown = 0;
+        if (touching)
+        {
+            touch_x = touch.touches[0].x;
+            touch_y = touch.touches[0].y;
+        }
+    }
+    if (touching)
     {
         int old_x = wine_nx_pointer.x, old_y = wine_nx_pointer.y;
 
         finger_down = 1;
-        pointer_cursor_place( &wine_nx_pointer, touch.touches[0].x, touch.touches[0].y );
+        pointer_cursor_place( &wine_nx_pointer, touch_x, touch_y );
         moved = (int)wine_nx_pointer.x != old_x || (int)wine_nx_pointer.y != old_y;
         wine_nx_pointer_placed |= moved || !touch_press;
-        output.buttons |= WINE_NX_POINTER_LEFT;
+        if (touch_left) output.buttons |= WINE_NX_POINTER_LEFT;
         {
             static u64 finger_told;
 
@@ -2001,13 +2045,13 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
                       on_keyboard ? "keyboard" : controls_open ? "controls panel" : "task list" );
         }
     }
-    touch_press = !on_keyboard && !controls_open && !tasks_open &&
-                  touch.count > 0 && (touch.count == 1 || touch_press);
+    touch_press = touching;
     if (emulate)
     {
         struct input_output mapped;
         input_map_keys( &profile, &raw, &mapped );
         memcpy( output.keys, mapped.keys, sizeof(output.keys) );
+        memcpy( output.repeat, mapped.repeat, sizeof(output.repeat) );
         output.buttons |= mapped.buttons;
         output.wheels = mapped.wheels;
         output.mouse_x = mapped.mouse_x;
@@ -2019,6 +2063,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     for (unsigned int i = 0; i < INPUT_KEY_WORDS; i++) output.keys[i] |= shortcut_keys[i];
     output.buttons |= shortcut_mouse;
     input_key_edges_update( &runtime_key_edges, output.keys );
+    memcpy( runtime_key_repeat, output.repeat, sizeof(runtime_key_repeat) );
     if (output.wheels && (output.wheels != last_wheels || now >= wheel_next))
     {
         int vertical = ((output.wheels & 1) != 0) - ((output.wheels & 2) != 0);
@@ -2088,6 +2133,8 @@ void wine_nx_input_take( struct input_snapshot *out )
     pointer_cursor_take_motion( &wine_nx_pointer, &out->dx, &out->dy );
     input_key_edges_take( &runtime_key_edges, &edges );
     out->key_count = input_key_events( &edges, runtime_keys_delivered, out->keys );
+    out->key_count = input_key_repeats( edges.held, runtime_key_repeat, armTicksToNs( armGetSystemTick() ),
+                                        runtime_key_repeat_due, out->keys, out->key_count );
     out->wheel = runtime_wheel[0];
     out->hwheel = runtime_wheel[1];
     runtime_wheel[0] = runtime_wheel[1] = 0;
@@ -6365,6 +6412,33 @@ static unsigned long long runtime_title_id( void )
     return id;
 }
 
+static const char *windows_locale = "en-US";
+
+/* The Windows locale Wine starts with (init_locale, dlls/ntdll/unix/env.c). */
+const char *wine_nx_windows_locale(void)
+{
+    return windows_locale;
+}
+
+static void runtime_choose_locale( int language )
+{
+    u64 code = 0;
+
+    if (!language && R_SUCCEEDED(setInitialize()))
+    {
+        if (R_FAILED(setGetSystemLanguage( &code ))) code = 0;
+        setExit();
+    }
+    {
+        char name[sizeof(code) + 1] = {0};
+
+        memcpy( name, &code, sizeof(code) );
+        windows_locale = console_language_locale( language, name );
+        log_line( "[NLS] Windows locale %s, %s%s", windows_locale, language ? "from the program's settings"
+                                                                          : "for the console's language ", name );
+    }
+}
+
 static void runtime_boost_thread_limit(void)
 {
     if (appletGetAppletType() != AppletType_Application || R_FAILED(pmshellInitialize())) return;
@@ -6875,6 +6949,9 @@ int main( int argc, char **argv )
         runtime_four_cores = 1;
         runtime_orchestrator = 0;
         if (&carafe_lock_boost_enabled) __atomic_store_n( &carafe_lock_boost_enabled, 0, __ATOMIC_RELAXED );
+        wine_nx_loupe_allowed_state = 0;
+        wine_nx_loupe_delay_ms = TOUCH_LOUPE_DELAY_DEFAULT_MS;
+        wine_nx_loupe_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
         horizon_fast_sync_enabled = 0;
         horizon_server_pool_wanted = 0;
 #ifdef WINE_NX_MESA_SWITCH
@@ -6900,6 +6977,7 @@ int main( int argc, char **argv )
         wine_nx_low_latency = 1;
         wine_nx_vsync = 1;
         runtime_video_memory_mb = runtime_memory_mb = 0;
+        runtime_language = 0;
         if (target[1] != ':' &&
             launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
             launcher_kv_load( &kv, settings_path ))
@@ -6925,6 +7003,7 @@ int main( int argc, char **argv )
                 if (backoff >= 0) wine_nx_yield_backoff = backoff;
                 if (fpslocker >= 0) wine_nx_fpslocker = fpslocker;
             }
+            runtime_language = settings.language;
 #ifdef WINE_NX_FEX
             runtime_fex = settings.fex;
             runtime_fex_carafe = settings.fex_carafe;
@@ -6934,6 +7013,9 @@ int main( int argc, char **argv )
             runtime_orchestrator = settings.orchestrator;
             if (&carafe_lock_boost_enabled)
                 __atomic_store_n( &carafe_lock_boost_enabled, settings.lock_boost, __ATOMIC_RELAXED );
+            wine_nx_loupe_allowed_state = settings.touch_magnifier;
+            wine_nx_loupe_delay_ms = settings.touch_magnifier_delay;
+            wine_nx_loupe_zoom = settings.touch_magnifier_zoom;
             if (settings.verbose >= 0) wine_nx_runtime_verbose = settings.verbose;
             if (settings.profile >= 0) runtime_profile = settings.profile;
             if (settings.framebuffer >= 0) wine_nx_compositor_mode = !settings.framebuffer;
@@ -7085,6 +7167,7 @@ int main( int argc, char **argv )
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
     runtime_boost_thread_limit();
+    runtime_choose_locale( runtime_language );
     log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
     log_line( "[SYNC] server threads: %s",
               !horizon_server_pool_wanted ? "one for each of the program's threads"

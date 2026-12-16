@@ -197,6 +197,8 @@ The touchscreen works everywhere too.
   anisotropic filtering forced up to 16x and the drivers' texture filtering
   optimization turned off for the highest quality, and **Frame Generation**;
 - pick the CPU translator (FEX or Box64), and give it its own controls;
+- pick its language. Games start in the console's language; one that has no
+  files for it may want English, and an old Japanese game needs Japanese;
 - **Run another program** from the game's folder, such as its configuration
   tool or its setup (see below);
 - **Edit a text file** of the game's, such as an `.ini` or a `.cfg` (see below).
@@ -401,11 +403,17 @@ once for a kind of game, with the mouse buttons on the triggers:
 Every button can be changed: **Settings -> Game defaults -> Controls** for all
 games, or a game's options (**Y**) -> **Controls** for that game alone. Each
 stick, the d-pad and the touchscreen can move the mouse or send the arrow keys
-or W A S D. Games with controller support see an Xbox 360 controller, through
+or W A S D, and a key it sends can **Repeat** while held, as a keyboard's
+does (Y in the mapping dialog), for a game that scrolls with the arrow keys.
+Games with controller support see an Xbox 360 controller, through
 XInput or DirectInput (**Controller face buttons** switches between Xbox
 positions and Nintendo A/B/X/Y labels), and **Picture of another mode**
 controls how non-native display modes fill the screen (**Whole**, **Edges
-cropped**, **Stretched**, or **Own size**).
+cropped**, **Stretched**, or **Own size**). **Touch magnifier**, off unless
+turned on, shows the screen around a finger held still, enlarged, with a
+crosshair where the release clicks, for controls smaller than a fingertip; it
+draws on a Vulkan swapchain (DXVK, VKD3D), so a game drawn through OpenGL
+keeps the plain touch.
 
 **Shortcuts** in the same Controls menu make two buttons together type keys,
 in either input mode: **−** or **+** with another button, eight of them a
