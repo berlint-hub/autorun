@@ -42,7 +42,7 @@ public:
 
 static void evict_l1(FEXCore::LookupCache& cache, uint64_t address) {
   auto entries = reinterpret_cast<FEXCore::LookupCache::LookupCacheEntry*>(cache.GetL1Pointer());
-  entries[address & (cache.GetScaledL1PointerMask() / sizeof(*entries))].GuestCode = 0;
+  entries[cache.L1Slot(address)].GuestCode = 0;
 }
 
 static void add(FEXCore::Core::InternalThreadState* thread, uint64_t address, uintptr_t host) {
@@ -109,9 +109,23 @@ int main(int argc, char** argv) {
   check(!threads[1]->LookupCache->FindBlock(threads[1], low), "second thread kept invalidated block");
   check(cache.FindBlock(thread, high) == 0x56780, "invalidation lost aliased shared block");
 
+  // Two blocks in one four-byte step of a page share an L2 entry: each is
+  // still found, the other through the shared map.
+  add(thread, 0x33000010, 0x2000);
+  add(thread, 0x33000011, 0x3000);
+  for (unsigned i = 0; i < 4; ++i) {
+    evict_l1(cache, 0x33000010);
+    check(cache.FindBlock(thread, 0x33000010) == 0x2000, "first block of a shared L2 entry lost");
+    evict_l1(cache, 0x33000011);
+    check(cache.FindBlock(thread, 0x33000011) == 0x3000, "second block of a shared L2 entry lost");
+  }
+
+  // More pages than the L2 backing holds (16 KB each), twice: each time it
+  // fills up it is emptied in place and filled again.
+  const unsigned l2_pages = WineNX::FEX::L2BackingSize() / (4096 / 4 * 16);
   for (unsigned pass = 0; pass < 2; ++pass) {
     { auto lock = cache.AcquireWriteLock(); cache.ClearThreadLocalCaches(lock); }
-    for (unsigned i = 0; i < (wide_host ? 1100U : 600U); ++i) {
+    for (unsigned i = 0; i < l2_pages + 100; ++i) {
       const uint64_t address = 0x32000000 + i * 4096;
       add(thread, address, 0x10000 + i * 16);
       evict_l1(cache, address);

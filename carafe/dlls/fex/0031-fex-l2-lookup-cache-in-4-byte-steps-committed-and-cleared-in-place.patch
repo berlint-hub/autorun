@@ -1,0 +1,288 @@
+Autorun: the L2 lookup cache for the Switch's shared memory. An entry for each four bytes of a
+guest page instead of each byte (16 KB a page instead of 64 KB: four times the pages in the same
+backing, four times closer together); each page of backing committed in one call instead of by
+faults through the exception dispatch; a full L2 emptied in place (the page pointers that were set
+zeroed, the backing cleared page by page as it is handed out again) instead of decommitted and
+faulted in again; and the dynamic L1 grown with its entries moved to their new slots instead of
+dropped. MIT, as the files it changes.
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 234761b..328077c 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -208,8 +208,8 @@ void Dispatcher::EmitDispatcher() {
+       // If page pointer is zero then we have no block
+       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
+ 
+-      // Steal the page offset
+-      and_(ARMEmitter::Size::i64Bit, TMP2, RipReg.R(), 0x0FFF);
++      // Steal the page offset: its entry, one for each 1 << L2_ENTRY_SHIFT bytes
++      ubfx(ARMEmitter::Size::i64Bit, TMP2, RipReg.R(), LookupCache::L2_ENTRY_SHIFT, 12 - LookupCache::L2_ENTRY_SHIFT);
+ 
+       // Shift the offset by the size of the block cache entry
+       add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 673f785..e5e3df6 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -60,6 +60,9 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+ 
+   VirtualMemSize = ctx->Config.VirtualMemSize;
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  L2UsedPages.reserve(CODE_SIZE / SIZE_PER_PAGE);
++#endif
+ 
+   if (DynamicL1Cache()) {
+     // Start at minimum size when dynamic.
+@@ -79,27 +82,34 @@ LookupCache::~LookupCache() {
+ }
+ 
+ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  ClearL2InPlace();
++#else
+   // Clear out the page memory
+   // PagePointer and PageMemory are sequential with each other. Clear both at once.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+                                       ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
+   AllocateOffset = 0;
++#endif
+ }
+ 
+ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+-  // Clear L1 and L2 by clearing the full cache.
+-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+-  AllocateOffset = 0;
+-#endif
+-#ifdef FEX_HORIZON
+-  // A dynamic L1 is as large as this thread's lookups made it, all of it in
+-  // use: it is committed again at once rather than fault by fault. A fixed
+-  // one is left to fault in, as a thread that runs little code needs little.
++  // The L2 is emptied in place, and a dynamic L1, as large as this thread's
++  // lookups made it and all of it in use, is cleared where it is rather than
++  // decommitted and committed again whole. A fixed one is decommitted as
++  // before and left to fault in, as a thread that runs little code needs
++  // little of it.
++  ClearL2InPlace();
+   if (DynamicL1Cache()) {
+-    CommitL1();
++    memset(reinterpret_cast<void*>(L1Pointer), 0, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
++  } else {
++    FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE, false);
+   }
++#else
++  // Clear L1 and L2 by clearing the full cache.
++  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+ #endif
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 0538216..9fcaf02 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -16,6 +16,7 @@
+ #include <FEXCore/fextl/memory_resource.h>
+ 
+ #include <cstdint>
++#include <cstring>
+ #include <span>
+ #include <stddef.h>
+ #include <utility>
+@@ -169,6 +170,22 @@ public:
+     uintptr_t GuestCode;
+   };
+ 
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  // An L2 entry for each four bytes of a guest page rather than each byte: a
++  // block starts at most once in four bytes of x86 code in practice (a call is
++  // five), and one that shares an entry with another is checked by its guest
++  // address and compiled or looked up again, as an alias is. A page's entries
++  // take 16 KB instead of 64 KB: four times as many pages fit the same backing,
++  // and the entries of one page sit four times closer together, so a lookup
++  // touches fewer cache lines of the Switch's shared memory.
++  constexpr static uint32_t L2_ENTRY_SHIFT = 2;
++#else
++  constexpr static uint32_t L2_ENTRY_SHIFT = 0;
++#endif
++  constexpr static uint64_t L2EntryIndex(uint64_t Address) {
++    return (Address & 0x0FFF) >> L2_ENTRY_SHIFT;
++  }
++
+   LookupCache(FEXCore::Context::ContextImpl* CTX);
+   ~LookupCache();
+ 
+@@ -197,7 +214,7 @@ public:
+       if (!DisableL2Cache()) {
+         // Try L2
+         const auto PageIndex = GetL2PageIndex(Address);
+-        const auto PageOffset = Address & (0x0FFF);
++        const auto PageOffset = L2EntryIndex(Address);
+ 
+         const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+         auto LocalPagePointer = Pointers[PageIndex];
+@@ -251,13 +268,14 @@ public:
+ 
+       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+         if (CurrentL1Entries < MAX_L1_ENTRIES) {
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++          GrowL1KeepingEntries();
++#else
+           // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+ 
+           CurrentL1Entries <<= 1;
+           L1PointerMask = CurrentL1Entries - 1;
+-#ifdef FEX_HORIZON
+-          CommitL1();
+ #endif
+ 
+           // Update the thread's L1 pointer mask to increase how much cache it uses.
+@@ -329,7 +347,7 @@ public:
+ 
+     if (!DisableL2Cache()) {
+       // Do full map
+-      uint64_t PageOffset = Address & (0x0FFF);
++      uint64_t PageOffset = L2EntryIndex(Address);
+       const auto PageIndex = GetL2PageIndex(Address);
+ 
+       uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+@@ -403,15 +421,10 @@ private:
+ #ifdef FEX_HORIZON
+   // Wine has no overcommit: a page of the cache's reservation is committed
+   // when touching it raises an access violation (OvercommitTracker), 64 KB
+-  // at a time, each a trip through the whole exception dispatch. The L1 is
+-  // decommitted each time it grows and is read all over at once, by every
+-  // indirect branch of translated code: up to 64 such faults to fill it
+-  // again, some 40 us apiece on Horizon; the Doom 3 frames that took them
+-  // ran 2 ms long. All of what the mask reaches is committed here in one
+-  // call; should that fail, the faults still commit it.
+-  void CommitL1() {
+-    ::VirtualAlloc(reinterpret_cast<void*>(L1Pointer), (L1PointerMask + 1) * sizeof(LookupCacheEntry), MEM_COMMIT, PAGE_READWRITE);
+-  }
++  // at a time, each a trip of some 40 us through the whole exception dispatch
++  // on Horizon. The L1's new half when it grows (GrowL1KeepingEntries) and
++  // each page of L2 backing (AllocateBackingForPage) are committed in one call
++  // instead; should that fail, the faults still commit them.
+ #endif
+ 
+   uint64_t GetL2PageIndex(uint64_t Address) const {
+@@ -441,7 +454,7 @@ private:
+     if (!DisableL2Cache() && !L1Only) {
+       // Do ful map
+       auto FullAddress = Address;
+-      uint64_t PageOffset = Address & (0x0FFF);
++      uint64_t PageOffset = L2EntryIndex(Address);
+       const auto PageIndex = GetL2PageIndex(Address);
+ 
+       uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+@@ -458,6 +471,9 @@ private:
+         }
+         Pointers[PageIndex] = NewPageBacking;
+         LocalPagePointer = NewPageBacking;
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++        L2UsedPages.push_back(PageIndex);
++#endif
+       }
+ 
+       // Add the new pointer to the page block
+@@ -480,9 +496,76 @@ private:
+     }
+ 
+     AllocateOffset = NewEnd;
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++    const uintptr_t Backing = PageMemory + NewBase;
++    if (NewBase < L2CommittedEnd) {
++      // Handed out before the last clear and still committed: it holds the
++      // entries of the page it backed then, which no page pointer reaches any
++      // more, and is cleared here, 16 KB, rather than the whole backing being
++      // decommitted at the clear and faulted in again 64 KB at a time.
++      memset(reinterpret_cast<void*>(Backing), 0, SIZE_PER_PAGE);
++    } else {
++#ifdef FEX_HORIZON
++      // Committed in one call: touched first, it would fault, a trip of some
++      // 40 us through the exception dispatch for each (OvercommitTracker).
++      // Should it fail, those faults still commit it.
++      ::VirtualAlloc(reinterpret_cast<void*>(Backing), SIZE_PER_PAGE, MEM_COMMIT, PAGE_READWRITE);
++#endif
++      L2CommittedEnd = NewEnd;
++    }
++    return Backing;
++#else
+     return PageMemory + NewBase;
++#endif
+   }
+ 
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  // The L2 emptied where it is: the page pointers this thread set are zeroed
++  // and its backing is handed out again from the start, each page of it
++  // cleared as it is (AllocateBackingForPage). Nothing is decommitted, so the
++  // lookups that follow do not fault on the page pointers or the backing.
++  void ClearL2InPlace() {
++    auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
++    for (const auto Index : L2UsedPages) {
++      Pointers[Index] = 0;
++    }
++    L2UsedPages.clear();
++    AllocateOffset = 0;
++  }
++
++  // The dynamic L1 twice as large, with what it holds: an entry stays where
++  // the larger mask puts it, or moves to its slot in the new upper half. It was
++  // decommitted and committed again whole, all of the thread's lookups to be
++  // found anew through the shared map. The write lock keeps another thread's
++  // invalidation (InvalidateCache) from looking at a slot while it moves.
++  void GrowL1KeepingEntries() {
++    auto lk = Shared->AcquireWriteLock();
++    const size_t Old = CurrentL1Entries;
++    auto* L1 = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++
++#ifdef FEX_HORIZON
++    ::VirtualAlloc(&L1[Old], Old * sizeof(LookupCacheEntry), MEM_COMMIT, PAGE_READWRITE);
++#endif
++    // A shrink decommitted the upper half; cleared all the same, so that no
++    // entry from before it, which an invalidation under the smaller mask would
++    // not have looked at, comes back.
++    memset(&L1[Old], 0, Old * sizeof(LookupCacheEntry));
++    CurrentL1Entries <<= 1;
++    L1PointerMask = CurrentL1Entries - 1;
++    for (size_t i = 0; i < Old; ++i) {
++      const uint64_t Guest = L1[i].GuestCode;
++      if (!Guest) {
++        continue;
++      }
++      const size_t Slot = L1Slot(Guest);
++      if (Slot != i) {
++        L1[Slot] = L1[i];
++        L1[i].GuestCode = 0;
++      }
++    }
++  }
++#endif
++
+   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
+   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+ 
+@@ -501,7 +584,7 @@ private:
+   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024;
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+ #endif
+-  constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
++  constexpr static size_t SIZE_PER_PAGE = (FEXCore::Utils::FEX_PAGE_SIZE >> L2_ENTRY_SHIFT) * sizeof(LookupCacheEntry);
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+   const size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+ #else
+@@ -509,6 +592,12 @@ private:
+ #endif
+ 
+   size_t AllocateOffset {};
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  // How much of the backing has been committed, and the page pointers that are
++  // set, for a clear in place (ClearL2InPlace).
++  size_t L2CommittedEnd {};
++  fextl::vector<uint32_t> L2UsedPages;
++#endif
+ 
+   FEXCore::Context::ContextImpl* ctx;
+   uint64_t VirtualMemSize {};

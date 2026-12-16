@@ -12,7 +12,7 @@ set to it are not touched by anything here.
 
 ## What each version tries
 
-| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-5`) |
+| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-8`) |
 | --- | --- |
 | `2609-1` | Nothing: Carafe's build under another name. Its release was removed once `2609-4` came, to keep the list short. |
 | `2609-2` | FEX's own code compiled for the console's CPU (`-mcpu=cortex-a57`). No patch: the translated code is the same, the translator and its helpers are tuned for the A57. (Link-time optimization was tried with it and does not link, see `../build-fex.sh`.) |
@@ -25,6 +25,9 @@ set to it are not touched by anything here.
 | `2611-3` | `2611-2` on top of Carafe's `fex=2611-3`, whose `horizon-2611.patch` no longer has every block and loop of a 32-bit program load the ARM64EC suspend doorbell, which WOW64 never rings (about 2% of Doom 3's translated time). |
 | `2611-4` | `2611-3` on top of Carafe's `fex=2611-4`, whose `horizon-2611.patch` reads and writes the calling thread's own context without the server. WOW64 does both on every callback into x86 code, each window procedure a message reaches among them, and each pair cost about twenty server requests: Doom 3 sent some three thousand a second while it played. |
 | `2611-5` | `2611-4` on top of Carafe's `fex=2611-5`, whose `horizon-2611.patch` commits a thread's L1 lookup cache in one call each time it grows, where it used to be decommitted and then faulted back in 64 KB at a time by translated code's lookups: up to 64 access violations through the whole exception dispatch, which made Doom 3's frames 2 ms late. The translated code is the same, so the disk cache only starts over because its key has the version. |
+| `2611-6` | `2611-5` on top of Carafe's `fex=2611-6`, with Carafe's FEX `0028` (a memory call that faults on a page of code does not wait for itself) and `0029` (a page of code written to over and over gets full checks instead of a fault and a recompilation each time). |
+| `2611-7` | `2611-6` on top of Carafe's `fex=2611-7`: a thread's state in the process's virtual memory, where `SuspendThread` can protect its interrupt page (`0023`), and the shared engine's memory through the runtime (`0024` to `0026`, `0030`). |
+| `2611-8` | `2611-7` on top of Carafe's `fex=2611-8`, with `0031`: the L2 lookup cache keeps an entry for each four bytes of a guest page instead of each byte (16 KB a page instead of 64 KB, so four times the code fits its backing and a lookup touches fewer cache lines of the shared memory), commits each page of it in one call instead of by faults through the exception dispatch, and empties itself in place when it is full instead of being decommitted and faulted in again; the dynamic L1 grows with its entries moved instead of dropped. With the L2 on (FEX options, L2 cache), the faults of `2611-7`'s logs, hundreds a second at a new level, are gone. |
 
 A game with **FEX options, disk cache** on keeps translated code on the card.
 The cache does not know which FEX filled it, so from `2609-5` on the version is
