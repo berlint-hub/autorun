@@ -537,7 +537,10 @@ doorbell in 2610, which this Wine completes for ARM64EC only, and with it FEX
 writes the whole x86 context to the CPU area before every system call and unix
 call and reads it back after: each GL call of a 32-bit OpenGL game is a unix
 call. Here the CPU area is written when something needs it, a suspension, an
-exception or `BTCpuGetContext`, and read back only when it was changed. What
+exception or `BTCpuGetContext`, and read back only when it was changed. A
+guest exception writes it there without taking the JIT lock again, as
+FEX-2609's frontend did: a suspension that came at that moment waited for the
+thread to leave the JIT while the thread waited for the suspension to end. What
 FEX added to the frontend since is kept: the debug registers and breakpoints,
 the synchronous exception handler (FEX-2612 no longer faults on a guest's
 `int3`, `ud2` or `hlt`: it calls the frontend), the forced assert, and the

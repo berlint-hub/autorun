@@ -142,7 +142,7 @@ diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXC
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -644,6 +644,17 @@ public:
+@@ -648,6 +648,17 @@ public:
      return InvalidationTracker->QueryExecutableRange(Address);
    }
  

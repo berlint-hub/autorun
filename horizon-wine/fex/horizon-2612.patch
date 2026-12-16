@@ -2425,7 +2425,7 @@ index ded646b..8d803fd 100644
    if (Status) {
      SetLastError(RtlNtStatusToDosError(Status));
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index c0a35ae..b94d7f3 100644
+index c0a35ae..3691f12 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -63,6 +63,23 @@ $end_info$
@@ -2683,14 +2683,18 @@ index c0a35ae..b94d7f3 100644
                             FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
    auto FrontendData = GetFrontendThreadData(Thread);
    BOOL FirstChance = TRUE;
-@@ -484,24 +523,22 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEX
+@@ -484,24 +523,26 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEX
    }
    // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
  
 -  Context::UnlockJITContext();
 -  NtRaiseException(&FrontendData->TmpRecord, GetTLS().EntryContext(), FirstChance);
-+  // The CPU area is written only on demand here: this is what wow64.dll dispatches.
-+  BTCpuSetContext(GetCurrentThread(), GetCurrentProcess(), nullptr, GuestContext);
++  // The CPU area is written only on demand here: this is what wow64.dll dispatches. The thread holds the JIT context
++  // (IN_JIT), so the context goes there as it is, without taking the lock again: a suspender that saw IN_JIT has set
++  // PAUSED and waits for IN_JIT to be unset, and LockJITContext would wait for PAUSED to be. The JIT takes the context
++  // back from the CPU area at its next entry.
++  RtlWow64SetThreadContext(GetCurrentThread(), GuestContext);
++  TLS.ControlWord().fetch_or(ControlBits::WOW_CPU_AREA_DIRTY, std::memory_order::relaxed);
 +  Context::UnlockJITContext(TLS);
 +  NtRaiseException(&FrontendData->TmpRecord, TLS.EntryContext(), FirstChance);
  }
@@ -2716,7 +2720,7 @@ index c0a35ae..b94d7f3 100644
  
    ERROR_AND_DIE_FMT("This should always noreturn");
  }
-@@ -554,10 +591,10 @@ public:
+@@ -554,10 +595,10 @@ public:
        Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP + sizeof(StackLayout);
        Frame->State.rip = ReturnRIP;
  
@@ -2730,7 +2734,7 @@ index c0a35ae..b94d7f3 100644
        Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
      } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
        const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
-@@ -565,11 +602,11 @@ public:
+@@ -565,11 +606,11 @@ public:
        Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
        Frame->State.rip = ReturnRIP;
  
@@ -2745,7 +2749,7 @@ index c0a35ae..b94d7f3 100644
        Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
      }
    }
-@@ -636,6 +673,9 @@ void BTCpuProcessInit() {
+@@ -636,6 +677,9 @@ void BTCpuProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
    FEX::Windows::UnixLib::Init(NtDll);
@@ -2755,7 +2759,7 @@ index c0a35ae..b94d7f3 100644
    if (FEX::Windows::UnixLib::Available()) {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
-@@ -665,7 +705,9 @@ void BTCpuProcessInit() {
+@@ -665,7 +709,9 @@ void BTCpuProcessInit() {
    // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
    SIZE_T Size = 4;
    void* Addr = nullptr;
@@ -2766,7 +2770,7 @@ index c0a35ae..b94d7f3 100644
    InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Addr), Size, PAGE_EXECUTE);
    *reinterpret_cast<uint32_t*>(Addr) = 0x2ecd2ecd;
    BridgeInstrs::Syscall = Addr;
-@@ -675,6 +717,9 @@ void BTCpuProcessInit() {
+@@ -675,6 +721,9 @@ void BTCpuProcessInit() {
    if (Sym) {
      WineUnixCall = *reinterpret_cast<decltype(WineUnixCall)*>(Sym);
    }
@@ -2776,7 +2780,7 @@ index c0a35ae..b94d7f3 100644
  
    FEX::Windows::SetupEnvironmentVariableValues(NtDll);
  
-@@ -695,62 +740,15 @@ void BTCpuProcessInit() {
+@@ -695,62 +744,15 @@ void BTCpuProcessInit() {
    }
  }
  
@@ -2845,7 +2849,7 @@ index c0a35ae..b94d7f3 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    auto* Thread = CTX->CreateThread();
-@@ -779,10 +777,11 @@ void BTCpuThreadInit() {
+@@ -779,10 +781,11 @@ void BTCpuThreadInit() {
  
    const auto TLS = GetTLS();
    TLS.ThreadState() = Thread;
@@ -2859,7 +2863,7 @@ index c0a35ae..b94d7f3 100644
    Threads.emplace(ThreadTID, Thread);
    if (StatAllocHandler) {
      Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
-@@ -794,27 +793,26 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -794,27 +797,26 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
      return;
    }
  
@@ -2893,7 +2897,7 @@ index c0a35ae..b94d7f3 100644
      return;
    }
  
-@@ -823,6 +821,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -823,6 +825,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
      auto it = Threads.find(ThreadTID);
      if (it == Threads.end()) {
        // Thread already terminated
@@ -2901,7 +2905,7 @@ index c0a35ae..b94d7f3 100644
        return;
      }
  
-@@ -833,7 +832,6 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -833,7 +836,6 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
    }
    auto ThreadState = TLS.ThreadState();
  
@@ -2909,7 +2913,7 @@ index c0a35ae..b94d7f3 100644
    delete GetFrontendThreadData(ThreadState);
  
    // GDT and LDT are mirrored, only free one.
-@@ -841,6 +839,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -841,6 +843,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
  
    FEX::Windows::CallRetStack::DestroyThread(ThreadState);
    CTX->DestroyThread(ThreadState);
@@ -2917,7 +2921,7 @@ index c0a35ae..b94d7f3 100644
    if (Self) {
      FEX::Windows::DeinitCRTThread();
    }
-@@ -854,12 +853,86 @@ void* __wine_get_unix_opcode() {
+@@ -854,12 +857,86 @@ void* __wine_get_unix_opcode() {
    return BridgeInstrs::UnixCall;
  }
  
@@ -3006,7 +3010,7 @@ index c0a35ae..b94d7f3 100644
  }
  
  // .seh_pushframe doesn't restore the frame pointer, so if when unwinding from RtlCaptureContext an operation is used
-@@ -887,26 +960,118 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
+@@ -887,26 +964,118 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
    TLS.EntryContext() = entry_context;
    TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
  
@@ -3131,7 +3135,7 @@ index c0a35ae..b94d7f3 100644
        return true;
      }
  
-@@ -914,6 +1079,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -914,6 +1083,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
        return true;
      }
  
@@ -3144,7 +3148,7 @@ index c0a35ae..b94d7f3 100644
      if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), Context->X,
                                                         reinterpret_cast<__uint128_t*>(Context->V), &Context->Pc)) {
        return true;
-@@ -922,10 +1093,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -922,10 +1097,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
      if (Thread) {
        std::scoped_lock Lock(ThreadCreationMutex);
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
@@ -3157,7 +3161,7 @@ index c0a35ae..b94d7f3 100644
            LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                              Thread->CurrentFrame->State.rip, FaultAddress);
  
-@@ -950,23 +1121,18 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -950,23 +1125,18 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
      return false;
    }
  
@@ -3185,7 +3189,7 @@ index c0a35ae..b94d7f3 100644
    return false;
  }
  
-@@ -1057,6 +1223,17 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+@@ -1057,6 +1227,17 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
    if (!InvalidationTracker || !ThreadState) {
      return;
    }

@@ -166,7 +166,7 @@ diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Co
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -1068,6 +1068,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -1072,6 +1072,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
    FEXCore::SHMStats::AccumulationBlock<uint64_t> SignalTime(
      Thread && Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedSignalTime : nullptr);
  
