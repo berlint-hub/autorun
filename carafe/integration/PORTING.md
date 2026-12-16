@@ -872,7 +872,7 @@ this fork's commits: the changes are taken here instead, by group.
 | U2 | `929ceff` (movies through FFmpeg's splitter first), `0856069` (`GetOsSafeBootMode`), and the DLL repository's `ntdll.dll`, `dinput.dll` and `dinput8.dll` rebuilt with Carafe's Wine `0003` and `0004`, which this tree has and the card's DLLs do not | **done**, below |
 | U3 | `87b4d96` (a key held on the controller repeats), `6e6cf36` (the user locale and a game's `language=`), the touch magnifier (`3917368`, `38e4fb3`, `eb8abdf`) | **done**, below |
 | U4 | `8d15962` (Box64 v0.4.5-2) | **done**: applied as it is; `BOX64_DYNAREC_SEP` and `BOX64_DYNAREC_WEAKBARRIER` are gone from the options, a saved one is ignored |
-| U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | to come: the 30 patches of `carafe/dlls/fex` carried to it, and FEX's new unix calls |
+| U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | **deferred**: `482b2e3` is Carafe's FEX `0001` to `0003`, `0005`, `0013`, `0024`, `0028` and `0029`, which `carafe/dlls/fex` has had since stages 5 and 8. `82a8f12` moves FEX to 2612.1, whose WOW64 module stops a 32-bit thread at the CPU area's doorbell and writes its registers there before every system call, with the runtime changed to take that for the suspension; this fork's `horizon-2611.patch` keeps the WOW64 module of before (its own suspension, `BTCpuSuspendLocalThread`, a thread's context read and written without the server), which the runtime and stage 8's group 5 rest on. Carrying it means that module ported to FEX-2612.1 or the 32-bit suspension rebuilt as upstream's, for a month of FEX's own changes |
 
 Not taken: `4ae5842` (the controls loaded before the registry: here the HID
 gamepad is announced when the registry loads, and POP's log has it), `be5ddbe`
@@ -920,6 +920,12 @@ U3, what each does here:
 Checks: `input_profile.c`, `launcher_settings.c`, `check_console_language.py`,
 `touch_loupe.c` and `check_vulkan_loupe.py` (in `check-runtime-console.sh`),
 the launcher's host run. Not run on a console.
+
+### After stage 9: this fork's own FEX work
+
+| What | Where | State |
+|---|---|---|
+| FEX `0031`: the L2 lookup cache for the Switch's shared memory. An entry for each four bytes of a guest page instead of each byte: 16 KB a page instead of 64 KB, four times the pages in the same backing (2048 for a 39-bit process's 32 MB) and four times closer together, so that a lookup touches fewer cache lines; a block that shares an entry with another is checked by its guest address, as an alias always was. Each page of backing is committed in one call instead of faulting (some 40 us each through the exception dispatch); a full L2 is emptied in place, the page pointers that were set zeroed and the backing cleared page by page as it is handed out again, instead of decommitted and faulted in again; the dynamic L1 grows with its entries moved to their new slots, under the write lock, instead of dropped. CoDSP's log on `2611-7` with the L2 on had bursts of 512 such faults, the L2 refilling after each clear | `carafe/dlls/fex/0031-*.patch`, `horizon-wine/tests/fex_lookup_cache.cpp` (two blocks in one entry, more pages than the backing holds) | FEX builds `2611-8` (Carafe and experimental). Built on a computer; the lookup test runs on an AArch64 host (`check-fex-core.sh`) and was not run here. Not run on a console |
 
 ## Left out, and why
 
