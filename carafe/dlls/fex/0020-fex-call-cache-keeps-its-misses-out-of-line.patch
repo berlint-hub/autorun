@@ -5,9 +5,10 @@ the hot code at every indirect call site. The L1 lookup of the out-of-line piece
 MIT, as the files it changes.
 
 diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-@@ -235,7 +235,30 @@
+@@ -226,7 +226,30 @@ DEF_OP(ExitFunction) {
  
      ARMEmitter::ForwardLabel CallCacheHit;
      const bool CallCache = Op->Hint == IR::BranchHint::Call && IndirectCallCache();
@@ -39,7 +40,7 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/BranchOps.
        ARMEmitter::ForwardLabel CallCacheMiss;
        ARMEmitter::ForwardLabel CallCacheFill;
        PendingCallCaches.emplace_back();
-@@ -296,20 +319,9 @@
+@@ -287,20 +310,9 @@ DEF_OP(ExitFunction) {
    }
  }
  
@@ -61,7 +62,7 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/BranchOps.
    eor(ARMEmitter::Size::i64Bit, TMP1, RipReg, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
-@@ -321,6 +333,34 @@
+@@ -312,6 +324,34 @@ void Arm64JITCore::EmitReturnLookup(ARMEmitter::Register RipReg) {
    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
    (void)Bind(&Found);
@@ -96,10 +97,33 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/BranchOps.
    ret(TMP2);
  }
  
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -958,6 +958,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   PendingJumpTableCases.clear();
+   PendingJumpTables.clear();
+   PendingReturnLookups.clear();
++  PendingCallCacheMisses.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1095,6 +1096,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     EmitReturnLookup(ReturnLookup.RipReg);
+   }
+ 
++  for (auto& CallCacheMiss : PendingCallCacheMisses) {
++    BindOrRestart(&CallCacheMiss.Label);
++    EmitCallCacheMiss(CallCacheMiss.RipReg, &CallCacheMiss.Hit);
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -138,7 +138,16 @@
+@@ -142,7 +142,16 @@ private:
    fextl::vector<PendingReturnLookup> PendingReturnLookups;
    FEX_CONFIG_OPT(CompactReturns, COMPACTRETURNS);
  
@@ -116,26 +140,3 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/JITClass.h
  
    static uint64_t IndirectCallLink(FEXCore::Core::CpuStateFrame* Frame, IndirectCallCacheRecord* Record);
  
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
---- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-+++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -932,6 +932,7 @@
-   PendingJumpTableCases.clear();
-   PendingJumpTables.clear();
-   PendingReturnLookups.clear();
-+  PendingCallCacheMisses.clear();
-   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
-   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
- 
-@@ -1069,6 +1070,11 @@
-     EmitReturnLookup(ReturnLookup.RipReg);
-   }
- 
-+  for (auto& CallCacheMiss : PendingCallCacheMisses) {
-+    BindOrRestart(&CallCacheMiss.Label);
-+    EmitCallCacheMiss(CallCacheMiss.RipReg, &CallCacheMiss.Hit);
-+  }
-+
-   ARMEmitter::ForwardLabel l_ExitLink;
-   for (auto& PendingJumpThunk : PendingJumpThunks) {
-     // Align as 64-bit atomics are used on the HostCode field.

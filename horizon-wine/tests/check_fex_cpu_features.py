@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Run the Horizon CPU feature bridge and CRC32 JIT on an AArch64 host."""
+"""Run the Horizon CPU feature bridge and CRC32 JIT on an AArch64 host, or under
+qemu-user (WINE_NX_RUN) built for one (WINE_NX_HOST_FLAGS), as check-fex-core.sh does
+elsewhere."""
 import os
+import shlex
 from pathlib import Path
 import re
 import subprocess
@@ -8,8 +11,9 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 horizon_wine = root / "horizon-wine"
-source = Path(os.environ.get("WINE_NX_FEX_DIR", horizon_wine / "toolchains/fex-2609"))
-build = Path(os.environ.get("WINE_NX_FEX_CORE_BUILD_DIR", horizon_wine / "toolchains/build-fex-2609-core-check"))
+source = Path(os.environ.get("WINE_NX_FEX_DIR", horizon_wine / "toolchains/fex-2612.1"))
+build = Path(os.environ.get("WINE_NX_FEX_CORE_BUILD_DIR", horizon_wine / "toolchains/build-fex-2612.1-core-check"))
+run = shlex.split(os.environ.get("WINE_NX_RUN", ""))
 subprocess.run(["cmake", "--build", str(build), "--target", "FEXCore", "FEXCore_Base", "JemallocDummy", "Common", "fmt",
                 "xxhash", "cephes_128bit", "softfloat_3e", "-j", "4"], check=True)
 definitions = re.findall(r"^#define (CPU_FEATURE_\w+) (0x[0-9a-fA-F]+)",
@@ -17,7 +21,7 @@ definitions = re.findall(r"^#define (CPU_FEATURE_\w+) (0x[0-9a-fA-F]+)",
 assert definitions
 with tempfile.TemporaryDirectory(prefix="fex-cpu-") as directory:
     output = Path(directory) / "cpu-features"
-    args = [os.environ.get("WINE_NX_HOST_CXX", "clang++"), "-std=c++20", "-O2", "-g", "-Wall", "-Wextra",
+    args = [os.environ.get("WINE_NX_HOST_CXX", "clang++"), *shlex.split(os.environ.get("WINE_NX_HOST_FLAGS", "")), "-std=c++20", "-O2", "-g", "-Wall", "-Wextra",
             "-DARCHITECTURE_arm64=1", "-DFEX_DISABLE_TELEMETRY=1", "-DFEX_HORIZON_CACHE_TEST", "-DFEX_HORIZON",
             "-D__WINESRC__", "-DWINE_UNIX_LIB", "-D_WIN64", "-DWIN32_LEAN_AND_MEAN", "-fshort-wchar",
             "-include", str(horizon_wine / "tests/fex_unixlib_pe.h")]
@@ -36,4 +40,4 @@ with tempfile.TemporaryDirectory(prefix="fex-cpu-") as directory:
     args += ["-Wl,--end-group", "-pthread", "-o", str(output)]
     subprocess.run(args, check=True)
     for mode in ("32", "64"):
-        subprocess.run([str(output), mode], check=True)
+        subprocess.run([*run, str(output), mode], check=True)

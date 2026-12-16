@@ -1,6 +1,7 @@
 Carafe: request virtual memory for the shared WoW64 engine from Horizon.
 MIT, as the file it changes.
 
+diff --git a/Source/Windows/Common/Horizon.cpp b/Source/Windows/Common/Horizon.cpp
 --- a/Source/Windows/Common/Horizon.cpp
 +++ b/Source/Windows/Common/Horizon.cpp
 @@ -4,6 +4,7 @@
@@ -10,11 +11,11 @@ MIT, as the file it changes.
 +#include "cache_policy.h"
  #include <mutex>
  #include <libloaderapi.h>
-
-@@ -32,6 +33,14 @@
+ 
+@@ -32,6 +33,14 @@ bool HorizonProtectCode(uint64_t Address, bool Enable) {
    return Call(WINE_NX_FEX_PROTECT_CODE, &Args) == 0;
  }
-
+ 
 +void* HorizonAllocateEngineView(void* Base, size_t Size, bool Commit) {
 +  struct { uint64_t Address, Size, Commit, Wide; } Args {
 +    reinterpret_cast<uintptr_t>(Base), Size, Commit, WineNX::FEX::WideHost()};

@@ -5,9 +5,10 @@ the fcvt (5 cycles) off the dependency chain of every float-to-integer conversio
 round to nearest, as on x87, whatever rounding mode SSE left in FPCR.
 MIT, as the files it changes.
 
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
-@@ -1477,6 +1477,55 @@ DEF_OP(Float_ToGPR_ZS) {
+@@ -1667,6 +1667,55 @@ DEF_OP(Float_ToGPR_ZS) {
    }
  }
  
@@ -63,9 +64,10 @@ MIT, as the files it changes.
  DEF_OP(Float_ToGPR_S) {
    auto Op = IROp->C<IR::IROp_Float_ToGPR_S>();
  
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
-@@ -116,17 +116,16 @@ void OpDispatchBuilder::FILDF64(OpcodeArgs) {
+@@ -121,17 +121,16 @@ void OpDispatchBuilder::FILDF64(OpcodeArgs) {
  void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
    const auto Size = OpSizeFromSrc(Op);
  
@@ -90,9 +92,10 @@ MIT, as the files it changes.
      Result = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, RoundBits, Constant(1), Down, Result);
      Result = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, RoundBits, Constant(2), Up, Result);
      Result = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, RoundBits, Constant(3), Zero, Result);
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
 --- a/FEXCore/Source/Interface/IR/IR.json
 +++ b/FEXCore/Source/Interface/IR/IR.json
-@@ -1630,6 +1630,13 @@
+@@ -1653,6 +1653,13 @@
          "DestSize": "DestElementSize"
        },
  

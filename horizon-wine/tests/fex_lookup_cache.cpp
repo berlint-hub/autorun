@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   auto context = FEXCore::Context::Context::CreateNewContext(features);
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
+  fex_test_exit_on_hlt(*context);
   check(context->InitCore(), "core initialization failed");
   std::vector<FEXCore::Core::InternalThreadState*> threads;
   const unsigned thread_count = wide_host ? 4 : 16;
@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
     state.rip = address;
     context->SetFlagsFromCompactedEFLAGS(thread, 0x202);
     evict_l1(cache, address);
-    context->ExecuteThread(thread);
+    fex_test_execute(*context, thread);
     check(state.gregs[FEXCore::X86State::REG_RAX] == (i & 1 ? 29 : 17), "dispatcher alias returned wrong code");
   }
   for (auto* item : threads) context->DestroyThread(item);

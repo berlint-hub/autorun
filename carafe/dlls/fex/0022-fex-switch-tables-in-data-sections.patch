@@ -8,22 +8,10 @@ still compares the loaded target with the case's guest RIP before it takes the c
 MIT, as the files it changes.
 
 diff -ruN -x cpp-optparse -x .git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
---- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
-+++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
-@@ -38,6 +38,9 @@
-   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
-   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
-   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
-+  virtual ExecutableRangeInfo QueryGuestReadableRange(uint64_t Address) {
-+    return {};
-+  }
-   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
- 
-   virtual void PreCompile() {}
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -1228,11 +1228,21 @@
+@@ -1250,11 +1250,21 @@ bool Decoder::JumpTablesAllowed() const {
  #endif
  }
  
@@ -47,7 +35,7 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.cpp b
    uint32_t Value {};
    memcpy(&Value, reinterpret_cast<const void*>(Address), Size);
    return Value;
-@@ -1306,36 +1316,35 @@
+@@ -1328,36 +1338,35 @@ void Decoder::RecordJumpTable(uint64_t BlockEntry, uint64_t NumInstructions) {
      return;
    }
  
@@ -100,7 +88,7 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.cpp b
    }
  
    const uint64_t InstEnd = DecodeInst->PC + DecodeInst->InstSize;
-@@ -1345,7 +1354,7 @@
+@@ -1367,7 +1376,7 @@ void Decoder::RecordJumpTable(uint64_t BlockEntry, uint64_t NumInstructions) {
    Table.Targets.resize(Count);
    bool HasTarget = false;
    for (uint32_t i = 0; i < Count; ++i) {
@@ -109,7 +97,7 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.cpp b
      if (!Target) {
        return;
      }
-@@ -1856,6 +1865,7 @@
+@@ -1956,6 +1965,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
    BlockInfo.Blocks.clear();
    VisitedBlocks.clear();
    SwitchBounds.clear();
@@ -117,10 +105,10 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.cpp b
    BlockInfo.JumpTables.clear();
    // Reset internal state management
    Paused = false;
-diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
 --- a/FEXCore/Source/Interface/Core/Frontend.h
 +++ b/FEXCore/Source/Interface/Core/Frontend.h
-@@ -118,7 +118,7 @@
+@@ -122,7 +122,7 @@ private:
    void RecordSwitchBound(uint64_t NumInstructions);
    void RecordJumpTable(uint64_t BlockEntry, uint64_t NumInstructions);
    bool JumpTablesAllowed() const;
@@ -129,7 +117,7 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.h b/F
    bool IsBranchMonoTailcall(uint64_t NumInstructions) const;
    bool InstCanContinue() const;
  
-@@ -169,6 +169,8 @@
+@@ -176,6 +176,8 @@ private:
  
    uint64_t ExecutableRangeBase {};
    uint64_t ExecutableRangeEnd {};
@@ -138,10 +126,23 @@ diff -ruN -x cpp-optparse -x .git a/FEXCore/Source/Interface/Core/Frontend.h b/F
    bool ExecutableRangeWritable {};
    bool ExecutableRangeWriteTracked {};
    bool HitNonExecutableRange {};
-diff -ruN -x cpp-optparse -x .git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -38,6 +38,9 @@ public:
+   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
++  virtual ExecutableRangeInfo QueryGuestReadableRange(uint64_t Address) {
++    return {};
++  }
+   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
+ 
+   virtual void PreCompile() {}
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -517,6 +517,17 @@
+@@ -648,6 +648,17 @@ public:
      return InvalidationTracker->QueryExecutableRange(Address);
    }
  

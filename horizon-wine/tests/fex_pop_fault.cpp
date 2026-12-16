@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
   Syscalls syscalls;
   context->SetSignalDelegator(&signals);
   context->SetSyscallHandler(&syscalls);
-  context->EnableExitOnHLT();
+  fex_test_exit_on_hlt(*context);
   if (!context->InitCore()) return 2;
 
   struct Test { const char* name; std::vector<uint8_t> code; unsigned width; uintptr_t target; bool source_fault; };
@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     faults = 0;
     protected_page = (test.source_fault ? sp : test.target) & ~uintptr_t(4095);
     if (mprotect(reinterpret_cast<void*>(protected_page), 4096, test.source_fault ? PROT_NONE : PROT_READ)) return 2;
-    context->ExecuteThread(thread);
+    fex_test_execute(*context, thread);
     uint64_t result = 0;
     memcpy(&result, reinterpret_cast<void*>(test.target), test.width);
     const uint64_t mask = test.width == 8 ? ~0ULL : (1ULL << (test.width * 8)) - 1;

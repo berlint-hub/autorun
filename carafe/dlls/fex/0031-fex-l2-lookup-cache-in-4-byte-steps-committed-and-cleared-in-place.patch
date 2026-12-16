@@ -6,10 +6,9 @@ zeroed, the backing cleared page by page as it is handed out again) instead of d
 faulted in again; and the dynamic L1 grown with its entries moved to their new slots instead of
 dropped. MIT, as the files it changes.
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 234761b..328077c 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -208,8 +208,8 @@ void Dispatcher::EmitDispatcher() {
+@@ -209,8 +209,8 @@ void Dispatcher::EmitDispatcher() {
        // If page pointer is zero then we have no block
        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
  
@@ -21,7 +20,6 @@ index 234761b..328077c 100644
        // Shift the offset by the size of the block cache entry
        add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
-index 673f785..e5e3df6 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.cpp
 +++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
 @@ -60,6 +60,9 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
@@ -79,7 +77,6 @@ index 673f785..e5e3df6 100644
  
    // TODO: Rename this member to avoid confusion with code caching
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index 0538216..9fcaf02 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -16,6 +16,7 @@

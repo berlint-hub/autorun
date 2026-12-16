@@ -1,9 +1,15 @@
-/* The FEX core checks (check-fex-core.sh) build against FEX-2609 with
- * horizon.patch or FEX-2611.1 with horizon-2611.patch. These pick, at compile
- * time, the API of the release in WINE_NX_FEX_DIR. */
+/* The FEX core checks (check-fex-core.sh) build against FEX-2612.1 with
+ * horizon-2612.patch, and still against FEX-2609 with horizon.patch and
+ * FEX-2611.1 with the patch of before. These pick, at compile time, the API of
+ * the release in WINE_NX_FEX_DIR. */
 #pragma once
 
+#include <FEXCore/Core/Context.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <csetjmp>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 /* FEX-2611 keeps the host type with the process's features. */
@@ -46,4 +52,37 @@ inline void fex_test_fault_path( Features &features )
 {
     if constexpr (requires { features.ProcessFeatures.SupportsFaultFreeSynchronousFaults; })
         features.ProcessFeatures.SupportsFaultFreeSynchronousFaults = false;
+}
+
+/* FEX-2612 has no EnableExitOnHLT: HLT reaches the frontend's
+ * SynchronousExceptionHandler as a fault of the guest, as FEX's own
+ * TestHarnessRunner has it. fex_test_exit_on_hlt asks for the option where it
+ * is; fex_test_execute runs a thread up to its HLT either way. */
+template <typename Context>
+inline void fex_test_exit_on_hlt( Context &context )
+{
+    if constexpr (requires { context.EnableExitOnHLT(); }) context.EnableExitOnHLT();
+}
+
+namespace fex_test_halt {
+inline thread_local jmp_buf back;
+
+[[noreturn]] inline void halted( FEXCore::Context::Context *, FEXCore::Core::CpuStateFrame *frame )
+{
+    if (*reinterpret_cast<const uint8_t *>( frame->State.rip ) != 0xf4) std::abort();
+    longjmp( back, 1 );
+}
+} // namespace fex_test_halt
+
+template <typename Context>
+inline void fex_test_execute( Context &context, FEXCore::Core::InternalThreadState *thread )
+{
+    if constexpr (requires { context.EnableExitOnHLT(); }) context.ExecuteThread( thread );
+    else
+    {
+        thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>( &fex_test_halt::halted );
+        if (setjmp( fex_test_halt::back )) return;
+        context.ExecuteThread( thread );
+        std::abort();
+    }
 }

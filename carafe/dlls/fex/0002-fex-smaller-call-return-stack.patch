@@ -5,9 +5,10 @@ out and threads could no longer start or end (the threads probe's churn phase). 
 nested calls.
 MIT, as the file it changes.
 
---- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
-+++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
-@@ -109,7 +109,7 @@
+diff --git b/FEXCore/include/FEXCore/Debug/InternalThreadState.h a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+--- b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -109,7 +109,7 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
    ///< Data pointer for exclusive use by the frontend
    void* FrontendPtr;
  

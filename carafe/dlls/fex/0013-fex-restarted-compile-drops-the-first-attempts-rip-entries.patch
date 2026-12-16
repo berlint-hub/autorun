@@ -6,9 +6,10 @@ instruction in such blocks, after far-branch restarts most of all, where the cod
 now emptied at the start of each attempt.
 MIT, as the file it changes.
 
---- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-+++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -878,6 +878,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+diff --git b/FEXCore/Source/Interface/Core/JIT/JIT.cpp a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -904,6 +904,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
    default: LOGMAN_MSG_A_FMT("Unhandled Arm64 restart condition!");
    }
  

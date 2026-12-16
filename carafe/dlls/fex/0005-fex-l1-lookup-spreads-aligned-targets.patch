@@ -5,10 +5,10 @@ the dispatcher, at one more instruction. The dynamic L1 sizing read the system c
 call on Windows; it now reads it on every 64th hit.
 MIT, as the files it changes.
 
-diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
---- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-+++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -229,11 +229,14 @@ void Dispatcher::EmitDispatcher() {
+diff --git b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -230,11 +230,14 @@ void Dispatcher::EmitDispatcher() {
        // If we've made it here then we have a real compiled block
        {
          // update L1 cache
@@ -25,26 +25,30 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
          add(TMP1, TMP1, TMP2);
  
          stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
-@@ -578,11 +581,13 @@ void Dispatcher::EmitDispatcher() {
-       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
-       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
-       ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
--      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+@@ -512,15 +515,16 @@ void Dispatcher::EmitDispatcher() {
+     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
  
--      // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
-+      // Calculate (tmp1 + (((ripreg ^ (ripreg >> 4)) & L1_ENTRIES_MASK) << 4)) for the address
-       // L1Mask is pre-shifted.
--      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-+      eor(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
-+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
-+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-       add(TMP1, TMP1, TMP2);
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+     if (rip_offset) {
+       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
+     }
  
-       ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
-diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
---- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-+++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++    // Calculate (tmp1 + (((ripreg ^ (ripreg >> 4)) & L1_ENTRIES_MASK) << 4)) for the address
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    eor(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+     add(TMP1, TMP1, TMP2);
+ 
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+diff --git b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+--- b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -203,11 +203,13 @@ DEF_OP(ExitFunction) {
      }
  
@@ -61,9 +65,9 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
      add(TMP1, TMP1, TMP2);
  
      ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
-diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
---- a/FEXCore/Source/Interface/Core/LookupCache.h
-+++ b/FEXCore/Source/Interface/Core/LookupCache.h
+diff --git b/FEXCore/Source/Interface/Core/LookupCache.h a/FEXCore/Source/Interface/Core/LookupCache.h
+--- b/FEXCore/Source/Interface/Core/LookupCache.h
++++ a/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -181,7 +181,7 @@ public:
  
    uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
@@ -83,7 +87,7 @@ diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interf
  
      const auto CurrentTime = std::chrono::system_clock::now();
      const auto Period = CurrentTime - LastPeriod;
-@@ -313,7 +316,7 @@ public:
+@@ -316,7 +319,7 @@ public:
    // Invalidates L1/L2 for a given guest block
    void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
      // Do L1
@@ -92,7 +96,7 @@ diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interf
      if (L1Entry.GuestCode == Address) {
        L1Entry.GuestCode = 0;
        // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
-@@ -372,6 +375,9 @@ public:
+@@ -375,6 +378,9 @@ public:
    uintptr_t GetScaledL1PointerMask() const {
      return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
    }
@@ -102,7 +106,7 @@ diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interf
    uintptr_t GetPagePointer() const {
      return PagePointer;
    }
-@@ -402,7 +408,7 @@ private:
+@@ -419,7 +425,7 @@ private:
    }
  
    void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {

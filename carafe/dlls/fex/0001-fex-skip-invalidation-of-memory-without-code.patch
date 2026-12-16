@@ -4,9 +4,10 @@ A range that meets no XIntervals has nothing to invalidate. A thread's stack fre
 waits for every block being compiled and holds up every new one.
 MIT, as the file it changes.
 
---- a/Source/Windows/Common/InvalidationTracker.cpp
-+++ b/Source/Windows/Common/InvalidationTracker.cpp
-@@ -218,8 +218,17 @@
+diff --git b/Source/Windows/Common/InvalidationTracker.cpp a/Source/Windows/Common/InvalidationTracker.cpp
+--- b/Source/Windows/Common/InvalidationTracker.cpp
++++ a/Source/Windows/Common/InvalidationTracker.cpp
+@@ -223,8 +223,17 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
  
    const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
    const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
@@ -24,4 +25,4 @@ MIT, as the file it changes.
 +  }
  
    if (Free) {
-     std::unique_lock Lock(IntervalsLock);
+     {

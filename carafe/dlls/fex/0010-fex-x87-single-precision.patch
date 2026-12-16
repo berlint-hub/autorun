@@ -11,7 +11,7 @@ MIT, as the files it changes.
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -691,6 +691,16 @@
+@@ -693,6 +693,16 @@
            "the stack back. Assumes the program neither overflows the x87 stack nor reads registers it has popped."
          ]
        },
@@ -31,7 +31,7 @@ diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Int
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-@@ -1354,6 +1354,18 @@ private:
+@@ -1420,6 +1420,18 @@ private:
    FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);
    FEX_CONFIG_OPT(ConversionRoundingMode, X87CONVERSIONROUNDING);
    FEX_CONFIG_OPT(FastStackMode, X87FASTSTACK);

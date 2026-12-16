@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8976588..df6bd49 100644
+index 138d7ff..09643cc 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -1,6 +1,15 @@
@@ -108,10 +108,10 @@ index 602eeb6..2043c40 100644
    uint8_t* CurrentOffset;
    uint64_t Size;
 diff --git a/CodeEmitter/CodeEmitter/Emitter.h b/CodeEmitter/CodeEmitter/Emitter.h
-index 001adcb..32b03f2 100644
+index 8c28905..fe80fb3 100644
 --- a/CodeEmitter/CodeEmitter/Emitter.h
 +++ b/CodeEmitter/CodeEmitter/Emitter.h
-@@ -363,6 +363,7 @@ enum class SystemRegister : uint32_t {
+@@ -370,6 +370,7 @@ enum class SystemRegister : uint32_t {
    FPCR = GenSystemReg<0b11, 0b011, 0b0100, 0b0100, 0b000>,
    TPIDRRO_EL0 = GenSystemReg<0b11, 0b011, 0b1101, 0b0000, 0b011>,
    CNTFRQ_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b000>,
@@ -119,7 +119,7 @@ index 001adcb..32b03f2 100644
    CNTVCT_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b010>,
    CNTVCTSS_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b110>,
  };
-@@ -671,7 +672,7 @@ public:
+@@ -678,7 +679,7 @@ public:
        uint32_t Inst = *Instruction & ~InstMask;
        Inst |= (Offset & 0b11) << 29;
        Inst |= (Offset >> 2) << 5;
@@ -128,7 +128,7 @@ index 001adcb..32b03f2 100644
        break;
      }
      case ForwardLabel::InstType::ADRP: {
-@@ -689,7 +690,7 @@ public:
+@@ -696,7 +697,7 @@ public:
        uint32_t Inst = *Instruction & ~InstMask;
        Inst |= (Offset & 0b11) << 29;
        Inst |= (Offset >> 2) << 5;
@@ -137,7 +137,7 @@ index 001adcb..32b03f2 100644
        break;
      }
      case ForwardLabel::InstType::B: {
-@@ -704,7 +705,7 @@ public:
+@@ -711,7 +712,7 @@ public:
        uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
        uint32_t Inst = *Instruction & ~InstMask;
        Inst |= Offset;
@@ -146,7 +146,7 @@ index 001adcb..32b03f2 100644
  
        break;
      }
-@@ -720,7 +721,7 @@ public:
+@@ -727,7 +728,7 @@ public:
        uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
        uint32_t Inst = *Instruction & ~(InstMask << 5);
        Inst |= Offset << 5;
@@ -155,7 +155,7 @@ index 001adcb..32b03f2 100644
  
        break;
      }
-@@ -737,7 +738,7 @@ public:
+@@ -744,7 +745,7 @@ public:
        uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
        uint32_t Inst = *Instruction & ~(InstMask << 5);
        Inst |= Offset << 5;
@@ -198,7 +198,7 @@ index ac39051..45631a8 100644
  
      if (CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 1946dc9..a4eae0d 100644
+index 9340b62..3f40e4a 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -77,16 +77,29 @@ $end_info$
@@ -267,10 +267,10 @@ index 1946dc9..a4eae0d 100644
  
  #ifndef _WIN32
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 5637b8c..0ecb961 100644
+index 1fb812a..62c8e84 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -181,18 +181,26 @@ void Dispatcher::EmitDispatcher() {
+@@ -182,18 +182,26 @@ void Dispatcher::EmitDispatcher() {
      // It matches what is going on it LookupCache.h::FindBlock
      ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.L2Pointer));
  
@@ -298,7 +298,7 @@ index 5637b8c..0ecb961 100644
  
        // Load the pointer from the offset
        ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
-@@ -201,7 +209,7 @@ void Dispatcher::EmitDispatcher() {
+@@ -202,7 +210,7 @@ void Dispatcher::EmitDispatcher() {
        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
  
        // Steal the page offset
@@ -307,11 +307,59 @@ index 5637b8c..0ecb961 100644
  
        // Shift the offset by the size of the block cache entry
        add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+@@ -222,11 +230,14 @@ void Dispatcher::EmitDispatcher() {
+       // If we've made it here then we have a real compiled block
+       {
+         // update L1 cache
+-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+         // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+         // L1Mask is pre-shifted.
+-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        eor(ARMEmitter::Size::i64Bit, TMP1, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSL,
++            FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+         add(TMP1, TMP1, TMP2);
+ 
+         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
+@@ -504,15 +515,16 @@ void Dispatcher::EmitDispatcher() {
+     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+ 
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+     if (rip_offset) {
+       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
+     }
+ 
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++    // Calculate (tmp1 + (((ripreg ^ (ripreg >> 4)) & L1_ENTRIES_MASK) << 4)) for the address
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    eor(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+     add(TMP1, TMP1, TMP2);
+ 
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 8d1d8db..2bd728f 100644
+index 94e4ac5..8938960 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -114,6 +114,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+@@ -70,7 +70,8 @@ static uint32_t MapVEXToReg(uint8_t vvvv, bool HasXMM) {
+ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
+   : Thread {Thread}
+   , CTX {static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX)}
+-  , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DefaultDecodedBufferSize} {
++  , DecodedBufferSize {DecodedBufferSizeForBlock(CTX->Config.MaxInstPerBlock)}
++  , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DecodedBufferSize} {
+ 
+   FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
+   if (ReducedPrecision) {
+@@ -114,6 +115,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
      ExecutableRangeBase = RangeInfo.Base;
      ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
      ExecutableRangeWritable = RangeInfo.Writable;
@@ -319,7 +367,7 @@ index 8d1d8db..2bd728f 100644
  
      if (RangeInfo.Size == 0) {
        // Return the number of bytes that couldn't be decoded.
-@@ -1345,6 +1346,9 @@ void Decoder::AddBranchTarget(uint64_t Target) {
+@@ -1356,6 +1358,9 @@ void Decoder::AddBranchTarget(uint64_t Target) {
            .NumInstructions = BlockIt->NumInstructions - SplitIdx,
            .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
            .BlockStatus = BlockIt->BlockStatus,
@@ -329,7 +377,7 @@ index 8d1d8db..2bd728f 100644
          };
  
          if (BlockIt->DataMasks.size()) {
-@@ -1642,6 +1646,17 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1653,6 +1658,17 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
        }
        uint64_t OpEndAddress = OpAddress + DecodeInst->InstSize;
  
@@ -347,7 +395,7 @@ index 8d1d8db..2bd728f 100644
        DecodedMinAddress = std::min(DecodedMinAddress, OpAddress);
        DecodedMaxAddress = std::max(DecodedMaxAddress, OpEndAddress);
  
-@@ -1657,7 +1672,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1668,7 +1684,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
        BlockIt->Size += DecodeInst->InstSize;
  
        // if we weren't provided relocations (guest JIT), try to detect what we can
@@ -356,11 +404,34 @@ index 8d1d8db..2bd728f 100644
          DetectDataMasks(OpAddress, *BlockIt);
        }
  
+@@ -1711,7 +1727,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+       }
+ 
+       // Check if we need to end the entire multiblock
+-      FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DefaultDecodedBufferSize || TotalInstructions >= MaxInst;
++      FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DecodedBufferSize || TotalInstructions >= MaxInst;
+       if (FinalInstruction) {
+         break;
+       }
 diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
-index ade14bc..cbcdd38 100644
+index ade14bc..3a83e9c 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.h
 +++ b/FEXCore/Source/Interface/Core/Frontend.h
-@@ -158,6 +158,7 @@ private:
+@@ -138,6 +138,13 @@ private:
+   void DecodeREXIfValid(int8_t ExpectedOffset = -1);
+ 
+   static constexpr size_t DefaultDecodedBufferSize = 0x10000;
++
++  static size_t DecodedBufferSizeForBlock(uint64_t MaxInst) {
++    const uint64_t Wanted = MaxInst + 64;
++    return Wanted < 256 ? 256 : Wanted > DefaultDecodedBufferSize ? DefaultDecodedBufferSize : Wanted;
++  }
++
++  size_t DecodedBufferSize {DefaultDecodedBufferSize};
+   FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
+   Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
+   size_t DecodedSize {};
+@@ -158,6 +165,7 @@ private:
    uint64_t ExecutableRangeBase {};
    uint64_t ExecutableRangeEnd {};
    bool ExecutableRangeWritable {};
@@ -469,10 +540,26 @@ index 014a8c6..5aa29c9 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index c2b1d8e..22cd676 100644
+index ae3ed51..c969211 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-@@ -250,6 +250,43 @@ DEF_OP(CondJump) {
+@@ -203,11 +203,13 @@ DEF_OP(ExitFunction) {
+     }
+ 
+     // L1 Cache
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+     // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    eor(ARMEmitter::Size::i64Bit, TMP1, RipReg, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+     add(TMP1, TMP1, TMP2);
+ 
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+@@ -250,6 +252,43 @@ DEF_OP(CondJump) {
  
    auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
  
@@ -517,7 +604,7 @@ index c2b1d8e..22cd676 100644
      b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
    } else {
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 435afed..9523a71 100644
+index fa9c8c8..3d971c6 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -62,7 +62,18 @@ static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
@@ -613,7 +700,17 @@ index 435afed..9523a71 100644
        continue;
      }
    }
-@@ -1133,10 +1158,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -879,6 +904,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   default: LOGMAN_MSG_A_FMT("Unhandled Arm64 restart condition!");
+   }
+ 
++  DebugData->GuestOpcodes.clear();
++  DebugData->Subblocks.clear();
++
+   uint32_t SSACount = IR->GetSSACount();
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+@@ -1133,10 +1161,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
        EntryPoint.second += Delta;
      }
      CodeBegin += Delta;
@@ -626,7 +723,7 @@ index 435afed..9523a71 100644
    }
  
    TempCodeBufferAllocator.DelayedDisownBuffer();
-@@ -1181,13 +1206,13 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+@@ -1181,13 +1209,13 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
    auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
  
    uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
@@ -674,7 +771,7 @@ index 0b23030..673f785 100644
    // TODO: Rename this member to avoid confusion with code caching
    CachedCodePages.clear();
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index 391d485..06a8a3a 100644
+index 391d485..0538216 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -1,5 +1,8 @@
@@ -686,6 +783,15 @@ index 391d485..06a8a3a 100644
  #include "Interface/Context/Context.h"
  #include <FEXCore/Utils/LogManager.h>
  #include <FEXCore/Utils/SHMStats.h>
+@@ -178,7 +181,7 @@ public:
+ 
+   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(Address)];
+     if (L1Entry.GuestCode == Address) {
+       return L1Entry.HostCode;
+     }
 @@ -193,7 +196,7 @@ public:
  
        if (!DisableL2Cache()) {
@@ -695,7 +801,17 @@ index 391d485..06a8a3a 100644
          const auto PageOffset = Address & (0x0FFF);
  
          const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
-@@ -250,6 +253,9 @@ public:
+@@ -235,6 +238,9 @@ public:
+     // If host pointer was found in L2 or L3, then add it to the counter.
+     // Keeping track not L1 misses, but specifically L2/L3 hits.
+     ++L2L3CacheHits;
++    if ((L2L3CacheHits & 63) != 0) {
++      return;
++    }
+ 
+     const auto CurrentTime = std::chrono::system_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+@@ -250,6 +256,9 @@ public:
  
            CurrentL1Entries <<= 1;
            L1PointerMask = CurrentL1Entries - 1;
@@ -705,7 +821,16 @@ index 391d485..06a8a3a 100644
  
            // Update the thread's L1 pointer mask to increase how much cache it uses.
            // Since we're in C-code, this is safe to update here.
-@@ -320,12 +326,11 @@ public:
+@@ -310,7 +319,7 @@ public:
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+     // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(Address)];
+     if (L1Entry.GuestCode == Address) {
+       L1Entry.GuestCode = 0;
+       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+@@ -320,12 +329,11 @@ public:
  
      if (!DisableL2Cache()) {
        // Do full map
@@ -720,7 +845,17 @@ index 391d485..06a8a3a 100644
        if (!LocalPagePointer) {
          // Page for this code didn't even exist, nothing to do
          return;
-@@ -389,6 +394,30 @@ public:
+@@ -370,6 +378,9 @@ public:
+   uintptr_t GetScaledL1PointerMask() const {
+     return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
+   }
++  uint64_t L1Slot(uint64_t Address) const {
++    return (Address ^ (Address >> 4)) & L1PointerMask;
++  }
+   uintptr_t GetPagePointer() const {
+     return PagePointer;
+   }
+@@ -389,8 +400,32 @@ public:
    }
  
  private:
@@ -749,9 +884,12 @@ index 391d485..06a8a3a 100644
 +  }
 +
    void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Slot(GuestAddress)];
      L1Entry.GuestCode = GuestAddress;
-@@ -406,13 +435,11 @@ private:
+     L1Entry.HostCode = HostCode;
+   }
+@@ -406,13 +441,11 @@ private:
      if (!DisableL2Cache() && !L1Only) {
        // Do ful map
        auto FullAddress = Address;
@@ -767,7 +905,7 @@ index 391d485..06a8a3a 100644
        if (!LocalPagePointer) {
          // We don't have a page pointer for this address
          // Allocate one now if we can
-@@ -423,7 +450,7 @@ private:
+@@ -423,7 +456,7 @@ private:
            CacheBlockMapping(FullAddress, Entry, false, lk);
            return;
          }
@@ -776,7 +914,7 @@ index 391d485..06a8a3a 100644
          LocalPagePointer = NewPageBacking;
        }
  
-@@ -460,14 +487,20 @@ private:
+@@ -460,14 +493,20 @@ private:
  
    size_t TotalCacheSize;
  
@@ -803,7 +941,7 @@ index 391d485..06a8a3a 100644
    size_t AllocateOffset {};
  
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-index 1a03663..30d8996 100644
+index 356fc3b..12982a4 100644
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -401,7 +401,26 @@ void OpDispatchBuilder::PUSHSegmentOp(OpcodeArgs, uint32_t SegmentReg) {
@@ -834,6 +972,15 @@ index 1a03663..30d8996 100644
    StoreResultGPR(Op, Value);
  }
  
+@@ -4750,7 +4769,7 @@ void OpDispatchBuilder::StoreResult(RegClass Class, X86Tables::DecodedOp Op, Ref
+ }
+ 
+ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
+-  : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0}
++  : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0, ListSizeForBlock(ctx->Config.MaxInstPerBlock)}
+   , CTX {ctx}
+   , Thread {Thread} {
+   if (CTX->HostFeatures.SupportsAVX() && CTX->HostFeatures.SupportsSVE256()) {
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 index eee5023..4b061e5 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
@@ -1055,6 +1202,29 @@ index be7de21..3c4b033 100644
    fextl::shared_ptr<CodeBuffer> Latest;
  
    fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.h b/FEXCore/Source/Interface/IR/IREmitter.h
+index 711ab54..b7dd185 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -19,8 +19,16 @@ namespace FEXCore::IR {
+ 
+ class IREmitter {
+ public:
+-  IREmitter(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9)
+-    : DualListData {ThreadAllocator, 8 * 1024 * 1024}
++  static constexpr size_t FullListSize = 8 * 1024 * 1024;
++
++  static size_t ListSizeForBlock(uint64_t MaxInst) {
++    constexpr size_t Unit = 1024 * 1024;
++    const size_t Wanted = (FullListSize / 5000 * MaxInst + Unit - 1) / Unit * Unit;
++    return std::clamp(Wanted, Unit, FullListSize);
++  }
++
++  IREmitter(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9, size_t ListSize = FullListSize)
++    : DualListData {ThreadAllocator, ListSize}
+     , SupportsTSOImm9(SupportsTSOImm9) {}
+ 
+   virtual ~IREmitter() = default;
 diff --git a/FEXCore/Source/Utils/AllocatorHooks.cpp b/FEXCore/Source/Utils/AllocatorHooks.cpp
 index 63f84a8..8559e15 100644
 --- a/FEXCore/Source/Utils/AllocatorHooks.cpp
@@ -1170,6 +1340,19 @@ index 01e5bb2..a285b46 100644
  
      ClearICache(&PC[-1], 8);
      // Back up one instruction and have another go
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index 42feabb..a5bf147 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -109,7 +109,7 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+   ///< Data pointer for exclusive use by the frontend
+   void* FrontendPtr;
+ 
+-  static constexpr size_t CALLRET_STACK_SIZE {0x400000};
++  static constexpr size_t CALLRET_STACK_SIZE {0x80000};
+ 
+   // The low address of the call-ret stack allocation (not including guard pages)
+   void* CallRetStackBase {};
 diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 index 0ba0218..cf6fbda 100644
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
@@ -1277,10 +1460,10 @@ index af59a6e..2c48d14 100644
  }
  
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 167ae27..cda6667 100644
+index 476f972..f325020 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
-@@ -209,7 +209,7 @@ void WriteModuleRVA(HMODULE Module, LONG RVA, T Data) {
+@@ -212,7 +212,7 @@ void WriteModuleRVA(HMODULE Module, LONG RVA, T Data) {
    ULONG Prot;
    NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, PAGE_READWRITE, &Prot);
    *reinterpret_cast<T*>(Address) = Data;
@@ -1289,7 +1472,7 @@ index 167ae27..cda6667 100644
  }
  
  void PatchCallChecker() {
-@@ -783,6 +783,9 @@ NTSTATUS ProcessInit() {
+@@ -767,6 +767,9 @@ NTSTATUS ProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
    FEX::Windows::UnixLib::Init(NtDll);
@@ -1299,7 +1482,34 @@ index 167ae27..cda6667 100644
    if (FEX::Windows::UnixLib::Available()) {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
-@@ -877,7 +880,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -816,6 +819,7 @@ NTSTATUS ProcessInit() {
+   return STATUS_SUCCESS;
+ }
+ 
++#ifndef FEX_HORIZON
+ static void SuspendAllThreads() {
+   // Pulse suspending with lock to ensure threads exit.
+   const auto CurrentThread = GetCurrentThreadId();
+@@ -857,8 +861,10 @@ static void SuspendAllThreads() {
+     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+   }
+ }
++#endif
+ 
+ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
++#ifndef FEX_HORIZON // Nothing kills threads there: the runtime lets each one end itself.
+   if (After == false) {
+     // Someone called `NtTerminateProcess`. It is FEX's responsibility to spin down the threads in this moment.
+     // After we return from this, WINE will start indiscriminately killing threads with SIGQUIT.
+@@ -867,6 +873,7 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+     // We need WINE patches to capture this properly.
+     SuspendAllThreads();
+   }
++#endif
+ }
+ 
+ class ScopedCallbackDisable {
+@@ -913,7 +920,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
      }
  
      std::scoped_lock Lock(ThreadCreationMutex);
@@ -1309,7 +1519,7 @@ index 167ae27..cda6667 100644
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
        if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
-@@ -1141,6 +1145,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1184,6 +1192,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
    if (!InvalidationTracker || !ThreadState) {
      return;
    }
@@ -1327,7 +1537,7 @@ index 167ae27..cda6667 100644
  
    // On file read this can cause JIT code invalidations. FEX previously used to hold locks on `CodeInvalidationMutex` and `ThreadCreationMutex` during
    // this. This was a problem that file reads are blocking and may necessarily never return. A simple unit-test that holds a blocking read, then tries
-@@ -1190,6 +1205,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1233,6 +1252,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
  }
  
  NTSTATUS ThreadInit() {
@@ -1337,7 +1547,7 @@ index 167ae27..cda6667 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    const auto CPUArea = GetCPUArea();
-@@ -1276,14 +1294,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1320,14 +1342,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    if (!Self) {
      CONTEXT TmpContext;
      // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
@@ -1372,18 +1582,22 @@ index 0a65c99..ca44219 100644
 +endif()
  target_include_directories(CommonWindows PRIVATE "${CMAKE_SOURCE_DIR}/Source/Windows/include/")
 diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
-index 02ae1ee..69117de 100644
+index 679cc6f..68e92ec 100644
 --- a/Source/Windows/Common/CPUFeatures.cpp
 +++ b/Source/Windows/Common/CPUFeatures.cpp
-@@ -11,6 +11,7 @@
+@@ -9,8 +9,11 @@
+ #include <windows.h>
+ 
  #include "CPUFeatures.h"
++#ifndef FEX_HORIZON
  #include "FEXUnixLib.h"
++#endif
  
 +#ifndef FEX_HORIZON
  namespace {
  
  HKEY OpenProcessorKey(uint32_t Idx) {
-@@ -30,8 +31,10 @@ uint64_t ReadRegU64(HKEY Key, const char* Name) {
+@@ -30,8 +33,10 @@ uint64_t ReadRegU64(HKEY Key, const char* Name) {
  }
  
  } // namespace
@@ -1394,7 +1608,7 @@ index 02ae1ee..69117de 100644
  #define GetSysReg(name, reg)                         \
    static uint64_t Get_##name() {                     \
      uint64_t Result {};                              \
-@@ -39,10 +42,15 @@ namespace FEX::Windows {
+@@ -39,10 +44,15 @@ namespace FEX::Windows {
      return Result;                                   \
    }
  GetSysReg(DCZID_EL0, DCZID_EL0);
@@ -1408,20 +1622,35 @@ index 02ae1ee..69117de 100644
 +    DCZID.SetReg(0x10);
 +#else
      ISAR0.SetReg(ReadRegU64(Key, "CP 4030"));
-     PFR0.SetReg(ReadRegU64(Key, "CP 4020"));
-     PFR1.SetReg(ReadRegU64(Key, "CP 4021"));
-@@ -53,11 +61,18 @@ public:
-     MMFR1.SetReg(ReadRegU64(Key, "CP 4039"));
+     ISAR1.SetReg(ReadRegU64(Key, "CP 4031"));
      ISAR2.SetReg(ReadRegU64(Key, "CP 4032"));
+@@ -60,11 +70,15 @@ public:
+     ZFR0.SetReg(ReadRegU64(Key, "CP 4024"));
+     SMFR0.SetReg(ReadRegU64(Key, "CP 4025"));
      DCZID.SetReg(Get_DCZID_EL0());
 +#endif
      FillFeatureFlags();
    }
  };
  
- FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
+ FEX::CPUFeatures FetchCPUFeatures() {
 +#ifdef FEX_HORIZON
-+  CPUFeaturesFromRegistry Features(nullptr);
++  return CPUFeaturesFromRegistry(nullptr);
++#else
+   HKEY Key = OpenProcessorKey(0);
+   if (!Key) {
+     ERROR_AND_DIE_FMT("Couldn't detect CPU features");
+@@ -73,11 +87,17 @@ FEX::CPUFeatures FetchCPUFeatures() {
+   CPUFeaturesFromRegistry Features(Key);
+   RegCloseKey(Key);
+   return Features;
++#endif
+ }
+ 
+ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
+   FEX::CPUFeatures Features = FetchCPUFeatures();
+ 
++#ifdef FEX_HORIZON
 +  const uint64_t CTR = 0x8444c004, MIDR = 0x411fd071;
 +  FEXCore::HostFeatures HostFeatures = {};
 +  HostFeatures.CPUMIDRs.assign(4, MIDR);
@@ -1429,13 +1658,37 @@ index 02ae1ee..69117de 100644
    HKEY Key = OpenProcessorKey(0);
    if (!Key) {
      ERROR_AND_DIE_FMT("Couldn't detect CPU features");
-@@ -75,6 +90,7 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+@@ -93,6 +113,7 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
      HostFeatures.CPUMIDRs.push_back(static_cast<uint32_t>(ReadRegU64(Key, "CP 4000")));
      RegCloseKey(Key);
    }
 +#endif
  
    FEX::FetchHostFeatures(Features, HostFeatures, IsWine, CTR, MIDR);
+ 
+@@ -100,13 +121,23 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+   HostFeatures.ProcessFeatures.SupportsSVE128 = false;
+   HostFeatures.ProcessFeatures.SupportsSVE256 = false;
+ 
++#ifndef FEX_HORIZON // It holds the thread-local region there.
+   HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine || FEX::Windows::UnixLib::SupportsTPIDRRO_CPU();
++#endif
+ 
+   HostFeatures.ProcessPID = ProcessPID;
+ 
+   HostFeatures.ProcessFeatures.HostType = HostType;
+   HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
+ 
++#ifdef FEX_HORIZON
++  // Wine's 32-bit contexts carry no AVX state there.
++  if (HostType == FEXCore::HostFeatures::HostTypeEnum::Wow64) {
++    HostFeatures.SupportsAVXInst = false;
++    HostFeatures.SupportsAES256 = false;
++  }
++#endif
++
+   return HostFeatures;
+ }
  
 diff --git a/Source/Windows/Common/CRT/CMakeLists.txt b/Source/Windows/Common/CRT/CMakeLists.txt
 index 09412dc..34ca43a 100644
@@ -1770,7 +2023,7 @@ index 0000000..46d7057
 +}
 +}
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 155403d..d3f1e75 100644
+index 155403d..e5c5fd9 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -9,6 +9,9 @@
@@ -1807,32 +2060,85 @@ index 155403d..d3f1e75 100644
        XIntervals.Remove(Interval);
        RWXIntervals.Remove(Interval);
      }
-@@ -189,6 +202,9 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
-     std::unique_lock Lock(IntervalsLock);
-     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
-     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+@@ -186,9 +199,17 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+   InvalidateIntervalInternal(SectionBase, SectionSize);
+ 
+   if (Free) {
+-    std::unique_lock Lock(IntervalsLock);
+-    XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+-    RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    {
++      std::unique_lock Lock(IntervalsLock);
++      XIntervals.Remove({SectionBase, SectionBase + SectionSize});
++      RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
 +#ifdef FEX_HORIZON
-+    NativeWriteIntervals.Remove({SectionBase, SectionBase + SectionSize});
++      NativeWriteIntervals.Remove({SectionBase, SectionBase + SectionSize});
++#endif
++    }
++#ifdef FEX_HORIZON
++    ClearHotPages(SectionBase, SectionSize);
 +#endif
    }
  
    return {SectionBase, SectionSize};
-@@ -209,6 +225,9 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
-     std::unique_lock Lock(IntervalsLock);
-     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
-     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+@@ -202,13 +223,30 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+ 
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
++  const auto AlignedEnd = AlignedSize > std::numeric_limits<uint64_t>::max() - AlignedBase ? std::numeric_limits<uint64_t>::max()
++                                                                                           : AlignedBase + AlignedSize;
+ 
+-  InvalidateIntervalInternal(AlignedBase, AlignedSize);
++  const bool MayHoldCode = [&]() {
++    std::shared_lock Lock(IntervalsLock);
++    return XIntervals.Intersect({AlignedBase, AlignedEnd});
++  }();
++
++  if (MayHoldCode) {
++    InvalidateIntervalInternal(AlignedBase, AlignedSize);
++  }
+ 
+   if (Free) {
+-    std::unique_lock Lock(IntervalsLock);
+-    XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+-    RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    {
++      std::unique_lock Lock(IntervalsLock);
++      XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++      RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
 +#ifdef FEX_HORIZON
-+    NativeWriteIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++      NativeWriteIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++#endif
++    }
++#ifdef FEX_HORIZON
++    ClearHotPages(AlignedBase, AlignedSize);
 +#endif
    }
  }
  
-@@ -233,10 +252,14 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+@@ -233,10 +271,31 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
        InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
  
        // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
 +#ifdef FEX_HORIZON
 +      if (!FEXCore::Allocator::HorizonProtectCode(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, false)) return false;
++      if (PermissionSMC) {
++        const uint64_t Page = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
++        bool Promote = false;
++        {
++          std::scoped_lock HotLock(HotPagesLock);
++          auto& Slot = HotPages[(Page >> 12) % HotPageSlots];
++          if (Slot.Page != Page) {
++            Slot.Page = Page;
++            Slot.Count = 0;
++          }
++          Promote = ++Slot.Count == HotPageFaults;
++        }
++        if (Promote) {
++          std::unique_lock Lock(IntervalsLock);
++          NativeWriteIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
++        }
++      }
 +#else
        ULONG TmpProt;
        void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
@@ -1843,7 +2149,40 @@ index 155403d..d3f1e75 100644
      }
      DetectMonoBackpatcherBlock(Thread, HostPc);
      return true;
-@@ -256,6 +279,14 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+@@ -244,6 +303,32 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+   return false;
+ }
+ 
++#ifdef FEX_HORIZON
++void InvalidationTracker::ClearHotPages(uint64_t Start, uint64_t Size) {
++  if (!Size) {
++    return;
++  }
++  std::scoped_lock HotLock(HotPagesLock);
++  if (Size >= HotPageSlots * FEXCore::Utils::FEX_PAGE_SIZE) {
++    for (auto& Slot : HotPages) {
++      Slot = {};
++    }
++    return;
++  }
++  const uint64_t PageStart = Start & FEXCore::Utils::FEX_PAGE_MASK;
++  const uint64_t End = Size > std::numeric_limits<uint64_t>::max() - Start ? std::numeric_limits<uint64_t>::max() : Start + Size;
++  for (uint64_t Page = PageStart; Page < End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++    auto& Slot = HotPages[(Page >> 12) % HotPageSlots];
++    if (Slot.Page == Page) {
++      Slot = {};
++    }
++    if (Page > std::numeric_limits<uint64_t>::max() - FEXCore::Utils::FEX_PAGE_SIZE) {
++      break;
++    }
++  }
++}
++#endif
++
+ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+@@ -256,6 +341,14 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
    }
    const auto RWXResult = RWXIntervals.Query(Address);
    if (RWXResult.Enclosed) {
@@ -1858,7 +2197,7 @@ index 155403d..d3f1e75 100644
      return {RWXResult.Interval.Offset, RWXResult.Interval.End - RWXResult.Interval.Offset, true};
    } else if (RWXResult.Size && RWXResult.Size < XResult.Size) {
      return {XResult.Interval.Offset, RWXResult.Interval.Offset - XResult.Interval.Offset, false};
-@@ -302,10 +333,16 @@ void InvalidationTracker::DisableSMCDetection() {
+@@ -302,10 +395,16 @@ void InvalidationTracker::DisableSMCDetection() {
    do {
      Query = RWXIntervals.Query(Address);
      if (Query.Enclosed) {
@@ -1875,7 +2214,7 @@ index 155403d..d3f1e75 100644
      }
      Address += Query.Size;
    } while (Query.Size);
-@@ -339,6 +376,10 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
+@@ -339,6 +438,10 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
  }
  
  bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked) {
@@ -1886,7 +2225,7 @@ index 155403d..d3f1e75 100644
    const auto End = Address + Size;
    std::shared_lock Lock(IntervalsLock);
  
-@@ -360,10 +401,16 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+@@ -360,10 +463,16 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
          }
          HitRWXInterval = true;
        }
@@ -1903,7 +2242,7 @@ index 155403d..d3f1e75 100644
      } else if (!Query.Size) {
        // No more regions past `Address` in the interval list
        break;
-@@ -375,4 +422,24 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+@@ -375,4 +484,24 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
    return HitRWXInterval;
  }
  
@@ -1929,7 +2268,7 @@ index 155403d..d3f1e75 100644
 +
  } // namespace FEX::Windows
 diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
-index d2a80bc..9f2b156 100644
+index d2a80bc..042681d 100644
 --- a/Source/Windows/Common/InvalidationTracker.h
 +++ b/Source/Windows/Common/InvalidationTracker.h
 @@ -38,6 +38,9 @@ public:
@@ -1942,13 +2281,27 @@ index d2a80bc..9f2b156 100644
  
    FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
  
-@@ -60,6 +63,10 @@ private:
+@@ -58,8 +61,24 @@ private:
+   ULONG GetTrapProt(uint64_t Address) const;
+   ULONG GetUntrapProt(uint64_t Address) const;
  
++#ifdef FEX_HORIZON
++  void ClearHotPages(uint64_t Start, uint64_t Size);
++#endif
++
    FEXCore::IntervalList<uint64_t> XIntervals;
    FEXCore::IntervalList<uint64_t> RWXIntervals;
 +#ifdef FEX_HORIZON
++  static constexpr size_t HotPageSlots = 512;
++  static constexpr uint32_t HotPageFaults = 16;
++  struct HotPageSlot {
++    uint64_t Page;
++    uint32_t Count;
++  };
 +  FEXCore::IntervalList<uint64_t> NativeWriteIntervals;
 +  bool PermissionSMC {};
++  std::mutex HotPagesLock;
++  HotPageSlot HotPages[HotPageSlots] {};
 +#endif
    std::shared_mutex IntervalsLock;
    FEXCore::Context::Context& CTX;
@@ -2072,13 +2425,18 @@ index ded646b..8d803fd 100644
    if (Status) {
      SetLastError(RtlNtStatusToDosError(Status));
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index b998af8..be0efdf 100644
+index c0a35ae..3691f12 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -63,6 +63,18 @@ $end_info$
+@@ -63,6 +63,23 @@ $end_info$
  #include <wine/debug.h>
  #include <wine/unixlib.h>
  
++// On Horizon a 32-bit thread keeps FEX-2609's suspend protocol and its lazy
++// context: the CPU area is written only when someone needs the x86 context
++// (a suspension, an exception, BTCpuGetContext), not around every system call
++// and unix call, each of which is a GL call in a 32-bit OpenGL game. The
++// runtime completes the CPU area's doorbell for ARM64EC threads only.
 +namespace ControlBits {
 +// When this is unset, a thread can be safely interrupted and have its context recovered
 +// IMPORTANT: This can only safely be written by the owning thread
@@ -2094,7 +2452,7 @@ index b998af8..be0efdf 100644
  struct TLS {
    enum class Slot : size_t {
      ENTRY_CONTEXT = WOW64_TLS_MAX_NUMBER - 1,
-@@ -102,26 +114,10 @@ struct TLS {
+@@ -102,29 +119,11 @@ struct TLS {
    uint64_t& CachedCallRetSp() const {
      return reinterpret_cast<uint64_t&>(TEB->TlsSlots[FEXCore::ToUnderlying(Slot::CACHED_CALLRET_SP)]);
    }
@@ -2111,17 +2469,29 @@ index b998af8..be0efdf 100644
 -}
 -
  struct FrontendThreadData {
+-  FEX::Windows::ScopedHandle ThreadHandle;
+   EXCEPTION_RECORD TmpRecord {};
    bool InLockedRWXRead {};
 -  CHPE_V2_CPU_AREA_INFO CpuArea {};
 -
--  FrontendThreadData(const TLS& TLS) {
+-  FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
+-    : ThreadHandle {std::move(ThreadHandle)} {
 -    CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
 -    TLS.CpuArea() = &CpuArea;
 -  }
  };
  
  class WowSyscallHandler;
-@@ -196,9 +192,8 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+@@ -146,7 +145,7 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+-std::mutex ThreadCreationMutex;
++std::recursive_mutex ThreadCreationMutex;
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+ 
+@@ -199,9 +198,8 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
  } // namespace
  
  namespace Context {
@@ -2132,7 +2502,7 @@ index b998af8..be0efdf 100644
  
    // General register state
  
-@@ -223,7 +218,6 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+@@ -226,7 +224,6 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
  
    // The TEB is the only populated GDT entry by default
    auto GDT = State.GetSegmentFromIndex(State, (Context->SegFs & 0xffff));
@@ -2140,66 +2510,8 @@ index b998af8..be0efdf 100644
    State.SetGDTBase(GDT, WowTEB);
    State.SetGDTLimit(GDT, 0xF'FFFFU);
    State.fs_cached = WowTEB;
-@@ -246,66 +240,9 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
-   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
-   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
-   State.AbridgedFTW = XSave->TagWord;
--
--  // If any of the debug register state changed then we need to invalidate.
--  const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 16) | (0b11 << 0)));
--  const bool Dr1Changed = (Context->Dr1 != State.Dr[1]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 20) | (0b11 << 2)));
--  const bool Dr2Changed = (Context->Dr2 != State.Dr[2]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 24) | (0b11 << 4)));
--  const bool Dr3Changed = (Context->Dr3 != State.Dr[3]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 28) | (0b11 << 6)));
--
--  if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed) {
--    std::scoped_lock Lock(ThreadCreationMutex);
--    // Need to clear both context and state addresses if changed.
--    // Only if the BP type was instruction class.
--    if (Dr0Changed) {
--      if (Context->Dr0 && ((Context->Dr7 >> 16) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(Context->Dr0, 8, false);
--      }
--
--      if (State.Dr[0] && ((State.Dr7 >> 16) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(State.Dr[0], 8, false);
--      }
--    }
--    if (Dr1Changed) {
--      if (Context->Dr1 && ((Context->Dr7 >> 20) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(Context->Dr1, 8, false);
--      }
--
--      if (State.Dr[1] && ((State.Dr7 >> 20) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(State.Dr[1], 8, false);
--      }
--    }
--    if (Dr2Changed) {
--      if (Context->Dr2 && ((Context->Dr7 >> 24) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(Context->Dr2, 8, false);
--      }
--
--      if (State.Dr[2] && ((State.Dr7 >> 24) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(State.Dr[2], 8, false);
--      }
--    }
--    if (Dr3Changed) {
--      if (Context->Dr3 && ((Context->Dr7 >> 28) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(Context->Dr3, 8, false);
--      }
--
--      if (State.Dr[3] && ((State.Dr7 >> 28) & 0b11) == 0) {
--        InvalidationTracker->InvalidateAlignedInterval(State.Dr[3], 8, false);
--      }
--    }
--  }
--
--  // Update context now that we have invalidated.
--  State.Dr[0] = Context->Dr0;
--  State.Dr[1] = Context->Dr1;
--  State.Dr[2] = Context->Dr2;
--  State.Dr[3] = Context->Dr3;
--  State.Dr6 = Context->Dr6;
--  State.Dr7 = Context->Dr7;
+@@ -314,8 +311,7 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   State.Dr7 = Context->Dr7;
  }
  
 -void StoreWowContextFromState(WOW64_CONTEXT* Context) {
@@ -2208,29 +2520,21 @@ index b998af8..be0efdf 100644
    auto& State = Thread->CurrentFrame->State;
  
    // General register state
-@@ -350,23 +287,28 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
-   Context->FloatSave.DataOffset = XSave->DataOffset;
-   Context->FloatSave.DataSelector = XSave->DataSelector;
-   Context->FloatSave.Cr0NpxState = XSave->StatusWord | 0xffff0000;
-+}
-+
-+// TLS is that of the thread Thread names.
-+NTSTATUS FlushThreadStateContext(TLS TLS, HANDLE Thread) {
-+  WOW64_CONTEXT TmpWowContext {.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS};
- 
--  // Save the debug register state to the context.
--  Context->Dr0 = State.Dr[0];
--  Context->Dr1 = State.Dr[1];
--  Context->Dr2 = State.Dr[2];
--  Context->Dr3 = State.Dr[3];
--  Context->Dr6 = State.Dr6;
--  Context->Dr7 = State.Dr7;
-+  Context::StoreWowContextFromState(TLS.ThreadState(), &TmpWowContext);
-+  return RtlWow64SetThreadContext(Thread, &TmpWowContext);
+@@ -377,13 +373,26 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+   Context->Dr7 = State.Dr7;
  }
  
 -void FlushThreadStateContext() {
 -  StoreWowContextFromState(GetWow64Context());
++// TLS is that of the thread Thread names. The debug registers go along, so that the CPU area holds FEX's.
++NTSTATUS FlushThreadStateContext(TLS TLS, HANDLE Thread) {
++  WOW64_CONTEXT TmpWowContext {.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS | WOW64_CONTEXT_DEBUG_REGISTERS};
++
++  Context::StoreWowContextFromState(TLS.ThreadState(), &TmpWowContext);
++  return RtlWow64SetThreadContext(Thread, &TmpWowContext);
+ }
+ 
+-void ReconstructThreadState(CONTEXT* Context) {
 +NTSTATUS FlushThreadStateContext(HANDLE Thread) {
 +  const auto [Err, TLS] = GetThreadTLS(Thread);
 +  if (Err) {
@@ -2238,9 +2542,8 @@ index b998af8..be0efdf 100644
 +  }
 +
 +  return FlushThreadStateContext(TLS, Thread);
- }
- 
--void ReconstructThreadState(CONTEXT* Context) {
++}
++
 +void ReconstructThreadState(TLS TLS, CONTEXT* Context) {
    const auto& Config = SignalDelegator->GetConfig();
 -  auto* Thread = GetTLS().ThreadState();
@@ -2248,23 +2551,21 @@ index b998af8..be0efdf 100644
    auto& State = Thread->CurrentFrame->State;
  
    State.rip = CTX->RestoreRIPFromHostPC(Thread, Context->Pc);
-@@ -386,24 +328,27 @@ void ReconstructThreadState(CONTEXT* Context) {
+@@ -403,24 +412,31 @@ void ReconstructThreadState(CONTEXT* Context) {
    CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
  }
  
 -WOW64_CONTEXT* ReconstructWowContext(CONTEXT* Context) {
-+WOW64_CONTEXT ReconstructWowContext(TLS TLS, CONTEXT* Context) {
-   if (!IsDispatcherAddress(Context->Pc)) {
+-  if (!IsDispatcherAddress(Context->Pc)) {
 -    ReconstructThreadState(Context);
-+    ReconstructThreadState(TLS, Context);
-   }
- 
--  WOW64_CONTEXT* WowContext = GetWow64Context();
--  auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters);
+-  }
++WOW64_CONTEXT StoreWowContext(TLS TLS) {
 +  WOW64_CONTEXT WowContext {
 +    .ContextFlags = WOW64_CONTEXT_ALL,
 +  };
-+
+ 
+-  WOW64_CONTEXT* WowContext = GetWow64Context();
+-  auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters);
 +  auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext.ExtendedRegisters);
    XSave->ControlWord = 0x27f;
    XSave->MxCsr = 0x1f80;
@@ -2274,6 +2575,14 @@ index b998af8..be0efdf 100644
    return WowContext;
  }
  
++WOW64_CONTEXT ReconstructWowContext(TLS TLS, CONTEXT* Context) {
++  if (!IsDispatcherAddress(Context->Pc)) {
++    ReconstructThreadState(TLS, Context);
++  }
++
++  return StoreWowContext(TLS);
++}
++
  static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
  
 -bool HandleUnalignedAccess(CONTEXT* Context) {
@@ -2283,7 +2592,7 @@ index b998af8..be0efdf 100644
    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) {
      return false;
    }
-@@ -414,37 +359,60 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
+@@ -431,37 +447,60 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
    return Result.has_value();
  }
  
@@ -2365,31 +2674,67 @@ index b998af8..be0efdf 100644
  
    // Adjust context to return to the dispatcher, reloading SRA from thread state
    const auto& Config = SignalDelegator->GetConfig();
-@@ -489,7 +457,7 @@ public:
-   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
-     const uint64_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
-     uint64_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
--    uint64_t ReturnRAX = 0;
-+    uint32_t ReturnRAX = 0;
+@@ -472,7 +511,7 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+ } // namespace Context
  
-     if (Frame->State.rip == (uint64_t)BridgeInstrs::UnixCall) {
-       struct StackLayout {
-@@ -501,10 +469,10 @@ public:
+ namespace Exception {
+-static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
++static void RaiseException(TLS TLS, FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
+                            FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
+   auto FrontendData = GetFrontendThreadData(Thread);
+   BOOL FirstChance = TRUE;
+@@ -484,24 +523,26 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEX
+   }
+   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+ 
+-  Context::UnlockJITContext();
+-  NtRaiseException(&FrontendData->TmpRecord, GetTLS().EntryContext(), FirstChance);
++  // The CPU area is written only on demand here: this is what wow64.dll dispatches. The thread holds the JIT context
++  // (IN_JIT), so the context goes there as it is, without taking the lock again: a suspender that saw IN_JIT has set
++  // PAUSED and waits for IN_JIT to be unset, and LockJITContext would wait for PAUSED to be. The JIT takes the context
++  // back from the CPU area at its next entry.
++  RtlWow64SetThreadContext(GetCurrentThread(), GuestContext);
++  TLS.ControlWord().fetch_or(ControlBits::WOW_CPU_AREA_DIRTY, std::memory_order::relaxed);
++  Context::UnlockJITContext(TLS);
++  NtRaiseException(&FrontendData->TmpRecord, TLS.EntryContext(), FirstChance);
+ }
+ 
+ [[noreturn]]
+ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
+-  auto Thread = Frame->Thread;
+-  WOW64_CONTEXT* WowContext = GetWow64Context();
+-  auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters);
+-  XSave->ControlWord = 0x27f;
+-  XSave->MxCsr = 0x1f80;
+-
+-  Context::StoreWowContextFromState(WowContext);
++  // Coming in to this function, the guest state is synchronized and the host thread is in a safe location.
++  const auto TLS = GetTLS();
++  WOW64_CONTEXT WowContext = Context::StoreWowContext(TLS);
+ 
+   EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Frame->SynchronousFaultData);
+ 
+   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+-  RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData);
++  RaiseException(TLS, Frame->Thread, &Record, &WowContext, Frame->SynchronousFaultData);
+ 
+   ERROR_AND_DIE_FMT("This should always noreturn");
+ }
+@@ -554,10 +595,10 @@ public:
        Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP + sizeof(StackLayout);
        Frame->State.rip = ReturnRIP;
  
 -      Context::FlushThreadStateContext();
 -      Context::UnlockJITContext();
--      ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
--      Context::LockJITContext();
 +      const auto TLS = GetTLS();
 +      Context::UnlockJITContext(TLS);
-+      ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+       ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+-      Context::LockJITContext();
 +      Context::LockJITContext(TLS);
        Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
-     } else if (Frame->State.rip == (uint64_t)BridgeInstrs::Syscall) {
-       const uint64_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
-@@ -512,11 +480,11 @@ public:
+     } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+       const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
+@@ -565,11 +606,11 @@ public:
        Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
        Frame->State.rip = ReturnRIP;
  
@@ -2398,14 +2743,13 @@ index b998af8..be0efdf 100644
 +      const auto TLS = GetTLS();
 +      Context::UnlockJITContext(TLS);
        Wow64ProcessPendingCrossProcessItems();
--      ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
 -      Context::LockJITContext();
-+      ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
 +      Context::LockJITContext(TLS);
        Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
      }
    }
-@@ -583,13 +551,16 @@ void BTCpuProcessInit() {
+@@ -636,6 +677,9 @@ void BTCpuProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
    FEX::Windows::UnixLib::Init(NtDll);
@@ -2415,16 +2759,7 @@ index b998af8..be0efdf 100644
    if (FEX::Windows::UnixLib::Available()) {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
- 
-   {
--    auto HostFeatures =
--      FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64, FEX::Windows::UnixLib::GetPID());
-+    auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64,
-+                                                                    FEX::Windows::UnixLib::GetPID());
-     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
-   }
- 
-@@ -611,7 +582,9 @@ void BTCpuProcessInit() {
+@@ -665,7 +709,9 @@ void BTCpuProcessInit() {
    // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
    SIZE_T Size = 4;
    void* Addr = nullptr;
@@ -2435,7 +2770,7 @@ index b998af8..be0efdf 100644
    InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Addr), Size, PAGE_EXECUTE);
    *reinterpret_cast<uint32_t*>(Addr) = 0x2ecd2ecd;
    BridgeInstrs::Syscall = Addr;
-@@ -621,6 +594,9 @@ void BTCpuProcessInit() {
+@@ -675,6 +721,9 @@ void BTCpuProcessInit() {
    if (Sym) {
      WineUnixCall = *reinterpret_cast<decltype(WineUnixCall)*>(Sym);
    }
@@ -2445,7 +2780,66 @@ index b998af8..be0efdf 100644
  
    FEX::Windows::SetupEnvironmentVariableValues(NtDll);
  
-@@ -645,6 +621,9 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+@@ -695,62 +744,15 @@ void BTCpuProcessInit() {
+   }
+ }
+ 
+-static void SuspendAllThreads() {
+-  // Pulse suspending with lock to ensure threads exit.
+-
+-  const auto CurrentThread = GetCurrentThreadId();
+-  while (true) {
+-    bool AllSuspended = true;
+-    {
+-      // Hold the thread creation mutex so none are created while we're suspending.
+-      std::scoped_lock Lock(ThreadCreationMutex);
+-      for (auto& Thread : Threads) {
+-        bool Self = Thread.first == CurrentThread;
+-        if (Self) {
+-          // Don't suspend self.
+-          continue;
+-        }
+-
+-        auto FrontendData = GetFrontendThreadData(Thread.second);
+-        ULONG SuspendCount {};
+-        RtlWow64SuspendThread(*FrontendData->ThreadHandle, &SuspendCount);
+-
+-        if (SuspendCount != 0) {
+-          // This will wait for the thread to be suspended. Only execute if we know the thread /should/ be suspended.
+-          // SuspendCount may saturate to max, but we don't care here.
+-          CONTEXT TmpContext;
+-          TmpContext.ContextFlags = CONTEXT_CONTROL;
+-          NtGetContextThread(*FrontendData->ThreadHandle, &TmpContext);
+-        } else {
+-          // Wasn't suspended.
+-          AllSuspended = false;
+-        }
+-      }
+-    }
+-
+-    if (AllSuspended) {
+-      // All threads suspended, free to continue.
+-      break;
+-    }
+-
+-    // Wait a second to let threads catch up.
+-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+-  }
+-}
+-
+-void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+-  if (After == false) {
+-    // Someone called `NtTerminateProcess`. It is FEX's responsibility to spin down the threads in this moment.
+-    // After we return from this, WINE will start indiscriminately killing threads with SIGQUIT.
+-    // If we don't stop them now, then locks will be held by dead threads while the final process thread is trying to finish.
+-    // This isn't 100% correct since another process calling `NtTerminateProcess` on our current process will SIGQUIT without warning.
+-    // We need WINE patches to capture this properly.
+-    SuspendAllThreads();
+-  }
+-}
++// FEX suspends every other thread here elsewhere, before Wine kills them with SIGQUIT while they may hold its locks.
++// Nothing kills threads on Horizon: the runtime lets each one end itself, which a suspended one could not.
++void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
  
  void BTCpuThreadInit() {
    static constexpr size_t DefaultWow64CS {4};
@@ -2455,18 +2849,21 @@ index b998af8..be0efdf 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    auto* Thread = CTX->CreateThread();
-@@ -671,8 +650,9 @@ void BTCpuThreadInit() {
+@@ -779,10 +781,11 @@ void BTCpuThreadInit() {
  
    const auto TLS = GetTLS();
    TLS.ThreadState() = Thread;
 +  TLS.ControlWord().fetch_or(ControlBits::WOW_CPU_AREA_DIRTY, std::memory_order::relaxed);
- 
--  Thread->FrontendPtr = new FrontendThreadData(TLS);
++
 +  Thread->FrontendPtr = new FrontendThreadData();
  
    auto ThreadTID = GetCurrentThreadId();
+-  Thread->FrontendPtr = new FrontendThreadData(
+-    TLS, FEX::Windows::DupHandle(GetCurrentThread(), THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT));
    Threads.emplace(ThreadTID, Thread);
-@@ -686,27 +666,25 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+   if (StatAllocHandler) {
+     Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
+@@ -794,27 +797,26 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
      return;
    }
  
@@ -2488,6 +2885,7 @@ index b998af8..be0efdf 100644
 -    // This will wait for the thread to be suspended
 -    TmpContext.ContextFlags = CONTEXT_CONTROL;
 -    NtGetContextThread(*ThreadDup, &TmpContext);
++    // BTCpuSuspendLocalThread returns once it is stopped outside the JIT.
 +    if (RtlWow64SuspendThread(*ThreadDup, nullptr)) {
 +      return;
 +    }
@@ -2499,7 +2897,7 @@ index b998af8..be0efdf 100644
      return;
    }
  
-@@ -715,6 +693,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -823,6 +825,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
      auto it = Threads.find(ThreadTID);
      if (it == Threads.end()) {
        // Thread already terminated
@@ -2507,7 +2905,7 @@ index b998af8..be0efdf 100644
        return;
      }
  
-@@ -725,7 +704,6 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -833,7 +836,6 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
    }
    auto ThreadState = TLS.ThreadState();
  
@@ -2515,7 +2913,7 @@ index b998af8..be0efdf 100644
    delete GetFrontendThreadData(ThreadState);
  
    // GDT and LDT are mirrored, only free one.
-@@ -733,6 +711,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -841,6 +843,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
  
    FEX::Windows::CallRetStack::DestroyThread(ThreadState);
    CTX->DestroyThread(ThreadState);
@@ -2523,7 +2921,7 @@ index b998af8..be0efdf 100644
    if (Self) {
      FEX::Windows::DeinitCRTThread();
    }
-@@ -746,12 +725,85 @@ void* __wine_get_unix_opcode() {
+@@ -854,12 +857,86 @@ void* __wine_get_unix_opcode() {
    return BridgeInstrs::UnixCall;
  }
  
@@ -2553,7 +2951,8 @@ index b998af8..be0efdf 100644
 +    return Err;
 +  }
 +
-+  TmpContext.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS;
++  // The debug registers come back too: LoadStateFromWowContext takes the breakpoints from them.
++  TmpContext.ContextFlags = WOW64_CONTEXT_FULL | WOW64_CONTEXT_EXTENDED_REGISTERS | WOW64_CONTEXT_DEBUG_REGISTERS;
 +
 +  if (Err = RtlWow64GetThreadContext(Handle, &TmpContext); Err) {
 +    return Err;
@@ -2611,7 +3010,7 @@ index b998af8..be0efdf 100644
  }
  
  // .seh_pushframe doesn't restore the frame pointer, so if when unwinding from RtlCaptureContext an operation is used
-@@ -779,26 +831,118 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
+@@ -887,26 +964,118 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
    TLS.EntryContext() = entry_context;
    TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
  
@@ -2736,7 +3135,7 @@ index b998af8..be0efdf 100644
        return true;
      }
  
-@@ -806,6 +950,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -914,6 +1083,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
        return true;
      }
  
@@ -2749,7 +3148,7 @@ index b998af8..be0efdf 100644
      if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), Context->X,
                                                         reinterpret_cast<__uint128_t*>(Context->V), &Context->Pc)) {
        return true;
-@@ -814,10 +964,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+@@ -922,10 +1097,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
      if (Thread) {
        std::scoped_lock Lock(ThreadCreationMutex);
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
@@ -2762,16 +3161,7 @@ index b998af8..be0efdf 100644
            LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                              Thread->CurrentFrame->State.rip, FaultAddress);
  
-@@ -833,42 +983,33 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
-     }
-   }
- 
--  if (Context->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {
--    LogMan::Msg::DFmt("FEX: Forced assert");
--    NtTerminateProcess(NtCurrentProcess(), 0x42);
--  }
--
-   if (!Thread || !IsAddressInJit(Context->Pc)) {
+@@ -950,23 +1125,18 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
      return false;
    }
  
@@ -2790,30 +3180,16 @@ index b998af8..be0efdf 100644
    LogMan::Msg::DFmt("Reconstructing context");
  
 -  WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
--  LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
 +  WOW64_CONTEXT WowContext = Context::ReconstructWowContext(TLS, Context);
-+  LogMan::Msg::DFmt("pc: {:X} eip: {:X}", Context->Pc, WowContext.Eip);
  
-   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
-   BOOL FirstChance = TRUE;
-   EXCEPTION_RECORD GuestException =
--    FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
-+    FEX::Windows::HandleGuestException(Fault, *Exception, WowContext.Eip, WowContext.Eax, WowContext.Ecx, FirstChance);
-   if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
--    WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
-+    WowContext.EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
-   }
-   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
- 
--  Context::UnlockJITContext();
--  NtRaiseException(&GuestException, GetTLS().EntryContext(), FirstChance);
-+  BTCpuSetContext(GetCurrentThread(), GetCurrentProcess(), nullptr, &WowContext);
-+  Context::UnlockJITContext(TLS);
-+  NtRaiseException(&GuestException, TLS.EntryContext(), FirstChance);
+-  LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
+-  Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData);
++  LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext.Eip, Exception->ExceptionCode);
++  Exception::RaiseException(TLS, Thread, Ptrs->ExceptionRecord, &WowContext, Thread->CurrentFrame->SynchronousFaultData);
    return false;
  }
  
-@@ -952,6 +1093,17 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+@@ -1057,6 +1227,17 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
    if (!InvalidationTracker || !ThreadState) {
      return;
    }

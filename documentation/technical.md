@@ -522,31 +522,56 @@ the part of Windows each file belongs to. No Autorun package carries any of it.
 
 FEX's CPU modules are a FEX release with Autorun's Horizon patch, from
 `horizon-wine/fex` with the ABI headers the runtime shares with them
-(`unixlib.h`, ABI version 3). `horizon.patch` is FEX-2609's: Autorun's DLL
-repository uses it. `horizon-2611.patch` is its port to FEX-2611.1, which the
-fork of the DLL repository builds, and so do Carafe's build and the
-experimental one (`carafe/dlls`), whose series was carried to FEX-2611.1 with
-it. Three things in it differ from a plain port. Its WoW64
-frontend keeps FEX-2609's way of suspending a thread (the interrupt fault page
-each block writes, `NeedsPendingInterruptFaultCheck`): FEX-2611 moved WoW64 to
-the CPU area's doorbell, which this Wine completes for ARM64EC only. Its
+(`unixlib.h`, ABI version 3). `horizon-2612.patch` is its port to FEX-2612.1,
+which the fork of the DLL repository builds, and so do Carafe's build and the
+experimental one (`carafe/dlls`), whose series was carried to FEX-2612.1 with
+it (FEX-2609's patch and the port to FEX-2611.1 of before are in the history).
+It holds Carafe's FEX `0001` to `0003`, `0005`, `0013`, `0023`, `0024`, `0028`
+and `0029` too, as upstream's has most of them, so the DLL repository's modules
+have them, the ARM64EC one for 64-bit programs among them. A few things in it
+differ from a plain port. Its WoW64 frontend keeps FEX-2609's way of suspending
+a thread (the interrupt fault page each block writes,
+`NeedsPendingInterruptFaultCheck`, and `IN_JIT`, `PAUSED` and
+`WOW_CPU_AREA_DIRTY` in a control word): FEX moved WoW64 to the CPU area's
+doorbell in 2610, which this Wine completes for ARM64EC only, and with it FEX
+writes the whole x86 context to the CPU area before every system call and unix
+call and reads it back after: each GL call of a 32-bit OpenGL game is a unix
+call. Here the CPU area is written when something needs it, a suspension, an
+exception or `BTCpuGetContext`, and read back only when it was changed. A
+guest exception writes it there without taking the JIT lock again, as
+FEX-2609's frontend did: a suspension that came at that moment waited for the
+thread to leave the JIT while the thread waited for the suspension to end. What
+FEX added to the frontend since is kept: the debug registers and breakpoints,
+the synchronous exception handler (FEX-2612 no longer faults on a guest's
+`int3`, `ud2` or `hlt`: it calls the frontend), the forced assert, and the
+reserve-only allocations it no longer tracks; AVX stays off for 32-bit
+programs, as Wine's 32-bit contexts carry no AVX state here. Nor does FEX
+suspend every other thread when the program ends, in either module: the
+runtime lets each thread end itself, which a suspended one could not. Its
 translated code checks the doorbell only in the ARM64EC module: nothing points
 WoW64's at a CPU area, so it stays zero, and the load and branch it took at
-every block and loop were about 2% of Doom 3's translated time. And FEX's
-own unix calls numbered 7 and on (FEX-2611's `GetPID` and
-`CheckSupportsTPIDRRO_CPU`) are answered in the module, since those numbers are
-the runtime's (`WINE_NX_FEX_QUERY` and on). And FEX-2611's RDRAND fallback for
-Windows seeds itself, when the module is loaded, from
-`__builtin_readcyclecounter()`, which reads CNTVCT_EL0: Horizon does not let a
-program read the virtual counter, so the module trapped with an illegal
-instruction before any program code ran. On Horizon it reads CNTPCT_EL0, as
-the patch's other counter reads do. `fex_payload.py` in the DLL fork and
-`carafe/dlls/package.py` reject a module with any access to the virtual
-counter or timer. Should a CPU module still take an illegal instruction in its
-own code (`dlls/ntdll/unix/horizon.c`, `horizon_cpu_module_cannot_run`), the
-program ends with `0xc000001d` and the error screen names the module and the
-offset; handed to the program, that fault had left Wine's dispatcher going
-round at 100% with nothing on the screen.
+every block and loop were about 2% of Doom 3's translated time. FEX's own unix
+calls numbered 7 and on (`GetPID` and `CheckSupportsTPIDRRO_CPU`) are answered
+in the module, since those numbers are the runtime's (`WINE_NX_FEX_QUERY` and
+on). And FEX's RDRAND fallback for Windows seeds itself, when the module is
+loaded, from `__builtin_readcyclecounter()`, which reads CNTVCT_EL0: Horizon
+does not let a program read the virtual counter, so the module trapped with an
+illegal instruction before any program code ran (FEX-2611.1 did on a console).
+On Horizon it reads CNTPCT_EL0, as the patch's other counter reads do.
+`fex_payload.py` in the DLL fork and `carafe/dlls/package.py` reject a module
+with any access to the virtual counter or timer. Should a CPU module still take
+an illegal instruction in its own code (`dlls/ntdll/unix/horizon.c`,
+`horizon_cpu_module_cannot_run`), the program ends with `0xc000001d` and the
+error screen names the module and the offset; handed to the program, that
+fault had left Wine's dispatcher going round at 100% with nothing on the
+screen.
+
+`check-fex-core.sh` runs FEX's own checks of the patch (the lookup caches, the
+code buffers, self-modifying code, the faults of POP, the CPU features) on
+FEX-2612.1, with `WINE_NX_FEX_SERIES=carafe` or `experimental` on the build a
+card downloads. On an ARM64 Linux host they run natively; elsewhere they are
+built with clang for `aarch64-linux-gnu` (the libraries of
+`g++-aarch64-linux-gnu`, lld) and run under `qemu-aarch64-static`.
 
 `sh build.sh` at the repository root does all of it, fetching what is missing
 (`--help` lists its options). The steps it runs, from the repository root:

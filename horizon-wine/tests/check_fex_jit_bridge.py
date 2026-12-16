@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 horizon_wine = Path(__file__).resolve().parents[1]
-patch = (horizon_wine / 'fex/horizon.patch').read_text()
+patch = (horizon_wine / 'fex/horizon-2612.patch').read_text()
 section = patch.split('+++ b/Source/Windows/Common/Horizon.cpp\n', 1)[1].split('\ndiff --git', 1)[0]
 source = '\n'.join(line[1:] for line in section.splitlines() if line.startswith('+'))
 for header in ('<FEXCore/Utils/Horizon.h>', '<FEXCore/Utils/LogManager.h>', '"FEXUnixLib.h"', '<libloaderapi.h>'):

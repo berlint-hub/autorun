@@ -9,7 +9,7 @@ MIT, as the files it changes.
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -671,6 +671,16 @@
+@@ -673,6 +673,16 @@
            "Emulates X87 floating point using 64-bit precision. This reduces emulation accuracy and may result in rendering bugs."
          ]
        },
@@ -29,7 +29,7 @@ diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Int
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-@@ -1352,6 +1352,7 @@ protected:
+@@ -1418,6 +1418,7 @@ protected:
  private:
    FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
    FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);

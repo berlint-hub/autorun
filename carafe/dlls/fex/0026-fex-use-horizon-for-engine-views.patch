@@ -1,9 +1,10 @@
 Carafe: route engine-owned virtual views through Horizon while keeping normal FEX allocation elsewhere.
 MIT, as the file it changes.
 
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
 --- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
 +++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
-@@ -52,7 +52,8 @@
+@@ -52,7 +52,8 @@ FEX_DEFAULT_VISIBILITY void ClearHooks();
  inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
  #ifdef FEX_HORIZON
    if (Execute) return Base || !Commit ? nullptr : HorizonAllocateJit(Size);
@@ -13,11 +14,11 @@ MIT, as the file it changes.
    // Allocate top-down to avoid polluting the lower VA space, as even on 64-bit some programs (i.e. LuaJIT) require allocations below 4GB.
    DWORD Flags = (Commit ? MEM_COMMIT : 0) | MEM_RESERVE | MEM_TOP_DOWN;
  #ifdef ARCHITECTURE_arm64ec
-@@ -66,6 +67,7 @@
+@@ -66,6 +67,7 @@ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Co
  #else
    return ::VirtualAlloc(Base, Size, Flags, Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
  #endif
 +#endif
  }
-
+ 
  inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {

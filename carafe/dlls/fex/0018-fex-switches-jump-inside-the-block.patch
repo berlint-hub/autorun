@@ -11,7 +11,7 @@ MIT, as the files it changes.
 diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
 --- a/FEXCore/Source/Interface/Config/Config.json.in
 +++ b/FEXCore/Source/Interface/Config/Config.json.in
-@@ -729,6 +729,16 @@
+@@ -731,6 +731,16 @@
            "same target skips the lookup table, others take it as before. The entry is cleared when the target's code goes."
          ]
        },
@@ -31,7 +31,7 @@ diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Int
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -575,6 +575,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -578,6 +578,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
  
      Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
                                          AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
@@ -42,7 +42,7 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -1230,6 +1230,156 @@ void Decoder::BranchTargetInMultiblockRange() {
+@@ -1241,6 +1241,156 @@ void Decoder::BranchTargetInMultiblockRange() {
    }
  }
  
@@ -199,7 +199,7 @@ diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interfa
  bool Decoder::IsBranchMonoTailcall(uint64_t NumInstructions) const {
    // While the mono call backpatching block can easily be detected due it being the only one to contain SMC-faulting
    // atomics, that can't be said for the tailcall jump backpatcher which has changed several times across versions and
-@@ -1642,6 +1792,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1653,6 +1803,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
          BlockInfo.TotalInstructionCount = 0;
          BlockInfo.Blocks = {*BlockIt};
          BlockInfo.EntryPoints.clear();
@@ -207,7 +207,7 @@ diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interfa
          BlockInfo.CodePages.clear();
          return;
        }
-@@ -1730,7 +1881,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1741,7 +1892,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
            if (CTX->AreMonoHacksActive() && IsBranchMonoTailcall(BlockIt->NumInstructions)) {
              BlockIt->ForceFullSMCDetection = true;
            }
@@ -219,7 +219,7 @@ diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interfa
          }
  
          break;
-@@ -1789,6 +1944,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+@@ -1800,6 +1955,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
    BlockInfo.TotalInstructionCount = 0;
    BlockInfo.Blocks.clear();
    VisitedBlocks.clear();
@@ -370,7 +370,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -941,6 +941,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -955,6 +955,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
    CallReturnTargets.clear();
    PendingJumpThunks.clear();
    PendingCallCaches.clear();
@@ -379,7 +379,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
    JumpTargets.resize(IR->GetHeader()->BlockCount, {});
    Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
  
-@@ -1107,6 +1109,23 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+@@ -1121,6 +1123,23 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
      dc64(0);
    }
  
@@ -406,7 +406,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -117,6 +117,20 @@ private:
+@@ -121,6 +121,20 @@ private:
    fextl::vector<ARMEmitter::ForwardLabel> PendingCallCaches;
    FEX_CONFIG_OPT(IndirectCallCache, INDIRECTCALLCACHE);
  
@@ -478,7 +478,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
-@@ -398,6 +398,7 @@ public:
+@@ -400,6 +400,7 @@ public:
    void LoopOp(OpcodeArgs);
    void JUMPOp(OpcodeArgs);
    void JUMPAbsoluteOp(OpcodeArgs);
@@ -486,7 +486,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/I
    void JUMPFARIndirectOp(OpcodeArgs);
    void CALLFARIndirectOp(OpcodeArgs);
    void RETFARIndirectOp(OpcodeArgs);
-@@ -1158,6 +1159,10 @@ public:
+@@ -1224,6 +1225,10 @@ public:
      Multiblock = _Multiblock;
    }
  
@@ -497,7 +497,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/I
    static inline constexpr unsigned IndexNZCV(unsigned BitOffset) {
      switch (BitOffset) {
      case FEXCore::X86State::RFLAG_OF_RAW_LOC: return 28;
-@@ -2611,6 +2616,7 @@ private:
+@@ -2679,6 +2684,7 @@ private:
    bool BlockSetRIP {false};
  
    bool Multiblock {};

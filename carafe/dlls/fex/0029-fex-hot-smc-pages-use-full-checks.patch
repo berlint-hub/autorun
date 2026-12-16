@@ -4,35 +4,10 @@ instead of paying a fault, an invalidation and a recompile for every guest write
 that keep writable data on the same page as the loop that writes it otherwise stall.
 MIT, as the file it changes.
 
---- a/Source/Windows/Common/InvalidationTracker.h
-+++ b/Source/Windows/Common/InvalidationTracker.h
-@@ -61,11 +61,23 @@
-   ULONG GetTrapProt(uint64_t Address) const;
-   ULONG GetUntrapProt(uint64_t Address) const;
- 
-+#ifdef FEX_HORIZON
-+  void ClearHotPages(uint64_t Start, uint64_t Size);
-+#endif
-+
-   FEXCore::IntervalList<uint64_t> XIntervals;
-   FEXCore::IntervalList<uint64_t> RWXIntervals;
- #ifdef FEX_HORIZON
-+  static constexpr size_t HotPageSlots = 512;
-+  static constexpr uint32_t HotPageFaults = 16;
-+  struct HotPageSlot {
-+    uint64_t Page;
-+    uint32_t Count;
-+  };
-   FEXCore::IntervalList<uint64_t> NativeWriteIntervals;
-   bool PermissionSMC {};
-+  std::mutex HotPagesLock;
-+  HotPageSlot HotPages[HotPageSlots] {};
- #endif
-   std::shared_mutex IntervalsLock;
-   FEXCore::Context::Context& CTX;
---- a/Source/Windows/Common/InvalidationTracker.cpp
-+++ b/Source/Windows/Common/InvalidationTracker.cpp
-@@ -199,11 +199,16 @@
+diff --git b/Source/Windows/Common/InvalidationTracker.cpp a/Source/Windows/Common/InvalidationTracker.cpp
+--- b/Source/Windows/Common/InvalidationTracker.cpp
++++ a/Source/Windows/Common/InvalidationTracker.cpp
+@@ -199,11 +199,16 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
    InvalidateIntervalInternal(SectionBase, SectionSize);
  
    if (Free) {
@@ -53,7 +28,7 @@ MIT, as the file it changes.
  #endif
    }
  
-@@ -231,11 +236,16 @@
+@@ -231,11 +236,16 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
    }
  
    if (Free) {
@@ -74,7 +49,7 @@ MIT, as the file it changes.
  #endif
    }
  }
-@@ -263,6 +273,23 @@
+@@ -263,6 +273,23 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
        // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
  #ifdef FEX_HORIZON
        if (!FEXCore::Allocator::HorizonProtectCode(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, false)) return false;
@@ -98,11 +73,10 @@ MIT, as the file it changes.
  #else
        ULONG TmpProt;
        void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
-@@ -275,5 +302,31 @@
-   }
+@@ -276,6 +303,32 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
    return false;
  }
-+
+ 
 +#ifdef FEX_HORIZON
 +void InvalidationTracker::ClearHotPages(uint64_t Start, uint64_t Size) {
 +  if (!Size) {
@@ -128,5 +102,34 @@ MIT, as the file it changes.
 +  }
 +}
 +#endif
- 
++
  bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+diff --git b/Source/Windows/Common/InvalidationTracker.h a/Source/Windows/Common/InvalidationTracker.h
+--- b/Source/Windows/Common/InvalidationTracker.h
++++ a/Source/Windows/Common/InvalidationTracker.h
+@@ -61,11 +61,23 @@ private:
+   ULONG GetTrapProt(uint64_t Address) const;
+   ULONG GetUntrapProt(uint64_t Address) const;
+ 
++#ifdef FEX_HORIZON
++  void ClearHotPages(uint64_t Start, uint64_t Size);
++#endif
++
+   FEXCore::IntervalList<uint64_t> XIntervals;
+   FEXCore::IntervalList<uint64_t> RWXIntervals;
+ #ifdef FEX_HORIZON
++  static constexpr size_t HotPageSlots = 512;
++  static constexpr uint32_t HotPageFaults = 16;
++  struct HotPageSlot {
++    uint64_t Page;
++    uint32_t Count;
++  };
+   FEXCore::IntervalList<uint64_t> NativeWriteIntervals;
+   bool PermissionSMC {};
++  std::mutex HotPagesLock;
++  HotPageSlot HotPages[HotPageSlots] {};
+ #endif
+   std::shared_mutex IntervalsLock;
+   FEXCore::Context::Context& CTX;
