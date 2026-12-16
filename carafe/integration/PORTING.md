@@ -80,7 +80,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
 | 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | All four groups **done**; group 5 not yet tried on a console |
-| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 and U2 **done**; the rest follow, each tried on a console first |
+| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 to U3 **done**; the rest follow, each tried on a console first |
 
 ### Stage 1, done
 
@@ -870,7 +870,7 @@ this fork's commits: the changes are taken here instead, by group.
 |---|---|---|
 | U1 | `ed5404b` (a handle to the process itself), `52d3388` and `f104423` (a reader gets a copy of a file open for writing), `f424f2b` (UTF-8 launch paths); `e0cf127` is Carafe's `0061`, here since stage 1 | **done**, below |
 | U2 | `929ceff` (movies through FFmpeg's splitter first), `0856069` (`GetOsSafeBootMode`), and the DLL repository's `ntdll.dll`, `dinput.dll` and `dinput8.dll` rebuilt with Carafe's Wine `0003` and `0004`, which this tree has and the card's DLLs do not | **done**, below |
-| U3 | `87b4d96` (a key held on the controller repeats), `6e6cf36` (the user locale and a game's `language=`), the touch magnifier (`3917368`, `38e4fb3`, `eb8abdf`) | to come |
+| U3 | `87b4d96` (a key held on the controller repeats), `6e6cf36` (the user locale and a game's `language=`), the touch magnifier (`3917368`, `38e4fb3`, `eb8abdf`) | **done**, below |
 | U4 | `8d15962` (Box64 v0.4.5-2) | to come |
 | U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | to come: the 30 patches of `carafe/dlls/fex` carried to it, and FEX's new unix calls |
 
@@ -908,6 +908,18 @@ The DLL repository's `quartz.dll`, `winegstreamer.dll`, `kernelbase.dll`,
 from this tree. Checks: `check_directshow_reg.py`, `check_media_parser.py`
 (the AVI with an MJPEG picture and PCM sound is refused). Not run on a
 console.
+
+U3, what each does here:
+
+| Upstream | Where | What |
+|---|---|---|
+| `87b4d96` | `input_profile.c`, `launcher_input.c`, `runtime.c` | `repeat.<SOURCE>=1` makes the keys of a source repeat while held, after 500 ms every 33 ms (the in-process server marks them as repeats, `horizon_keyboard.h`); modifier keys never do. The mapping dialog's Repeat toggle (Y) is shown only for a key mapping: here the same dialog edits the keys of this fork's shortcuts, which have none |
+| `6e6cf36` | `console_language.h`, `runtime.c`, `env.c`, `launcher.c`, `launcher_settings.h` | The system and the user locale are the console's language, or the one a program's settings name (`language=ja-JP`, the General row Language). This fork had Carafe's `0095` in its own form (`wine_nx_console_locale`, the system locale alone, the user's US English): `init_locale` takes both from `wine_nx_windows_locale` now, and keeps its `[NLS]` line |
+| `3917368`, `38e4fb3`, `eb8abdf` | `touch_loupe.h`, `vulkan.c`, `runtime.c`, `launcher.c`, `launcher_settings.h` | The touch magnifier, off unless a program's settings turn it on, drawn on a Vulkan swapchain that it is counted on once made. Merged into this fork's touch handling: it follows one finger, two fingers that land together still scroll, and the keyboard and the panels still take the touch. Off, or with no swapchain, a touch presses at once as before |
+
+Checks: `input_profile.c`, `launcher_settings.c`, `check_console_language.py`,
+`touch_loupe.c` and `check_vulkan_loupe.py` (in `check-runtime-console.sh`),
+the launcher's host run. Not run on a console.
 
 ## Left out, and why
 
@@ -1016,7 +1028,7 @@ fork has it in its own form, which the last column names.
 | 0091 | modules without unix calls are noted in the log | 9 | 100 % | ported in stage 1 |
 | 0092 | xinput notes the first read and press | 16 | 100 % | in the fork |
 | 0094 | winnx game window repainted after the screen follows it | 1 | 0 % | in the fork; stage 8's `0180` checks the move and repaints at once |
-| 0095 | ntdll system locale follows the console language | 9 | 66 % | in the fork, as `wine_nx_console_locale` (`runtime.c`): the same table of languages, except that British English gives `en-GB` here and `en-US` in Carafe |
+| 0095 | ntdll system locale follows the console language | 9 | 55 % | in the fork, since stage 9 (U3) in upstream's form: `console_language.h` and `runtime_choose_locale` (`runtime.c`) choose the locale, `init_locale` (`env.c`) takes it from `wine_nx_windows_locale` for the system and the user locale both, where Carafe kept the user's US English; British English gives `en-GB` here and `en-US` in Carafe |
 | 0096 | media ffmpeg parser for directshow | 808 | 98 % | ported in stage 1 (parser, codecs, filter registration); thirteen lines differ since the host check: where a packet without a time has its place, MPEG after a move, the last picture's time |
 | 0097 | winnx screen follows the window on its own thread | 8 | 62 % | in the fork, with atomic loads and stores |
 | 0098 | win32u a thread counts its waits for a reply | 6 | 100 % | in the fork |
