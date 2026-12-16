@@ -80,6 +80,7 @@ Each stage is one or a few commits, checked on the host and built by the
 | 6 | The server thread pool (`0023`): the program's threads share a few server threads instead of having one each | **done**, as a setting of a program, off by default |
 | 7 | The menu's translations (Carafe has 15 languages), the remaining graphics hunks in `winnx_drv.c`, `winnx_opengl.c` and `win32u/vulkan.c`, read one by one | **Done.** The translations are in for the settings both menus have; the graphics hunks were read and none is missing here |
 | 8 | What Carafe added after v0.5.6, in groups: (1) FEX and DXVK fixes and small runtime fixes; (2) windows and input; (3) files, logs and pipes; (5) programs that start other programs | All four groups **done**; group 5 not yet tried on a console |
+| 9 | What upstream `autorunhq/autorun` added after this fork's base (`1ac9b6c`, 63 commits to `19945cb`), in groups U1 to U5 | U1 **done**; the rest follow, each tried on a console first |
 
 ### Stage 1, done
 
@@ -855,6 +856,43 @@ end closes its own and leaves the root's); the harnesses of
 `check_horizon_image_info.py`, `check_horizon_thread_fds.py` and
 `check_lent_file_fds.py` follow the handles and processes. `wow64.dll` and
 both FEX builds were built on a computer. Not run on a console.
+
+### Stage 9: what upstream added after the fork's base
+
+Upstream took much of Carafe on 15 and 16 December (window hooks, child
+painting, CopyFile, directory masks, the null device, the server thread pool,
+SuspendThread, the HID gamepad, the console's language for the system locale):
+this fork has those from its own port (stages 1 to 8), so they are not taken
+again. Upstream's `Sync fork` would merge or, with conflicts, offer to discard
+this fork's commits: the changes are taken here instead, by group.
+
+| Group | Upstream commits | State |
+|---|---|---|
+| U1 | `ed5404b` (a handle to the process itself), `52d3388` and `f104423` (a reader gets a copy of a file open for writing), `f424f2b` (UTF-8 launch paths); `e0cf127` is Carafe's `0061`, here since stage 1 | **done**, below |
+| U2 | `929ceff` (movies through FFmpeg's splitter first), `0856069` (`GetOsSafeBootMode`), and the DLL repository's `ntdll.dll`, `dinput.dll` and `dinput8.dll` rebuilt with Carafe's Wine `0003` and `0004`, which this tree has and the card's DLLs do not | to come |
+| U3 | `87b4d96` (a key held on the controller repeats), `6e6cf36` (the user locale and a game's `language=`), the touch magnifier (`3917368`, `38e4fb3`, `eb8abdf`) | to come |
+| U4 | `8d15962` (Box64 v0.4.5-2) | to come |
+| U5 | `82a8f12`, `482b2e3` (FEX-2612.1) | to come: the 30 patches of `carafe/dlls/fex` carried to it, and FEX's new unix calls |
+
+Not taken: `4ae5842` (the controls loaded before the registry: here the HID
+gamepad is announced when the registry loads, and POP's log has it), `be5ddbe`
+and `3ca79fd` (descriptor caching: files here are lent, without a second slot
+in libsysbase's table), `e98ab42` (this fork's `wow64.dll` 3 runs on the runtime
+before it), `2e396e5` (gyro aiming, not wanted), the build on a Linux host,
+upstream's DLL pin, and the tests and documentation of what is not taken.
+
+U1, what each does here:
+
+| Upstream | Where | What |
+|---|---|---|
+| `ed5404b` | `horizon.c`, `process.c`, `virtual.c` | `get_process_info`, `read_process_memory` and `write_process_memory` are served: a handle a program opened to itself says its pid, PEB, start, machine and priority, and lets the program read and write its memory itself, where a bad address is an error. With guest children (stage 8, group 5): a child's handle says the child's pid, parent, PEB, exit code and machine; another process's memory is refused (`STATUS_NOT_SUPPORTED`), as its views are another context's; `ProcessImageInformation` of a child is refused rather than given the root's image. A child that opens its own pid gets a handle to its own process object |
+| `52d3388`, `f104423` | `horizon.c`, `horizon_memfile.h`, `sd_cache.c` | The card refuses a second open of a file that is open for writing (FS 0xe02). A handle that reads gets a copy of the file as it is, up to 16 MB, read through a copy of libnx's per-open data so the writer's position does not move (`wine_nx_sd_copy_open_file`); The Sims hung without it. Here the held writes are sent only when the file has a write buffer: this fork's `sd_cache_send_locked` reads the buffer's queue |
+| `f424f2b` | `runtime.c` | Launch paths in UTF-8 are decoded into the process parameters |
+
+Checks: `check_process_handles.py` (the process's own handles, a guest
+child's, rights, reads and writes), `check_open_file_copy.py`, the copy in
+`sd_cache_device.c`, `horizon_memfile.c` and `check_process_strings.py`, run by
+`check-runtime-console.sh`. Not run on a console.
 
 ## Left out, and why
 

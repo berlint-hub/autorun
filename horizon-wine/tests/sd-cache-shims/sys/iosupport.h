@@ -9,6 +9,9 @@ extern struct _reent test_reent;
 #define _REENT (&test_reent)
 typedef struct { int device; } DIR_ITER;
 
+typedef struct { unsigned int device, refcount; void *fileStruct; } __handle;
+__handle *__get_handle( int fd );
+
 typedef struct
 {
     size_t structSize;  /* the per-open data newlib allocates for the device */
@@ -29,7 +32,7 @@ typedef struct
     int (*ftruncate_r)( struct _reent *, void *, off_t );
 } devoptab_t;
 
-extern const devoptab_t *devoptab_list[1];
+extern const devoptab_t *devoptab_list[2];
 int FindDevice( const char *name );
 
 #endif

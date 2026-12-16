@@ -476,6 +476,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_INIT_FIRST_THREAD 5
 #define HORIZON_REQ_INIT_THREAD 6
 #define HORIZON_REQ_TERMINATE_THREAD 8
+#define HORIZON_REQ_GET_PROCESS_INFO 9
 #define HORIZON_REQ_GET_THREAD_INFO 14
 #define HORIZON_REQ_GET_THREAD_TIMES 15
 #define HORIZON_REQ_SET_THREAD_INFO 16
@@ -489,6 +490,8 @@ struct horizon_fd_queue
 #define HORIZON_REQ_COMPARE_OBJECTS 25
 #define HORIZON_REQ_SET_OBJECT_PERMANENCE 26
 #define HORIZON_REQ_OPEN_PROCESS 27
+#define HORIZON_REQ_READ_PROCESS_MEMORY 84
+#define HORIZON_REQ_WRITE_PROCESS_MEMORY 85
 #define HORIZON_REQ_OPEN_THREAD 28
 #define HORIZON_REQ_SELECT 29
 #define HORIZON_REQ_CREATE_EVENT 30
@@ -720,6 +723,8 @@ struct horizon_fd_queue
 #define HORIZON_CURRENT_PROCESS_HANDLE 0xffffffffu
 #define HORIZON_PROCESS_ALL_ACCESS 0x001fffffu
 #define HORIZON_PROCESS_QUERY_LIMITED_INFORMATION 0x1000u
+#define HORIZON_PROCESS_VM_READ 0x0010u
+#define HORIZON_PROCESS_VM_WRITE 0x0020u
 #define HORIZON_THREAD_CREATE_SUSPENDED 0x00000001u
 #define HORIZON_SET_THREAD_INFO_PRIORITY 0x01u
 #define HORIZON_SET_THREAD_INFO_BASE_PRIORITY 0x02u
@@ -729,6 +734,9 @@ struct horizon_fd_queue
 #define HORIZON_IMAGE_FILE_MACHINE_AMD64 0x8664
 #define HORIZON_IMAGE_FILE_MACHINE_I386 0x014c
 static unsigned short horizon_process_machine = HORIZON_IMAGE_FILE_MACHINE_ARM64;
+/* The root process's PEB and start, for get_process_info (horizon_server_objects_mutex). */
+static unsigned long long horizon_process_peb;
+static long long horizon_process_start_time;
 unsigned int horizon_set_process_machine( unsigned short machine )
 {
     if (machine != HORIZON_IMAGE_FILE_MACHINE_ARM64 &&
@@ -1033,6 +1041,32 @@ struct horizon_init_process_done_request
     char __pad_12[4];
     unsigned long long teb;
     unsigned long long peb;
+};
+
+/* get_process_info_reply, without the image info Wine's server adds. */
+struct horizon_get_process_info_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int pid;
+    unsigned int ppid;
+    unsigned long long affinity;
+    unsigned long long peb;
+    long long start_time;
+    long long end_time;
+    unsigned int session_id;
+    int exit_code;
+    unsigned short priority;
+    unsigned short base_priority;
+    unsigned short disable_boost;
+    unsigned short machine;
+};
+
+/* get_process_info, read_process_memory and write_process_memory: a handle,
+ * and for the memory requests an address the server does not use. */
+struct horizon_process_handle_request
+{
+    struct horizon_server_request_header header;
+    unsigned int handle;
 };
 
 struct horizon_terminate_thread_request
@@ -8506,6 +8540,11 @@ static int horizon_server_handle_init_process_done( struct horizon_server_connec
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (connection->thread) connection->thread->thread.teb = request->teb;
+    if (!connection->pid || connection->pid == horizon_server_root_pid)
+    {
+        if (connection->thread) horizon_process_start_time = connection->thread->thread.creation_time;
+        horizon_process_peb = request->peb;
+    }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 
     memset( &reply, 0, sizeof(reply) );
@@ -8656,15 +8695,31 @@ static int horizon_server_handle_get_object_info( struct horizon_server_connecti
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+static struct horizon_server_object *horizon_guest_process_find_locked( unsigned int child_pid );
+
 static int horizon_server_handle_open_process( struct horizon_server_connection *connection,
                                                const unsigned char *message )
 {
     const struct horizon_open_process_request *request = (const void *)message;
     struct horizon_open_process_reply reply = {0};
     struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *self;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (request->pid != connection->pid)
+    /* A guest child that opens itself: its own process object, which says
+     * which process the handle is to (get_process_info). */
+    if (request->pid == connection->pid && connection->pid != horizon_server_root_pid &&
+        (self = horizon_guest_process_find_locked( connection->pid )))
+    {
+        if (!(entry = horizon_server_create_handle_for_object_locked( self )))
+            reply.header.error = HORIZON_STATUS_NO_MEMORY;
+        else
+        {
+            entry->access = horizon_process_map_access( request->access );
+            reply.handle = entry->handle;
+        }
+    }
+    else if (request->pid != connection->pid)
     {
         struct horizon_server_object *child = NULL;
 
@@ -8701,6 +8756,92 @@ static struct horizon_server_object *horizon_guest_process_find_locked( unsigned
     for (object = horizon_server_processes; object; object = object->process.next)
         if (object->process.pid == child_pid) return object;
     return NULL;
+}
+
+/* Whether a handle may do what right asks of the process it is to, and which
+ * process that is: the caller's own for the pseudo-handle, a guest child's for
+ * its process object, the root's for any other (upstream ed5404b, with guest
+ * children). */
+static unsigned int horizon_server_check_process_handle_locked( const struct horizon_server_connection *connection,
+                                                                unsigned int handle, unsigned int right,
+                                                                unsigned int *pid )
+{
+    struct horizon_server_handle_entry *entry;
+
+    *pid = 0;
+    if (handle == HORIZON_CURRENT_PROCESS_HANDLE)
+    {
+        *pid = connection->pid ? connection->pid : horizon_server_root_pid;
+        return HORIZON_STATUS_SUCCESS;
+    }
+    if (!(entry = horizon_server_find_handle_locked( handle ))) return HORIZON_STATUS_INVALID_HANDLE;
+    if (!entry->object || entry->object->type != HORIZON_SERVER_OBJECT_PROCESS)
+        return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    if (!(entry->access & right)) return HORIZON_STATUS_ACCESS_DENIED;
+    *pid = entry->object->process.is_child ? entry->object->process.pid : horizon_server_root_pid;
+    return HORIZON_STATUS_SUCCESS;
+}
+
+/* A program that opened its own process (OpenProcess of its id) asks through
+ * the handle what IsWow64Process, GetProcessTimes or GetPriorityClass and the
+ * module snapshots of overlays, crash handlers and script extenders read. A
+ * guest child's handle says what the server knows of that child. */
+static int horizon_server_handle_get_process_info( struct horizon_server_connection *connection,
+                                                   const unsigned char *message )
+{
+    const struct horizon_process_handle_request *request = (const void *)message;
+    struct horizon_get_process_info_reply reply = {0};
+    struct horizon_server_object *proc = NULL;
+    unsigned int pid;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    reply.header.error = horizon_server_check_process_handle_locked( connection, request->handle,
+                                                                     HORIZON_PROCESS_QUERY_LIMITED_INFORMATION, &pid );
+    if (!reply.header.error && pid != horizon_server_root_pid && !(proc = horizon_guest_process_find_locked( pid )))
+        reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
+    if (!reply.header.error)
+    {
+        reply.affinity = horizon_get_system_affinity_mask();
+        reply.session_id = 1;
+        reply.priority = 2; /* PROCESS_PRIOCLASS_NORMAL */
+        reply.base_priority = 8;
+        if (proc)
+        {
+            reply.pid = proc->process.pid;
+            reply.ppid = proc->process.ppid;
+            reply.peb = proc->process.peb;
+            reply.exit_code = (int)proc->process.exit_code;
+            reply.machine = proc->process.machine;
+        }
+        else
+        {
+            reply.pid = horizon_server_root_pid;
+            reply.peb = horizon_process_peb;
+            reply.start_time = horizon_process_start_time;
+            reply.exit_code = (int)HORIZON_STATUS_PENDING;
+            reply.machine = horizon_process_machine;
+        }
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+}
+
+/* read_process_memory and write_process_memory: whether the handle allows it.
+ * The client copies the memory itself (NtReadVirtualMemory), where a bad
+ * address is an error and not a fault. Only its own process's: a guest child's
+ * views are another context's. */
+static int horizon_server_handle_process_memory( struct horizon_server_connection *connection,
+                                                 const unsigned char *message, unsigned int right )
+{
+    const struct horizon_process_handle_request *request = (const void *)message;
+    unsigned int status, pid;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    status = horizon_server_check_process_handle_locked( connection, request->handle, right, &pid );
+    if (!status && pid != (connection->pid ? connection->pid : horizon_server_root_pid))
+        status = HORIZON_STATUS_NOT_SUPPORTED;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_server_write_status( connection->reply_fd, status );
 }
 
 static unsigned int *horizon_process_winstation_slot_locked( unsigned int pid )
@@ -13642,6 +13783,60 @@ static void horizon_report_missing_file( const char *path, unsigned int status,
     wine_nx_runtime_trace( message );
 }
 
+/* The server answers nothing else while it copies: 16 MB is 0.4 s of the card. */
+#define HORIZON_FILE_COPY_MAX_SIZE (16u << 20)
+
+extern int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size ) __attribute__((weak));
+
+/* The SD card will not open a file again while one of the program's handles
+ * writes it, where Windows lets another handle read it if the sharing modes
+ * allow: The Sims opens each of its characters to write and then again to
+ * read. That reader gets a descriptor on a copy of the file as it is now, or
+ * -1 when no handle of the program writes it or the copy fails. It does not
+ * see what the other handle writes later. A handle that only writes cannot be
+ * read from, and a file over HORIZON_FILE_COPY_MAX_SIZE stays refused. */
+static int horizon_open_file_copy( const char *path )
+{
+    const struct horizon_server_handle_entry *other;
+    struct horizon_memfile *copy;
+    static LONG reported;
+    int writer_fd = -1, fd = -1;
+    char message[448];
+    struct stat st;
+
+    if (!wine_nx_sd_copy_open_file) return -1;
+    /* Held until the copy is made: no handle is closed without it. */
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (other = horizon_server_handles; other && writer_fd == -1; other = other->next)
+    {
+        const struct horizon_server_object *object = other->object;
+
+        if (object->type == HORIZON_SERVER_OBJECT_FILE && !object->file_is_dir && object->file_fd != -1 &&
+            (object->file_access & 0x0006) && (object->file_access & 0x0001) &&
+            object->file_name && horizon_unix_path_equal( object->file_name, path ))
+            writer_fd = object->file_fd;
+    }
+    if (writer_fd != -1 && !fstat( writer_fd, &st ) && st.st_size <= HORIZON_FILE_COPY_MAX_SIZE &&
+        (fd = horizon_memfile_create( (st.st_size / HORIZON_MEMFILE_PAGE_SIZE + 1) * HORIZON_MEMFILE_PAGE_SIZE, 0 )) != -1)
+    {
+        copy = horizon_memfile_from_fd( fd );
+        copy->length = st.st_size;
+        if (!wine_nx_sd_copy_open_file( writer_fd, copy->data, st.st_size ))
+        {
+            close( fd );
+            fd = -1;
+        }
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (fd != -1 && __atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) <= 64)
+    {
+        snprintf( message, sizeof(message), "[FS] %s is open for writing; this handle reads a copy of %llu bytes",
+                  path, (unsigned long long)st.st_size );
+        wine_nx_runtime_trace( message );
+    }
+    return fd;
+}
+
 static int horizon_server_handle_create_file( struct horizon_server_connection *connection,
                                               const unsigned char *message,
                                               const unsigned char *data, unsigned int data_size )
@@ -13723,6 +13918,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
         if (fd == -1)
         {
             int open_errno = errno;
+            unsigned int open_result = fsdevGetLastResult();
             DIR *dir;
 
             open_error = open_errno;
@@ -13737,10 +13933,20 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
                     if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
                 }
             }
-            /* The SD card refuses to open a file for writing while it is
-             * open (FS result 0xe02, EIO in libnx), where Windows might share. */
-            else if (open_errno == EIO && fsdevGetLastResult() == 0xe02)
-                reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
+            /* The SD card refuses to open a file again while it is open for
+             * writing (FS result 0xe02, EIO in libnx), where Windows might share.
+             * The result is taken before opendir() above replaces it. */
+            else if (open_errno == EIO && open_result == 0xe02)
+            {
+                /* Only for a handle that reads: one for attributes, or to delete
+                 * or rename the file, has no use for a copy. */
+                if ((horizon_file_map_access( request->access ) & 0x0001) && (flags & O_ACCMODE) == O_RDONLY &&
+                    !(flags & O_TRUNC) && (fd = horizon_open_file_copy( filename )) != -1)
+                {
+                    if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
+                }
+                else reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
+            }
             else reply.header.error = horizon_server_errno_status( open_errno );
         }
         else if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
@@ -20139,6 +20345,15 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             break;
         case HORIZON_REQ_SET_OBJECT_PERMANENCE:
             status = horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_SUCCESS );
+            break;
+        case HORIZON_REQ_GET_PROCESS_INFO:
+            status = horizon_server_handle_get_process_info( connection, message );
+            break;
+        case HORIZON_REQ_READ_PROCESS_MEMORY:
+            status = horizon_server_handle_process_memory( connection, message, HORIZON_PROCESS_VM_READ );
+            break;
+        case HORIZON_REQ_WRITE_PROCESS_MEMORY:
+            status = horizon_server_handle_process_memory( connection, message, HORIZON_PROCESS_VM_WRITE );
             break;
         case HORIZON_REQ_OPEN_PROCESS:
             status = horizon_server_handle_open_process( connection, message );

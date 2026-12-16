@@ -8801,6 +8801,23 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
  *             NtReadVirtualMemory   (NTDLL.@)
  *             ZwReadVirtualMemory   (NTDLL.@)
  */
+static NTSTATUS read_own_memory( const void *addr, void *buffer, SIZE_T size )
+{
+    NTSTATUS status;
+
+    __TRY
+    {
+        memmove( buffer, addr, size );
+        status = STATUS_SUCCESS;
+    }
+    __EXCEPT
+    {
+        status = STATUS_PARTIAL_COPY;
+    }
+    __ENDTRY
+    return status;
+}
+
 NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buffer,
                                      SIZE_T size, SIZE_T *bytes_read )
 {
@@ -8813,18 +8830,21 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
     }
     else if (process == GetCurrentProcess())
     {
-        __TRY
-        {
-            memmove( buffer, addr, size );
-            status = STATUS_SUCCESS;
-        }
-        __EXCEPT
-        {
-            status = STATUS_PARTIAL_COPY;
-            size = 0;
-        }
-        __ENDTRY
+        if ((status = read_own_memory( addr, buffer, size ))) size = 0;
     }
+#ifdef __SWITCH__
+    else  /* its own process through a handle, if the server allows it (upstream ed5404b) */
+    {
+        SERVER_START_REQ( read_process_memory )
+        {
+            req->handle = wine_server_obj_handle( process );
+            status = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        if (!status) status = read_own_memory( addr, buffer, size );
+        if (status) size = 0;
+    }
+#else
     else
     {
         SERVER_START_REQ( read_process_memory )
@@ -8836,6 +8856,7 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
         }
         SERVER_END_REQ;
     }
+#endif
     if (bytes_read) *bytes_read = size;
     return status;
 }
@@ -8859,6 +8880,19 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
     {
         if ((status = virtual_uninterrupted_write_memory( addr, buffer, size ))) size = 0;
     }
+#ifdef __SWITCH__
+    else  /* its own process through a handle, if the server allows it (upstream ed5404b) */
+    {
+        SERVER_START_REQ( write_process_memory )
+        {
+            req->handle = wine_server_obj_handle( process );
+            status = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        if (!status) status = virtual_uninterrupted_write_memory( addr, buffer, size );
+        if (status) size = 0;
+    }
+#else
     else
     {
         SERVER_START_REQ( write_process_memory )
@@ -8871,6 +8905,7 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
         }
         SERVER_END_REQ;
     }
+#endif
     if (bytes_written) *bytes_written = size;
     return status;
 }
