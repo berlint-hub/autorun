@@ -40,6 +40,27 @@ static void test_full_tilt_speed_and_axes(void)
     assert( c.x < 1100 && c.y > 310 );
 }
 
+/* Mouse acceleration off: the speed follows the tilt, not its square. */
+static void test_linear_without_acceleration(void)
+{
+    struct pointer_cursor curved = cursor_at( 100, 360 ), straight = cursor_at( 100, 360 );
+    /* Half of the way from the dead zone to the edge. */
+    const int half = (int)(POINTER_CURSOR_DEAD_ZONE + (POINTER_CURSOR_STICK_MAX - POINTER_CURSOR_DEAD_ZONE) / 2);
+
+    straight.linear = 1;
+    pointer_cursor_step( &curved, half, 0, 50 * MS );
+    pointer_cursor_step( &straight, half, 0, 50 * MS );
+    assert( fabs( (curved.x - 100) - 12.5 ) < 0.1 );  /* 1000 px/s * 0.25 * 0.05 s */
+    assert( fabs( (straight.x - 100) - 25 ) < 0.1 );  /* 1000 px/s * 0.5 * 0.05 s */
+    /* Full tilt is the same speed either way. */
+    curved = cursor_at( 100, 360 );
+    straight = cursor_at( 100, 360 );
+    straight.linear = 1;
+    pointer_cursor_step( &curved, 32767, 0, 50 * MS );
+    pointer_cursor_step( &straight, 32767, 0, 50 * MS );
+    assert( fabs( curved.x - straight.x ) < 0.001 );
+}
+
 static void test_diagonal_is_not_faster(void)
 {
     struct pointer_cursor c = cursor_at( 400, 400 );
@@ -341,6 +362,7 @@ int main(void)
     test_dead_zone_ignores_drift();
     test_full_tilt_speed_and_axes();
     test_diagonal_is_not_faster();
+    test_linear_without_acceleration();
     test_quadratic_response();
     test_slow_tilt_accumulates_subpixels();
     test_stall_and_edges();

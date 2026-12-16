@@ -73,6 +73,11 @@ struct input_profile
     unsigned int left_inherit, pad_custom;
     unsigned int repeat;   /* bit per source: its keys repeat while held, as on a keyboard */
     int mouse_speed;   /* percent of the built-in cursor speed; 100 is the default */
+    /* 1, the default: the stick's speed grows with the square of its tilt and
+     * Windows reports its usual pointer acceleration (Enhance pointer
+     * precision). 0: the speed follows the tilt in a straight line and Windows
+     * reports none, for a game that applies it to the mouse itself. */
+    int mouse_acceleration;
     int vibration_button[INPUT_VIBRATION_SLOTS]; /* input_sources index, or INPUT_VIBRATION_BUTTON_NONE */
     int vibration_type[INPUT_VIBRATION_SLOTS];   /* enum input_vibration_type */
     struct input_shortcut shortcuts[INPUT_SHORTCUT_MAX];

@@ -527,6 +527,11 @@ static const struct
     { "left-deadzone", "Left stick deadzone", "Ignore small movements near the stick centre." },
     { "right-deadzone", "Right stick deadzone", "Ignore small movements near the stick centre." },
     { "mouse-speed", "Mouse speed", "How fast the analog stick moves the mouse pointer." },
+    { "mouse-acceleration", "Mouse acceleration",
+      "On: the stick moves the pointer slowly near the centre and quickly at full tilt, and Windows tells games "
+      "its pointer acceleration is on (Enhance pointer precision), which some apply to the mouse themselves. "
+      "Off: the pointer's speed follows the stick's tilt in a straight line, and Windows says there is none. "
+      "Windows' setting takes effect when a game starts." },
     { NULL, "Shortcuts",
       "Two buttons together type keys, or double-press a D-pad direction within 250 ms. The first direction is "
       "delayed briefly and passed through if there is no second press." },
@@ -560,7 +565,8 @@ static int option_count( int row )
 {
     if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS || row == INPUT_ROW_PRESET || row == INPUT_ROW_SHORTCUTS) return 0;
     if (vibration_row( row )) return 0;
-    if (row == INPUT_ROW_MODE || row == INPUT_ROW_BUTTON_LAYOUT || row == INPUT_ROW_KEYBOARD) return 2;
+    if (row == INPUT_ROW_MODE || row == INPUT_ROW_BUTTON_LAYOUT || row == INPUT_ROW_KEYBOARD ||
+        row == INPUT_ROW_MOUSE_ACCEL) return 2;
     if (row == INPUT_ROW_MOUSE_SPEED) return INPUT_MOUSE_SPEED_COUNT;
     return 6;
 }
@@ -575,6 +581,7 @@ static int option_value( int row, const struct input_profile *p )
     case INPUT_ROW_LEFT_ZONE: return p->deadzone[0];
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
+    case INPUT_ROW_MOUSE_ACCEL: return p->mouse_acceleration;
     case INPUT_ROW_SHORTCUTS:
     {
         int set = 0;
@@ -600,6 +607,7 @@ static void option_label( int row, int value, char *out, size_t size )
     if (row == INPUT_ROW_MODE) snprintf(out, size, "%s", input_mode_labels[value - INPUT_CONTROLLER]);
     else if (row == INPUT_ROW_BUTTON_LAYOUT) snprintf(out, size, "%s", input_face_layout_labels[value ? 1 : 0]);
     else if (row == INPUT_ROW_KEYBOARD) snprintf(out, size, "%s", value ? "Automatic" : "Manual");
+    else if (row == INPUT_ROW_MOUSE_ACCEL) snprintf(out, size, "%s", value ? "On" : "Off");
     else if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) snprintf(out, size, "Configure");
     else if (row == INPUT_ROW_PRESET) snprintf(out, size, "Choose");
     else if (row == INPUT_ROW_SHORTCUTS) snprintf(out, size, value ? "%d set" : "None", value);

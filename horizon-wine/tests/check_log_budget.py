@@ -5,7 +5,8 @@ takes half of CARAFE_LOG_BUDGET_BYTES, 512 MiB in all, so a verbose run cannot
 fill the card. Ordinary lines stop first, with one [LOG] note saying so;
 urgent lines ([EXC], [FAIL], ...) still have a tail of their own after that,
 and the closing lines ([EXIT], [LIFECYCLE] final and verdict) one more, each
-written once. The functions run here as the runtime has them, with a budget of
+written once there. Before the budget is spent every [EXIT] line is written,
+so that the log shows each step of the way out. The functions run here as the runtime has them, with a budget of
 2 MiB, so one sink is 1 MiB."""
 from pathlib import Path
 import os
@@ -60,6 +61,9 @@ int main( int argc, char **argv )
     line[sizeof(line) - 2] = '\n';
     line[sizeof(line) - 1] = 0;
     memcpy( line, "[PROGRESS] ", 11 );
+    /* Every step of the way out while the log has room, not only the first. */
+    assert( put( file, "[EXIT] ending the graphics library's worker threads\n" ) );
+    assert( put( file, "[EXIT] starting this program again for the launcher\n" ) );
     /* Ordinary lines until they no longer fit: the urgent and final tails stay free. */
     for (i = 0; put( file, line ); i++) assert( i < 4096 );
     ordinary_stop = used;
