@@ -650,18 +650,31 @@ static void* nativeMain(void* arg) {
     return result;
 }
 
-/* The first running thread of the runtime's with this name: Mesa's GL thread
- * ("gl") and its driver thread ("gdrv"), which the profiler samples beside the
- * program's busiest (thread_profile.c). 0 for none. */
+/* The running thread of the runtime's with this name that has run longest:
+ * Mesa's GL thread ("gl") and its driver thread ("gdrv"), which the profiler
+ * samples beside the program's busiest (thread_profile.c). Every OpenGL
+ * context has a pair, and those of the runtime's own contexts (its overlay's,
+ * say) sit idle: in Prey the first pair found waited for work all the time
+ * while the game's ran. 0 for none. */
 Handle carafe_native_thread_handle(const char* name) {
+    Handle best = 0;
+    u64 most = 0;
     for (unsigned int i = 0; i < NATIVE_THREADS; i++) {
         NativeThread* thread = &g_native_threads[i];
         Handle handle = __atomic_load_n(&thread->handle, __ATOMIC_ACQUIRE);
-        if (handle != 0 && handle != UINT32_MAX && strncmp(thread->name, name, sizeof(thread->name)) == 0) {
-            return handle;
+        u64 ticks = 0;
+        if (handle == 0 || handle == UINT32_MAX || strncmp(thread->name, name, sizeof(thread->name)) != 0) {
+            continue;
+        }
+        if (!nativeTicks(handle, &ticks)) {
+            continue;
+        }
+        if (best == 0 || ticks > most) {
+            best = handle;
+            most = ticks;
         }
     }
-    return 0;
+    return best;
 }
 
 /* The time the runtime's threads of this name have run so far, in ticks: Mesa's
