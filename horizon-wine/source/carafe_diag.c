@@ -616,6 +616,7 @@ typedef struct {
 } NativeStart;
 
 __thread const char* carafe_native_thread_name;
+void wine_nx_profile_thread_gone(Handle handle) __attribute__((weak));
 static NativeThread g_native_threads[NATIVE_THREADS];
 
 static bool nativeTicks(Handle handle, u64* ticks) {
@@ -642,7 +643,25 @@ static void* nativeMain(void* arg) {
     if (mine != NULL) {
         __atomic_store_n(&mine->handle, 0, __ATOMIC_RELEASE);
     }
+    /* The profiler may be sampling it (thread_profile.c): not past its end. */
+    if (wine_nx_profile_thread_gone != NULL) {
+        wine_nx_profile_thread_gone(handle);
+    }
     return result;
+}
+
+/* The first running thread of the runtime's with this name: Mesa's GL thread
+ * ("gl") and its driver thread ("gdrv"), which the profiler samples beside the
+ * program's busiest (thread_profile.c). 0 for none. */
+Handle carafe_native_thread_handle(const char* name) {
+    for (unsigned int i = 0; i < NATIVE_THREADS; i++) {
+        NativeThread* thread = &g_native_threads[i];
+        Handle handle = __atomic_load_n(&thread->handle, __ATOMIC_ACQUIRE);
+        if (handle != 0 && handle != UINT32_MAX && strncmp(thread->name, name, sizeof(thread->name)) == 0) {
+            return handle;
+        }
+    }
+    return 0;
 }
 
 /* The time the runtime's threads of this name have run so far, in ticks: Mesa's

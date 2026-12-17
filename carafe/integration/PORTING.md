@@ -1004,7 +1004,7 @@ fork has it in its own form, which the last column names.
 | 0045 | compositor gl draws blended quads | 8 | 100 % | in the fork |
 | 0046 | compositor menu layer blends | 3 | 100 % | in the fork |
 | 0049 | registry tells carafe when loaded and can be changed | 77 | 100 % | in the fork |
-| 0050 | profiler names the x86 code fex runs | 71 | 92 % | taken (stage 3); the lines not found were replaced by later patches |
+| 0050 | profiler names the x86 code fex runs | 71 | 91 % | taken (stage 3); the lines not found were replaced by later patches and by the `[PROF]` labels that name Mesa's threads |
 | 0051 | fex options carry the disk cache | 8 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0052 | horizon server grants file locks | 15 | 80 % | in the fork: upstream has its own file locks (HORIZON_REQ_LOCK_FILE 53, UNLOCK_FILE 54) |
 | 0053 | profiler tables hold more addresses | 3 | 100 % | ported in stage 1 |
@@ -1012,14 +1012,14 @@ fork has it in its own form, which the last column names.
 | 0055 | profiler writes the busiest translated blocks | 91 | 98 % | taken (stage 3) |
 | 0056 | fex options carry x87 fast stack and single precision | 8 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0057 | fex options carry gdb symbols | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
-| 0058 | profiler splits fex time outside blocks | 79 | 100 % | taken (stage 3) |
+| 0058 | profiler splits fex time outside blocks | 79 | 98 % | taken (stage 3); its `[PROF]` line takes the thread's label, which names Mesa's threads |
 | 0059 | fex options carry the flag option | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0060 | dxvk options carry the unchanged state path | 3 | 66 % | done in stage 5: the row is in `dxvk_options.c`, for the DXVK Carafe source only |
 | 0061 | horizon aslr region traced once | 5 | 100 % | ported in stage 1 |
 | 0062 | runtime vulkan surfaces share a reserved screen | 18 | 100 % | in the fork |
 | 0063 | runtime profiler asks direct3d 9 for call counts | 5 | 80 % | taken (stage 3); the counts come from Carafe's DXVK |
 | 0064 | runtime threads placed by the orchestrator | 68 | 95 % | taken (stages 3 and 4); the three lines not found were rewritten by `0072` |
-| 0065 | profiler counts time by the calls near a threads start | 90 | 95 % | taken (stage 3); the lines not found were replaced by later patches |
+| 0065 | profiler counts time by the calls near a threads start | 90 | 86 % | taken (stage 3); the lines not found were replaced by later patches and by the sampler's loops over Mesa's threads too |
 | 0066 | fex gets an area for its thread counters | 24 | 100 % | taken (stage 2) |
 | 0067 | runtime profiler asks fex for its counters | 4 | 100 % | taken (stage 2) |
 | 0068 | dxvk options carry the front end thread | 3 | 33 % | done in stage 5: the row is in `dxvk_options.c`, for the DXVK Carafe source only |

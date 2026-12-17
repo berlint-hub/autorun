@@ -37,6 +37,12 @@
 #define WINE_NX_STOP_LEAVING 16
 #define WINE_NX_STOP_GONE    32
 #define NX_PROF_TARGETS      4
+/* Beside the program's busiest threads, Mesa's GL thread and its driver
+ * thread, whatever they used: with glthread the whole OpenGL driver runs on
+ * them, and what they wait for is what the program's thread waits for when
+ * their queue is full. */
+#define NX_PROF_NATIVE_TARGETS 2
+#define NX_PROF_ALL_TARGETS  (NX_PROF_TARGETS + NX_PROF_NATIVE_TARGETS)
 #define NX_PROF_PERIOD_NS    2000000
 #define NX_PROF_MIN_PERMILLE 30  /* sample threads that used at least 3% of a core */
 #define NX_PROF_DEPTH        8
@@ -189,6 +195,7 @@ struct nx_prof_target
     struct nx_prof_table tables[NX_PROF_TABLES];
     struct nx_prof_table stages;
     uint32_t rooted;
+    char label[16];  /* "4w", or a native thread's name */
 };
 
 #define NX_PROF_STAGE_DEPTH  64
@@ -201,7 +208,7 @@ static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 /* Held by the sampler for a round of samples, by the report and by threads
  * leaving; registry_mutex is never taken while holding it. */
 static pthread_mutex_t profile_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct nx_prof_target targets[NX_PROF_TARGETS];
+static struct nx_prof_target targets[NX_PROF_ALL_TARGETS];
 static int profiling;
 /* The runtime's image: __start__ is an absolute 0, so the base comes from the
  * kernel's view of the code mapping. */
@@ -517,8 +524,17 @@ void wine_nx_thread_unregister( void )
     wine_nx_stop_word = NULL;
     self_thread = NULL;
     pthread_mutex_unlock( &registry_mutex );
+    wine_nx_profile_thread_gone( handle );
+}
+
+/* A thread ending, of the program's or the runtime's (carafe_diag.c): not
+ * sampled past it. */
+void wine_nx_profile_thread_gone( Handle handle )
+{
+    unsigned int i;
+
     pthread_mutex_lock( &profile_mutex );
-    for (i = 0; i < NX_PROF_TARGETS; i++)
+    for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
         if (targets[i].handle == handle) targets[i].handle = 0;
     pthread_mutex_unlock( &profile_mutex );
 }
@@ -1133,7 +1149,7 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
     int native = in_runtime( pc ), svc = -1;
     unsigned int i, n = 0;
     enum nx_prof_kind kind;
-    struct nx_prof_recent *sample;
+    struct nx_prof_recent *sample, unkept;
     uint64_t key;
 
     if (!translated && native && pc - runtime_base >= 4)
@@ -1146,7 +1162,9 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
     target->samples++;
     target->kinds[kind]++;
     nx_prof_add( &target->tables[kind], key );
-    sample = &recent_samples[recent_written++ % NX_PROF_RECENT];
+    /* A slow frame is told by the program's threads (frame_pacing.c): Mesa's
+     * have their time there already, from their tick counts. */
+    sample = target->tid ? &recent_samples[recent_written++ % NX_PROF_RECENT] : &unkept;
     sample->tick = armGetSystemTick();
     sample->key = key;
     sample->chain = 0;
@@ -1187,14 +1205,15 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
 }
 
 extern volatile int wine_nx_quit_requested __attribute__((weak));
+extern Handle carafe_native_thread_handle( const char *name ) __attribute__((weak));
 
 static void sampler( void *arg )
 {
     uint64_t callers[NX_PROF_DEPTH];
     uint32_t x86_callers[NX_PROF_DEPTH];
-    uint32_t stage_chains[NX_PROF_TARGETS][NX_PROF_STAGE_DEPTH];
-    unsigned int stage_counts[NX_PROF_TARGETS], stage_anchors[NX_PROF_TARGETS];
-    Handle stage_handles[NX_PROF_TARGETS];
+    uint32_t stage_chains[NX_PROF_ALL_TARGETS][NX_PROF_STAGE_DEPTH];
+    unsigned int stage_counts[NX_PROF_ALL_TARGETS], stage_anchors[NX_PROF_ALL_TARGETS];
+    Handle stage_handles[NX_PROF_ALL_TARGETS];
     unsigned int i, tries, count, x86_count;
     uintptr_t x86 = 0;
     uint64_t block = 0;
@@ -1209,7 +1228,7 @@ static void sampler( void *arg )
         if (&wine_nx_quit_requested && wine_nx_quit_requested) break;
         memset( stage_counts, 0, sizeof(stage_counts) );
         pthread_mutex_lock( &profile_mutex );
-        for (i = 0; i < NX_PROF_TARGETS; i++)
+        for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
         {
             struct nx_prof_target *target = &targets[i];
             ThreadContext ctx;
@@ -1254,10 +1273,10 @@ static void sampler( void *arg )
             }
         }
         pthread_mutex_unlock( &profile_mutex );
-        for (i = 0; i < NX_PROF_TARGETS; i++)
+        for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
             stage_anchors[i] = stage_counts[i] ? game_anchor( stage_chains[i], stage_counts[i] ) : 0;
         pthread_mutex_lock( &profile_mutex );
-        for (i = 0; i < NX_PROF_TARGETS; i++)
+        for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
             if (stage_anchors[i] && targets[i].handle == stage_handles[i])
                 add_stages( &targets[i], stage_chains[i], stage_anchors[i] );
         pthread_mutex_unlock( &profile_mutex );
@@ -1583,7 +1602,7 @@ static void report_modules( const struct nx_prof_target *target, enum nx_prof_ki
             modules[j - 1] = modules[j];
             modules[j] = swap;
         }
-    len = appendf( line, 0, "[PROF] %u%c %s by module:", target->tid, target->kind, label );
+    len = appendf( line, 0, "[PROF] %s %s by module:", target->label, label );
     for (i = 0; i < count && i < 8; i++)
         len = appendf( line, len, " %s %u.%u%%", modules[i].name, share( modules[i].count, target->samples ) / 10,
                        share( modules[i].count, target->samples ) % 10 );
@@ -1604,7 +1623,7 @@ static void report_fex_parts( const struct nx_prof_target *target, char *line )
 
     for (k = 0; k < NX_PROF_FEX_PARTS; k++) total += target->fex_parts[k];
     if (!total) return;
-    len = appendf( line, 0, "[PROF] %u%c fex outside blocks:", target->tid, target->kind );
+    len = appendf( line, 0, "[PROF] %s fex outside blocks:", target->label );
     for (k = 0; k < NX_PROF_FEX_PARTS; k++)
         len = appendf( line, len, " %s %u.%u%%", names[k], share( target->fex_parts[k], target->samples ) / 10,
                        share( target->fex_parts[k], target->samples ) % 10 );
@@ -1617,9 +1636,9 @@ static void report_stages( const struct nx_prof_target *target, char *line )
     char name[96];
     int len;
 
-    len = appendf( line, 0, "[PROF] %u%c stages from the game's first frame on the stack, "
-                            "%u.%u%% of samples reach it:", target->tid,
-                   target->kind, share( target->rooted, target->samples ) / 10,
+    len = appendf( line, 0, "[PROF] %s stages from the game's first frame on the stack, "
+                            "%u.%u%% of samples reach it:", target->label,
+                   share( target->rooted, target->samples ) / 10,
                    share( target->rooted, target->samples ) % 10 );
     for (level = 1; level <= NX_PROF_STAGE_LEVELS; level++)
     {
@@ -1660,13 +1679,12 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
      * sites, each a binary search of the file on the card otherwise. */
     if (wine_nx_runtime_symbols_keep) wine_nx_runtime_symbols_keep();
     pthread_mutex_lock( &profile_mutex );
-    for (i = 0; i < NX_PROF_TARGETS; i++)
+    for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
     {
         const struct nx_prof_target *target = &targets[i];
 
         if (!target->samples) continue;
-        len = appendf( line, 0, "[PROF] %u%c samples=%u missed=%u", target->tid, target->kind,
-                       target->samples, target->missed );
+        len = appendf( line, 0, "[PROF] %s samples=%u missed=%u", target->label, target->samples, target->missed );
         for (k = 0; k < NX_PROF_KINDS; k++)
             len = appendf( line, len, " %s=%u.%u%%", table_names[k], share( target->kinds[k], target->samples ) / 10,
                            share( target->kinds[k], target->samples ) % 10 );
@@ -1681,7 +1699,7 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
 
             if (k < NX_PROF_KINDS ? !target->kinds[k] : !nx_prof_top( table, top, 1 )) continue;
             shown = nx_prof_top( table, top, k == NX_PROF_IMAGE ? 6 : 12 );
-            len = appendf( line, 0, "[PROF] %u%c %s:", target->tid, target->kind, table_names[k] );
+            len = appendf( line, 0, "[PROF] %s %s:", target->label, table_names[k] );
             for (j = 0; j < shown; j++)
             {
                 const struct nx_prof_bucket *bucket = &table->buckets[top[j]];
@@ -1715,6 +1733,15 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
         targets[j].tid = rows[i].tid;
         targets[j].kind = rows[i].kind;
         targets[j].teb = rows[i].teb;
+        snprintf( targets[j].label, sizeof(targets[j].label), "%u%c", rows[i].tid, rows[i].kind );
+    }
+    for (i = 0; i < NX_PROF_NATIVE_TARGETS && carafe_native_thread_handle; i++)
+    {
+        static const char *const names[NX_PROF_NATIVE_TARGETS] = { "gl", "gdrv" };
+        struct nx_prof_target *target = &targets[NX_PROF_TARGETS + i];
+
+        if (!(target->handle = carafe_native_thread_handle( names[i] ))) continue;
+        snprintf( target->label, sizeof(target->label), "%s", names[i] );
     }
     pthread_mutex_unlock( &profile_mutex );
 }

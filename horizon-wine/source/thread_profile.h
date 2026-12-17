@@ -41,6 +41,9 @@ void wine_nx_thread_unregister( void );
 void wine_nx_profile_start( void );
 /* Waits for the sampler and gives its stack back, on the way to the launcher. */
 void wine_nx_profile_stop( void );
+/* A thread ending, the program's or the runtime's own (its kernel handle):
+ * the sampler leaves it alone from then on. */
+void wine_nx_profile_thread_gone( uint32_t handle );
 /* With each [PROGRESS] report: the [THREADS] line, and [PROF] when sampling. */
 void wine_nx_thread_report( void );
 /* The rows the [THREADS] line is made of, for the tasks panel the runtime
