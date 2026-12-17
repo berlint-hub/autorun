@@ -9,10 +9,12 @@ a conversion back, and the profiler's samples of Prey's busiest blocks piled
 up on the load, waiting for the store to be forwarded to it on the Cortex-A57.
 A pass after the x87 stack pass gives the load's users the conversion's
 result instead, which is what the store wrote and what the load would read.
-Only within a block, for a 32-bit FPR load of the same base and offset as a
-32-bit FPR store of a conversion to single precision, with nothing between
-them that may write guest memory or a guest register, load anything else or
-leave the block. Checked by horizon-wine/tests/fex_x87_store_forward.cpp.
+The same for the float's bits read back with MOV (moved out of the register)
+and for the control word FNSTCW stores and MOVZX reads straight back, as the
+C runtime's float-to-integer conversions do. Only within a block, for a load
+of the same size, base and offset as the store, with nothing between them
+that may write guest memory or a guest register, load anything else or leave
+the block. Checked by horizon-wine/tests/fex_x87_store_forward.cpp.
 
 diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
 index 9eaaee1..57f0953 100644
@@ -52,10 +54,10 @@ index 213967a..c488736 100644
    fextl::unique_ptr<Pass> CreateIRValidation();
 diff --git a/FEXCore/Source/Interface/IR/Passes/X87StoreLoadForwarding.cpp b/FEXCore/Source/Interface/IR/Passes/X87StoreLoadForwarding.cpp
 new file mode 100644
-index 0000000..8d18830
+index 0000000..7f2e334
 --- /dev/null
 +++ b/FEXCore/Source/Interface/IR/Passes/X87StoreLoadForwarding.cpp
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,171 @@
 +// SPDX-License-Identifier: MIT
 +#include "Interface/IR/IR.h"
 +#include "Interface/IR/IREmitter.h"
@@ -78,9 +80,14 @@ index 0000000..8d18830
 +// read, with nothing else in the register (a scalar conversion clears the rest,
 +// as a scalar load does).
 +//
-+// Only within a block, only a 32-bit FPR load of the same address (the same
-+// base, ESP read again by the next instruction, and the same offset) as a
-+// 32-bit FPR store of a conversion to single precision, and only with nothing
++// The same for the float's bits read with MOV (moved out of its register), and
++// for the control word FNSTCW stores and MOVZX reads back, as the C runtime's
++// float-to-integer conversions do (a 16-bit or 32-bit store of a value loaded
++// at that size, zero-extended as the load of it would be).
++//
++// Only within a block, only a load of the same size and address (the same
++// base, ESP read again by the next instruction, and the same offset) as such
++// a store, and only with nothing
 +// between them that may write guest memory, a guest register or stop the
 +// block: another store, a register written, an atomic, a call out of the
 +// translated code, a system call or a branch end the candidate, and so does
@@ -175,6 +182,13 @@ index 0000000..8d18830
 +          Store = nullptr;
 +          if (Op->Class == RegClass::FPR && IROp->Size == OpSize::i32Bit && Value->Op == OP_FLOAT_FTOF &&
 +              Value->Size == OpSize::i32Bit) {
++            // FSTP DWORD: the float, alone in its register.
++            Store = Op;
++          } else if (Op->Class == RegClass::GPR && (IROp->Size == OpSize::i16Bit || IROp->Size == OpSize::i32Bit) &&
++                     (Value->Op == OP_LOADCONTEXT || Value->Op == OP_LOADMEM) && Value->Size == IROp->Size) {
++            // FNSTCW (the control word from the context) and the like: a
++            // value loaded at the size it is stored, zero-extended as a load
++            // of it would be.
 +            Store = Op;
 +          }
 +          continue;
@@ -182,11 +196,21 @@ index 0000000..8d18830
 +
 +        if (IROp->Op == OP_LOADMEM && Store) {
 +          auto Op = IROp->C<IROp_LoadMem>();
-+          if (Op->Class == RegClass::FPR && IROp->Size == OpSize::i32Bit && SameAddress(CurrentIR, Op->Addr, Store->Addr) &&
++          if (IROp->Size == Store->Header.Size && SameAddress(CurrentIR, Op->Addr, Store->Addr) &&
 +              SameOffset(CurrentIR, Op->Offset, Store->Offset) && Op->OffsetType == Store->OffsetType &&
 +              Op->OffsetScale == Store->OffsetScale) {
-+            IREmit->ReplaceUsesWithAfter(CodeNode, CurrentIR.GetNode(Store->Value), CurrentIR.at(CodeNode));
-+            IREmit->Remove(CodeNode);
++            Ref Value = CurrentIR.GetNode(Store->Value);
++            if (Op->Class == Store->Class) {
++              // FLD DWORD of the float, or MOVZX of the control word.
++              IREmit->ReplaceUsesWithAfter(CodeNode, Value, CurrentIR.at(CodeNode));
++              IREmit->Remove(CodeNode);
++            } else if (Op->Class == RegClass::GPR && Store->Class == RegClass::FPR) {
++              // MOV of the float's bits: moved out of its register.
++              IREmit->SetWriteCursor(CodeNode);
++              Ref Bits = IREmit->_VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Value, 0);
++              IREmit->ReplaceUsesWithAfter(CodeNode, Bits, CurrentIR.at(CodeNode));
++              IREmit->Remove(CodeNode);
++            }
 +          }
 +          // Forwarded or not, the next load waits for another store.
 +          Store = nullptr;

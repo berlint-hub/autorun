@@ -122,6 +122,15 @@ int main(int argc, char** argv) {
   emit(code, {0xd9, 0x44, 0x24, 0x0c});
   emit(code, {0x83, 0xec, 0x04});
   emit_abs(code, {0xd9, 0x1d}, data + 0x24);
+  /* 6: FNSTCW then MOVZX of it, as the C runtime's _ftol does: forwarded. */
+  emit(code, {0xd9, 0x7c, 0x24, 0x08});
+  emit(code, {0x0f, 0xb7, 0x44, 0x24, 0x08});
+  emit_abs(code, {0xa3}, data + 0x28);
+  /* 7: FNSTCW, its rounding bits set by OR in memory, then MOVZX: not. */
+  emit(code, {0xd9, 0x7c, 0x24, 0x08});
+  emit(code, {0x80, 0x4c, 0x24, 0x09, 0x0c});
+  emit(code, {0x0f, 0xb7, 0x44, 0x24, 0x08});
+  emit_abs(code, {0xa3}, data + 0x2c);
   emit(code, {0xf4});
 
   const uintptr_t entry = 0x100000;
@@ -138,18 +147,20 @@ int main(int argc, char** argv) {
   context->SetFlagsFromCompactedEFLAGS(thread, 0x246);
   fex_test_execute(*context, thread);
 
-  uint32_t r[6];
+  uint32_t r[8];
   memcpy(r, reinterpret_cast<void*>(data + 0x10), sizeof(r));
   const float product = static_cast<float>(static_cast<double>(a) * static_cast<double>(b));
   const float quotient = static_cast<float>(static_cast<double>(a) / static_cast<double>(b));
   const float square = static_cast<float>(static_cast<double>(quotient) * static_cast<double>(quotient));
   float a_at_16;
   memcpy(&a_at_16, reinterpret_cast<void*>(sp + 16), 4);
-  const uint32_t expect[6] = {bits(product), (bits(product) & 0x00ffffffu) | 0xc1000000u, bits(c), bits(product), bits(square),
-                              bits(a_at_16)};
-  const char* names[6] = {"forwarded", "byte between", "other address", "bits by MOV", "chain", "ESP moved"};
+  /* The control word a thread starts with, and with rounding toward zero. */
+  const uint32_t expect[8] = {bits(product), (bits(product) & 0x00ffffffu) | 0xc1000000u, bits(c), bits(product), bits(square),
+                              bits(a_at_16), 0x037f, 0x0f7f};
+  const char* names[8] = {"forwarded", "byte between", "other address", "bits by MOV", "chain", "ESP moved",
+                          "control word", "control word changed"};
   bool passed = true;
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 8; i++) {
     const bool ok = r[i] == expect[i];
     passed &= ok;
     fprintf(dump ? stderr : stdout, "x87 store forwarding %s: %s %08x expected %08x\n", names[i], ok ? "PASS" : "FAIL", r[i],

@@ -131,17 +131,20 @@ for mode in 32 64; do
     $run "$build/fex_lookup_cache" "$mode" fixed wide
     $run "$build/fex_lookup_cache" "$mode" dynamic wide
 done
-# x87 floats stored and loaded straight back: right on every build, and on the
-# experimental one (fex-experimental 0005) two of the five reloads of the stack
-# come from the register, as the IR after the passes shows.
+# x87 floats and the control word stored and loaded straight back: right on
+# every build, and on the experimental one (fex-experimental 0005) two of the
+# five float reloads of the stack and two of its four integer loads come from
+# the register, as the IR after the passes shows.
 $run "$build/fex_x87_store_forward"
-reloads=$($run "$build/fex_x87_store_forward" dump 2>/dev/null | grep -c 'LoadMem FPR, R4, ' || true)
-expected=5
-if [ "$series" = experimental ]; then expected=3; fi
-if [ "$reloads" != "$expected" ]; then
-    echo "x87 store forwarding: $reloads float reloads of the stack, $expected expected" >&2
+ir=$($run "$build/fex_x87_store_forward" dump 2>/dev/null)
+floats=$(printf '%s\n' "$ir" | grep -c 'LoadMem FPR, R4, ' || true)
+integers=$(printf '%s\n' "$ir" | grep -c 'LoadMem GPR, R4, ' || true)
+expected="5 4"
+if [ "$series" = experimental ]; then expected="3 2"; fi
+if [ "$floats $integers" != "$expected" ]; then
+    echo "x87 store forwarding: $floats float and $integers integer loads of the stack, $expected expected" >&2
     exit 1
 fi
-echo "x87 store forwarding: $reloads of 5 float reloads of the stack left"
+echo "x87 store forwarding: $floats of 5 float and $integers of 4 integer loads of the stack left"
 WINE_NX_FEX_DIR="$source_dir" WINE_NX_FEX_CORE_BUILD_DIR="$build" WINE_NX_HOST_CXX="$host_cxx" \
     WINE_NX_HOST_FLAGS="$cross_flags" WINE_NX_RUN="$run" python3 "$horizon_wine/tests/check_fex_cpu_features.py"
