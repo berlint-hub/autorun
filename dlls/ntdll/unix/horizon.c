@@ -540,6 +540,7 @@ struct horizon_fd_queue
 #define HORIZON_REQ_GET_MAPPING_COMMITTED_RANGE 72
 #define HORIZON_REQ_ADD_MAPPING_COMMITTED_RANGE 73
 #define HORIZON_REQ_IS_SAME_MAPPING 74
+#define HORIZON_REQ_LIST_PROCESSES 76
 #define HORIZON_REQ_GET_TOKEN_SID 229
 #define HORIZON_REQ_ALLOCATE_LOCALLY_UNIQUE_ID 250
 #define HORIZON_REQ_OPEN_DIRECTORY 241
@@ -15292,6 +15293,164 @@ done:
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* list_processes: the processes and their threads, as Wine's server lists
+ * them (server/process.c), for NtQuerySystemInformation's process list and so
+ * CreateToolhelp32Snapshot's. Without it every snapshot failed, and MinHook,
+ * which suspends the other threads of the process before it writes a hook,
+ * refused every hook: EchoPatch for F.E.A.R., widescreen fixes and the ASI
+ * loaders built on it did nothing. The root process and each guest child that
+ * still runs, with their threads that have not ended; the root's name from
+ * its PEB's image path (the client keeps what follows the last backslash), a
+ * child's none, as its memory is another context's. */
+struct horizon_list_processes_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned int info_size;
+    int process_count;
+    int total_thread_count;
+    unsigned int total_name_len;
+};
+
+/* Wine's struct process_info. */
+struct horizon_process_info_wire
+{
+    long long start_time;
+    unsigned int name_len;
+    int thread_count;
+    int priority;
+    unsigned int pid;
+    unsigned int parent_pid;
+    unsigned int session_id;
+    int handle_count;
+    int unix_pid;
+};
+
+/* Wine's struct thread_info. */
+struct horizon_thread_info_wire
+{
+    long long start_time;
+    unsigned int tid;
+    int base_priority;
+    int current_priority;
+    int unix_tid;
+    unsigned long long teb;
+    unsigned long long entry_point;
+};
+
+/* The image path of the root process, from its 64-bit PEB: ProcessParameters
+ * at 0x20, and in them ImagePathName at 0x60 (its length) and 0x68 (its
+ * buffer). Nothing when the PEB is not there yet or the string is not sane. */
+static unsigned int horizon_root_image_name( const unsigned short **name )
+{
+    const unsigned char *peb = (const unsigned char *)(uintptr_t)horizon_process_peb, *params;
+    unsigned short length;
+
+    *name = NULL;
+    if (!peb) return 0;
+    memcpy( &params, peb + 0x20, sizeof(params) );
+    if (!params) return 0;
+    memcpy( &length, params + 0x60, sizeof(length) );
+    memcpy( name, params + 0x68, sizeof(*name) );
+    if (!*name || !length || (length & 1) || length > 2048)
+    {
+        *name = NULL;
+        return 0;
+    }
+    return length;
+}
+
+static int horizon_server_handle_list_processes( struct horizon_server_connection *connection,
+                                                 const unsigned char *message )
+{
+    const struct horizon_server_request_header *request = (const void *)message;
+    struct horizon_list_processes_reply reply = {0};
+    struct horizon_server_object *proc, *thread;
+    const unsigned short *root_name;
+    unsigned int root_name_len = horizon_root_image_name( &root_name ), pass, pos;
+    unsigned char *data = NULL;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    /* Sized first, then filled: the root, then each child, in that order. */
+    for (pass = 0; pass < 2; pass++)
+    {
+        pos = 0;
+        proc = NULL;
+        do
+        {
+            unsigned int pid = proc ? proc->process.pid : horizon_server_root_pid;
+            unsigned int name_len = proc ? 0 : root_name_len;
+            struct horizon_process_info_wire *info;
+            int threads = 0;
+
+            if (proc && (proc->process.terminated || proc->process.exiting)) continue;
+            pos = (pos + 7) & ~7u;
+            info = pass ? (struct horizon_process_info_wire *)(data + pos) : NULL;
+            pos += sizeof(*info);
+            if (info && name_len) memcpy( data + pos, root_name, name_len );
+            pos += name_len;
+            pos = (pos + 7) & ~7u;
+            for (thread = horizon_server_threads; thread; thread = thread->thread_next)
+            {
+                const struct horizon_thread_state *state = &thread->thread;
+                unsigned int thread_pid = state->pid ? state->pid : horizon_server_root_pid;
+
+                if (thread_pid != pid || state->is_system || state->terminated) continue;
+                if (pass)
+                {
+                    struct horizon_thread_info_wire *wire = (struct horizon_thread_info_wire *)(data + pos);
+
+                    wire->start_time = state->creation_time;
+                    wire->tid = state->tid;
+                    wire->base_priority = state->base_priority;
+                    wire->current_priority = state->base_priority;
+                    wire->unix_tid = -1;
+                    wire->teb = state->teb;
+                    wire->entry_point = state->entry;
+                }
+                pos += sizeof(struct horizon_thread_info_wire);
+                threads++;
+            }
+            if (info)
+            {
+                info->start_time = proc ? 0 : horizon_process_start_time;
+                info->name_len = name_len;
+                info->thread_count = threads;
+                info->priority = 2; /* PROCESS_PRIOCLASS_NORMAL, as get_process_info says */
+                info->pid = pid;
+                info->parent_pid = proc ? proc->process.ppid : 0;
+                info->session_id = 1;
+                info->unix_pid = -1;
+            }
+            else
+            {
+                reply.process_count++;
+                reply.total_thread_count += threads;
+                reply.total_name_len += name_len;
+            }
+        } while ((proc = proc ? proc->process.next : horizon_server_processes));
+        if (!pass)
+        {
+            reply.info_size = pos;
+            if (pos > request->reply_size)
+            {
+                reply.header.error = HORIZON_STATUS_INFO_LENGTH_MISMATCH;
+                break;
+            }
+            if (!(data = calloc( 1, pos ? pos : 1 )))
+            {
+                reply.header.error = HORIZON_STATUS_NO_MEMORY;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (!reply.header.error) reply.header.reply_size = reply.info_size;
+    pass = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), data,
+                                       reply.header.error ? 0 : reply.info_size );
+    free( data );
+    return pass;
+}
+
 /***********************************************************************
  * Socket bridge: \Device\Afd handles backed by libnx BSD sockets.
  *
@@ -20273,6 +20432,9 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
             break;
         case HORIZON_REQ_GET_NEXT_THREAD:
             status = horizon_server_handle_get_next_thread( connection, message );
+            break;
+        case HORIZON_REQ_LIST_PROCESSES:
+            status = horizon_server_handle_list_processes( connection, message );
             break;
         case HORIZON_REQ_GET_THREAD_TIMES:
             status = horizon_server_handle_get_thread_times( connection, message );
