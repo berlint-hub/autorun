@@ -255,6 +255,7 @@ static void test_catalog(void)
     assert( dxvk_release_newer( DXVK_BACKEND_FEX_CARAFE, "2611-1", "2609-6" ) );
     assert( dxvk_release_newer( DXVK_BACKEND_FEX_CARAFE, "2612-1", "2611-8" ) );
     assert( dxvk_release_newer( DXVK_BACKEND_FEX_EXPERIMENTAL, "2612-1", "2611-8" ) );
+    assert( dxvk_release_newer( DXVK_BACKEND_FEX_EXPERIMENTAL, "2612-2", "2612-1" ) );
     assert( dxvk_release_newer( DXVK_BACKEND_FEX_CARAFE, "2611-1", "" ) );
     assert( !dxvk_release_newer( DXVK_BACKEND_FEX_CARAFE, "2611-1", "2611-1" ) );
     assert( !dxvk_release_newer( DXVK_BACKEND_FEX_CARAFE, "2609-6", "2611-1" ) );
