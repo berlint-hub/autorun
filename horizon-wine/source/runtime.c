@@ -7350,6 +7350,20 @@ int main( int argc, char **argv )
     log_wine_mono();
     log_line( "[INIT] FPSLocker %s (fpslocker)%s", wine_nx_fpslocker ? "on" : "off",
               wine_nx_fpslocker ? ": the frame rate goes to it, its target and display sync come back" : "" );
+#ifdef WINE_NX_MESA_SWITCH
+    /* Said once more here: the lines of when it was chosen come before the
+     * program's own log begins, and a log sent from the card had no word of
+     * which driver drew or whether NVK compressed its images. */
+    {
+        const char *driver = getenv( "MESA_SWITCH_GL_DRIVER" ), *debug = getenv( "NVK_DEBUG" );
+        int zink = driver && !strcmp( driver, "zink" );
+
+        log_line( "[INIT] OpenGL through %s%s", zink ? "Zink on NVK" : "nvc0",
+                  !zink ? "" : debug && strstr( debug, "no_compression" ) ?
+                  "; NVK image compression off (nvk-compression in " CONFIG_FILE " turns it on)" :
+                  "; NVK image compression on (nvk-compression in " CONFIG_FILE ")" );
+    }
+#endif
     log_line( "[INIT] VSync %s (vsync): %s", wine_nx_vsync ? "on" : "off",
               wine_nx_vsync ? "OpenGL and wined3d frames wait for the display's refresh, whatever the game asks"
                             : "OpenGL and wined3d frames go out at once, whatever the game asks" );
