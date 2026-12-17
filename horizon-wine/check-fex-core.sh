@@ -1,6 +1,7 @@
 #!/bin/sh
 # The FEX core checks: the lookup caches, the code buffers, self-modifying code,
-# the faults of POP and the CPU features, on FEX-2612.1 with horizon-2612.patch
+# the faults of POP, x87 floats stored and reloaded and the CPU features, on
+# FEX-2612.1 with horizon-2612.patch
 # (another with WINE_NX_FEX_PATCH, in WINE_NX_FEX_DIR). With
 # WINE_NX_FEX_SERIES=carafe Carafe's series (carafe/dlls/fex) goes on top as
 # carafe/dlls/build-fex.sh puts it, and with WINE_NX_FEX_SERIES=experimental the
@@ -103,7 +104,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cmake -S "$source_dir" -B "$build" -G Ninja "$@
 # externals as part of FEXCore.
 cmake --build "$build" --target FEXCore FEXCore_Base JemallocDummy fmt xxhash cephes_128bit softfloat_3e \
     -j "${WINE_NX_JOBS:-4}"
-for test in fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache; do
+for test in fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward; do
     # shellcheck disable=SC2086 # cross_flags are several words
     "$host_cxx" $cross_flags -std=c++20 -O2 -g -Wall -Wextra -Werror \
         -DARCHITECTURE_arm64=1 -DFEX_DISABLE_TELEMETRY=1 -DFEX_HORIZON_CACHE_TEST \
@@ -130,5 +131,17 @@ for mode in 32 64; do
     $run "$build/fex_lookup_cache" "$mode" fixed wide
     $run "$build/fex_lookup_cache" "$mode" dynamic wide
 done
+# x87 floats stored and loaded straight back: right on every build, and on the
+# experimental one (fex-experimental 0005) two of the five reloads of the stack
+# come from the register, as the IR after the passes shows.
+$run "$build/fex_x87_store_forward"
+reloads=$($run "$build/fex_x87_store_forward" dump 2>/dev/null | grep -c 'LoadMem FPR, R4, ' || true)
+expected=5
+if [ "$series" = experimental ]; then expected=3; fi
+if [ "$reloads" != "$expected" ]; then
+    echo "x87 store forwarding: $reloads float reloads of the stack, $expected expected" >&2
+    exit 1
+fi
+echo "x87 store forwarding: $reloads of 5 float reloads of the stack left"
 WINE_NX_FEX_DIR="$source_dir" WINE_NX_FEX_CORE_BUILD_DIR="$build" WINE_NX_HOST_CXX="$host_cxx" \
     WINE_NX_HOST_FLAGS="$cross_flags" WINE_NX_RUN="$run" python3 "$horizon_wine/tests/check_fex_cpu_features.py"

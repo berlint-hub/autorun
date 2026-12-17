@@ -1,0 +1,207 @@
+Experimental: a float the x87 code stores and loads straight back comes from the register.
+MIT, as the files it changes.
+
+Code built for the x87 rounds a value to single precision by storing it and
+loading it again, FSTP DWORD [ESP+12] then FLD DWORD [ESP+12], over and over
+in Prey's maths (and Doom 3's, the same engine). With x87 reduced precision
+that is a conversion, a 32-bit store, a 32-bit load of the same address and
+a conversion back, and the profiler's samples of Prey's busiest blocks piled
+up on the load, waiting for the store to be forwarded to it on the Cortex-A57.
+A pass after the x87 stack pass gives the load's users the conversion's
+result instead, which is what the store wrote and what the load would read.
+Only within a block, for a 32-bit FPR load of the same base and offset as a
+32-bit FPR store of a conversion to single precision, with nothing between
+them that may write guest memory or a guest register, load anything else or
+leave the block. Checked by horizon-wine/tests/fex_x87_store_forward.cpp.
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index 9eaaee1..57f0953 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -68,6 +68,7 @@ set(SRCS
+   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+   Interface/IR/Passes/RegisterAllocationPass.cpp
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
++  Interface/IR/Passes/X87StoreLoadForwarding.cpp
+   Utils/LongJump.cpp
+   Utils/Telemetry.cpp
+   Utils/Threads.cpp
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+index 5d3bcec..a98c634 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -74,6 +74,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
+   // still be well-formed regardless of the modifications made to it.
+   if (!DisablePasses()) {
+     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
++    InsertPass(CreateX87StoreLoadForwarding());
+     InsertPass(CreateDeadFlagCalculationEliminination());
+   }
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
+index 213967a..c488736 100644
+--- a/FEXCore/Source/Interface/IR/Passes.h
++++ b/FEXCore/Source/Interface/IR/Passes.h
+@@ -14,6 +14,7 @@ class Pass;
+ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination();
+ fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
+ fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
++fextl::unique_ptr<Pass> CreateX87StoreLoadForwarding();
+ 
+ namespace Validation {
+   fextl::unique_ptr<Pass> CreateIRValidation();
+diff --git a/FEXCore/Source/Interface/IR/Passes/X87StoreLoadForwarding.cpp b/FEXCore/Source/Interface/IR/Passes/X87StoreLoadForwarding.cpp
+new file mode 100644
+index 0000000..8d18830
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/X87StoreLoadForwarding.cpp
+@@ -0,0 +1,149 @@
++// SPDX-License-Identifier: MIT
++#include "Interface/IR/IR.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++#include "Interface/IR/Passes.h"
++#include "FEXCore/IR/IR.h"
++#include "FEXCore/Utils/Profiler.h"
++
++// Carafe: a float the x87 code stores and loads straight back is taken from
++// the register it was stored from.
++//
++// Code built for the x87 rounds a value to single precision by storing it to
++// the stack and loading it again: FSTP DWORD [ESP+12] then FLD DWORD [ESP+12],
++// over and over in Prey's and Doom 3's maths. With x87 reduced precision the
++// store is a conversion to single precision and a 32-bit store, and the load a
++// 32-bit load and a conversion back; the load waits for the store to be
++// forwarded to it on the CPU, on the Switch's Cortex-A57 a stall that the
++// profiler's samples pile up on. The value is in a register already: the
++// conversion's result, which is what the store wrote and what the load would
++// read, with nothing else in the register (a scalar conversion clears the rest,
++// as a scalar load does).
++//
++// Only within a block, only a 32-bit FPR load of the same address (the same
++// base, ESP read again by the next instruction, and the same offset) as a
++// 32-bit FPR store of a conversion to single precision, and only with nothing
++// between them that may write guest memory, a guest register or stop the
++// block: another store, a register written, an atomic, a call out of the
++// translated code, a system call or a branch end the candidate, and so does
++// any other load, in case it faults and the handler writes the memory before
++// the code goes on.
++// The thread reads its own store whatever other threads do, so the memory
++// model does not care.
++
++namespace FEXCore::IR {
++namespace {
++  class X87StoreLoadForwarding final : public Pass {
++  public:
++    void Run(IREmitter* IREmit) override;
++  };
++
++  // What may come between the store and the load: ops that touch no guest
++  // memory, write no guest register and stay in the block. Every op without
++  // side effects does; of those with them, the markers and the flags. A
++  // register written in between ends the candidate, so a base read again
++  // from the register file (LoadRegister, see SameAddress) is the one the
++  // store used.
++  bool KeepsCandidate(IROps Op) {
++    switch (Op) {
++    case OP_DUMMY:
++    case OP_GUESTOPCODE:
++    case OP_INLINECONSTANT:
++    case OP_INLINEENTRYPOINTOFFSET:
++    case OP_INVALIDATEFLAGS:
++    case OP_STOREPF:
++    case OP_STOREAF:
++    case OP_STORENZCV: return true;
++    default: return !HasSideEffects(Op);
++    }
++  }
++
++  // The same base: the same node, or the same guest register read twice
++  // (each instruction reads ESP again) with no register written between.
++  bool SameAddress(const IRListView& IR, OrderedNodeWrapper A, OrderedNodeWrapper B) {
++    if (A == B) {
++      return true;
++    }
++    if (A.IsInvalid() || B.IsInvalid()) {
++      return false;
++    }
++    const auto* OpA = IR.GetOp<IROp_Header>(A);
++    const auto* OpB = IR.GetOp<IROp_Header>(B);
++    if (OpA->Op != OP_LOADREGISTER || OpB->Op != OP_LOADREGISTER || OpA->Size != OpB->Size) {
++      return false;
++    }
++    const auto* RegA = OpA->C<IROp_LoadRegister>();
++    const auto* RegB = OpB->C<IROp_LoadRegister>();
++    return RegA->Reg == RegB->Reg && RegA->Class == RegB->Class;
++  }
++
++  // A constant offset, as the x87 code's [ESP+12] has it: an inline
++  // constant, which each instruction makes its own.
++  bool OffsetValue(const IRListView& IR, OrderedNodeWrapper Offset, uint64_t* Value) {
++    const auto* Op = IR.GetOp<IROp_Header>(Offset);
++    if (Op->Op == OP_INLINECONSTANT) {
++      *Value = Op->C<IROp_InlineConstant>()->Constant;
++      return true;
++    }
++    if (Op->Op == OP_CONSTANT) {
++      *Value = Op->C<IROp_Constant>()->Constant;
++      return true;
++    }
++    return false;
++  }
++
++  bool SameOffset(const IRListView& IR, OrderedNodeWrapper A, OrderedNodeWrapper B) {
++    if (A == B) {
++      return true;
++    }
++    if (A.IsInvalid() || B.IsInvalid()) {
++      return false;
++    }
++    uint64_t ValueA, ValueB;
++    return OffsetValue(IR, A, &ValueA) && OffsetValue(IR, B, &ValueB) && ValueA == ValueB;
++  }
++
++  void X87StoreLoadForwarding::Run(IREmitter* IREmit) {
++    FEXCORE_PROFILE_SCOPED("PassManager::X87StoreLoadForwarding");
++
++    auto CurrentIR = IREmit->ViewIR();
++    for (auto [Block, _] : CurrentIR.GetBlocks()) {
++      const IROp_StoreMem* Store = nullptr;
++
++      for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
++        if (IROp->Op == OP_STOREMEM) {
++          auto Op = IROp->C<IROp_StoreMem>();
++          auto Value = CurrentIR.GetOp<IROp_Header>(Op->Value);
++          Store = nullptr;
++          if (Op->Class == RegClass::FPR && IROp->Size == OpSize::i32Bit && Value->Op == OP_FLOAT_FTOF &&
++              Value->Size == OpSize::i32Bit) {
++            Store = Op;
++          }
++          continue;
++        }
++
++        if (IROp->Op == OP_LOADMEM && Store) {
++          auto Op = IROp->C<IROp_LoadMem>();
++          if (Op->Class == RegClass::FPR && IROp->Size == OpSize::i32Bit && SameAddress(CurrentIR, Op->Addr, Store->Addr) &&
++              SameOffset(CurrentIR, Op->Offset, Store->Offset) && Op->OffsetType == Store->OffsetType &&
++              Op->OffsetScale == Store->OffsetScale) {
++            IREmit->ReplaceUsesWithAfter(CodeNode, CurrentIR.GetNode(Store->Value), CurrentIR.at(CodeNode));
++            IREmit->Remove(CodeNode);
++          }
++          // Forwarded or not, the next load waits for another store.
++          Store = nullptr;
++          continue;
++        }
++
++        if (!KeepsCandidate(IROp->Op)) {
++          Store = nullptr;
++        }
++      }
++    }
++  }
++} // namespace
++
++fextl::unique_ptr<Pass> CreateX87StoreLoadForwarding() {
++  return fextl::make_unique<X87StoreLoadForwarding>();
++}
++} // namespace FEXCore::IR
