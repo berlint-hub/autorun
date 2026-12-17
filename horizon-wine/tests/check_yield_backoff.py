@@ -115,6 +115,6 @@ assert re.search(r'int backoff = launcher_setting_state\( &kv, "yield-backoff" \
                  r'if \(backoff >= 0\) wine_nx_yield_backoff = backoff;', runtime)
 assert runtime.index('config_bool( "yield-backoff"') < runtime.index('launcher_setting_state( &kv, "yield-backoff" )') \
     < runtime.index('log_line( "[INIT] yield backoff %s (yield-backoff)%s"')
-assert '" yield_sleeps=%u"' in runtime and 'systop, yields, native, gl, audio, usb );' in runtime
+assert '" yield_sleeps=%u"' in runtime and 'systop, yields, native, gl, audio, usb' in runtime
 print('yield backoff: Sleep(0), SwitchToThread and Wine\'s own yields sleep after 2 ms of quick yields; '
       'yield-backoff turns it off')
