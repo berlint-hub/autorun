@@ -626,6 +626,7 @@ target_link_libraries(autorun-game-forwarder PRIVATE nx)
 
 add_executable(wine-nx-runtime
     source/runtime.c
+    source/home_flush.c
     source/runtime_symbols.c
     source/dxvk_releases.c
     source/fex_build.c
@@ -1047,6 +1048,11 @@ if(WINE_NX_MESA_SWITCH_DIR)
     # The log says which thread pools Mesa starts and how large (source/carafe_mesa.c).
     target_sources(wine-nx-runtime PRIVATE source/carafe_mesa.c)
     target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=util_queue_init)
+    # What Mesa's shader cache still has to write, waited for before its
+    # workers end (source/mesa_cache_queue.c, from qret/autorun).
+    target_sources(wine-nx-runtime PRIVATE source/mesa_cache_queue.c)
+    target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=disk_cache_put -Wl,--wrap=util_queue_add_job
+        -Wl,--wrap=foz_write_entry)
     # How long the program's thread hands its OpenGL calls to Mesa's GL thread
     # or waits for it, for the [FRAMES] line (carafe_mesa.c, frame_pacing.c).
     target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=_mesa_glthread_flush_batch

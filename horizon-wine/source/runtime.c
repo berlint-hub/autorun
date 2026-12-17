@@ -51,6 +51,7 @@
 #include "touch_loupe.h"
 #include "std_stream_lines.h"
 #include "thread_profile.h"
+#include "home_flush.h"
 #include "saltynx.h"
 #include "dxvk_releases.h"
 #include "horizon_dlls.h"
@@ -873,6 +874,15 @@ int wine_nx_render_width, wine_nx_render_height;
  * opengl32 kept them in batches (dlls/opengl32/private.h), for a game the
  * batches would not suit. On unless set off. */
 static int runtime_gl_batch_off;
+/* cs-wait-slices=0 in the game's settings: a critical section's wait sleeps
+ * its 5 s whole again, as before, when its flag was given and no wake came
+ * (dlls/ntdll/unix/horizon_cs_wait.h, horizon_cs_wait_slices; DmC's 5 s
+ * pauses, from qret/autorun c51fec67). On by default. */
+static int runtime_cs_wait_slices = 1;
+extern int horizon_cs_wait_slices;
+/* home-flush in settings.json: closing a program from the HOME menu writes out
+ * what is held for the card first (home_flush.c, from qret/autorun da922403). */
+static int runtime_home_flush = 1;
 
 /* What a program is told of memory, in MB, 0 for what it is told without
  * (video-memory and memory in its settings, launcher_settings.h): Wine's unix
@@ -2545,6 +2555,12 @@ static void runtime_report_interpreter(void)
          * buffers and translated code. Under a 32-bit address space it is only
          * the heap region (1 GiB, or 2 GiB without the alias region). Free is
          * what malloc holds unused plus what it has not taken from the heap. */
+        /* Mesa's shader cache: given to keep and not written yet
+         * (mesa_cache_queue.c), only while there is either. */
+        extern int wine_nx_mesa_cache_progress( char *buffer, size_t size ) __attribute__((weak));
+        char vk[96] = "";
+
+        if (&wine_nx_mesa_cache_progress) wine_nx_mesa_cache_progress( vk + strlen( vk ), sizeof(vk) - strlen( vk ) );
         struct mallinfo heap = mallinfo();
         extern char *fake_heap_start, *fake_heap_end;
         unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
@@ -2558,7 +2574,7 @@ static void runtime_report_interpreter(void)
                   "sd_writes=%u sd_write_ms=%llu writes_held=%u writes_behind=%u sd_stats=%u stat_hits=%u stat_refills=%u kept_opens=%u fstat_hits=%u "
                   "flushes=%u/%u/%u/%u/%u closes_later=%u/%u truncs_later=%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
-                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s",
+                  "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s%s",
                   (unsigned long long)(armTicksToNs( now - start ) / 1000000000ull), reads, read_ms,
                   &wine_nx_file_read_bytes
                       ? __atomic_load_n( &wine_nx_file_read_bytes, __ATOMIC_RELAXED ) >> 20 : 0,
@@ -2580,7 +2596,7 @@ static void runtime_report_interpreter(void)
                   __atomic_load_n( &wine_nx_sd_parked_taken, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_truncs_later, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
-                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, yields, native, gl, audio, usb );
+                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, yields, native, gl, audio, usb, vk );
         {
             extern void wine_nx_thread_report( void );
             extern void horizon_memory_pool_stats( char *buffer, size_t size );
@@ -5749,7 +5765,12 @@ static int clear_heap_attributes( void )
  * still refuse to clean up. */
 static int leave_cleanly( void )
 {
-    int left = memory_left_behind( 0 ), after;
+    int left, after;
+
+    /* Its threads hold heap pages, and the next program must not find the
+     * exit held. */
+    wine_nx_home_flush_stop( "leaving" );
+    left = memory_left_behind( 0 );
 
     wine_nx_saltynx_stop();
     wine_nx_runtime_log_flush();
@@ -6108,9 +6129,80 @@ static void run_components_first( char *target, size_t size )
     runtime_components_run = 1;
 }
 
+/***********************************************************************
+ * Closing from the HOME menu (home_flush.c)
+ */
+static void home_flush_log( const char *line )
+{
+    log_line( "%s", line );
+}
+
+/* Bounded, as everything on that way: a thread stopped with the log's lock
+ * holds it for good. */
+static void home_flush_log_flush( void )
+{
+    if (!log_lock_bounded()) return;
+    if (log_file) fflush( log_file );
+    if (game_log_file) fflush( game_log_file );
+    pthread_mutex_unlock( &log_mutex );
+}
+
+/* Once nothing starts the process again before the program: an application's
+ * only, the album's HOME button being another matter. */
+static void runtime_home_flush_start( void )
+{
+    static const struct home_flush_hooks hooks = { home_flush_log, home_flush_log_flush };
+
+    if (!runtime_home_flush || appletGetAppletType() != AppletType_Application) return;
+    if (wine_nx_home_flush_start( &hooks, HOME_FLUSH_BUDGET_MS ))
+        log_line( "[HOME] watching for a close from the HOME menu: what is held goes to the card first (home-flush)" );
+}
+
+/* mesa_cache_queue.c: what Mesa's shader cache still has to write. */
+extern int wine_nx_mesa_cache_write_out __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_puts __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_failed __attribute__((weak));
+extern int wine_nx_mesa_cache_stalled __attribute__((weak));
+extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms ) __attribute__((weak));
+#define RUNTIME_MESA_CACHE_DRAIN_MS 15000
+
+/* The shaders Mesa's cache queue still holds, written to the card before its
+ * workers are ended and the queue with them: they are the next run's
+ * (mesa_cache_queue.c, from qret/autorun ed312528). The program's threads are
+ * gone, so the disk$ workers have the cores; a few seconds at most. */
+static void write_out_mesa_cache( void )
+{
+    unsigned int waited, left, given;
+
+    if (!&wine_nx_mesa_cache_drain) return;
+    given = __atomic_load_n( &wine_nx_mesa_cache_puts, __ATOMIC_RELAXED );
+    left = wine_nx_mesa_cache_drain( RUNTIME_MESA_CACHE_DRAIN_MS, &waited );
+    if (!wine_nx_mesa_cache_write_out)
+    {
+        if (left)
+            log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued, left to Mesa's "
+                         "workers being ended (shader-cache-written-at-exit off, as before)", left, given );
+        return;
+    }
+    if (!waited)
+        log_flushed( "[MESA] shader cache: all %u shader(s) given to it written before the exit (%u of them there "
+                     "already or refused)", given, __atomic_load_n( &wine_nx_mesa_cache_failed, __ATOMIC_RELAXED ) );
+    else if (!left)
+        log_flushed( "[MESA] shader cache: the last of the %u shader(s) given to it written in %u ms before Mesa's "
+                     "workers end (shader-cache-written-at-exit)", given, waited );
+    else
+        log_flushed( "[MESA] shader cache: %u of the %u shader(s) given to it still queued after %u ms%s; Mesa's "
+                     "workers end without them (shader-cache-written-at-exit)", left, given, waited,
+                     &wine_nx_mesa_cache_stalled && wine_nx_mesa_cache_stalled ?
+                     ", none written in the last 3 s -- Mesa's workers are not writing" : "" );
+}
+
 static int return_to_launcher( void )
 {
     int i, still_lent = 0;
+
+    /* A close from HOME from here on leaves Mesa's queue to this way out. */
+    wine_nx_home_flush_quitting();
 
     __atomic_store_n( &wine_nx_overlay_poll_armed, 0, __ATOMIC_RELEASE );
     /* The log's flusher and the stall watch end first. Every 100 ms the flusher
@@ -6164,7 +6256,9 @@ static int return_to_launcher( void )
     }
 #endif
     release_thread_local_pages();
-    /* Mesa's worker threads outlive the program that made work for them. */
+    /* Mesa's worker threads outlive the program that made work for them;
+     * their shader cache's queue is written out first. */
+    write_out_mesa_cache();
     run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
     /* A thread that has unregistered is not finished: it still runs its own
@@ -6245,6 +6339,9 @@ static int return_to_launcher( void )
         if (&wine_nx_mesa_log_copy) wine_nx_mesa_log_copy( NULL );
     }
     /* Bounded, as a session a thread still waits in may not close. */
+    /* After everything above has been written: a close from HOME until here
+     * still writes out first. Its threads end before the pages are counted. */
+    wine_nx_home_flush_stop( "the program ended" );
     run_closing_step( close_sockets, 3, "closing the sockets" );
     stop_log_flusher();
 #ifdef WINE_NX_SWAP_POC
@@ -6795,6 +6892,17 @@ int main( int argc, char **argv )
     runtime_loader_anyway = config_bool( "hand-the-process-back-anyway", 0, "loader-anyway.txt", 0 );
     runtime_reopen_launcher = config_bool( "reopen-the-launcher-on-exit", 1, "reload-launcher.txt", 0 );
     runtime_dxvk_on_add = wine_nx_config_bool( &runtime_config, "dxvk-for-new-games", 1 );
+    runtime_home_flush = wine_nx_config_bool( &runtime_config, "home-flush", 1 );
+    log_line( "[INIT] a game closed from the HOME menu %s (home-flush)",
+              runtime_home_flush ? "first writes out what is held for the card, 3 s at most"
+                                 : "is ended where it stands, as before" );
+    if (&wine_nx_mesa_cache_write_out)
+    {
+        wine_nx_mesa_cache_write_out = wine_nx_config_bool( &runtime_config, "shader-cache-written-at-exit", 1 );
+        log_line( "[INIT] Mesa's shader cache queue %s (shader-cache-written-at-exit)",
+                  wine_nx_mesa_cache_write_out ? "written to the card before Mesa's workers end at the exit"
+                                               : "left to Mesa's workers being ended at the exit, as before" );
+    }
     wine_nx_swkbd_auto_enabled = config_bool( "keyboard-on-text-focus", 1, "no-swkbd-auto.txt", 1 );
     log_line( "[INIT] on-screen keyboard opens on text focus: %s", wine_nx_swkbd_auto_enabled ? "yes" : "no" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
@@ -7098,6 +7206,7 @@ int main( int argc, char **argv )
         wine_nx_gl_old_extensions = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_batch_off = 0;
+        runtime_cs_wait_slices = 1;
         wine_nx_auto_refresh = 0;
         wine_nx_low_latency = 1;
         wine_nx_vsync = 1;
@@ -7118,6 +7227,7 @@ int main( int argc, char **argv )
                 wine_nx_render_width = wine_nx_render_height = 0;
             wine_nx_vsync = settings.vsync;
             runtime_gl_batch_off = launcher_setting_state( &kv, "gl-batch" ) == 0;
+            if (launcher_setting_state( &kv, "cs-wait-slices" ) == 0) runtime_cs_wait_slices = 0;
             runtime_video_memory_mb = settings.video_memory_mb;
             runtime_memory_mb = settings.memory_mb;
             if (settings.mode_emulation) wine_nx_emulate_modeset = settings.mode_emulation > 0;
@@ -7294,6 +7404,14 @@ int main( int argc, char **argv )
     runtime_boost_thread_limit();
     runtime_choose_locale( runtime_language );
     log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
+    /* Only now, for the game: the launcher's waits are left as they were. */
+    horizon_cs_wait_slices = runtime_cs_wait_slices;
+    log_line( "[INIT] a critical section's wait (cs-wait-slices): %s",
+              runtime_cs_wait_slices
+                  ? "on: looked at every 50 ms, and a section given without a wake is taken within 50 ms, not after "
+                    "5 s; a [CSWAIT] line says it, cs-wait-slices=0 in the game's settings turns it off"
+                  : "off: a section given without a wake is taken after 5 s, as before; a [CSWAIT] line still says "
+                    "it (cs-wait-slices=0)" );
     log_line( "[SYNC] server threads: %s",
               !horizon_server_pool_wanted ? "one for each of the program's threads"
               : horizon_fast_sync_enabled ? "shared (server-pool)"
@@ -7523,6 +7641,8 @@ int main( int argc, char **argv )
     log_line( "[INIT] Wine paths/unix bridge ready" );
     virtual_init();
     log_line( "[INIT] virtual memory ready" );
+    /* After the last restart for the layout above. */
+    runtime_home_flush_start();
     server_init_process( virtual_alloc_first_thread_data() );
     log_line( "[INIT] server process initialized" );
 

@@ -77,6 +77,7 @@ extern int horizon_server_receive_fd( unsigned int *handle );
  * file, which the client keeps for the handle and never closes. */
 #define HORIZON_FD_LENT 2
 extern int horizon_fast_sync_enabled;
+extern int horizon_cs_wait_slices;  /* sync.c, horizon_cs_wait.h */
 extern int horizon_server_pool_wanted;
 extern int horizon_server_profile_enabled;
 extern int horizon_server_sync_call( unsigned int tid, const void *request, const void *data,
