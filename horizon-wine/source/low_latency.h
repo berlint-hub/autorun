@@ -255,6 +255,19 @@ static inline void low_latency_vsync( struct low_latency *ll, int64_t t )
  * behind when it was queued behind another the screen had yet to show. Returns
  * whether it waited for a refresh behind that one: no refresh came between, to
  * show the other, before it was ready. */
+/* The frames the program's thread may have handed over and the GPU not yet
+ * finished before it waits: one on the GPU and one after it. Direct3D's count
+ * from its present, while DXVK's or wined3d's command stream still records them
+ * on a thread of its own, so they get one more unless the GPU is what holds the
+ * frames back (frames queued back to back): with two, the program's thread and
+ * that stream took turns instead of working side by side (Prince of Persia
+ * through DXVK: the game's thread waited here 25 to 50% of the time with the GPU
+ * 40% busy, 47 to 53 FPS where it makes 60 without low latency). */
+static inline unsigned int low_latency_most_in_flight( const struct low_latency *ll, int present )
+{
+    return present && ll->back_to_back < LOW_LATENCY_GPU_BOUND ? 3u : 2u;
+}
+
 static inline int low_latency_ready( struct low_latency *ll, int64_t queued, int64_t t, int behind )
 {
     int64_t period = ll->period, slack, error, deviation, step, limit, at;

@@ -323,12 +323,14 @@ static void ll_pace( int64_t handed, int on, int present, int stride )
         ll_pending[ll_pending_head++ % LOW_LATENCY_PENDING] = handed;
         if (ll.period) ll.presents++;
     }
-    /* The GPU: one frame to do after the one it is on, at most. */
-    if (ll_in_flight() >= 2)
+    /* The GPU: one frame to do after the one it is on, at most, and for
+     * Direct3D one more in its command stream. */
+    if (ll_in_flight() >= low_latency_most_in_flight( &ll, present ))
     {
         int64_t limit = handed + LOW_LATENCY_GPU_WAIT * (ll.period ? ll.period : 20 * ll.ms);
+        unsigned int most = low_latency_most_in_flight( &ll, present );
 
-        while (ll_in_flight() >= 2)
+        while (ll_in_flight() >= most)
         {
             int64_t left = limit - (int64_t)armGetSystemTick();
 
