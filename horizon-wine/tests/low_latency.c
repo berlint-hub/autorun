@@ -140,9 +140,10 @@ static void simulate( const struct program *prog, struct low_latency *ll, struct
             count++;
         }
         /* With low latency the program's thread waits, after handing a frame
-         * over, while the GPU has two to do (source/low_latency.c). */
+         * over, while the GPU has two to do, three for Direct3D's counted from
+         * its present (source/low_latency.c). */
         t = handed;
-        while (prog->on && (gpu_frames = in_flight( i, t, &first_in_flight, prog->present )) >= 2)
+        while (prog->on && (gpu_frames = in_flight( i, t, &first_in_flight, prog->present )) >= low_latency_most_in_flight( ll, prog->present ))
             t = ready[first_in_flight];
         gpu_frames = in_flight( i, t, &first_in_flight, prog->present );
         /* Direct3D's frames, as the console hears of them queued. */
@@ -608,6 +609,23 @@ static void test_d3d_gpu_bound(void)
     assert( on.late <= on.frames / 50 );
 }
 
+/* Prince of Persia through DXVK: the game's thread 13 ms a frame, DXVK's
+ * command stream and its present 14 more before the frame reaches the queue, the GPU 7. The
+ * program's thread works on the next frame while the stream records this one;
+ * with only two frames counted as the GPU's from the present it waited for the
+ * stream each frame and a refresh went by without a new frame, 47 to 53 FPS. */
+static void test_d3d_command_stream(void)
+{
+    struct program prog = { .cpu = 13 * MS, .lag = 14 * MS, .gpu = 7 * MS, .noise = MS, .wake = MS / 5,
+                            .period = P60, .images = 3, .present = 1 };
+    struct low_latency ll;
+    struct run off, on;
+
+    compare( "Direct3D, a busy stream", prog, &off, &on, &ll );
+    assert( on.repeats <= off.repeats + on.frames / 100 );
+    assert( on.latency <= off.latency + 1 );
+}
+
 /* About as slow as the screen, and uneven (the program's thread 12 ms, up to
  * 8 more): held back, frames that take longer than their turn leave the
  * screen without a new one at a refresh, where without low latency the queue
@@ -951,6 +969,7 @@ int main( void )
     test_rate_change();
     test_d3d();
     test_d3d_gpu_bound();
+    test_d3d_command_stream();
     test_frame_pairs();
     puts( "low_latency: ok" );
     return 0;
