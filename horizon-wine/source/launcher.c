@@ -54,6 +54,7 @@
 #include "launcher_dxvk.h"
 #include "launcher_game_settings.h"
 #include "launcher_text_edit.h"
+#include "ai_edit.h"
 #include "autorun_install.h"
 #include "steamgriddb.h"
 #include "dxvk_releases.h"
@@ -1937,6 +1938,32 @@ static int artwork_installed( struct program *p, enum steamgriddb_kind kind )
     return file_exists( sibling );
 }
 
+/* The text editor's "Change with AI": the key, the model and the service from
+ * the look file (ai-key, ai-model, ai-url), and a key asked for when none is
+ * set, kept there. */
+static int text_edit_ai_ask_key( void *data, char *key, size_t size )
+{
+    struct launcher *l = data;
+
+    key[0] = 0;
+    if (!launcher_platform_prompt( "AI API key (from openrouter.ai)", "", key, size ) || !key[0]) return 0;
+    launcher_kv_set( &l->look, "ai-key", key );
+    save_look( l );
+    return 1;
+}
+
+static void text_edit_ai_config( struct launcher *l )
+{
+    char key[256] = "", model[160] = "", url[300] = "";
+    struct launcher_text_edit_ai ai;
+
+    launcher_kv_get( &l->look, "ai-key", key, sizeof(key) );
+    launcher_kv_get( &l->look, "ai-model", model, sizeof(model) );
+    launcher_kv_get( &l->look, "ai-url", url, sizeof(url) );
+    ai = (struct launcher_text_edit_ai){ url, key, model, text_edit_ai_ask_key, l };
+    launcher_text_edit_set_ai( &ai );
+}
+
 static int artwork_key( struct launcher *l, char *key, size_t size )
 {
     key[0] = 0;
@@ -3202,6 +3229,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
             if (action != UI_ACTION_CHOOSE) break;
             if (!file_browser_from( l, dir, BROWSE_TEXT, "Edit a text file", picked, sizeof(picked) )) break;
+            text_edit_ai_config( l );
             launcher_text_edit( ui, picked, file_name( picked ) );
             break;
         }
@@ -3943,7 +3971,7 @@ enum settings_row
     SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS, SET_PICTURE, SET_MODE_EMULATION,
     SET_AUTO_AUDIO_PROFILE, SET_HEADPHONE_CROSSFEED, SET_HANDHELD_SPEAKER,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
-    SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
+    SET_AI_KEY, SET_AI_MODEL, SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
 #ifdef WINE_NX_SWAP_POC
     SET_SWAP_SIZE,
 #endif
@@ -4150,6 +4178,8 @@ static void settings_menu( struct launcher *l )
             [SET_HANDHELD_SPEAKER] = SET_SECTION_DEFAULTS,
             [SET_STEAMGRIDDB] = SET_SECTION_ARTWORK,
             [SET_DOWNLOAD_COVERS] = SET_SECTION_ARTWORK,
+            [SET_AI_KEY] = SET_SECTION_SYSTEM,
+            [SET_AI_MODEL] = SET_SECTION_SYSTEM,
             [SET_REOPEN] = SET_SECTION_SYSTEM,
             [SET_DLLS] = SET_SECTION_SYSTEM,
             [SET_UPDATE] = SET_SECTION_SYSTEM,
@@ -4254,6 +4284,20 @@ static void settings_menu( struct launcher *l )
         rows[SET_DOWNLOAD_COVERS].help = "Fill missing icons, covers and backgrounds. Existing artwork is kept.";
         rows[SET_DOWNLOAD_COVERS].kind = UI_ROW_ACTION;
         rows[SET_DOWNLOAD_COVERS].adjustable = 0;
+        snprintf( rows[SET_AI_KEY].label, sizeof(rows[0].label), "AI API key" );
+        snprintf( rows[SET_AI_KEY].value, sizeof(rows[0].value), "%s",
+                  launcher_kv_get( &l->look, "ai-key", path, sizeof(path) ) && path[0] ? "Configured" : "Not set" );
+        rows[SET_AI_KEY].help = "For Change the file with AI in the text editor (Y on a line): an OpenRouter key "
+                                "from openrouter.ai, or another OpenAI-style service's with ai-url in the "
+                                "launcher's look file. The file and what you ask go to that service.";
+        rows[SET_AI_KEY].adjustable = 0;
+        snprintf( rows[SET_AI_MODEL].label, sizeof(rows[0].label), "AI model" );
+        if (!launcher_kv_get( &l->look, "ai-model", path, sizeof(path) ) || !path[0])
+            snprintf( path, sizeof(path), "%s", AI_EDIT_DEFAULT_MODEL );
+        snprintf( rows[SET_AI_MODEL].value, sizeof(rows[0].value), "%s", path );
+        rows[SET_AI_MODEL].help = "The model the text editor asks. openrouter/free picks one of OpenRouter's free "
+                                  "models; a name such as google/gemma-4-31b-it:free asks that one.";
+        rows[SET_AI_MODEL].adjustable = 0;
         {
             int tone;
 
@@ -4375,6 +4419,30 @@ static void settings_menu( struct launcher *l )
             launcher_kv_get( &l->look, "steamgriddb-key", key, sizeof(key) );
             if (action == UI_ACTION_CHOOSE && launcher_platform_prompt( "SteamGridDB API key (blank removes)", key, key, sizeof(key) ))
                 launcher_kv_set( &l->look, "steamgriddb-key", key[0] ? key : NULL );
+            break;
+        }
+        case SET_AI_KEY:
+        {
+            char key[256] = "";
+            launcher_kv_get( &l->look, "ai-key", key, sizeof(key) );
+            if (action == UI_ACTION_CHOOSE && launcher_platform_prompt( "AI API key (blank removes)", key, key, sizeof(key) ))
+            {
+                launcher_kv_set( &l->look, "ai-key", key[0] ? key : NULL );
+                save_look( l );
+            }
+            break;
+        }
+        case SET_AI_MODEL:
+        {
+            char model[160] = "";
+            if (!launcher_kv_get( &l->look, "ai-model", model, sizeof(model) ) || !model[0])
+                snprintf( model, sizeof(model), "%s", AI_EDIT_DEFAULT_MODEL );
+            if (action == UI_ACTION_CHOOSE &&
+                launcher_platform_prompt( "AI model (blank: openrouter/free)", model, model, sizeof(model) ))
+            {
+                launcher_kv_set( &l->look, "ai-model", model[0] && strcmp( model, AI_EDIT_DEFAULT_MODEL ) ? model : NULL );
+                save_look( l );
+            }
             break;
         }
         case SET_DOWNLOAD_COVERS:
