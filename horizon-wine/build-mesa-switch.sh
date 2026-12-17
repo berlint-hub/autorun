@@ -34,7 +34,11 @@
 # nvc0's and NVK's samplers take the program's texture filtering settings
 # (forced anisotropy, no trilinear optimization, a negative LOD bias clamped to
 # 0) from NOUVEAU_SWITCH_TEX_ANISO, NOUVEAU_SWITCH_TEX_HQ and
-# NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS (runtime.c).
+# NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS (runtime.c). And Zink flushes only what
+# was written to a buffer, in ranges clamped to the end of their memory: the
+# whole object (to the end of its slab, for one past its start) was before,
+# and on the Switch's cached memory each flushed byte is a CPU cache line
+# cleaned, half of the driver thread's time in Prey.
 #
 # One option differs from the image's recipe: Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -46,7 +50,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=bed92db05ad4a775c737bd0aff9cd822a011fd6d
+commit=1c156cbcca6e37ee88c5bf66389b02b25a0ba2d5
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
