@@ -18,6 +18,8 @@
 #include "launcher.h"
 #include "launcher_text.h"
 #include "launcher_text_edit.h"
+#include "ai_edit.h"
+#include "ai_edit_core.h"
 
 #define TEXT_EDIT_MAX_SIZE  (2u << 20)
 #define TEXT_EDIT_MAX_LINES 8000
@@ -114,6 +116,28 @@ static int write_file( const char *path, const unsigned char *data, size_t size 
     return 1;
 }
 
+/* Before a file the AI changed is saved: the file as it is on the card, beside
+ * it as name.bak, so that what a model got wrong can be taken back. */
+static int backup_file( const char *path )
+{
+    unsigned char *data;
+    char backup[600];
+    size_t size = 0;
+    int too_big, ok;
+    FILE *file;
+
+    if ((size_t)snprintf( backup, sizeof(backup), "%s.bak", path ) >= sizeof(backup)) return 0;
+    if (!(data = read_file( path, &size, &too_big ))) return 0;
+    ok = (file = fopen( backup, "wb" )) != NULL;
+    if (ok)
+    {
+        ok = fwrite( data, 1, size, file ) == size;
+        ok &= !fclose( file );
+    }
+    free( data );
+    return ok;
+}
+
 /* Text for a row: cut to size at the end of a character, with tabs as spaces
  * (the font has no glyph for them). */
 static void display( char *out, size_t size, const char *text, size_t len )
@@ -193,12 +217,239 @@ static int edit_line( struct ui *ui, struct launcher_text *text, int index, int 
     return launcher_text_set( text, index, edited );
 }
 
-static int line_menu( struct ui *ui, struct launcher_text *text, int *selection )
+/***********************************************************************
+ * Change with AI (ai_edit.c)
+ */
+static struct launcher_text_edit_ai text_edit_ai;
+/* The file open now was changed by the AI: saved with a backup. */
+static int text_edit_ai_used;
+static char text_edit_ai_key[256], text_edit_ai_url[300], text_edit_ai_model[160];
+
+void launcher_text_edit_set_ai( const struct launcher_text_edit_ai *ai )
+{
+    memset( &text_edit_ai, 0, sizeof(text_edit_ai) );
+    if (!ai) return;
+    snprintf( text_edit_ai_key, sizeof(text_edit_ai_key), "%s", ai->key ? ai->key : "" );
+    snprintf( text_edit_ai_url, sizeof(text_edit_ai_url), "%s", ai->url ? ai->url : "" );
+    snprintf( text_edit_ai_model, sizeof(text_edit_ai_model), "%s", ai->model ? ai->model : "" );
+    text_edit_ai = *ai;
+    text_edit_ai.key = text_edit_ai_key;
+    text_edit_ai.url = text_edit_ai_url;
+    text_edit_ai.model = text_edit_ai_model;
+}
+
+struct ai_job
+{
+    struct ai_edit_config config;
+    const char *name, *file, *request;
+    char *answer;
+    char message[300];
+    enum ai_edit_result result;
+    SDL_atomic_t done, cancel;
+};
+
+static int ai_job_cancelled( void *data )
+{
+    return SDL_AtomicGet( &((struct ai_job *)data)->cancel );
+}
+
+static int ai_worker( void *data )
+{
+    struct ai_job *job = data;
+
+    job->result = ai_edit_ask( &job->config, job->name, job->file, job->request, &job->answer, job->message,
+                               sizeof(job->message), ai_job_cancelled, job );
+    SDL_AtomicSet( &job->done, 1 );
+    return 0;
+}
+
+/* A line for the summary of changes: cut short, tabs as spaces. */
+static void ai_short( char *out, size_t size, const char *line )
+{
+    char shown[60];
+
+    display( shown, sizeof(shown), line, strlen( line ) );
+    snprintf( out, size, "%s%s", shown, strlen( line ) >= sizeof(shown) - 1 ? "..." : "" );
+}
+
+/* The file's lines and the answer's, the changes between them shown, and put
+ * in on A. Returns 1 when the file in memory changed. */
+static int ai_apply( struct ui *ui, struct launcher_text *text, const char *name, char **lines, int count )
+{
+    static const struct ui_hint hints[] = { { UI_A, "Apply" }, { UI_B, "Cancel" } };
+    struct ai_edit *edits;
+    char summary[1600], old_shown[80], new_shown[80];
+    size_t used = 0;
+    int n, i, shown = 0;
+
+    n = ai_edit_diff( (const char *const *)text->lines, text->count, (const char *const *)lines, count, &edits );
+    if (n < 0)
+    {
+        ui_message( ui, "Change with AI", "There is not enough memory to compare the file with the answer." );
+        return 0;
+    }
+    if (!n)
+    {
+        free( edits );
+        ui_message( ui, "Change with AI", "The AI changed nothing in the file. Ask again in other words." );
+        return 0;
+    }
+    used += snprintf( summary + used, sizeof(summary) - used, "%d line(s) of %s change:\n", n, name );
+    for (i = 0; i < n && shown < 8 && used < sizeof(summary) - 200; i++, shown++)
+    {
+        const struct ai_edit *e = &edits[i];
+
+        if (e->kind == AI_EDIT_CHANGE)
+        {
+            ai_short( old_shown, sizeof(old_shown), text->lines[e->old_line] );
+            ai_short( new_shown, sizeof(new_shown), lines[e->new_line] );
+            used += snprintf( summary + used, sizeof(summary) - used, "Line %d: %s -> %s\n", e->old_line + 1,
+                              old_shown, new_shown );
+        }
+        else if (e->kind == AI_EDIT_REMOVE)
+        {
+            ai_short( old_shown, sizeof(old_shown), text->lines[e->old_line] );
+            used += snprintf( summary + used, sizeof(summary) - used, "Line %d removed: %s\n", e->old_line + 1,
+                              old_shown );
+        }
+        else
+        {
+            ai_short( new_shown, sizeof(new_shown), lines[e->new_line] );
+            used += snprintf( summary + used, sizeof(summary) - used, "Added: %s\n", new_shown );
+        }
+    }
+    if (n > shown && used < sizeof(summary))
+        snprintf( summary + used, sizeof(summary) - used, "...and %d more.\n", n - shown );
+    if (ui_ask( ui, "Change with AI", summary, hints, 2 ) != UI_A)
+    {
+        free( edits );
+        return 0;
+    }
+    for (i = 0; i < n; i++)
+    {
+        const struct ai_edit *e = &edits[i];
+
+        if (e->kind == AI_EDIT_CHANGE) launcher_text_set( text, e->at, lines[e->new_line] );
+        else if (e->kind == AI_EDIT_REMOVE) launcher_text_delete( text, e->at );
+        else launcher_text_insert( text, e->at, lines[e->new_line] );
+    }
+    if (!text->count) launcher_text_insert( text, 0, "" );
+    trace( "[LAUNCHER] Text editor: %d change(s) from the AI put in %s", n, name );
+    free( edits );
+    return 1;
+}
+
+static int ai_change( struct ui *ui, struct launcher_text *text, const char *name )
+{
+    char request[TEXT_EDIT_BUFFER], *file, *p;
+    size_t size = 1;
+    struct ai_job *job;
+    SDL_Thread *thread;
+    char **lines;
+    int i, count, changed = 0;
+
+    if (!text_edit_ai.key || !text_edit_ai.key[0])
+    {
+        if (!text_edit_ai.ask_key ||
+            !text_edit_ai.ask_key( text_edit_ai.data, text_edit_ai_key, sizeof(text_edit_ai_key) ) ||
+            !text_edit_ai_key[0])
+        {
+            ui_message( ui, "Change with AI", "An API key is needed: get one at openrouter.ai (free models need no "
+                        "credit) and set it in Settings, AI API key." );
+            return 0;
+        }
+        text_edit_ai.key = text_edit_ai_key;
+    }
+    for (i = 0; i < text->count; i++) size += strlen( text->lines[i] ) + 1;
+    if (size > AI_EDIT_MAX_FILE || text->count > AI_EDIT_MAX_LINES)
+    {
+        ui_message( ui, "Change with AI", "This file is too large to send (over 48 KB or 1500 lines)." );
+        return 0;
+    }
+    if (!launcher_platform_prompt( "What should change? (any language)", "", request, sizeof(request) ) ||
+        !request[0])
+        return 0;
+    if (!(file = malloc( size )) || !(job = calloc( 1, sizeof(*job) )))
+    {
+        free( file );
+        return 0;
+    }
+    for (p = file, i = 0; i < text->count; i++)
+    {
+        size_t len = strlen( text->lines[i] );
+        memcpy( p, text->lines[i], len );
+        p += len;
+        *p++ = '\n';
+    }
+    *p = 0;
+    job->config = (struct ai_edit_config){ text_edit_ai.url, text_edit_ai.key, text_edit_ai.model };
+    job->name = name;
+    job->file = file;
+    job->request = request;
+    SDL_AtomicSet( &job->done, 0 );
+    SDL_AtomicSet( &job->cancel, 0 );
+    trace( "[LAUNCHER] Text editor: asking the AI to change %s (%u bytes)", name, (unsigned int)size );
+    if (!(thread = SDL_CreateThreadWithStackSize( ai_worker, "autorun-ai-edit", 256 * 1024, job )))
+    {
+        ui_message( ui, "Change with AI", "Could not start the request." );
+        free( file );
+        free( job );
+        return 0;
+    }
+    ui_progress_begin( ui );
+    while (!SDL_AtomicGet( &job->done ))
+    {
+        if (ui_progress_update_cancellable( ui, "Change with AI", "Waiting for the AI's answer...", 0, 0 ))
+            SDL_AtomicSet( &job->cancel, 1 );
+        SDL_Delay( 16 );
+    }
+    SDL_WaitThread( thread, NULL );
+    ui_progress_end( ui );
+    free( file );
+    switch (job->result)
+    {
+    case AI_EDIT_OK:
+        if (!job->answer[0])
+            ui_message( ui, "Change with AI", "The AI's answer was empty. Try again, or another model." );
+        else if ((lines = ai_answer_lines( job->answer, &count )))
+        {
+            changed = ai_apply( ui, text, name, lines, count );
+            free( lines );
+        }
+        break;
+    case AI_EDIT_NO_KEY:
+        ui_message( ui, "Change with AI", "The service did not take the API key. Check it in Settings, AI API key." );
+        break;
+    case AI_EDIT_NETWORK:
+        ui_message( ui, "Change with AI", "No answer from the service. Check the internet connection." );
+        break;
+    case AI_EDIT_REFUSED:
+    {
+        char text_shown[400];
+        snprintf( text_shown, sizeof(text_shown), "The service said: %s", job->message );
+        ui_message( ui, "Change with AI", text_shown );
+        break;
+    }
+    case AI_EDIT_BAD_ANSWER:
+        ui_message( ui, "Change with AI", "The answer had no file in it. Try again, or another model." );
+        break;
+    case AI_EDIT_NO_MEMORY:
+        ui_message( ui, "Change with AI", "There is not enough memory for the request." );
+        break;
+    case AI_EDIT_CANCELLED:
+        break;
+    }
+    free( job->answer );
+    free( job );
+    return changed;
+}
+
+static int line_menu( struct ui *ui, struct launcher_text *text, int *selection, const char *name )
 {
     static const char *const items[] = { "Change the whole line", "Add a line below", "Add a line above",
-                                         "Remove this line" };
+                                         "Remove this line", "Change the file with AI" };
     char added[TEXT_EDIT_BUFFER];
-    int index = *selection, choice = ui_menu( ui, "Line", items, 4, 0 ), at;
+    int index = *selection, choice = ui_menu( ui, "Line", items, 5, 0 ), at;
 
     switch (choice)
     {
@@ -221,6 +472,11 @@ static int line_menu( struct ui *ui, struct launcher_text *text, int *selection 
         launcher_text_delete( text, index );
         /* A file keeps one line, empty, rather than none to stand on. */
         if (!text->count) launcher_text_insert( text, 0, "" );
+        if (*selection >= text->count) *selection = text->count - 1;
+        return 1;
+    case 4:
+        if (!ai_change( ui, text, name )) return 0;
+        text_edit_ai_used = 1;
         if (*selection >= text->count) *selection = text->count - 1;
         return 1;
     }
@@ -254,6 +510,7 @@ void launcher_text_edit( struct ui *ui, const char *path, const char *name )
         return;
     }
     trace( "[LAUNCHER] Text editor: %s, %d lines, encoding %d", path, text.count, text.encoding );
+    text_edit_ai_used = 0;
     list.choose_label = "Change";
     list.extra_label = "Line";
 
@@ -269,7 +526,7 @@ void launcher_text_edit( struct ui *ui, const char *path, const char *name )
         action = ui_list_run( ui, &list, "Text file", context, rows, text.count, 0 );
         if (action == UI_ACTION_QUIT) break;
         if (action == UI_ACTION_CHOOSE) changed |= edit_line( ui, &text, list.selection, 0 );
-        else if (action == UI_ACTION_EXTRA) changed |= line_menu( ui, &text, &list.selection );
+        else if (action == UI_ACTION_EXTRA) changed |= line_menu( ui, &text, &list.selection, name );
         else if (action == UI_ACTION_BACK)
         {
             static const struct ui_hint hints[] = { { UI_A, "Save" }, { UI_X, "Don't save" }, { UI_B, "Keep editing" } };
@@ -281,6 +538,8 @@ void launcher_text_edit( struct ui *ui, const char *path, const char *name )
             answer = ui_ask( ui, "Save changes", message, hints, 3 );
             if (answer == UI_X) break;
             if (answer != UI_A) continue;
+            if (text_edit_ai_used && !backup_file( path ))
+                trace( "[LAUNCHER] Text editor: no backup of %s could be written", path );
             if (!(bytes = launcher_text_build( &text, &size )) || !write_file( path, bytes, size ))
             {
                 free( bytes );

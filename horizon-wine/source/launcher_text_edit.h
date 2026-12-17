@@ -12,4 +12,16 @@ int launcher_text_edit_offers( const char *name );
  * adds and removes lines. Leaving asks whether to save what changed. */
 void launcher_text_edit( struct ui *ui, const char *path, const char *name );
 
+/* "Change with AI" in the editor's line menu (ai_edit.c): the service, the key
+ * and the model, from the launcher's settings, and how to ask for a key that
+ * is not set yet and keep it (key gets it; 0 when the user gave none). Set
+ * before the editor is opened; a NULL key without ask_key leaves it out. */
+struct launcher_text_edit_ai
+{
+    const char *url, *key, *model;
+    int (*ask_key)( void *data, char *key, size_t size );
+    void *data;
+};
+void launcher_text_edit_set_ai( const struct launcher_text_edit_ai *ai );
+
 #endif
