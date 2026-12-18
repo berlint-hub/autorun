@@ -459,6 +459,10 @@ jobs:
           path: horizon-wine/vendor/mesa-switch/pkg
           key: mesa-switch-pkg-${{ hashFiles('horizon-wine/build-mesa-switch.sh', 'horizon-wine/switch-dev.txt') }}
 
+      - name: Isolate the DiRT test runtime
+        if: github.ref == 'refs/heads/arena/793d72af-autorun'
+        run: python3 horizon-wine/tools/package-winetest.py --prepare
+
       - name: Build
         env:
           X86: ${{ inputs.x86 }}
@@ -549,7 +553,24 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Package the isolated DiRT card archive
+        if: github.ref == 'refs/heads/arena/793d72af-autorun'
+        run: |
+          set -- horizon-wine/build-autorun/autorun-*.zip
+          [ "$#" -eq 1 ] && [ -f "$1" ]
+          python3 horizon-wine/tools/package-winetest.py "$1" "$RUNNER_TEMP/autorun-dirt-test.zip"
+
+      - name: Upload the isolated DiRT card archive
+        if: github.ref == 'refs/heads/arena/793d72af-autorun'
+        uses: actions/upload-artifact@v4
+        with:
+          name: autorun-dirt-test
+          path: ${{ runner.temp }}/autorun-dirt-test.zip
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload the card archive
+        if: github.ref != 'refs/heads/arena/793d72af-autorun'
         uses: actions/upload-artifact@v4
         with:
           name: autorun-card-${{ github.sha }}
