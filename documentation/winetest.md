@@ -25,3 +25,28 @@ Logs stay on the SD card. Review `switch/winetest/logs/DiRT.log` and
    whether the `0x28000000` reservation still fails.
 
 To remove the test, uninstall its game forwarder and delete `switch/winetest/`.
+
+## Upload logs to the GitHub inbox
+
+**Settings → System → Upload logs** sends all regular files directly in the
+Winetest `logs/` folder, without truncation, after one public-sharing confirmation.
+It does not read `switch/wine`, save data or settings. The ZIP and uncompressed
+input are each capped at 64 MiB; an oversized set is rejected rather than cut.
+Local logs are left untouched. The upload uses HTTPS without redirects.
+
+One-time deployment is required. Deploy `horizon-wine/tools/log-inbox/` as a
+Cloudflare Worker using its `wrangler.toml`. Configure `GITHUB_RELEASE_TOKEN`
+as a Worker secret with release write access to `berlint-hub/autorun`, and
+`UPLOAD_KEY` as a separate random secret (at least 32 ASCII characters). Never
+put the GitHub token on the SD card. The Worker targets only the existing
+`winetest-log-inbox` release. On the SD card put:
+
+- `switch/winetest/config/log-upload-url.txt`: the deployed HTTPS Worker URL ending in `/logs`.
+- `switch/winetest/config/log-upload-key.txt`: the Worker upload key, not the GitHub token.
+
+The two files are configured once. On success the latest ZIP appears in the
+[GitHub inbox](https://github.com/berlint-hub/autorun/releases/tag/winetest-log-inbox).
+If more than one managed asset remains after overlapping uploads or a cleanup
+failure, use the greatest timestamp in `winetest-logs-<timestamp>-<id>.zip`.
+Failed uploads do not delete existing assets. Uploaded logs are public; only
+share logs you are comfortable publishing.

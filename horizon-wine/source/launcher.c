@@ -31,6 +31,9 @@
 #endif
 
 #include "launcher.h"
+#ifdef WINE_NX_TEST_CHANNEL
+#include "winetest_log_upload.h"
+#endif
 #ifdef WINE_NX_HAS_EMBEDDED_LOGO
 #include "forwarder.h"
 #endif
@@ -3975,6 +3978,9 @@ enum settings_row
 #ifdef WINE_NX_SWAP_POC
     SET_SWAP_SIZE,
 #endif
+#ifdef WINE_NX_TEST_CHANNEL
+    SET_UPLOAD_LOGS,
+#endif
     SET_CREDITS, SETTINGS_ROWS
 };
 
@@ -4183,6 +4189,9 @@ static void settings_menu( struct launcher *l )
             [SET_REOPEN] = SET_SECTION_SYSTEM,
             [SET_DLLS] = SET_SECTION_SYSTEM,
             [SET_UPDATE] = SET_SECTION_SYSTEM,
+#ifdef WINE_NX_TEST_CHANNEL
+            [SET_UPLOAD_LOGS] = SET_SECTION_SYSTEM,
+#endif
             [SET_SETUP] = SET_SECTION_SYSTEM,
             [SET_MAKE_MAIN] = SET_SECTION_SYSTEM,
 #ifdef WINE_NX_SWAP_POC
@@ -4316,6 +4325,11 @@ static void settings_menu( struct launcher *l )
         rows[SET_UPDATE].adjustable = 0;
         rows[SET_UPDATE].disabled = !l->update;
         rows[SET_UPDATE].help = "Official Autorun releases, changelog and installation. Games and settings are preserved.";
+#ifdef WINE_NX_TEST_CHANNEL
+        snprintf( rows[SET_UPLOAD_LOGS].label, sizeof(rows[0].label), "Upload logs" );
+        rows[SET_UPLOAD_LOGS].kind = UI_ROW_ACTION;
+        rows[SET_UPLOAD_LOGS].help = "Share the complete Winetest logs folder in the public GitHub inbox.";
+#endif
         snprintf( rows[SET_SETUP].label, sizeof(rows[0].label), "Quick setup" );
         rows[SET_SETUP].kind = UI_ROW_ACTION;
         rows[SET_SETUP].adjustable = 0;
@@ -4410,6 +4424,14 @@ static void settings_menu( struct launcher *l )
             if (action == UI_ACTION_CHOOSE) launcher_update_open( l->update );
             ui_start_screen( ui );
             break;
+#ifdef WINE_NX_TEST_CHANNEL
+        case SET_UPLOAD_LOGS:
+            if (action == UI_ACTION_CHOOSE &&
+                ui_confirm( ui, "Upload logs", "Share all files in Winetest's logs folder publicly? Logs may contain game paths and launch arguments.", "Upload" ))
+                ui_message( ui, "Upload logs", winetest_upload_logs( l->options->runtime_dir ) );
+            ui_start_screen( ui );
+            break;
+#endif
         case SET_SETUP:
             if (action == UI_ACTION_CHOOSE) quick_setup( l );
             break;

@@ -46,7 +46,7 @@ def prepare():
             changed = changed.replace(old,
                 b'        *step = "winetest requires the 32-bit, no alias game forwarder";\n'
                 b'        return MAKERESULT( Module_Libnx, LibnxError_BadInput );')
-        if path.name in ('autorun_install.c', 'autorun_update.c'):
+        if path.name in ('autorun_install.c', 'autorun_update.c', 'launcher.c'):
             changed = b'#define WINE_NX_TEST_CHANNEL 1\n' + changed
         if changed != data:
             path.write_bytes(changed)
