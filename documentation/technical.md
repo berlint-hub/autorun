@@ -216,6 +216,15 @@ runtime; the full package now ships the Mesa 26 one.
   Wine reserves the program's low address space early, keeps its allocations
   clear of the memory Horizon hands to libnx, and leaves 32-bit programs'
   Vulkan memory in the driver's own mappings.
+  For a fixed-base game that also fails a large contiguous reservation in
+  the 32-bit forwarder (for example DiRT's 640 MiB reservation), try
+  `compact-native-window=1` in the game's `.wine-nx.txt` alongside
+  `large-address-aware=1`. This caps the native window at 320 MiB so Wine can
+  protect more low addresses for the game. It does not require the
+  Atmosphere patch and does not affect 39-bit launches. It trades away
+  space for native mappings; remove the setting if code or thread allocation
+  starts failing. The `[VA] compact native window enabled` line confirms
+  the setting, not that the game found a big enough contiguous range.
 - **Launcher.** An SDL2 launcher with a Home and a Library view, per-game
   options, a controls editor, SteamGridDB artwork, and forwarder installation
   (`horizon-wine/source/launcher*.c`, `forwarder.c`). Add Game begins with an

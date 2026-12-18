@@ -4534,6 +4534,19 @@ static void horizon_reserve_guest_address_space(void)
         stack_room = (ULONG_PTR)space_limit > limit_4g
                      ? min( HORIZON_NATIVE_STACKS, region / 2 )
                      : min( HORIZON_NATIVE_STACKS_4G, region / 8 * 5 );
+        /* Some fixed-base Win32 games also need a large contiguous guest
+         * reservation. Keep the normal native budget unless the game opts in:
+         * the smaller window gives guest mappings more room but puts more
+         * pressure on native stacks and translated code in 32-bit mode. */
+        if ((ULONG_PTR)space_limit <= limit_4g)
+        {
+            const char *compact = getenv( "WINE_NX_COMPACT_NATIVE_WINDOW" );
+            if (compact && !strcmp( compact, "1" ))
+            {
+                stack_room = min( stack_room, (ULONG_PTR)320 << 20 );
+                wine_nx_runtime_trace( "[VA] compact native window enabled for this game" );
+            }
+        }
     }
     window_start = (char *)ROUND_ADDR( (ULONG_PTR)stack_end - stack_room, granularity_mask );
     /* horizon.c places section anchors in here itself rather than asking

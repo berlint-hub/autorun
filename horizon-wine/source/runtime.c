@@ -7203,6 +7203,7 @@ int main( int argc, char **argv )
         runtime_dxvk_version[0] = 0;
         wine_nx_lazy_file_views = 0;
         wine_nx_large_address_aware = 0;
+        unsetenv( "WINE_NX_COMPACT_NATIVE_WINDOW" );
         wine_nx_gl_old_extensions = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_batch_off = 0;
@@ -7221,6 +7222,8 @@ int main( int argc, char **argv )
             horizon_server_pool_wanted = settings.server_pool;
             wine_nx_lazy_file_views = settings.lazy_file_views;
             wine_nx_large_address_aware = settings.large_address_aware;
+            if (launcher_setting_state( &kv, "compact-native-window" ) == 1)
+                setenv( "WINE_NX_COMPACT_NATIVE_WINDOW", "1", 1 );
             wine_nx_gl_old_extensions = settings.gl_old_extensions;
             if (gl_render_resolution_parse( launcher_render_resolution_values[settings.render_resolution],
                                             &wine_nx_render_width, &wine_nx_render_height ) < 0)
