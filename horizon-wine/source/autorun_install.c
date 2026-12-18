@@ -20,6 +20,13 @@
 
 #define INSTALL_MAX_FILES 4096
 #define INSTALL_MAX_SIZE (4ull * 1024 * 1024 * 1024)
+#ifdef WINE_NX_TEST_CHANNEL
+#define INSTALL_CARD_ROOT "switch/winetest"
+#else
+#define INSTALL_CARD_ROOT "switch/wine"
+#endif
+#define INSTALL_CARD_PREFIX INSTALL_CARD_ROOT "/"
+#define INSTALL_CARD_PREFIX_LEN (sizeof(INSTALL_CARD_PREFIX) - 1)
 #define INSTALL_FILE_LIMIT (512ull * 1024 * 1024)
 #define INSTALL_MAGIC 0x31555241
 #define INSTALL_NRO "wine-nx-runtime.nro"
@@ -542,18 +549,18 @@ enum autorun_install_result autorun_install_archive( const char *root, const cha
             ((info.external_fa >> 16) & 0170000) == 0120000) goto done;
         if (is_dir)
         {
-            if (strcmp( name, "switch" ) && strcmp( name, "switch/wine" ) &&
-                (strncmp( name, "switch/wine/", 12 ) || !allowed( name + 12 ))) goto done;
+            if (strcmp( name, "switch" ) && strcmp( name, INSTALL_CARD_ROOT ) &&
+                (strncmp( name, INSTALL_CARD_PREFIX, INSTALL_CARD_PREFIX_LEN ) || !allowed( name + INSTALL_CARD_PREFIX_LEN ))) goto done;
         }
         else
         {
-            if (strncmp( name, "switch/wine/", 12 ) || !allowed( name + 12 )) goto done;
-            if (p->header.count >= INSTALL_MAX_FILES || strlen( name + 12 ) >= sizeof(e->path) ||
+            if (strncmp( name, INSTALL_CARD_PREFIX, INSTALL_CARD_PREFIX_LEN ) || !allowed( name + INSTALL_CARD_PREFIX_LEN )) goto done;
+            if (p->header.count >= INSTALL_MAX_FILES || strlen( name + INSTALL_CARD_PREFIX_LEN ) >= sizeof(e->path) ||
                 info.uncompressed_size > INSTALL_FILE_LIMIT ||
                 (info.external_fa & 0x10)) goto done;
             e = &p->entries[p->header.count];
             memset( e, 0, sizeof(*e) );
-            strcpy( e->path, name + 12 );
+            strcpy( e->path, name + INSTALL_CARD_PREFIX_LEN );
             e->size = info.uncompressed_size;
             e->crc = info.crc;
             for (j = 0; j < p->header.count; j++) if (!strcasecmp( e->path, p->entries[j].path )) goto done;
@@ -659,9 +666,9 @@ next_entry:
     for (i = 0; i < global.number_entry; i++)
     {
         if (unzGetCurrentFileInfo64( zip, NULL, name, sizeof(name), NULL, 0, NULL, 0 ) != UNZ_OK) goto done;
-        if (strlen( name ) > 12 && name[strlen( name ) - 1] == '/')
+        if (strlen( name ) > INSTALL_CARD_PREFIX_LEN && name[strlen( name ) - 1] == '/')
         {
-            if (snprintf( path, sizeof(path), "%s.empty", name + 12 ) >= (int)sizeof(path) || !parents( root, path )) goto done;
+            if (snprintf( path, sizeof(path), "%s.empty", name + INSTALL_CARD_PREFIX_LEN ) >= (int)sizeof(path) || !parents( root, path )) goto done;
         }
         if (i + 1 < global.number_entry && unzGoToNextFile( zip ) != UNZ_OK) goto done;
     }

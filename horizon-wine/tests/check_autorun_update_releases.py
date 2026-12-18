@@ -158,3 +158,28 @@ print(f'autorun updates: the newest published card release of {repo} is offered,
       'among Carafe\'s, drafts, prereleases, '
       'foreign archives and long notes; none, no digest, two archives neither named autorun.zip and broken lists are not; '
       'the build\'s own commit is not offered again')
+
+with tempfile.TemporaryDirectory(prefix='winetest-update-releases-') as directory:
+    path = pathlib.Path(directory)
+    tag = 'winetest-240-b01adad'
+    name = 'autorun-dirt-test.zip'
+    cases = [
+        ([release('autorun-241-c0ffee1', [archive('autorun-241-c0ffee1')]),
+          release(tag, [archive(tag, name)], prerelease=True)], 1),
+        ([release(tag, [archive(tag)], prerelease=True)], 0),
+        ([release(tag, [archive(tag, name)])], 0),
+        ([release(tag, [archive(tag, name)], prerelease=True, draft=True)], 0),
+        ([release(tag, [archive('autorun-241-c0ffee1', name)], prerelease=True)], 0),
+        ([release('autorun-241-c0ffee1', [archive('autorun-241-c0ffee1', name)], prerelease=True)], 0),
+    ]
+    args = []
+    for i, (items, expected) in enumerate(cases):
+        fixture = path / f'{i}.json'
+        fixture.write_text(json.dumps(items))
+        args.extend([str(fixture), str(expected), tag if expected else '-'])
+    (path / 'test.c').write_text(test)
+    subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                    '-DWINE_NX_TEST_CHANNEL', '-I', str(root / 'horizon-wine/source'),
+                    str(path / 'test.c'), '-o', str(path / 'test')], check=True)
+    subprocess.run([str(path / 'test'), *args], check=True)
+print('winetest updates: only a matching prerelease with the exact test asset is offered')

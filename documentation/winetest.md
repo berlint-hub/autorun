@@ -2,7 +2,14 @@
 
 The DiRT test artifact contains `autorun-dirt-test.zip`. Extract that ZIP at the
 root of the SD card. It installs only into `switch/winetest/`, not
-`switch/wine/`. The test launcher does not offer Quick setup or runtime updates.
+`switch/wine/`. The test launcher does not offer Quick setup. After the initial manual install
+of a build with **Check for test update**, use that action in **Settings → System**
+for later builds. It accepts only Winetest prereleases and verifies the ZIP
+against GitHub's digest before installing into the test directory. If asked to
+restart from HOME, open your test forwarder, not the main Autorun icon.
+
+Logs stay on the SD card. Review `switch/winetest/logs/DiRT.log` and
+`autorun_runtime.log` before sharing; they can contain game paths and arguments.
 
 1. Open `switch/winetest/wine-nx-runtime.nro` from Homebrew Menu with full
    application memory. In the test launcher, install **Windows DLLs** in

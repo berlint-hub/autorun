@@ -23,7 +23,13 @@
 #ifndef WINE_NX_UPDATE_REPO
 #define WINE_NX_UPDATE_REPO "berlint-hub/autorun"
 #endif
+#ifdef WINE_NX_TEST_CHANNEL
+#define RELEASE_TAG_PREFIX "winetest-"
+#define RELEASE_PRERELEASE 1
+#else
 #define RELEASE_TAG_PREFIX "autorun-"
+#define RELEASE_PRERELEASE 0
+#endif
 #define RELEASE_API "https://api.github.com/repos/" WINE_NX_UPDATE_REPO "/releases?per_page=60"
 #define DOWNLOAD_PREFIX "https://github.com/" WINE_NX_UPDATE_REPO "/releases/download/"
 #define METADATA_MAX (1024u * 1024u)
@@ -180,10 +186,17 @@ static int zip_name( const char *name )
 
 static int canonical_asset( const struct asset *asset, const char *tag )
 {
+#ifdef WINE_NX_TEST_CHANNEL
+    char expected[512];
+    int length = snprintf( expected, sizeof(expected), DOWNLOAD_PREFIX "%s/autorun-dirt-test.zip", tag );
+    return length > 0 && (size_t)length < sizeof(expected) &&
+           !strcmp( asset->name, "autorun-dirt-test.zip" ) && !strcmp( asset->url, expected );
+#else
     char tagged[160];
     int length = snprintf( tagged, sizeof(tagged), "autorun-%s.zip", tag );
     return !strcasecmp( asset->name, "autorun.zip" ) ||
            (length > 0 && (size_t)length < sizeof(tagged) && !strcasecmp( asset->name, tagged ));
+#endif
 }
 
 static int official_url( const char *url )
@@ -193,8 +206,12 @@ static int official_url( const char *url )
 
 static int parse_assets( struct parser *p, const char *tag, struct asset *chosen )
 {
-    struct asset only = {0}, preferred = {0}, asset;
-    unsigned int zip_count = 0, preferred_count = 0;
+    struct asset preferred = {0}, asset;
+    unsigned int preferred_count = 0;
+#ifndef WINE_NX_TEST_CHANNEL
+    struct asset only = {0};
+    unsigned int zip_count = 0;
+#endif
 
     if (!consume( p, '[' )) return 0;
     whitespace( p );
@@ -204,8 +221,10 @@ static int parse_assets( struct parser *p, const char *tag, struct asset *chosen
         if (!parse_asset( p, &asset )) return 0;
         if (asset.fields == 15 && asset.digest[0] && asset.size && asset.size <= ARCHIVE_MAX && zip_name( asset.name ) && official_url( asset.url ))
         {
+#ifndef WINE_NX_TEST_CHANNEL
             zip_count++;
             only = asset;
+#endif
             if (canonical_asset( &asset, tag )) { preferred_count++; preferred = asset; }
         }
         whitespace( p );
@@ -213,7 +232,9 @@ static int parse_assets( struct parser *p, const char *tag, struct asset *chosen
         if (p->p == p->end || *p->p++ != ',') return 0;
     }
     if (preferred_count == 1) *chosen = preferred;
+#ifndef WINE_NX_TEST_CHANNEL
     else if (!preferred_count && zip_count == 1) *chosen = only;
+#endif
     else return 0;
     return 1;
 }
@@ -274,7 +295,7 @@ static int parse_release( const unsigned char *data, size_t size, struct autorun
         if (p.p == p.end || *p.p++ != ',') return 0;
     }
     whitespace( &p );
-    if (p.p != p.end || fields != 127 || draft || prerelease || !release->tag[0] || !asset.digest[0]) return 0;
+    if (p.p != p.end || fields != 127 || draft || prerelease != RELEASE_PRERELEASE || !release->tag[0] || !asset.digest[0]) return 0;
     if (!release->name[0]) snprintf( release->name, sizeof(release->name), "%s", release->tag );
     memcpy( release->url, asset.url, sizeof(release->url) );
     memcpy( release->digest, asset.digest, sizeof(release->digest) );

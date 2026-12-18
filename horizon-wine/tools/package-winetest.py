@@ -33,8 +33,8 @@ def prepare():
                 (b'    if (!l->options->install_forwarder) return;\n    if (!launcher_kv_get_int',
                  b'    return; /* Winetest must not offer boot setup. */\n    if (!launcher_kv_get_int'),
                 (b'rows[SET_SETUP].adjustable = 0;', b'rows[SET_SETUP].adjustable = 0;\n        rows[SET_SETUP].disabled = 1;'),
-                (b'    l->update = launcher_update_create( &l->ui, options->runtime_dir, options->schedule_restart );',
-                 b'    l->update = NULL; /* Do not install production runtime updates. */'),
+                (b'"Check for update"', b'"Check for test update"'),
+                (b'Official Autorun releases, changelog and installation.', b'Winetest prereleases only.'),
             ):
                 if changed.count(old) != 1:
                     raise ValueError(f'Could not disable production setup/update: {old!r}')
@@ -46,6 +46,8 @@ def prepare():
             changed = changed.replace(old,
                 b'        *step = "winetest requires the 32-bit, no alias game forwarder";\n'
                 b'        return MAKERESULT( Module_Libnx, LibnxError_BadInput );')
+        if path.name in ('autorun_install.c', 'autorun_update.c'):
+            changed = b'#define WINE_NX_TEST_CHANNEL 1\n' + changed
         if changed != data:
             path.write_bytes(changed)
 

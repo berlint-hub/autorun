@@ -569,6 +569,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Publish the isolated Winetest update
+        if: github.event_name == 'push' && github.ref == 'refs/heads/arena/793d72af-autorun'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="winetest-${{ github.run_number }}-$(git rev-parse --short=7 HEAD)"
+          gh release create "$tag" "$RUNNER_TEMP/autorun-dirt-test.zip" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Winetest ${{ github.run_number }}" \
+            --notes "Test-only DiRT build for switch/winetest. Does not update the production installation."
+
       - name: Upload the card archive
         if: github.ref != 'refs/heads/arena/793d72af-autorun'
         uses: actions/upload-artifact@v4
