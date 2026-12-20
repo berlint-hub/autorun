@@ -218,6 +218,14 @@ static int worker( void *opaque )
         d->result = horizon_dlls_fetch_manifest( &transports[0],
                                                  d->fork ? HORIZON_DLLS_FORK_MANIFEST_URL : HORIZON_DLLS_MANIFEST_URL,
                                                  horizon_dll_runtime_features, FEATURE_COUNT, &fetched, progress, d );
+        if (d->result != HORIZON_DLLS_OK && d->result != HORIZON_DLLS_CANCELLED)
+        {
+            char line[512];
+            snprintf( line, sizeof(line), "[DLLS] manifest (%s): %s; %s",
+                      d->fork ? HORIZON_DLLS_FORK_OWNER "'s fork" : "Autorun",
+                      horizon_dlls_error( d->result ), horizon_dlls_curl_last( &transports[0] ) );
+            wine_nx_runtime_trace( line );
+        }
         if (d->result == HORIZON_DLLS_OK)
         {
             horizon_dlls_free( &d->remote );

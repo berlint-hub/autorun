@@ -181,19 +181,24 @@ static enum horizon_dlls_result perform( struct horizon_dlls_curl *c, const char
     code = curl_easy_perform( c->curl );
     curl_easy_getinfo( c->curl, CURLINFO_RESPONSE_CODE, &status );
     {
-        double bytes = 0, seconds = 0, connect = 0, tls = 0;
+        double bytes = 0, seconds = 0, dns = 0, connect = 0, tls = 0;
+        long os_error = 0;
         const char *where = NULL, *host;
 
         curl_easy_getinfo( c->curl, CURLINFO_SIZE_DOWNLOAD, &bytes );
         curl_easy_getinfo( c->curl, CURLINFO_TOTAL_TIME, &seconds );
+        curl_easy_getinfo( c->curl, CURLINFO_NAMELOOKUP_TIME, &dns );
+        curl_easy_getinfo( c->curl, CURLINFO_OS_ERRNO, &os_error );
         curl_easy_getinfo( c->curl, CURLINFO_CONNECT_TIME, &connect );
         curl_easy_getinfo( c->curl, CURLINFO_APPCONNECT_TIME, &tls );
         curl_easy_getinfo( c->curl, CURLINFO_EFFECTIVE_URL, &where );
         /* The host alone: a release's URL after its redirect is signed. */
         host = where && strstr( where, "://" ) ? strstr( where, "://" ) + 3 : "?";
         snprintf( c->last, sizeof(c->last), "curl %d (%s), HTTP %ld, %.0f KB in %.1f s (%.0f KB/s; connect %.2f s, "
-                  "TLS %.2f s) from %.*s", (int)code, curl_easy_strerror( code ), status, bytes / 1024, seconds,
-                  seconds > 0 ? bytes / 1024 / seconds : 0, connect, tls, (int)strcspn( host, "/?" ), host );
+                  "TLS %.3f s; DNS %.3f s; OS error %ld) from %.*s",
+                  (int)code, curl_easy_strerror( code ), status, bytes / 1024, seconds,
+                  seconds > 0 ? bytes / 1024 / seconds : 0, connect, tls, dns, os_error,
+                  (int)strcspn( host, "/?" ), host );
     }
     if (t.cancelled) return HORIZON_DLLS_CANCELLED;
     if (t.stopped) return HORIZON_DLLS_IO;
