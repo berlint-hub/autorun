@@ -1,0 +1,13 @@
+/* The next level of the search, from the one before. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D level;
+layout(binding = 8, rgba16f) uniform writeonly image2D result;
+PARAMS { vec2 size; vec2 from; };
+float luma(vec2 p) { return textureLod(level, p, 0.0).r; }
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    vec2 px = 2.0 / from, uv = (vec2(at) + 0.5) * px; vec4 c = textureLod(level, uv, 0.0);
+    imageStore(result, at, vec4(c.r, 0.5 * (luma(uv + vec2(px.x, 0.0)) - luma(uv - vec2(px.x, 0.0))), 0.5 * (luma(uv + vec2(0.0, px.y)) - luma(uv - vec2(0.0, px.y))), c.a));
+}

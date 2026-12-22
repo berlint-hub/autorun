@@ -1,0 +1,18 @@
+/* What the pair is worth, for the processor: how many patches could be told, how many of those fit nothing (a cut to
+ * another scene), how many move at all. */
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(binding = 0) uniform sampler2D found;
+layout(std430, binding = 10) buffer verdict { uint known; uint bad; uint moving; uint far_; };
+PARAMS { vec2 cells; };
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(cells)))) return;
+    vec4 f = texelFetch(found, at, 0);
+    if (f.a < 0.2) return;
+    atomicAdd(known, 1u);
+    if (f.b > 0.75) atomicAdd(bad, 1u);
+    float l = length(f.rg);
+    if (l > 0.5) atomicAdd(moving, 1u);
+    if (l > 8.0) atomicAdd(far_, 1u);
+}

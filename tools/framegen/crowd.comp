@@ -1,0 +1,18 @@
+/* How much overlay there is round a place, mostly to its sides, as text runs: near a lot of it, what fits no motion is
+ * overlay too (a digit that changes). */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D overlay;
+layout(binding = 8, rgba8) uniform writeonly image2D result;
+PARAMS { vec2 size; vec2 frame; };
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    vec2 uv = (vec2(at) + 0.5) / size; float sum = 0.0, all_ = 0.0;
+    for (int y = -2; y <= 2; y++) for (int x = -4; x <= 4; x++)
+    {
+        float w = exp(-0.3 * float(y * y));
+        sum += w * textureLod(overlay, uv + vec2(x, y) * vec2(12.0, 4.0) / frame, 0.0).g; all_ += w;
+    }
+    imageStore(result, at, vec4(sum / all_));
+}

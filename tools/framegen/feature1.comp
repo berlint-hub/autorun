@@ -1,0 +1,16 @@
+/* The finest level of the search: brightness, its slope across and down, and how much of it is overlay. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1) uniform sampler2D overlay;
+layout(binding = 8, rgba16f) uniform writeonly image2D result;
+PARAMS { vec2 size; vec2 frame; float scale; };
+float luma(vec2 p) { return dot(textureLod(picture, p, 0.0).rgb, vec3(0.299, 0.587, 0.114)); }
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    vec2 px = scale / frame, uv = (vec2(at) + 0.5) * px, o = 0.25 * px;
+    float c = scale < 2.01 ? luma(uv) : 0.25 * (luma(uv - o) + luma(uv + o) + luma(uv + vec2(o.x, -o.y)) + luma(uv + vec2(-o.x, o.y)));
+    imageStore(result, at, vec4(c, 0.5 * (luma(uv + vec2(px.x, 0.0)) - luma(uv - vec2(px.x, 0.0))), 0.5 * (luma(uv + vec2(0.0, px.y)) - luma(uv - vec2(0.0, px.y))),
+                                textureLod(overlay, uv, 0.0).g));
+}

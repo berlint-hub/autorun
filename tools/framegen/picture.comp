@@ -1,0 +1,48 @@
+/* The frame at t between two real ones. Each pixel looks where it was and where it will be along the motion each of the
+ * frames knows of, and takes what fits; what only one of them shows comes from that one. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D earlier;
+layout(binding = 1) uniform sampler2D later;
+layout(binding = 2) uniform sampler2D field_a;      /* from the earlier frame on */
+layout(binding = 3) uniform sampler2D field_b;      /* from the later one back */
+layout(binding = 4) uniform sampler2D overlay;
+layout(binding = 5) uniform sampler2D crowd;
+layout(binding = 8) uniform writeonly image2D result;
+PARAMS { vec2 frame; vec2 field; float t; };
+const float GAP = 0.1, SHARP = 30.0;
+float near, least; vec4 total;
+vec4 A(vec2 p) { return textureLod(field_a, p * field, 0.0); }
+vec4 B(vec2 p) { return textureLod(field_b, p * field, 0.0) * vec4(-1.0, -1.0, 1.0, 1.0); }
+float way(float c) { return (1.0 - c) * t / (1.0 - c * t); }
+bool within(vec2 p) { return all(greaterThanEqual(p, vec2(0.0))) && all(lessThanEqual(p, frame)); }
+void consider(vec2 p, vec4 m)
+{
+    vec2 v = m.xy, p0 = p - way(m.a) * v, p1 = p0 + v, px = 1.0 / frame; vec4 a = A(p0), b = B(p1);
+    bool in0 = within(p0), in1 = within(p1);
+    vec2 da = a.rg - v, db = b.rg - v; float tol = 2.0 + 0.05 * length(v), i = 1.0 / (tol * tol);
+    /* is it seen in each: does that frame's own motion lead here, and is it not covered by the overlay */
+    float w0 = in0 ? (1.0 - textureLod(overlay, p0 * px, 0.0).r) * exp(-dot(da, da) * i) : 0.0;
+    float w1 = in1 ? (1.0 - textureLod(overlay, p1 * px, 0.0).r) * exp(-dot(db, db) * i) : 0.0;
+    vec3 c0 = textureLod(earlier, p0 * px, 0.0).rgb, c1 = textureLod(later, p1 * px, 0.0).rgb;
+    float d = dot(abs(c0 - c1), vec3(1.0 / 3.0)), both = w0 * w1;
+    float s = both * d + (1.0 - both) * (GAP + (1.0 - max(w0, w1)) * (GAP + d)) + (0.05 + 0.3 * near) * smoothstep(0.3, 0.9, min(in0 ? a.b : 1.0, in1 ? b.b : 1.0));
+    float k0 = in0 ? (w0 + 1e-3) * (1.0 - t) : 1e-6, k1 = in1 ? (w1 + 1e-3) * t : 1e-6;
+    total += (exp(-s * SHARP) + 1e-9) * vec4((k0 * c0 + k1 * c1) / (k0 + k1), 1.0);
+}
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(frame)))) return;
+    vec2 p = vec2(at) + 0.5, uv = p / frame; total = vec4(0.0);
+    vec3 c0 = texelFetch(earlier, at, 0).rgb, c1 = texelFetch(later, at, 0).rgb;
+    float cover = textureLod(overlay, uv, 0.0).r, d = dot(abs(c0 - c1), vec3(1.0 / 3.0));
+    near = smoothstep(0.05, 0.12, textureLod(crowd, uv, 0.0).r);
+    /* An overlay that changes (a digit) changes at once: a mix of two digits is neither. */
+    vec3 still = mix(c0, c1, mix(t, step(0.5, t), smoothstep(0.1, 0.3, d)));
+    vec4 a = A(p), b = B(p);
+    a = A(p - way(a.a) * a.xy); b = B(p + (1.0 - way(b.a)) * b.xy);
+    if (length(a.xy - b.xy) < 0.5) consider(p, 0.5 * (a + b));
+    else { consider(p, a); consider(p, b); }
+    total += (exp(-mix(2.0 * GAP + d, 0.15, near) * SHARP) + 1e-9) * vec4(still, 1.0);
+    imageStore(result, at, vec4(mix(total.rgb / total.a, still, cover), 1.0));
+}
