@@ -176,8 +176,8 @@ int main( void )
         assert( (file = fopen( ini, "rb" )) );
         read = fread( text, 1, sizeof(text), file );
         fclose( file );
-        assert( read == sizeof("[general]\nhrtf = true\n\n[hrtf]\nenabled = true\n") - 1 );
-        assert( !strncmp( text, "[general]\nhrtf = true", 21 ) );
+        assert( read == sizeof("[general]\nhrtf = true\nhrtf-mode = ambi1\n\n[hrtf]\nenabled = true\n") - 1 );
+        assert( !memcmp( text, "[general]\nhrtf = true\nhrtf-mode = ambi1\n\n[hrtf]\nenabled = true\n", read ) );
         /* The 32-bit build's is its own. */
         snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR32 "/alsoft.ini", WINE_DRIVE_C );
         assert( !access( ini, F_OK ) );

@@ -2804,12 +2804,20 @@ static int openal_soft_installed( USHORT machine, char *dll, size_t size )
  * ReadALConfig), so the program is given ALSOFT_CONF for this one
  * (openal_search_path). Written only when they differ, since reading a file
  * costs more than a card probe would like at every start. Returns 0 when it
- * could not be written. */
+ * could not be written.
+ *
+ * HRTF is mixed through first-order ambisonics rather than with a filter for
+ * every sound (hrtf-mode's default, full): the filters then run on four
+ * channels however many sounds play. In DiRT the mixer with full took 43% of
+ * a core, the one DXVK's worker ran on, and the game waited for that. Measured
+ * with 24 sounds, ambi1 is about a fifth of full's work; a sound's place is
+ * a little less sharp. */
 static int openal_soft_configure( int hrtf, const char *dll )
 {
     static const char with_hrtf[] =
         "[general]\n"
         "hrtf = true\n"
+        "hrtf-mode = ambi1\n"
         "\n"
         "[hrtf]\n"
         "enabled = true\n";
