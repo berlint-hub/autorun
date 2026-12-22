@@ -821,6 +821,12 @@ static int runtime_openal;
 #define RUNTIME_OPENAL_DIR32 "openal-soft"
 #define RUNTIME_OPENAL_DIR64 "openal-soft64"
 #define RUNTIME_OPENAL_DLL "OpenAL32.dll"
+/* DSOAL's dsound.dll, for a 32-bit program set to it (enum
+ * launcher_directsound). It opens C:\openal-soft\OpenAL32.dll itself, by
+ * path, whatever OpenAL the program has. */
+static int runtime_directsound;
+#define RUNTIME_DSOAL_DIR "dsoal"
+#define RUNTIME_DSOAL_DLL "dsound.dll"
 
 /* libdrm_nouveau's switch for CPU-cacheable pinned GPU memory, cleared by
  * sdmc:/switch/wine/gl-uncached.txt containing 1. */
@@ -2837,6 +2843,15 @@ static int openal_soft_configure( int hrtf, const char *dll )
     return read == wanted_size;
 }
 
+/* Whether OpenAL Soft draws for headphones. A program can be set to it for its
+ * OpenAL, its DirectSound or both, with one alsoft.ini: asked for by either,
+ * it is on. */
+static int openal_soft_hrtf( USHORT machine )
+{
+    return runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF ||
+           (machine == 0x014c && runtime_directsound == LAUNCHER_DIRECTSOUND_DSOAL_HRTF);
+}
+
 /* The program's OpenAL, from its settings (enum launcher_openal): 0 whatever
  * the program would load on its own. Otherwise OpenAL Soft's directory goes on
  * the search path ahead of system32, so that a program looking for OpenAL32.dll
@@ -2863,7 +2878,7 @@ static int openal_search_path( USHORT machine, char *out, size_t size, char *con
                   machine == 0x014c ? "32-bit programs" : "64-bit programs" );
         return 0;
     }
-    if (!openal_soft_configure( runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF, dll ))
+    if (!openal_soft_configure( openal_soft_hrtf( machine ), dll ))
     {
         log_line( "[AUDIO] could not write OpenAL Soft's alsoft.ini" );
         return 0;
@@ -2873,8 +2888,39 @@ static int openal_search_path( USHORT machine, char *out, size_t size, char *con
     if ((size_t)snprintf( conf, conf_size, "C:\\%s\\alsoft.ini", dir ) >= conf_size) return 0;
     if ((size_t)snprintf( out, size, "C:\\%s;", dir ) >= size) return 0;
     log_line( "[AUDIO] OpenAL Soft from C:\\%s, %s", dir,
-              runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF ? "sound placed for headphones (HRTF)"
-                                                          : "no HRTF, the program's own panning" );
+              openal_soft_hrtf( machine ) ? "sound placed for headphones (HRTF)"
+                                          : "no HRTF, the program's own panning" );
+    return 1;
+}
+
+/* DSOAL's directory for a program set to it, as openal_search_path gives
+ * OpenAL Soft's: it needs that one too, and its settings file. */
+static int dsoal_search_path( USHORT machine, char *out, size_t size, char *conf, size_t conf_size )
+{
+    char dll[512];
+
+    if (runtime_directsound == LAUNCHER_DIRECTSOUND_DEFAULT) return 0;
+    if (machine != 0x014c)
+    {
+        log_line( "[AUDIO] DSOAL is for 32-bit programs; this one's DirectSound is Wine's" );
+        return 0;
+    }
+    if (access( WINE_DRIVE_C "/" RUNTIME_DSOAL_DIR "/" RUNTIME_DSOAL_DLL, F_OK ) ||
+        !openal_soft_installed( machine, dll, sizeof(dll) ))
+    {
+        log_line( "[AUDIO] DSOAL or its OpenAL Soft is not installed (Settings > System > Windows DLLs brings "
+                  "them); the program's DirectSound is Wine's" );
+        return 0;
+    }
+    if (!openal_soft_configure( openal_soft_hrtf( machine ), dll ))
+    {
+        log_line( "[AUDIO] could not write OpenAL Soft's alsoft.ini; the program's DirectSound is Wine's" );
+        return 0;
+    }
+    if ((size_t)snprintf( conf, conf_size, "C:\\" RUNTIME_OPENAL_DIR32 "\\alsoft.ini" ) >= conf_size) return 0;
+    if ((size_t)snprintf( out, size, "C:\\" RUNTIME_DSOAL_DIR ";" ) >= size) return 0;
+    log_line( "[AUDIO] DirectSound from C:\\" RUNTIME_DSOAL_DIR " (DSOAL): 3D sound and EAX, %s",
+              openal_soft_hrtf( machine ) ? "placed for headphones (HRTF)" : "no HRTF" );
     return 1;
 }
 
@@ -3389,7 +3435,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     const char *cmdline_str, *dxvk_hud = launcher_hud_values[runtime_dxvk_hud];
     /* graphics_path: VKD3D's and DXVK's directories, then OpenAL Soft's. */
     char dxvk_dir[96], vkd3d_dir[96], vkd3d_path[104] = "", graphics_path[240] = "";
-    char openal_path[32] = "", alsoft_conf[48] = "";
+    char openal_path[32] = "", dsoal_path[32] = "", alsoft_conf[48] = "";
     struct dxvk_version dxvk = {0}, vkd3d = {0};
     int left4dead = 0;
     NTSTATUS status;
@@ -3462,6 +3508,15 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     {
         log_line( "[AUDIO] no room for OpenAL Soft's directory on the search path; the program's OpenAL is its own" );
         openal_path[0] = alsoft_conf[0] = 0;
+    }
+    /* DSOAL goes the same way, with the same alsoft.ini. */
+    if (dsoal_search_path( main_image_info.Machine, dsoal_path, sizeof(dsoal_path),
+                           alsoft_conf, sizeof(alsoft_conf) ))
+    {
+        if (strlen( graphics_path ) + strlen( dsoal_path ) < sizeof(graphics_path))
+            strcat( graphics_path, dsoal_path );
+        else
+            log_line( "[AUDIO] no room for DSOAL's directory on the search path; the program's DirectSound is Wine's" );
     }
     snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
               current_dir, graphics_path );
@@ -7173,6 +7228,7 @@ int main( int argc, char **argv )
         wine_nx_fps_counter = 0;
         runtime_fex_carafe = runtime_fex_carafe_active = 0;
         runtime_openal = LAUNCHER_OPENAL_DEFAULT;
+        runtime_directsound = LAUNCHER_DIRECTSOUND_DEFAULT;
         runtime_fex_version[0] = 0;
 #ifdef WINE_NX_FEX
         runtime_fex = 1;
@@ -7321,6 +7377,7 @@ int main( int argc, char **argv )
             /* The program's OpenAL: OpenAL Soft's from the DLL repository, or
              * the library Windows would have. */
             runtime_openal = settings.openal;
+            runtime_directsound = settings.directsound;
 #ifdef WINE_NX_LSFG
             wine_nx_lsfg_configure( settings.lsfg_enabled, settings.lsfg_performance, settings.lsfg_flow );
 #endif

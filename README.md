@@ -185,6 +185,8 @@ The touchscreen works everywhere too.
 - pick which OpenAL its sound goes through: its own, or the OpenAL Soft the
   Windows DLLs carry, for 32-bit and 64-bit games, with sounds placed for
   headphones (HRTF) or without;
+- give an older 32-bit game back its DirectSound 3D sound and EAX, through
+  [DSOAL](https://github.com/kcat/dsoal), with or without HRTF;
 - pick how its graphics are drawn (Wine's Direct3D or DXVK), how a picture
   smaller than the screen is enlarged (FSR 1.0, also for an OpenGL game set to
   a lower resolution, or whole-pixel steps for pixel art), anti-aliasing
@@ -512,6 +514,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [Mesa](https://mesa3d.org) and [mesa-switch](https://github.com/danfromtico/mesa-switch) | MIT (mostly) | OpenGL and Vulkan on the Switch's GPU |
 | [LSFG-VK](https://git.lsfg-vk.dev/lsfg-vk-archive.git) | GPL-3.0-or-later | Frame generation |
 | [OpenAL Soft](https://github.com/kcat/openal-soft) | LGPL-2.0-or-later | A game's OpenAL option, with HRTF for headphones |
+| [DSOAL](https://github.com/kcat/dsoal) | LGPL-2.1-or-later | A game's DirectSound option: 3D sound and EAX |
 | [Carafe](https://github.com/carafe-nx/carafe) | LGPL-2.1-or-later (runtime overlay and Autorun patches); GPL-3.0-or-later (the thread orchestrator, `horizon-wine/source/orchestrator*.c`, and the settings menu's texts in fourteen languages, `horizon-wine/tools/carafe-menu-texts.json`) | The in-game settings menu, the loading and error screens, the registry overlay, video playback through FFmpeg, the thread orchestrator and runtime fixes; see [carafe/integration/PORTING.md](carafe/integration/PORTING.md) |
 | [libusbhsfs](https://github.com/ITotalJustice/libusbhsfs) | ISC | USB drives |
 | [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) and [Horizon-OC](https://github.com/Horizon-OC/Horizon-OC) | GPL-2.0 | The boot changes Quick setup installs |

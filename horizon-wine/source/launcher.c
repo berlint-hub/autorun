@@ -1827,7 +1827,7 @@ enum program_row
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
     ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
-    ROW_AUDIO_PROFILE, ROW_OPENAL,
+    ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
 };
@@ -2633,6 +2633,16 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->kind = UI_ROW_DROPDOWN;
         snprintf( row->value, sizeof(row->value), "%s", launcher_openal_labels[p->settings.openal] );
         row->choices = LAUNCHER_OPENAL_COUNT;
+
+        ADD_ROW( ROW_DIRECTSOUND, SECTION_GENERAL, "DirectSound",
+                 "3D sound and EAX for 32-bit games that use DirectSound, mostly from 1999 to 2007: echoes of a "
+                 "room and sounds muffled behind a wall. Automatic is Wine's DirectSound, which has neither. The "
+                 "other choices play through DSOAL and OpenAL Soft, which the Windows DLLs carry, and cost a "
+                 "little more CPU; turn on 3D sound or EAX in the game's own options too. With HRTF on, set "
+                 "Audio profile to Neutral. If the game loses its sound, go back to Automatic." );
+        row->kind = UI_ROW_DROPDOWN;
+        snprintf( row->value, sizeof(row->value), "%s", launcher_directsound_labels[p->settings.directsound] );
+        row->choices = LAUNCHER_DIRECTSOUND_COUNT;
 
         ADD_ROW( ROW_ARGS, SECTION_GENERAL, "Arguments",
                  "The command line after the program's name, kept beside it as NAME.args.txt. "
@@ -3777,6 +3787,24 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                                                  p->settings.openal );
                 if (selected < 0) break;
                 p->settings.openal = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_DIRECTSOUND:
+            if (action == UI_ACTION_RESET) p->settings.directsound = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_DIRECTSOUND_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_DIRECTSOUND_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_directsound_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_DIRECTSOUND_COUNT,
+                                                 p->settings.directsound );
+                if (selected < 0) break;
+                p->settings.directsound = selected;
             }
             else break;
             save_program_settings( l, p );
