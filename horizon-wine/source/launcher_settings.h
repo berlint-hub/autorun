@@ -189,7 +189,7 @@ enum launcher_graphics_driver
 
 /* OpenAL, as a program's sound library: 0 what Windows has, the program's own
  * OpenAL32.dll or Wine's, as it would be on a PC. 1 OpenAL Soft's, which the
- * DLL repository carries: a game that asks OpenAL for 3D positions gets them
+ * DLL repository carries, in place of the program's own: a game that asks OpenAL for 3D positions gets them
  * drawn for headphones (HRTF), with elevation, which DirectSound cannot do.
  * 2 the OpenAL Soft file alone, without HRTF, for a game that wants OpenAL
  * Soft's other behaviour but its own panning (or a card whose HRTF is not

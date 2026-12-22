@@ -2855,11 +2855,14 @@ static int openal_soft_hrtf( USHORT machine )
 
 /* The program's OpenAL, from its settings (enum launcher_openal): 0 whatever
  * the program would load on its own. Otherwise OpenAL Soft's directory goes on
- * the search path ahead of system32, so that a program looking for OpenAL32.dll
- * finds it there and a program carrying its own beside its executable still
- * wins, and its settings say whether it draws for headphones. out is the
- * directory as the search path takes it, conf the settings file as
- * ALSOFT_CONF names it; the caller clears both when it returns 0. */
+ * the search path, ahead of the program's own too: a game mostly carries
+ * Creative's OpenAL32.dll and wrap_oal.dll beside its executable, and with
+ * those found first the setting did nothing. Creative's unpack ADPCM sounds
+ * again and again on the game's own thread (a third of it, in DiRT). The
+ * directory holds that one DLL and its settings, so nothing else of the
+ * program's is passed over. out is the directory as the search path takes it,
+ * conf the settings file as ALSOFT_CONF names it; the caller clears both when
+ * it returns 0. */
 static int openal_search_path( USHORT machine, char *out, size_t size, char *conf, size_t conf_size )
 {
     const char *dir = openal_soft_directory( machine );
@@ -2884,11 +2887,9 @@ static int openal_search_path( USHORT machine, char *out, size_t size, char *con
         log_line( "[AUDIO] could not write OpenAL Soft's alsoft.ini" );
         return 0;
     }
-    /* A program's own DLL beside its executable is tried before this, and
-     * Windows' own is on the path afterwards: nothing is taken away. */
     if ((size_t)snprintf( conf, conf_size, "C:\\%s\\alsoft.ini", dir ) >= conf_size) return 0;
     if ((size_t)snprintf( out, size, "C:\\%s;", dir ) >= size) return 0;
-    log_line( "[AUDIO] OpenAL Soft from C:\\%s, %s", dir,
+    log_line( "[AUDIO] OpenAL Soft from C:\\%s, in place of the program's own, %s", dir,
               openal_soft_hrtf( machine ) ? "sound placed for headphones (HRTF)"
                                           : "no HRTF, the program's own panning" );
     return 1;
@@ -3185,6 +3186,8 @@ static const char runtime_environment[] =
     "WINEDATADIR=\\??\\Z:\\switch\\wine\\share\\wine\0"
     "WINE_D3D_CONFIG=cs_spin_count=512,explicit_buffer_flush=1\0"
     "WINE_NX_GRAPHICS_PATH=\0"
+    /* The chosen OpenAL32.dll, for ntdll's loader; left out otherwise. */
+    "WINE_NX_OPENAL=\0"
     "WINE_NX_WINDOW_PICTURE_EVENT=\0";
 
 static size_t runtime_fex_environment( const char *target, char *buffer, size_t size )
@@ -3493,13 +3496,15 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     }
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
         log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
-    /* OpenAL Soft goes after the program's own directory and before
-     * system32, behind DXVK and VKD3D if any. It goes in graphics_path, as
-     * they do, and not only in DllPath: DllPath is where a program's static
-     * imports are found, but LoadLibrary searches the path ntdll makes
+    /* OpenAL Soft goes in graphics_path, behind DXVK and VKD3D if any, and
+     * not only in DllPath: DllPath is where a program's static imports are
+     * found, but LoadLibrary searches the path ntdll makes
      * (get_dll_load_path), which takes WINE_NX_GRAPHICS_PATH and PATH. Most
      * games load OpenAL32.dll by name at run time, and with OpenAL Soft in
-     * DllPath alone they found no OpenAL at all. */
+     * DllPath alone they found no OpenAL at all. For it to win over the
+     * program's own it is also first in DllPath, and WINE_NX_OPENAL names it
+     * to ntdll (wine_nx_chosen_openal), for LoadLibrary: an ntdll from before
+     * that leaves LoadLibrary the program's own. */
     if (!openal_search_path( main_image_info.Machine, openal_path, sizeof(openal_path),
                              alsoft_conf, sizeof(alsoft_conf) ))
         openal_path[0] = alsoft_conf[0] = 0;
@@ -3519,8 +3524,8 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         else
             log_line( "[AUDIO] no room for DSOAL's directory on the search path; the program's DirectSound is Wine's" );
     }
-    snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
-              current_dir, graphics_path );
+    snprintf( dll_path, sizeof(dll_path), "%s%s;%sC:\\windows\\system32;C:\\windows;C:\\",
+              openal_path, current_dir, graphics_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
      * stores it; relative paths are appended to it directly. */
     if ((chars = strlen( current_dir )) && current_dir[chars - 1] != '\\' && chars + 1 < sizeof(current_dir))
@@ -3596,6 +3601,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     chars += strlen( nt_path ) + 1;
     chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( dxvk_hud ) - 1;
     chars += strlen( alsoft_conf );
+    chars += strlen( openal_path ) + sizeof("\\" RUNTIME_OPENAL_DLL);
     chars += sizeof(LOW_LATENCY_D3D_CONFIG) - 1;
     chars += fex_environment_size;
     chars += strlen( picture_event );
@@ -3648,6 +3654,13 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         {
             for (i = 0; i < 22; i++) *cursor++ = (unsigned char)*value++;
             value = graphics_path;
+        }
+        if (!strncmp( entry, "WINE_NX_OPENAL=", 15 ))
+        {
+            if (!openal_path[0]) continue;
+            for (i = 0; i < 15; i++) *cursor++ = (unsigned char)*value++;
+            for (i = 0; openal_path[i] && openal_path[i] != ';'; i++) *cursor++ = (unsigned char)openal_path[i];
+            value = "\\" RUNTIME_OPENAL_DLL;
         }
         if (!strncmp( entry, "WINE_NX_WINDOW_PICTURE_EVENT=", 29 ))
         {

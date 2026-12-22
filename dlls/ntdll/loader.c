@@ -4903,6 +4903,33 @@ done:
     return status;
 }
 
+#ifndef __SWITCH__
+/***********************************************************************
+ *	wine_nx_chosen_openal
+ *
+ * The program's OpenAL was chosen in its settings (runtime.c,
+ * openal_search_path): WINE_NX_OPENAL names that OpenAL32.dll, and any
+ * OpenAL32.dll the program asks for is that one, also when it has its own
+ * beside it, which the search would find first, or names it by its path.
+ * NULL leaves the program's own. In the PE build, which programs run; the
+ * runtime's own copy (__SWITCH__) finds no program's OpenAL.
+ */
+static const WCHAR *wine_nx_chosen_openal( const WCHAR *libname, WCHAR *buffer, USHORT size )
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_NX_OPENAL" ), value = { 0, size, buffer };
+    const WCHAR *base = libname, *p;
+
+    for (p = libname; *p; p++) if (*p == '\\' || *p == '/' || *p == ':') base = p + 1;
+    if (wcsicmp( base, L"openal32.dll" ) && wcsicmp( base, L"openal32" )) return NULL;
+    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) || !value.Length ||
+        value.Length >= size) return NULL;
+    buffer[value.Length / sizeof(WCHAR)] = 0;
+    if (!RtlDoesFileExists_U( buffer )) return NULL;
+    return buffer;
+}
+#endif
+
+
 /***********************************************************************
  *	find_dll_file
  *
@@ -4915,6 +4942,10 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     WCHAR *fullname = NULL;
     NTSTATUS status;
     ULONG wow64_old_value = 0;
+#ifndef __SWITCH__
+    WCHAR openal_buffer[64];
+    const WCHAR *openal;
+#endif
 
     *pwm = NULL;
     *redirected = FALSE;
@@ -4962,6 +4993,7 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
             if (!open_known_dll( libname, nt_name, pwm, mapping, image_info, id )) return STATUS_SUCCESS;
         }
     }
+    if ((openal = wine_nx_chosen_openal( libname, openal_buffer, sizeof(openal_buffer) ))) libname = openal;
 #endif
 
     /* Win 7/2008R2 and up seem to re-enable WoW64 FS redirection when loading libraries */

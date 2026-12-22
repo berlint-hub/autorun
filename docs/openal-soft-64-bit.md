@@ -17,13 +17,26 @@ Autorun's launcher gives a program an `OpenAL` setting (General, under
 | Choice | What the runtime does |
 |---|---|
 | `Automatic` | nothing; the program gets its own `OpenAL32.dll`, or Wine's |
-| `OpenAL Soft (HRTF, headphones)` | puts OpenAL Soft's directory on the DLL search path ahead of `system32` (`DllPath`, `PATH` and `WINE_NX_GRAPHICS_PATH`), writes `hrtf = true` to its `alsoft.ini` and names that file in `ALSOFT_CONF` |
+| `OpenAL Soft (HRTF, headphones)` | uses OpenAL Soft in place of the program's own `OpenAL32.dll`: its directory goes on the DLL search path (first in `DllPath`, and in `PATH` and `WINE_NX_GRAPHICS_PATH`) and `WINE_NX_OPENAL` names the file; writes `hrtf = true` to its `alsoft.ini` and names that file in `ALSOFT_CONF` |
 | `OpenAL Soft (no HRTF)` | the same, with `hrtf = false` |
 
 The directory has to be on both search paths. `DllPath` is where a program's
 static imports are found. `LoadLibrary("OpenAL32.dll")`, which most games use,
 searches the path ntdll builds (`get_dll_load_path`) from
-`WINE_NX_GRAPHICS_PATH` and `PATH`. OpenAL Soft reads `%APPDATA%\alsoft.ini`,
+`WINE_NX_GRAPHICS_PATH` and `PATH`.
+
+Up to `autorun-483` a program that carries its own `OpenAL32.dll` kept it, as
+the program's directory was searched first, so the setting did nothing for most
+games. DiRT's own, Creative's with `wrap_oal.dll`, unpacks the game's ADPCM
+sounds on the game's own thread again and again, 21 to 34 % of that thread's
+time. Now the directory is first in `DllPath`, and ntdll
+(`wine_nx_chosen_openal`) takes the file `WINE_NX_OPENAL` names for any
+`OpenAL32.dll` a program loads, by name or by path. The second part needs
+version 5 of `syswow64\ntdll.dll` or version 6 of `system32\ntdll.dll` from the
+DLL repository; with an older one a program that loads OpenAL at run time keeps
+its own.
+
+OpenAL Soft reads `%APPDATA%\alsoft.ini`,
 the `alsoft.ini` beside the program's `.exe` and the file `ALSOFT_CONF` names,
 but never the one beside its own DLL (`alc/alconfig.cpp`, `ReadALConfig`).
 Without `ALSOFT_CONF` the HRTF choice would not be read.
@@ -52,11 +65,12 @@ and the game keeps its own OpenAL, with no HRTF.
 
 | | 32-bit | 64-bit |
 |---|---|---|
-| File | `drive_c/openal-soft/OpenAL32.dll`, version 2 | `drive_c/openal-soft64/OpenAL32.dll`, version 1 |
+| File | `drive_c/openal-soft/OpenAL32.dll`, version 3 | `drive_c/openal-soft64/OpenAL32.dll`, version 2 |
 | Recipe | `tools/build-openal.py --arch i386`, `EXTRA` key `openal-soft-i386` | `tools/build-openal.py --arch x86_64`, `EXTRA` key `openal-soft-amd64` |
 | Validator | `tools/openal_payload.py`: PE32, i386 | the same: PE32+, AMD64 |
 | Source | OpenAL Soft 1.25.2, `kcat/openal-soft@b2c48f77` | the same |
 | Options | WinMM only, Release, the default HRTF data set built in | the same |
+| Change | devices called `Generic Software` or `Generic Hardware`, Creative's names, are the default one: a game may have kept such a name in its settings | the same |
 
 `alsoft.ini` is not shipped with either. The runtime writes it beside the DLL it
 belongs to and names it in the program's `ALSOFT_CONF`. Each build keeps its

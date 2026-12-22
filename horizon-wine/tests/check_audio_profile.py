@@ -268,7 +268,11 @@ dll_path = params[params.index('snprintf( dll_path, sizeof(dll_path),'):]
 dll_path = dll_path[:dll_path.index(');') + 2]
 assert 'C:\\\\windows\\\\system32' in dll_path and re.search(r'current_dir, graphics_path \);$', dll_path), \
     'DllPath takes OpenAL Soft through graphics_path, before system32'
-assert 'openal_path' not in dll_path
+# Ahead of the program's own directory, or its own OpenAL32.dll beside its
+# executable is found first and the setting does nothing.
+assert re.search(r'"%s%s;%sC:.*openal_path, current_dir, graphics_path \);$', dll_path, re.S)
+assert 'if (!strncmp( entry, "WINE_NX_OPENAL=", 15 ))' in params and 'if (!openal_path[0]) continue;' in params
+assert 'chars += strlen( openal_path ) + sizeof("\\\\" RUNTIME_OPENAL_DLL);' in params
 assert 'chars += strlen( alsoft_conf );' in params
 assert 'if (!strncmp( entry, "ALSOFT_CONF=", 12 ))' in params and 'value = alsoft_conf;' in params
 assert 'if (!alsoft_conf[0]) continue;' in params
@@ -278,6 +282,79 @@ assert '"ALSOFT_CONF=\\0"' in block
 assert block.index('"ALLUSERSPROFILE=') < block.index('"ALSOFT_CONF=') < block.index('"APPDATA=')
 loader = (root / 'dlls/ntdll/loader.c').read_text()
 assert 'RTL_CONSTANT_STRING( L"WINE_NX_GRAPHICS_PATH" )' in loader
+# LoadLibrary, by name or by path: ntdll takes the one WINE_NX_OPENAL names,
+# before it searches. The function itself, over a small environment and card.
+assert '"WINE_NX_GRAPHICS_PATH=\\0"' in block and '"WINE_NX_OPENAL=\\0"' in block
+assert block.index('"WINE_NX_GRAPHICS_PATH=') < block.index('"WINE_NX_OPENAL=') < block.index('"WINE_NX_WINDOW_')
+find = loader[loader.index('static NTSTATUS find_dll_file('):]
+assert find.rindex('find_basename_module( libname )', 0, find.index('libname = openal;')) < find.index('libname = openal;') < \
+    find.index('RtlDetermineDosPathNameType_U( libname )')
+# In the PE build, which programs run and where __SWITCH__ is not defined, and
+# only there: the runtime's own copy has no RtlDoesFileExists_U to link.
+for at in (loader.index('static const WCHAR *wine_nx_chosen_openal('), loader.index('libname = openal;')):
+    open_ifs = []
+    for kind, what in re.findall(r'^\s*#\s*(if\w*|else|endif)\b[ \t]*(\w*)', loader[:at], re.M):
+        if kind == 'else': open_ifs[-1] = {'ifdef': 'ifndef', 'ifndef': 'ifdef'}.get(open_ifs[-1][0], 'else'), open_ifs[-1][1]
+        elif kind == 'endif': open_ifs.pop()
+        else: open_ifs.append((kind, what))
+    assert open_ifs == [('ifndef', '__SWITCH__')], open_ifs
+chosen = loader[loader.index('static const WCHAR *wine_nx_chosen_openal('):]
+chosen = chosen[:chosen.index('\n}\n') + 3]
+openal_test = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+typedef wchar_t WCHAR;
+typedef unsigned short USHORT;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING;
+#define RTL_CONSTANT_STRING(s) { sizeof(s) - sizeof(WCHAR), sizeof(s), (WCHAR *)s }
+#define wcsicmp wcscasecmp
+static const WCHAR *environment;
+static int installed;
+static int RtlQueryEnvironmentVariable_U( void *env, UNICODE_STRING *name, UNICODE_STRING *value )
+{
+    (void)env;
+    assert( !wcscmp( name->Buffer, L"WINE_NX_OPENAL" ) );
+    if (!environment) return 1;
+    value->Length = wcslen( environment ) * sizeof(WCHAR);
+    if (value->Length > value->MaximumLength) return 1;
+    memcpy( value->Buffer, environment, value->Length );
+    return 0;
+}
+static int RtlDoesFileExists_U( const WCHAR *name )
+{
+    return installed && !wcscmp( name, environment );
+}
+''' + chosen + r'''
+int main(void)
+{
+    static const WCHAR soft[] = L"C:\\openal-soft\\OpenAL32.dll";
+    WCHAR buffer[64], tiny[8];
+
+    assert( !wine_nx_chosen_openal( L"OpenAL32.dll", buffer, sizeof(buffer) ) );
+    environment = soft;
+    assert( !wine_nx_chosen_openal( L"OpenAL32.dll", buffer, sizeof(buffer) ) );
+    installed = 1;
+    assert( !wcscmp( wine_nx_chosen_openal( L"OpenAL32.dll", buffer, sizeof(buffer) ), soft ) );
+    assert( !wcscmp( wine_nx_chosen_openal( L"openal32", buffer, sizeof(buffer) ), soft ) );
+    assert( !wcscmp( wine_nx_chosen_openal( L"Z:\\Roms\\DiRT\\OPENAL32.DLL", buffer, sizeof(buffer) ), soft ) );
+    assert( !wcscmp( wine_nx_chosen_openal( L"./OpenAL32.dll", buffer, sizeof(buffer) ), soft ) );
+    assert( !wine_nx_chosen_openal( L"wrap_oal.dll", buffer, sizeof(buffer) ) );
+    assert( !wine_nx_chosen_openal( L"OpenAL32.dll.bak", buffer, sizeof(buffer) ) );
+    assert( !wine_nx_chosen_openal( L"C:\\OpenAL32.dll\\other.dll", buffer, sizeof(buffer) ) );
+    assert( !wine_nx_chosen_openal( L"", buffer, sizeof(buffer) ) );
+    assert( !wine_nx_chosen_openal( L"OpenAL32.dll", tiny, sizeof(tiny) ) );
+    puts( "openal: the chosen one for any OpenAL32.dll, by name or by path" );
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='openal-') as temp:
+    source, exe = Path(temp) / 'openal.c', Path(temp) / 'openal'
+    source.write_text(openal_test)
+    subprocess.run(['cc', '-std=gnu11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', str(source), '-o', str(exe)], check=True)
+    print(subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip())
 dlls = (wine / 'source/horizon_dlls.c').read_text()
 folders = dlls[dlls.index('const char *const horizon_dlls_folders[] ='):]
 folders = folders[:folders.index('NULL')]
