@@ -104,9 +104,9 @@ int main(void)
         static const char github[] = "[{\"tag_name\":\"dxvk-sarek-1.15.0-2\",\"draft\":false,\"prerelease\":false,"
             "\"assets\":[{\"name\":\"dxvk-sarek-1.15.0-2.tar.gz\","
             "\"browser_download_url\":\"https://github.com/berlint-hub/autorun/releases/download/dxvk-sarek-1.15.0-2/dxvk-sarek-1.15.0-2.tar.gz\"}]},"
-            "{\"tag_name\":\"dxvk-carafe-3.1.1-3\",\"draft\":false,\"prerelease\":false,"
-            "\"assets\":[{\"name\":\"dxvk-carafe-3.1.1-3.tar.gz\","
-            "\"browser_download_url\":\"https://github.com/berlint-hub/autorun/releases/download/dxvk-carafe-3.1.1-3/dxvk-carafe-3.1.1-3.tar.gz\"}]},"
+            "{\"tag_name\":\"dxvk-carafe-3.1.1-4\",\"draft\":false,\"prerelease\":false,"
+            "\"assets\":[{\"name\":\"dxvk-carafe-3.1.1-4.tar.gz\","
+            "\"browser_download_url\":\"https://github.com/berlint-hub/autorun/releases/download/dxvk-carafe-3.1.1-4/dxvk-carafe-3.1.1-4.tar.gz\"}]},"
             "{\"tag_name\":\"dxvk-sarek-1.15.0-1\",\"draft\":false,\"prerelease\":false,"
             "\"assets\":[{\"name\":\"dxvk-sarek-1.15.0-1.tar.gz\","
             "\"browser_download_url\":\"https://github.com/berlint-hub/autorun/releases/download/dxvk-sarek-1.15.0-1/dxvk-sarek-1.15.0-1.tar.gz\"}]}]";

@@ -1,0 +1,361 @@
+Carafe: DISCARD and NOOVERWRITE locks without a wait. A dynamic buffer of the default pool is mapped directly, so
+such a lock needs no queued call to have run. DISCARD takes the new memory on the game's thread and queues the
+change to it among the draws; NOOVERWRITE returns the memory of the last DISCARD, or the buffer's own when none is
+queued. Until now a game that fills a dynamic buffer between its draws waited for both workers at nearly every
+such lock (DiRT: 24 a frame, up to a fifth of its render thread's time). DISCARD locks of these buffers are no
+longer staged and copied. A lock with neither flag still waits. The report counts the locks taken ahead;
+d3d9.dynamicLocksAhead = False brings the waits back.
+Zlib, as the files it changes.
+
+diff -ruN a/src/d3d9/d3d9_common_buffer.cpp b/src/d3d9/d3d9_common_buffer.cpp
+--- a/src/d3d9/d3d9_common_buffer.cpp
++++ b/src/d3d9/d3d9_common_buffer.cpp
+@@ -34,6 +34,8 @@
+           void** ppbData,
+           DWORD  Flags) {
+     if (D3D9FrontEnd* frontEnd = m_parent->Queuing()) {
++      if (frontEnd->LocksAhead(this, Flags))
++        return frontEnd->LockAhead(this, OffsetToLock, ppbData, Flags);
+       if (frontEnd->StagesLock(this, OffsetToLock, SizeToLock, Flags)
+        || frontEnd->CopiesLock(this, OffsetToLock, SizeToLock, Flags))
+         return frontEnd->LockStaged(this, OffsetToLock, SizeToLock, ppbData, Flags);
+@@ -48,17 +50,26 @@
+         staging.stale.exchange(1u);
+     }
+ 
+-    return m_parent->LockBuffer(
++    HRESULT hr = m_parent->LockBuffer(
+       this,
+       OffsetToLock,
+       SizeToLock,
+       ppbData,
+       Flags);
++
++    // The queue has run: the memory is the buffer's own again.
++    if (m_aheadSlice != nullptr && !m_parent->OnFrontEndWorker())
++      m_aheadSlice = nullptr;
++    return hr;
+   }
+ 
+ 
+   HRESULT D3D9CommonBuffer::Unlock() {
+     if (D3D9FrontEnd* frontEnd = m_parent->Queuing()) {
++      if (m_aheadLocks != 0 && !m_parent->OnFrontEndWorker()) {
++        m_aheadLocks--;
++        return D3D_OK;
++      }
+       if (frontEnd->StagedLocks(this) != 0)
+         return frontEnd->UnlockStaged(this);
+     }
+diff -ruN a/src/d3d9/d3d9_common_buffer.h b/src/d3d9/d3d9_common_buffer.h
+--- a/src/d3d9/d3d9_common_buffer.h
++++ b/src/d3d9/d3d9_common_buffer.h
+@@ -95,6 +95,12 @@
+ 
+     bool m_lockedDirect = false;
+ 
++    // The memory of the program's last DISCARD while its change to it is
++    // queued (D3D9FrontEnd::LockAhead). Only the program's thread uses these.
++    Rc<DxvkResourceAllocation> m_aheadSlice;
++
++    uint32_t m_aheadLocks = 0;
++
+     D3D9CommonBuffer(
+             D3D9DeviceEx*      pDevice,
+       const D3D9_BUFFER_DESC*  pDesc);
+@@ -163,6 +169,10 @@
+       return m_allocation;
+     }
+ 
++    inline void SetMappedSlice(Rc<DxvkResourceAllocation> Slice) {
++      m_allocation = std::move(Slice);
++    }
++
+     inline DWORD GetMapFlags() const      { return m_mapFlags; }
+     inline void SetMapFlags(DWORD Flags)  { m_mapFlags = Flags; }
+ 
+diff -ruN a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -4501,6 +4501,8 @@
+     uint32_t self = D3D9FrontEnd::CurrentThread();
+     m_frontEnd.SetManagedCopies(m_d3d9Options.managedBufferCopies);
+     m_effectFrontEnd.SetManagedCopies(m_d3d9Options.managedBufferCopies);
++    m_frontEnd.SetLocksAhead(m_d3d9Options.dynamicLocksAhead);
++    m_effectFrontEnd.SetLocksAhead(m_d3d9Options.dynamicLocksAhead);
+     if (m_d3d9Options.effectThread && D3D9EffectHooks::InstallQueue()) {
+       m_effectFrontEnd.SetDownstream(&m_frontEnd);
+       m_effectFrontEnd.SetPassMerge(m_d3d9Options.effectPassMerge);
+@@ -5978,6 +5980,48 @@
+   }
+ 
+ 
++  bool D3D9DeviceEx::LocksAhead(
++    const D3D9CommonBuffer*       pResource,
++          DWORD                   Flags) const {
++    // Directly mapped buffers are the dynamic ones of the default pool.
++    if (pResource->GetMapMode() != D3D9_COMMON_BUFFER_MAP_MODE_DIRECT || CanOnlySWVP())
++      return false;
++
++    if (Flags & D3DLOCK_NOOVERWRITE)
++      return true;
++
++    return (Flags & (D3DLOCK_DISCARD | D3DLOCK_READONLY)) == D3DLOCK_DISCARD
++        && m_d3d9Options.allowDiscard
++        && m_deviceLostState == D3D9DeviceLostState::Ok;
++  }
++
++
++  void D3D9DeviceEx::ReplaceBufferSlice(
++          D3D9CommonBuffer*           pResource,
++          Rc<DxvkResourceAllocation>  Slice) {
++    CountCall(D3D9Call::Lock);
++    if (unlikely(m_callStats)) {
++      CountSync(D3D9Sync::LockDiscard);
++      CountSync(D3D9Sync::LockedBytes, pResource->Desc()->Size);
++    }
++    D3D9DeviceLock lock = LockDevice();
++
++    m_discardMemoryCounter += pResource->Desc()->Size;
++    ThrottleAllocation();
++
++    pResource->SetMappedSlice(Slice);
++
++    EmitCs([
++      cBuffer      = pResource->GetBuffer<D3D9_COMMON_BUFFER_TYPE_MAPPING>(),
++      cBufferSlice = std::move(Slice)
++    ] (DxvkContext* ctx) mutable {
++      ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
++    });
++
++    pResource->SetNeedsReadback(false);
++  }
++
++
+   void D3D9DeviceEx::UploadPerDrawData(
+           UINT&                   FirstVertexIndex,
+           UINT                    NumVertices,
+diff -ruN a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -902,6 +902,23 @@
+             D3D9CommonBuffer*       pResource);
+ 
+     /**
++     * \brief Whether a lock needs no wait for queued calls
++     *
++     * True for a directly mapped buffer locked with DISCARD or
++     * NOOVERWRITE, as LockBuffer would treat the flags.
++     */
++    bool LocksAhead(
++      const D3D9CommonBuffer*       pResource,
++            DWORD                   Flags) const;
++
++    /**
++     * \brief Makes the memory of an earlier DISCARD the buffer's
++     */
++    void ReplaceBufferSlice(
++            D3D9CommonBuffer*           pResource,
++            Rc<DxvkResourceAllocation>  Slice);
++
++    /**
+      * @brief Uploads data from D3DPOOL_SYSMEM + D3DUSAGE_DYNAMIC buffers and binds the temporary buffers.
+      *
+      * @param FirstVertexIndex The first vertex
+diff -ruN a/src/d3d9/d3d9_front_end.cpp b/src/d3d9/d3d9_front_end.cpp
+--- a/src/d3d9/d3d9_front_end.cpp
++++ b/src/d3d9/d3d9_front_end.cpp
+@@ -134,6 +134,13 @@
+       uint32_t          flags;
+     };
+ 
++    struct ReplaceArgs {
++      D3D9CommonBuffer*       buffer;
++      void*                   owner;
++      void                  (*release)(void*);
++      DxvkResourceAllocation* slice;
++    };
++
+     constexpr uint32_t Align(uint32_t size) {
+       return (size + 7u) & ~7u;
+     }
+@@ -177,7 +184,7 @@
+       "vertex bool constants", "pixel float constants", "pixel int constants", "pixel bool constants", "transform",
+       "multiply transform", "viewport", "scissor rect", "material", "light", "light enable", "clip plane", "clear",
+       "draw", "draw indexed", "draw up", "draw indexed up", "begin scene", "end scene", "present",
+-      "state block apply", "state block capture", "buffer upload", "wait for the queue", "stop",
++      "state block apply", "state block capture", "buffer upload", "buffer replace", "wait for the queue", "stop",
+     };
+ 
+   }
+@@ -999,6 +1006,9 @@
+     const D3D9_BUFFER_DESC* desc = pBuffer->Desc();
+     if (pBuffer->m_frontEndStaging[m_index].locks != 0)
+       return true;
++    // A staged DISCARD would change the memory LockAhead goes by.
++    if (m_locksAhead && pBuffer->GetMapMode() == D3D9_COMMON_BUFFER_MAP_MODE_DIRECT)
++      return false;
+     if (!(Flags & D3DLOCK_DISCARD) || (Flags & D3DLOCK_READONLY))
+       return false;
+     if (!(desc->Usage & D3DUSAGE_DYNAMIC) || desc->Pool != D3DPOOL_DEFAULT)
+@@ -1047,6 +1057,48 @@
+   }
+ 
+ 
++  bool D3D9FrontEnd::LocksAhead(const D3D9CommonBuffer* pBuffer, DWORD Flags) const {
++    return m_locksAhead && pBuffer->m_frontEndStaging[m_index].locks == 0
++        && m_device->LocksAhead(pBuffer, Flags) && !m_device->OnFrontEndWorker();
++  }
++
++
++  // DISCARD takes new memory here and queues the change to it, in its place
++  // among the draws. NOOVERWRITE gets the memory of the last DISCARD, or the
++  // buffer's own when none is queued. Neither waits for the workers.
++  HRESULT D3D9FrontEnd::LockAhead(D3D9CommonBuffer* pBuffer, UINT OffsetToLock, void** ppbData, DWORD Flags) {
++    if (unlikely(ppbData == nullptr))
++      return D3DERR_INVALIDCALL;
++
++    if (!(Flags & D3DLOCK_NOOVERWRITE)) {
++      auto slice = pBuffer->GetBuffer<D3D9_COMMON_BUFFER_TYPE_MAPPING>()->allocateStorage();
++      pBuffer->m_aheadSlice = slice;
++
++      const D3D9FrontEndStaging& staging = pBuffer->m_frontEndStaging[m_index];
++      staging.addRef(staging.owner);
++      auto args = reinterpret_cast<ReplaceArgs*>(Allocate(D3D9FrontEndOp::BufferReplace, sizeof(ReplaceArgs)));
++      args->buffer = pBuffer;
++      args->owner = staging.owner;
++      args->release = staging.release;
++      args->slice = slice.unsafeExtract();
++    }
++
++    void* memory = pBuffer->m_aheadSlice != nullptr
++      ? pBuffer->m_aheadSlice->mapPtr()
++      : pBuffer->GetMappedSlice()->mapPtr();
++    *ppbData = reinterpret_cast<uint8_t*>(memory) + OffsetToLock;
++
++    pBuffer->m_aheadLocks++;
++    m_statAhead++;
++    return D3D_OK;
++  }
++
++
++  void D3D9FrontEnd::ForwardReplace(const void* pRecord, uint32_t Bytes) {
++    std::memcpy(Allocate(D3D9FrontEndOp::BufferReplace, Bytes), pRecord, Bytes);
++  }
++
++
+   void D3D9FrontEnd::ForwardUpload(const void* pRecord, uint32_t Bytes) {
+     std::memcpy(Allocate(D3D9FrontEndOp::BufferUpload, Bytes), pRecord, Bytes);
+   }
+@@ -1133,7 +1185,8 @@
+     double frames = double(m_statFrames);
+     Logger::info(str::format(m_index == 1 ? "[D3D9 effects]" : "[D3D9 front end]", " per frame over ", m_statFrames, " frames: calls queued ",
+       uint64_t(double(m_statQueued) / frames), ", unchanged states dropped ", uint64_t(double(m_statDropped) / frames),
+-      ", buffer locks staged ", uint64_t(double(m_statStaged) / frames), "; in all: drains ", m_statDrains, " (",
++      ", buffer locks staged ", uint64_t(double(m_statStaged) / frames), ", locked ahead ",
++      uint64_t(double(m_statAhead) / frames), "; in all: drains ", m_statDrains, " (",
+       m_statDrainUs, " us), waits for ring room ", m_statRoomWaits, ", frames waited for the worker ",
+       m_statFrameWaits, m_managedCopies
+         ? str::format(", managed buffers copied ", m_statCopies, ", new ones locked without a wait ", m_statFresh)
+@@ -1200,6 +1253,7 @@
+     m_statQueued = 0;
+     m_statDropped = 0;
+     m_statStaged = 0;
++    m_statAhead = 0;
+     m_statDrains = 0;
+     m_statDrainUs = 0;
+     m_statRoomWaits = 0;
+@@ -1355,6 +1409,7 @@
+       case D3D9FrontEndOp::DrawUp:
+       case D3D9FrontEndOp::DrawIndexedUp:
+       case D3D9FrontEndOp::BufferUpload:
++      case D3D9FrontEndOp::BufferReplace:
+         return true;
+ 
+       case D3D9FrontEndOp::Effect: {
+@@ -1819,6 +1874,18 @@
+         args->release(args->owner);
+       } break;
+ 
++      case D3D9FrontEndOp::BufferReplace: {
++        auto args = static_cast<const ReplaceArgs*>(body);
++        if (m_downstream != nullptr && m_downstream->Queues()) {
++          m_downstream->ForwardReplace(args, sizeof(ReplaceArgs));
++          break;
++        }
++        Rc<DxvkResourceAllocation> slice;
++        slice.unsafeInsert(args->slice);
++        device->ReplaceBufferSlice(args->buffer, std::move(slice));
++        args->release(args->owner);
++      } break;
++
+       case D3D9FrontEndOp::Stop:
+         break;
+     }
+diff -ruN a/src/d3d9/d3d9_front_end.h b/src/d3d9/d3d9_front_end.h
+--- a/src/d3d9/d3d9_front_end.h
++++ b/src/d3d9/d3d9_front_end.h
+@@ -63,6 +63,7 @@
+     StateBlockApply,
+     StateBlockCapture,
+     BufferUpload,
++    BufferReplace,
+     EffectFlush,
+     QueryEnd,
+     QueryFlush,
+@@ -347,6 +348,16 @@
+       m_managedCopies = Enable;
+     }
+ 
++    void SetLocksAhead(bool Enable) {
++      m_locksAhead = Enable;
++    }
++
++    bool LocksAhead(const D3D9CommonBuffer* pBuffer, DWORD Flags) const;
++
++    HRESULT LockAhead(D3D9CommonBuffer* pBuffer, UINT OffsetToLock, void** ppbData, DWORD Flags);
++
++    void ForwardReplace(const void* pRecord, uint32_t Bytes);
++
+     void ForwardUpload(const void* pRecord, uint32_t Bytes);
+ 
+     void QueueQuery(D3D9FrontEndOp Op, D3D9Query* pQuery);
+@@ -414,6 +425,7 @@
+     uint64_t m_statRoomWaits = 0;
+     uint64_t m_statFrameWaits = 0;
+     uint64_t m_statStaged    = 0;
++    uint64_t m_statAhead     = 0;
+     uint32_t m_statFrames    = 0;
+ 
+     std::array<std::pair<uintptr_t, uint32_t>, 8> m_drainSites = { };
+@@ -432,6 +444,7 @@
+     };
+ 
+     bool               m_managedCopies = false;
++    bool               m_locksAhead    = false;
+     uint64_t           m_statCopies    = 0;
+     uint64_t           m_statFresh     = 0;
+ 
+diff -ruN a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -82,6 +82,7 @@
+     this->effectThread                  = config.getOption<bool>        ("d3d9.effectThread",                  true);
+     this->effectPassMerge               = config.getOption<bool>        ("d3d9.effectPassMerge",               true);
+     this->managedBufferCopies           = config.getOption<bool>        ("d3d9.managedBufferCopies",           true);
++    this->dynamicLocksAhead             = config.getOption<bool>        ("d3d9.dynamicLocksAhead",             true);
+ 
+     // D3D8 options
+     this->drefScaling = config.getOption<int32_t>("d3d8.scaleDref", 0);
+diff -ruN a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -182,6 +182,8 @@
+     bool effectPassMerge;
+ 
+     bool managedBufferCopies;
++
++    bool dynamicLocksAhead;
+   };
+ 
+ }
