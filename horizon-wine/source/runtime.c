@@ -6326,6 +6326,14 @@ static int return_to_launcher( void )
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
     {
+        /* Frame generation's threads (framegen.c), which show the frames of a
+         * swapchain the program left behind; before low latency's, which they
+         * have the screen's refreshes from. */
+        extern void wine_nx_framegen_stop( void ) __attribute__((weak));
+
+        if (&wine_nx_framegen_stop) wine_nx_framegen_stop();
+    }
+    {
         /* low_latency.c's two threads and carafe_diag.c's GPU sampler and
          * benchmarks: never closed, their stacks stayed lent to the kernel,
          * two of 44 KB and up to two of 156 KB in Prince of Persia's quits, and

@@ -2034,7 +2034,7 @@ void wine_nx_framegen_configure( int mode )
 
 int wine_nx_framegen_active( void )
 {
-    return __atomic_load_n( &live, __ATOMIC_RELAXED ) != NULL && __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED );
+    return __atomic_load_n( &live, __ATOMIC_RELAXED ) != NULL;
 }
 
 unsigned int wine_nx_framegen_shown( void )

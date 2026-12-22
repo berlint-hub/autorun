@@ -27,6 +27,12 @@
  * Frames are counted in any case, for the [LATENCY] line of the reports
  * (carafe_diag.c): how many were queued behind another, which is what low
  * latency takes away.
+ *
+ * Frame generation for Vulkan and Direct3D (framegen.c) has the screen to
+ * itself while it is on: it puts a picture into each refresh, from a thread
+ * of its own, and says when the program's next frame is to begin. Low latency
+ * stands aside then, and only lends it the screen's refreshes
+ * (wine_nx_low_latency_refresh) and Direct3D's present to wait at.
  */
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +42,10 @@
 #include "low_latency.h"
 
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+/* framegen.c: whether a swapchain goes through it, and the wait for the turn
+ * of the program's next frame there. */
+extern int wine_nx_framegen_active( void ) __attribute__((weak));
+extern int wine_nx_framegen_turn( void ) __attribute__((weak));
 
 /* The program's setting (runtime.c), changed live by Carafe's menu. */
 int wine_nx_low_latency = 1;
@@ -84,7 +94,7 @@ static unsigned int ll_pending_head, ll_pending_tail;
 static int64_t ll_present_last;  /* Direct3D's latest present; 0 none */
 static int64_t ll_swap_last;     /* the latest OpenGL swap; 0 none */
 static int ll_swap_interval;     /* its swap interval */
-static int ll_present_traced;
+static int ll_traced, ll_present_traced;
 /* The next frame queued is one frame generation made ahead of the program's
  * (set by the swap's hook, on the thread that queues both); the frame queued
  * after that one is the program's own, which follows it. */
@@ -235,7 +245,8 @@ static Result ll_thread( Thread *thread, ThreadFunc entry )
     return rc;
 }
 
-/* The two threads, once; -1 when the display's refreshes cannot be had. */
+/* The two threads, once; -1 when low latency cannot be had: without the
+ * display's refreshes, or without a thread for the GPU's fences. */
 static int ll_start(void)
 {
     char line[160];
@@ -269,8 +280,23 @@ static int ll_start(void)
         ll_trace( line );
         return -1;
     }
-    ll_trace( "[LATENCY] low latency: frames follow the screen's refreshes and the GPU's fences" );
     return 1;
+}
+
+/* Starts them the first time, outside the lock (it asks vi for the event);
+ * another thread's frames go as they are until then. Called with ll_lock
+ * held, and leaves it so. */
+static void ll_begin(void)
+{
+    int state;
+
+    if (ll_state) return;
+    low_latency_init( &ll, (int64_t)(armGetSystemTickFreq() / 1000) );
+    ll_state = 2;
+    mutexUnlock( &ll_lock );
+    state = ll_start();
+    mutexLock( &ll_lock );
+    ll_state = state;
 }
 
 /* The program's thread handed a frame over at handed: when on, it waits for
@@ -280,7 +306,6 @@ static int ll_start(void)
 static void ll_pace( int64_t handed, int on, int present, int stride )
 {
     int64_t now, begin;
-    int state;
 
     if (!on)
     {
@@ -295,21 +320,18 @@ static void ll_pace( int64_t handed, int on, int present, int stride )
         mutexUnlock( &ll_lock );
         return;
     }
-    if (!ll_state)
-    {
-        /* Started once, outside the lock (it asks vi for the event); another
-         * thread's frames go as they are until then. */
-        low_latency_init( &ll, (int64_t)(armGetSystemTickFreq() / 1000) );
-        ll_state = 2;
-        mutexUnlock( &ll_lock );
-        state = ll_start();
-        mutexLock( &ll_lock );
-        ll_state = state;
-    }
+    ll_begin();
     if (ll_state != 1)
     {
         mutexUnlock( &ll_lock );
         return;
+    }
+    if (!ll_traced)
+    {
+        ll_traced = 1;
+        mutexUnlock( &ll_lock );
+        ll_trace( "[LATENCY] low latency: frames follow the screen's refreshes and the GPU's fences" );
+        mutexLock( &ll_lock );
     }
     ll_active = 1;
     low_latency_stride( &ll, stride );
@@ -344,6 +366,27 @@ static void ll_pace( int64_t handed, int on, int present, int stride )
     if (begin > now) svcSleepThread( (s64)armTicksToNs( (u64)(begin - now) ) );
 }
 
+/* The screen's refreshes, for frame generation (dlls/win32u/vulkan.c): when
+ * the latest was and how far apart they are, in milliseconds of the system's
+ * tick. Returns 1 with both, 0 while they are still being measured, -1 when
+ * they cannot be had. Whether low latency is on makes no difference. */
+int wine_nx_low_latency_refresh( double *vsync, double *period )
+{
+    int ret = 0;
+
+    mutexLock( &ll_lock );
+    ll_begin();
+    if (ll_state != 2 && !ll_vsync_started) ret = -1;
+    else if (ll.vsync && ll.period)
+    {
+        *vsync = (double)ll.vsync / ll.ms;
+        *period = (double)ll.period / ll.ms;
+        ret = 1;
+    }
+    mutexUnlock( &ll_lock );
+    return ret;
+}
+
 /* After the program's thread swapped a frame to the screen, at a swap
  * interval of interval (0 when FPSLocker paces it otherwise), as frames
  * frames (2 with one frame generation made ahead of it). */
@@ -375,6 +418,14 @@ int wine_nx_low_latency_present( unsigned long interval )
     int on = __atomic_load_n( &wine_nx_low_latency, __ATOMIC_RELAXED ), first = 0;
 
     mutexLock( &ll_lock );
+    if (wine_nx_framegen_active && wine_nx_framegen_active())
+    {
+        /* Frame generation has the screen: the next frame's turn is its. */
+        ll_present_last = handed;
+        ll_pace( handed, 0, 1, 1 );
+        wine_nx_framegen_turn();
+        return 1;
+    }
     if (ll_state < 0)
     {
         mutexUnlock( &ll_lock );
