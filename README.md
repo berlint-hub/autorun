@@ -405,6 +405,12 @@ once for a kind of game, with the mouse buttons on the triggers:
 
 **Autorun default** there brings back the table above.
 
+**Input mode** switches between the controller and keyboard and mouse, also
+from the settings menu (**−**, **+**, **L** and **R** together) while a game
+runs. A game that looks for a controller only as it starts finds none in
+keyboard and mouse mode; **Gamepad always connected**, set before it starts,
+shows it an idle one, so that the switch works there too.
+
 Every button can be changed: **Settings -> Game defaults -> Controls** for all
 games, or a game's options (**Y**) -> **Controls** for that game alone. Each
 stick, the d-pad and the touchscreen can move the mouse or send the arrow keys
@@ -441,8 +447,9 @@ close the game: let go of + and − too before holding them to quit.
 
 **Minus + B** opens the on-screen keyboard over the game (it
 also opens by itself when a text field is selected; **Settings -> On-screen
-keyboard** turns that off). It works like a physical keyboard with F1–F12 on the
-top row, key repeat, sticky or held Shift, and multi-touch chord input:
+keyboard** turns that off). **On-screen keyboard opacity** in the Controls
+menu lets the game show through it, also while the game runs. The keyboard
+works like a physical one with F1–F12 on the top row, key repeat, sticky or held Shift, and multi-touch chord input:
 
 | On the keyboard | Does |
 |---|---|

@@ -149,6 +149,7 @@ static uint64_t cell_down_at[ROWS][ROW_CELLS], cell_repeat_at[ROWS][ROW_CELLS];
 /* The picture last drawn, for which screen and which generation: of the
  * keyboard or of the controls panel. */
 static uint32_t *picture;
+static int opacity = 100, opaque_only;
 static int picture_screen_w, picture_screen_h, picture_w, picture_h;
 static unsigned int picture_generation;
 static int picture_map;
@@ -927,6 +928,78 @@ static void ensure_picture( int screen_w, int screen_h )
     picture_generation = generation;
 }
 
+/* With osk_lock held. */
+static int see_through( void )
+{
+    return visible && !map_visible && opacity < 100 && !opaque_only;
+}
+
+void wine_nx_osk_set_opacity( int percent )
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    pthread_mutex_lock( &osk_lock );
+    if (opacity != percent)
+    {
+        opacity = percent;
+        generation++;
+    }
+    pthread_mutex_unlock( &osk_lock );
+}
+
+int wine_nx_osk_keyboard_translucent( void )
+{
+    int ret;
+
+    pthread_mutex_lock( &osk_lock );
+    ret = see_through();
+    pthread_mutex_unlock( &osk_lock );
+    return ret;
+}
+
+int wine_nx_osk_opaque( void )
+{
+    int ret;
+
+    if (carafeMenuVisible && carafeMenuVisible()) return 0;
+    pthread_mutex_lock( &osk_lock );
+    if ((ret = see_through()))
+    {
+        opaque_only = 1;
+        generation++;
+    }
+    pthread_mutex_unlock( &osk_lock );
+    return ret;
+}
+
+/* The keyboard on a clear screen. What is bright, its letters and the selected
+ * key, is let through less than the panel, to stay readable. */
+static void copy_see_through( const struct geometry *g, int screen_w, int screen_h, void *pixels, int stride, int rgba )
+{
+    unsigned int least = (unsigned int)opacity * 255 / 100;
+    int x, y;
+
+    for (y = 0; y < screen_h; y++) memset( (uint8_t *)pixels + (size_t)y * stride, 0, (size_t)screen_w * 4 );
+    for (y = 0; y < picture_h; y++)
+    {
+        const uint32_t *in = picture + (size_t)y * picture_w;
+        uint32_t *out;
+
+        if (y + g->y < 0 || y + g->y >= screen_h) continue;
+        out = (uint32_t *)((uint8_t *)pixels + (size_t)(y + g->y) * stride);
+        for (x = 0; x < picture_w; x++)
+        {
+            uint32_t p = in[x], r = p >> 16 & 0xff, gr = p >> 8 & 0xff, b = p & 0xff;
+            unsigned int light = (r * 77 + gr * 150 + b * 29) >> 8, alpha;
+
+            if (x + g->x < 0 || x + g->x >= screen_w) continue;
+            light = light < 70 ? 0 : light > 130 ? 60 : light - 70;
+            alpha = least + (255 - least) * light / 60;
+            out[x + g->x] = alpha << 24 | (rgba ? b << 16 | gr << 8 | r : p & 0xffffff);
+        }
+    }
+}
+
 int wine_nx_osk_frame( int screen_width, int screen_height, struct wine_nx_osk_frame *frame )
 {
     struct geometry g;
@@ -964,6 +1037,12 @@ int wine_nx_osk_frame( int screen_width, int screen_height, struct wine_nx_osk_f
         frame->y = g.y;
         frame->width = g.width;
         frame->height = g.height;
+        if (see_through())
+        {
+            frame->x = frame->y = 0;
+            frame->width = screen_width;
+            frame->height = screen_height;
+        }
     }
     frame->generation = generation;
     pthread_mutex_unlock( &osk_lock );
@@ -982,9 +1061,22 @@ unsigned int wine_nx_osk_copy( int screen_width, int screen_height, void *pixels
     }
 
     pthread_mutex_lock( &osk_lock );
-    if (visible || map_visible)
+    /* The caller's room is that of the frame it was given; when what is shown
+     * has changed size since, the next frame has the new one. */
+    if (visible || map_visible) ensure_picture( screen_width, screen_height );
+    if (see_through())
     {
-        ensure_picture( screen_width, screen_height );
+        if (stride >= screen_width * 4)
+        {
+            struct geometry g;
+
+            layout( screen_width, screen_height, at_top, &g );
+            copy_see_through( &g, screen_width, screen_height, pixels, stride, rgba );
+            copied = generation;
+        }
+    }
+    else if ((visible || map_visible) && stride == picture_w * 4)
+    {
         for (y = 0; y < picture_h; y++)
         {
             uint32_t *out = (uint32_t *)((uint8_t *)pixels + (size_t)y * stride);
@@ -1006,6 +1098,7 @@ void wine_nx_osk_reset( void )
     if (carafeMenuClose) carafeMenuClose();
     pthread_mutex_lock( &osk_lock );
     visible = at_top = map_visible = map_count = map_kind = 0;
+    opaque_only = 0;
     release_all();
     caps = 0;
     shift_keep = 0;

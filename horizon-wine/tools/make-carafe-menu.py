@@ -423,6 +423,19 @@ def build_menu(horizon_wine: Path) -> str:
         "Open the floating keyboard automatically when a Windows text box takes focus.",
         [("0", "Manual (- + B)"), ("1", "Automatic")],
     )
+    emit_setting(
+        lines, "keyboard-opacity", "keys", "keyboard-opacity", "now", 5, "-", "-",
+        "Keyboard opacity",
+        "Below 100% the game shows through the floating keyboard; its letters stay clear.",
+        [("25", "25%"), ("40", "40%"), ("55", "55%"), ("70", "70%"), ("85", "85%"), ("100", "100%")],
+    )
+    emit_setting(
+        lines, "gamepad-always", "keys", "gamepad-always", "restart", 0, "-", "-",
+        "Gamepad always connected",
+        "In keyboard and mouse mode the game still sees an idle controller. For a game that looks for one only as "
+        "it starts, so that Input mode can be changed while it runs.",
+        [("0", "Off"), ("1", "On")],
+    )
     vibration_values = [("-1", "None")]
     vibration_values.extend(
         (str(index), {"PLUS": "Plus (+)", "MINUS": "Minus (-)"}.get(name, label))

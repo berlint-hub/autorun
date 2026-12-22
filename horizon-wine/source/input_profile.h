@@ -28,6 +28,10 @@ enum input_vibration_type
 #define INPUT_VIBRATION_BUTTON_COUNT 16
 /* Buttons that vibrate while held, each with its own type. */
 #define INPUT_VIBRATION_SLOTS 4
+/* The floating keyboard's opacity, percent: 100 covers the game. */
+#define INPUT_KEYBOARD_OPACITY_MIN 25
+#define INPUT_KEYBOARD_OPACITY_STEP 15
+#define INPUT_KEYBOARD_OPACITY_COUNT 6
 
 enum input_mode { INPUT_CONTROLLER = 1, INPUT_KEYBOARD_MOUSE };
 enum input_mouse_code
@@ -70,6 +74,11 @@ struct input_profile
 {
     struct input_binding pad[INPUT_SOURCE_COUNT], keys[INPUT_SOURCE_COUNT];
     int mode, face_layout, deadzone[2], keyboard_auto;
+    /* 1: in keyboard and mouse mode a game's XInput still finds a controller,
+     * with nothing held, so that one that looks only as it starts can be
+     * switched to it while it runs. */
+    int pad_always;
+    int keyboard_opacity;   /* percent, of the floating keyboard over the game */
     unsigned int left_inherit, pad_custom;
     unsigned int repeat;   /* bit per source: its keys repeat while held, as on a keyboard */
     int mouse_speed;   /* percent of the built-in cursor speed; 100 is the default */

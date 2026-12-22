@@ -39,6 +39,8 @@ fixture = r'''
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include "horizon_threads.h"
 #include "horizon_msg_queue.h"
 #include "horizon_win_timers.h"
@@ -110,13 +112,25 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 #define horizon_server_objects_cond changed
 static unsigned horizon_server_sleepers;
 static unsigned wake_signals;
-static int count_cond_signal(pthread_cond_t *cond) {
-    wake_signals++;
-    return pthread_cond_signal(cond);
-}
-#define pthread_cond_signal count_cond_signal
 static int horizon_fast_sync_enabled = 1, pipe_replies;
 typedef uint64_t u64;
+/* Horizon's address arbiter, on Linux's futex. */
+enum { ArbitrationType_WaitIfEqual, SignalType_Signal };
+static unsigned svcWaitForAddress(void *address, int type, int value, long long ns) {
+    struct timespec ts = { ns / 1000000000, ns % 1000000000 };
+    assert(type == ArbitrationType_WaitIfEqual && ns > 0);
+    return syscall(SYS_futex, address, FUTEX_WAIT_PRIVATE, value, &ts, NULL, 0) ? 1 : 0;
+}
+static unsigned svcSignalToAddress(void *address, int type, int value, int count) {
+    assert(type == SignalType_Signal && !value);
+    wake_signals++;
+    return syscall(SYS_futex, address, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0) < 0;
+}
+static u64 armGetSystemTick(void) {
+    struct timespec ts; assert(!clock_gettime(CLOCK_MONOTONIC, &ts));
+    return (u64)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static u64 armTicksToNs(u64 ticks) { return ticks; }
 /* The server thread pool: a pool thread that is about to wait says so. */
 static __thread int horizon_server_pool_worker, horizon_server_pool_blocked;
 static unsigned pool_blocking_marks;
@@ -215,6 +229,7 @@ static void *horizon_async_ready_for(const void *list, unsigned tid, long long n
 '''
 fixture += ''.join(definition(name, True) for name in (
     'horizon_sync_link', 'horizon_sync_waiter'))
+fixture += '\n'.join(re.findall(r'^#define HORIZON_(?:SYNC_(?:WAITING|NOTIFIED|DONE)|SERVER_LOCK_SPIN_NS) .*', source, re.M))
 fixture += r'''
 static struct horizon_sync_waiter *horizon_sync_waiters;
 static pthread_key_t horizon_sync_thread_key;
@@ -239,7 +254,7 @@ fixture += ''.join(definition(name) for name in (
     'horizon_server_sleep_locked',
     'horizon_server_unlink_timer_locked', 'horizon_server_update_timers_locked',
     'horizon_sync_notify_legacy_locked', 'horizon_sync_notify_locked', 'horizon_sync_notify_async_locked',
-    'horizon_server_sync_lock',
+    'horizon_server_objects_lock', 'horizon_server_sync_lock',
     'horizon_server_signal_changed_locked', 'horizon_sync_release_thread',
     'horizon_sync_init_thread_key', 'horizon_sync_get_thread_locked'))
 fixture = fixture.replace('&horizon_server_objects_cond.cond', '&horizon_server_objects_cond').replace(
@@ -249,9 +264,8 @@ functions = "".join(definition("horizon_server_" + name) for name in (
     "handle_release_semaphore", "handle_query_semaphore", "select_wait",
     "select_status", "select_polls_locked", "select_signals"))
 functions += ''.join(definition('horizon_sync_' + name) for name in (
-    'unqueue_locked', 'queue_locked', 'notify_object_locked', 'queue_timeout_locked', 'sleep_locked'))
+    'unqueue_locked', 'queue_locked', 'last_refs_locked', 'finish_locked', 'notify_object_locked', 'queue_timeout_locked', 'sleep_locked'))
 functions += definition('horizon_server_handle_select') + definition('horizon_server_sync_call')
-functions = functions.replace('&waiter->cond.cond', '&waiter->cond').replace('&horizon_server_objects_mutex.normal', '&horizon_server_objects_mutex')
 tests = r'''
 static unsigned call(unsigned tid, const void *req, const void *data, unsigned size, void *reply, void *extra) {
     assert(horizon_server_sync_call(tid, req, data, size, reply, extra));
@@ -282,7 +296,7 @@ static void *worker(void *arg) {
     }
     return NULL;
 }
-struct wait_job { unsigned handle, second, status; int all, alertable; long long timeout; };
+struct wait_job { unsigned handle, second, status; int all, alertable; long long timeout; int returned; };
 static void *queued_wait(void *arg) {
     struct wait_job *job = arg;
     if (!job->second) job->status = wait_for(8, job->handle, job->timeout, job->alertable);
@@ -295,6 +309,7 @@ static void *queued_wait(void *arg) {
         d.handles[0] = job->handle; d.handles[1] = job->second;
         job->status = call(8, &r, &d, sizeof(d), reply, NULL);
     }
+    __atomic_store_n(&job->returned, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 static void await_queue(unsigned count) {
@@ -324,7 +339,11 @@ static void queued_tests(void) {
     set_locked(2);
     assert(wake_signals == wakes && !horizon_sync_waiters->completed);
     set_locked(1);
-    assert(horizon_sync_waiters->completed);
+    /* Finished by the notifier: off the lists while the lock is still held,
+     * and the waiting thread returns without that lock. */
+    assert(!horizon_sync_waiters && !objects[1].waiters && objects[1].refs == 1);
+    for (long long end = clock_ticks() + 20000000; !__atomic_load_n(&first.returned, __ATOMIC_ACQUIRE); usleep(100))
+        assert(clock_ticks() < end);
     objects[1].signaled = 0;
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(!pthread_join(a, NULL) && !first.status);
@@ -334,11 +353,11 @@ static void queued_tests(void) {
     await_queue(1); pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(!pthread_create(&b, NULL, queued_wait, &second));
     await_queue(2);
-    struct horizon_sync_link *head = objects[1].waiters;
+    struct horizon_sync_link *head = objects[1].waiters, *next = head->next;
     set_locked(1);
-    assert(head->waiter->completed && !head->next->waiter->completed && !objects[1].signaled);
+    assert(objects[1].waiters == next && next->next == next && !next->waiter->completed && !objects[1].signaled);
     set_locked(1);
-    assert(head->next->waiter->completed && !objects[1].signaled);
+    assert(!objects[1].waiters && !objects[1].signaled);
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(!pthread_join(a, NULL) && !pthread_join(b, NULL) && !first.status && !second.status);
 
@@ -349,7 +368,7 @@ static void queued_tests(void) {
     set_locked(1);
     assert(!horizon_sync_waiters->completed && objects[1].signaled);
     set_locked(2);
-    assert(horizon_sync_waiters->completed && !objects[1].signaled && !objects[2].signaled);
+    assert(!horizon_sync_waiters && !objects[1].signaled && !objects[2].signaled);
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(!pthread_join(a, NULL) && !first.status);
 
@@ -359,7 +378,7 @@ static void queued_tests(void) {
     await_queue(2);
     objects[4].count = 1; horizon_sync_notify_object_locked(objects + 4, 1);
     head = objects[4].waiters;
-    assert(head->waiter->completed && !head->next->waiter->completed && !objects[4].count);
+    assert(head && head->next == head && !head->waiter->completed && !objects[4].count);
     objects[4].count = 1; horizon_sync_notify_object_locked(objects + 4, 1);
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(!pthread_join(a, NULL) && !pthread_join(b, NULL) && !first.status && !second.status);
@@ -372,6 +391,40 @@ static void queued_tests(void) {
     assert(objects[3].mutex.owner == 8 && objects[3].mutex.count == 1);
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(!pthread_join(a, NULL) && first.status == HORIZON_STATUS_ABANDONED_WAIT_0);
+
+    /* A wait with an object's last reference is not ended by the notifier,
+     * whose caller still uses the object. */
+    first.handle = 1; objects[1].signaled = 0;
+    assert(!pthread_create(&a, NULL, queued_wait, &first));
+    await_queue(1);
+    objects[1].refs--;
+    horizon_sync_notify_object_locked((objects[1].signaled = 1, objects + 1), 1);
+    assert(horizon_sync_waiters && horizon_sync_waiters->completed && objects[1].waiters);
+    objects[1].refs++;
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    assert(!pthread_join(a, NULL) && !first.status && objects[1].refs == 1 && !objects[1].signaled);
+
+    /* The same object twice in one wait: both links go. */
+    first.second = 1; first.all = 0;
+    assert(!pthread_create(&a, NULL, queued_wait, &first));
+    await_queue(1);
+    objects[1].refs++;
+    set_locked(1);
+    assert(!horizon_sync_waiters && !objects[1].waiters && objects[1].refs == 2);
+    objects[1].refs--;
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    assert(!pthread_join(a, NULL) && !first.status);
+    first.second = 0;
+
+    /* A thread asked to end meanwhile says so, and takes the lock for it. */
+    assert(!pthread_create(&a, NULL, queued_wait, &first));
+    await_queue(1);
+    __atomic_store_n(&threads[1].ending, 1, __ATOMIC_RELEASE);
+    set_locked(1);
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    assert(!pthread_join(a, NULL) && first.status == HORIZON_STATUS_THREAD_IS_TERMINATING);
+    threads[1].ending = 0;
+    assert(objects[1].refs == 1 && !horizon_sync_waiters);
 
     first.handle = 1; first.alertable = 1;
     assert(!pthread_create(&a, NULL, queued_wait, &first));

@@ -102,25 +102,28 @@ static void expect( const char *want )
     if (strcmp( got, want )) { fprintf( stderr, "sent '%s', expected '%s'\n", got, want ); exit( 1 ); }
 }
 
+static void save_pixels( const char *dir, const char *name, const void *pixels, int width, int height )
+{
+    png_image image = {0};
+    char path[512];
+
+    snprintf( path, sizeof(path), "%s/%s", dir, name );
+    image.version = PNG_IMAGE_VERSION;
+    image.width = width;
+    image.height = height;
+    image.format = PNG_FORMAT_BGRA;
+    assert( png_image_write_to_file( &image, path, 0, pixels, 0, NULL ) );
+}
+
 static void save( const char *dir, const char *name, int screen_w, int screen_h )
 {
     struct wine_nx_osk_frame frame;
-    png_image image = {0};
-    char path[512];
     void *pixels;
 
     assert( wine_nx_osk_frame( screen_w, screen_h, &frame ) );
     pixels = malloc( (size_t)frame.width * frame.height * 4 );
     assert( wine_nx_osk_copy( screen_w, screen_h, pixels, frame.width * 4, 0 ) == frame.generation );
-    if (dir)
-    {
-        snprintf( path, sizeof(path), "%s/%s", dir, name );
-        image.version = PNG_IMAGE_VERSION;
-        image.width = frame.width;
-        image.height = frame.height;
-        image.format = PNG_FORMAT_BGRA;
-        assert( png_image_write_to_file( &image, path, 0, pixels, 0, NULL ) );
-    }
+    if (dir) save_pixels( dir, name, pixels, frame.width, frame.height );
     free( pixels );
 }
 
@@ -345,6 +348,67 @@ int main( int argc, char **argv )
         memcpy( rgba, pixels, 4 );
         assert( bgra[0] == rgba[2] && bgra[1] == rgba[1] && bgra[2] == rgba[0] && bgra[3] == 0xff );
         free( pixels );
+    }
+
+    /* See-through: the frame is the whole screen, clear around the keyboard,
+     * whose panel lets the game through and whose letters do not. A copy never
+     * writes more than the frame its caller was given has room for. */
+    {
+        uint32_t *whole = malloc( 1280 * 720 * 4 ), *part, *turned = malloc( 1280 * 720 * 4 );
+        struct wine_nx_osk_frame small;
+        unsigned int least = 255, most = 0;
+
+        wine_nx_osk_reset();
+        wine_nx_osk_show( 1, 0 );
+        assert( wine_nx_osk_frame( 1280, 720, &small ) && !wine_nx_osk_keyboard_translucent() );
+        assert( !wine_nx_osk_opaque() );
+        part = malloc( (size_t)small.width * small.height * 4 );
+        wine_nx_osk_set_opacity( 40 );
+        assert( wine_nx_osk_keyboard_translucent() );
+        assert( !wine_nx_osk_copy( 1280, 720, part, small.width * 4, 0 ) );
+        assert( wine_nx_osk_frame( 1280, 720, &frame ) && !frame.x && !frame.y );
+        assert( frame.width == 1280 && frame.height == 720 && frame.generation != small.generation );
+        assert( wine_nx_osk_copy( 1280, 720, whole, 1280 * 4, 0 ) == frame.generation );
+        assert( wine_nx_osk_copy( 1280, 720, turned, 1280 * 4, 1 ) == frame.generation );
+        for (i = 0; i < 1280 * 720; i++)
+        {
+            int x = i % 1280, y = i / 1280;
+            unsigned int alpha = whole[i] >> 24;
+
+            assert( turned[i] == ((whole[i] & 0xff00ff00u) | (whole[i] >> 16 & 0xff) | (whole[i] & 0xff) << 16) );
+            if (x < small.x || x >= small.x + small.width || y < small.y || y >= small.y + small.height)
+            {
+                assert( !whole[i] );
+                continue;
+            }
+            if (alpha < least) least = alpha;
+            if (alpha > most) most = alpha;
+        }
+        assert( least == 40 * 255 / 100 && most == 255 );
+        if (dir)
+        {
+            for (i = 0; i < 1280 * 720; i++)
+            {
+                unsigned int a = whole[i] >> 24, g = (i / 1280 / 40 + i % 1280 / 40) & 1 ? 0xb0 : 0x50, out = 0xff;
+
+                for (int c = 16; c >= 0; c -= 8) out = out << 8 | ((whole[i] >> c & 0xff) * a + g * (255 - a)) / 255;
+                whole[i] = out;
+            }
+            save_pixels( dir, "osk-720-see-through.png", whole, 1280, 720 );
+        }
+        /* A presenter that cannot blend: whole again until the next program. */
+        assert( wine_nx_osk_opaque() && !wine_nx_osk_keyboard_translucent() && !wine_nx_osk_opaque() );
+        assert( wine_nx_osk_frame( 1280, 720, &frame ) && frame.width == small.width && frame.x == small.x );
+        assert( !wine_nx_osk_copy( 1280, 720, whole, 1280 * 4, 0 ) );
+        assert( wine_nx_osk_copy( 1280, 720, part, small.width * 4, 0 ) == frame.generation );
+        wine_nx_osk_reset();
+        wine_nx_osk_show( 1, 0 );
+        assert( wine_nx_osk_keyboard_translucent() );
+        wine_nx_osk_set_opacity( 100 );
+        assert( !wine_nx_osk_keyboard_translucent() );
+        free( whole );
+        free( part );
+        free( turned );
     }
 
     /* A finger that was down when the keyboard opened presses nothing until

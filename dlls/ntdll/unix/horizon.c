@@ -3413,10 +3413,19 @@ struct horizon_sync_waiter
     const struct horizon_select_request *request;
     const unsigned char *data;
     unsigned int data_size, count, status;
-    int queued, notified, completed;
-    pthread_cond_t cond;
+    int queued, completed;
+    /* The word the waiting thread sleeps on: HORIZON_SYNC_WAITING, _NOTIFIED
+     * (look again, with the object lock) or _DONE (completed and taken off
+     * every list: it returns without the lock, and nothing touches the waiter
+     * after that store). */
+    int notified;
+    struct horizon_sync_waiter *done_next;
     struct horizon_sync_link *links;
 };
+
+#define HORIZON_SYNC_WAITING  0
+#define HORIZON_SYNC_NOTIFIED 1
+#define HORIZON_SYNC_DONE     2
 
 /* An apc_call is a few dozen bytes; anything larger is not one. */
 #define HORIZON_USER_APC_MAX 512
@@ -3914,9 +3923,32 @@ static void horizon_sync_notify_legacy_locked(void)
 
 static void horizon_sync_notify_locked( struct horizon_sync_waiter *waiter )
 {
-    if (waiter->notified) return;
-    waiter->notified = 1;
-    pthread_cond_signal( &waiter->cond );
+    if (__atomic_load_n( &waiter->notified, __ATOMIC_RELAXED )) return;
+    __atomic_store_n( &waiter->notified, HORIZON_SYNC_NOTIFIED, __ATOMIC_RELEASE );
+    svcSignalToAddress( &waiter->notified, SignalType_Signal, 0, 1 );
+}
+
+/* Takes the object lock for a request served in the calling thread. Handlers
+ * hold it for microseconds. A thread that sleeps in the kernel for it is given
+ * it by the thread that lets go, before it has a core to run on: with a busy
+ * thread of its own priority on its core, everyone else then waits for that
+ * core too. So try for a moment first. */
+#define HORIZON_SERVER_LOCK_SPIN_NS 20000
+
+static void horizon_server_objects_lock(void)
+{
+    unsigned long long start;
+
+    if (!pthread_mutex_trylock( &horizon_server_objects_mutex )) return;
+    start = armGetSystemTick();
+    do
+    {
+#ifdef __aarch64__
+        for (int i = 0; i < 16; i++) __asm__ volatile( "yield" );
+#endif
+        if (!pthread_mutex_trylock( &horizon_server_objects_mutex )) return;
+    } while (armTicksToNs( armGetSystemTick() - start ) < HORIZON_SERVER_LOCK_SPIN_NS);
+    pthread_mutex_lock( &horizon_server_objects_mutex );
 }
 
 static void horizon_server_sync_lock( const struct horizon_server_connection *connection )
@@ -19746,8 +19778,42 @@ unsupported:
     return 0;
 }
 
+/* Whether every reference to the object is one of the waiter's own. */
+static int horizon_sync_last_refs_locked( const struct horizon_sync_waiter *waiter,
+                                          const struct horizon_server_object *object )
+{
+    unsigned int own = 0;
+
+    if (object->refs > waiter->count) return 0;
+    for (unsigned int i = 0; i < waiter->count; i++)
+        own += waiter->links[i].object == object || waiter->links[i].source == object;
+    return object->refs <= own;
+}
+
+/* Ends a completed wait from the notifying thread: off every list, then told,
+ * so that the waiting thread needs no lock to return. A wait that holds the
+ * last reference to an object keeps it, since the notifier's caller may still
+ * use that object; its thread then cleans up itself, with the lock. */
+static void horizon_sync_finish_locked( struct horizon_sync_waiter *waiter )
+{
+    for (unsigned int i = 0; i < waiter->count; i++)
+        if (horizon_sync_last_refs_locked( waiter, waiter->links[i].object ) ||
+            horizon_sync_last_refs_locked( waiter, waiter->links[i].source ))
+        {
+            horizon_sync_notify_locked( waiter );
+            return;
+        }
+    horizon_sync_unqueue_locked( waiter );
+    /* The last access: the waiter lives on the other thread's stack. The call
+     * below takes the address only as a key. */
+    __atomic_store_n( &waiter->notified, HORIZON_SYNC_DONE, __ATOMIC_RELEASE );
+    svcSignalToAddress( &waiter->notified, SignalType_Signal, 0, 1 );
+}
+
 static void horizon_sync_notify_object_locked( struct horizon_server_object *object, int satisfy )
 {
+    struct horizon_sync_waiter *done = NULL, **done_tail = &done;
+
     if (object->type == HORIZON_SERVER_OBJECT_COMPLETION_WAIT && object->wait_port) object = object->wait_port;
     struct horizon_sync_link *link = object->waiters;
 
@@ -19773,8 +19839,18 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
         horizon_server_current = previous;
         if (waiter->status == HORIZON_STATUS_TIMEOUT) continue;
         waiter->completed = 1;
-        horizon_sync_notify_locked( waiter );
+        /* Ended after the walk, which its links are part of. */
+        waiter->done_next = NULL;
+        *done_tail = waiter;
+        done_tail = &waiter->done_next;
     } while ((link = link->next) != object->waiters);
+    while (done)
+    {
+        struct horizon_sync_waiter *waiter = done;
+
+        done = waiter->done_next;
+        horizon_sync_finish_locked( waiter );
+    }
 }
 
 static long long horizon_sync_queue_timeout_locked( unsigned int tid, long long timeout )
@@ -19796,8 +19872,13 @@ static long long horizon_sync_queue_timeout_locked( unsigned int tid, long long 
     return timeout;
 }
 
-static void horizon_sync_sleep_locked( struct horizon_sync_waiter *waiter, long long timeout )
+/* Sleeps until something is said to the waiter or timeout passes. Returns 1
+ * when the wait is over and the object lock was not taken again; otherwise 0,
+ * with the lock held. */
+static int horizon_sync_sleep_locked( struct horizon_sync_waiter *waiter, long long timeout )
 {
+    extern volatile int wine_nx_quit_requested __attribute__((weak));
+    struct horizon_server_object *thread = waiter->connection->thread;
     LARGE_INTEGER now;
     int have_time = 0;
 
@@ -19812,12 +19893,21 @@ static void horizon_sync_sleep_locked( struct horizon_sync_waiter *waiter, long 
             timeout = horizon_sync_queue_timeout_locked( object->queue_tid, timeout );
         if (object->type != HORIZON_SERVER_OBJECT_TIMER || !object->timer_when) continue;
         if (!have_time) { NtQuerySystemTime( &now ); have_time = 1; }
-        if (object->timer_when <= now.QuadPart) return;
+        if (object->timer_when <= now.QuadPart) return 0;
         if (timeout > object->timer_when - now.QuadPart) timeout = object->timer_when - now.QuadPart;
     }
-    if (!timeout) return;
-    waiter->notified = 0;
-    condvarWaitTimeout( &waiter->cond.cond, &horizon_server_objects_mutex.normal, (u64)timeout * 100 );
+    if (timeout <= 0) return 0;
+    __atomic_store_n( &waiter->notified, HORIZON_SYNC_WAITING, __ATOMIC_RELAXED );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    svcWaitForAddress( &waiter->notified, ArbitrationType_WaitIfEqual, HORIZON_SYNC_WAITING, timeout * 100 );
+    /* A thread that is to end, stop or quit goes the long way. */
+    if (__atomic_load_n( &waiter->notified, __ATOMIC_ACQUIRE ) == HORIZON_SYNC_DONE &&
+        !__atomic_load_n( &thread->ending, __ATOMIC_ACQUIRE ) &&
+        !__atomic_load_n( &thread->thread.suspend, __ATOMIC_ACQUIRE ) &&
+        !(&wine_nx_quit_requested && wine_nx_quit_requested))
+        return 1;
+    horizon_server_objects_lock();
+    return 0;
 }
 
 static int horizon_server_handle_polls_locked( unsigned int handle )
@@ -20054,8 +20144,8 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
     struct horizon_select_reply reply;
     struct horizon_sync_link links[64];
     struct horizon_sync_waiter waiter = { .connection = connection, .request = request,
-        .data = data, .data_size = data_size, .cond = PTHREAD_COND_INITIALIZER, .links = links };
-    int polls, signals, ret, queued = -1;
+        .data = data, .data_size = data_size, .links = links };
+    int polls, signals, ret, queued = -1, locked = 1;
 #ifndef HORIZON_STANDALONE_SYNTAX
     struct
     {
@@ -20234,7 +20324,15 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
         }
         if (connection->direct_reply && queued < 0)
             queued = horizon_sync_queue_locked( &waiter );
-        if (queued > 0) horizon_sync_sleep_locked( &waiter, timeout );
+        if (queued > 0)
+        {
+            if (horizon_sync_sleep_locked( &waiter, timeout ))
+            {
+                reply.header.error = waiter.status;
+                locked = 0;
+                break;
+            }
+        }
         else
         {
             if (polls && timeout > HORIZON_SERVER_POLL_INTERVAL) timeout = HORIZON_SERVER_POLL_INTERVAL;
@@ -20251,8 +20349,11 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
         }
         horizon_server_quit_check_locked();
     }
-    horizon_sync_unqueue_locked( &waiter );
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (locked)
+    {
+        horizon_sync_unqueue_locked( &waiter );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
     reply.signaled = 1;
 
     TRACE( "Horizon server select size %u timeout %lld status %08x.\n",
@@ -20313,7 +20414,7 @@ int horizon_server_sync_call( unsigned int tid, const void *message, const void 
         pthread_once( &horizon_sync_thread_once, horizon_sync_init_thread_key );
         if (!horizon_sync_thread_key_valid) return 0;
     }
-    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_objects_lock();
     if (!(thread = horizon_sync_get_thread_locked( tid )))
     {
         pthread_mutex_unlock( &horizon_server_objects_mutex );

@@ -77,6 +77,16 @@ static void mapping( void )
     launcher_kv_set(&kv, "mouse-speed", "9999");   /* out of range: the value in hand stays */
     input_profile_apply(&p, &kv);
     assert(p.mouse_speed == 200);
+    assert(!p.pad_always && p.keyboard_opacity == 100);
+    launcher_kv_set(&kv, "gamepad-always", "1");
+    launcher_kv_set(&kv, "keyboard-opacity", "40");
+    input_profile_apply(&p, &kv);
+    assert(p.pad_always == 1 && p.keyboard_opacity == 40);
+    launcher_kv_set(&kv, "keyboard-opacity", "5");   /* too faint to use: the one in hand stays */
+    input_profile_apply(&p, &kv);
+    assert(p.keyboard_opacity == 40);
+    launcher_kv_set(&kv, "gamepad-always", NULL);
+    launcher_kv_set(&kv, "keyboard-opacity", NULL);
     /* Mouse acceleration: on unless the file says 0. */
     assert(p.mouse_acceleration == 1);
     launcher_kv_set(&kv, "mouse-acceleration", "0");

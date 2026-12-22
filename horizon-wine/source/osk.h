@@ -52,6 +52,14 @@ int wine_nx_osk_map_visible( void );
 int wine_nx_osk_font( const void **data, size_t *size );
 
 int wine_nx_osk_visible( void );
+/* How much of the game the keyboard covers, percent. Below 100 the frame it
+ * gives is the whole screen, clear around the keyboard, for a presenter that
+ * blends it (wine_nx_osk_translucent). The panels always cover it. */
+void wine_nx_osk_set_opacity( int percent );
+int wine_nx_osk_keyboard_translucent( void );
+/* A presenter that cannot blend: if the picture was a see-through keyboard,
+ * the keyboard covers the game from the next frame on, and 1. */
+int wine_nx_osk_opaque( void );
 /* A number that changes whenever the keyboard does, shown or hidden: cheap,
  * for a caller that only has to know something should be drawn again. */
 unsigned int wine_nx_osk_generation( void );

@@ -3890,8 +3890,11 @@ unsigned int carafeMenuCopy(int screen_width, int screen_height, void* pixels, i
     return generation;
 }
 
+extern int wine_nx_osk_keyboard_translucent(void) __attribute__((weak)); /* osk.c */
+
 int wine_nx_osk_translucent(void) {
-    return carafeMenuVisible();
+    return carafeMenuVisible() ||
+        (wine_nx_osk_keyboard_translucent != NULL && wine_nx_osk_keyboard_translucent());
 }
 
 void wine_nx_menu_poll(u64 held) {
