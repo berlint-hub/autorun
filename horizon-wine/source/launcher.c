@@ -2625,9 +2625,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         ADD_ROW( ROW_OPENAL, SECTION_GENERAL, "OpenAL",
                  "Which OpenAL the game's sound goes through. Automatic is the library Windows would have: the "
-                 "game's own OpenAL32.dll, or Wine's. OpenAL Soft is the one the DLL repository carries, in the "
-                 "build for the game's own kind (32 or 64 bit), and it draws a sound's place for headphones "
-                 "(HRTF), a sound above or below you included; a game that does not use OpenAL is not affected. "
+                 "game's own OpenAL32.dll, or Wine's. OpenAL Soft is the one the DLL repository carries, and it is "
+                 "used in place of the game's own, with nothing to rename. It often takes much less CPU than "
+                 "the game's, and with HRTF draws a sound's place for headphones, a sound above or below you "
+                 "included; a game that does not use OpenAL is not affected. If a game loses its sound, go back "
+                 "to Automatic. "
                  "With HRTF on, set Audio profile to Neutral: two headphone treatments one after the other sound "
                  "smeared." );
         row->kind = UI_ROW_DROPDOWN;

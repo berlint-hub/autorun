@@ -182,8 +182,8 @@ The touchscreen works everywhere too.
 - pick its audio profile (headphones with crossfeed, the handheld's speakers,
   automatic by the output, or neutral), also from the settings menu while it
   runs, heard at once;
-- pick which OpenAL its sound goes through: its own, or the OpenAL Soft the
-  Windows DLLs carry, for 32-bit and 64-bit games, with sounds placed for
+- pick which OpenAL its sound goes through: its own, or in its place the
+  OpenAL Soft the Windows DLLs carry, which often takes much less CPU, for 32-bit and 64-bit games, with sounds placed for
   headphones (HRTF) or without;
 - give an older 32-bit game back its DirectSound 3D sound and EAX, through
   [DSOAL](https://github.com/kcat/dsoal), with or without HRTF;
