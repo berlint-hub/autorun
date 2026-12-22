@@ -320,6 +320,6 @@ with tempfile.TemporaryDirectory() as directory:
     path.write_text(code)
     program = path.with_suffix('')
     subprocess.run([os.environ.get('WINE_NX_HOST_CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Werror',
-                    '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unknown-pragmas', '-I', str(root / 'include'),
+                    '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unknown-pragmas', '-Wno-address', '-I', str(root / 'include'),
                     '-I', str(unix), str(path), '-o', str(program), '-lpthread'], check=True)
     subprocess.run([str(program)], check=True)
