@@ -92,6 +92,10 @@ assert 'gl_postfx_compute_save( f, &compute );' in postfx and 'gl_postfx_compute
 
 runtime = (wine / 'source/runtime.c').read_text()
 assert 'wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );' in runtime
+# A frame shown between glBegin and glEnd (Prey, as a level comes up) is left
+# alone before any name is looked at: they would all seem deleted.
+overlays = winnx[winnx.index('static void nx_osk_draw_gl( const struct nx_osk_target *target )\n{'):]
+assert overlays.index('if (!gl_postfx_takes_calls(') < overlays.index('nx_osk_gl[i].context == context')
 assert re.search(r'wine_nx_gl_postfx_configure\( settings\.anti_aliasing, settings\.upscaling,\s*'
                  r'launcher_sharpness_values\[settings\.upscaling_sharpness\],\s*'
                  r'launcher_aa_thresholds\[settings\.anti_aliasing_threshold\],\s*'
