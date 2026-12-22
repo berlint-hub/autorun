@@ -289,11 +289,15 @@ assert block.index('"WINE_NX_GRAPHICS_PATH=') < block.index('"WINE_NX_OPENAL=') 
 find = loader[loader.index('static NTSTATUS find_dll_file('):]
 assert find.rindex('find_basename_module( libname )', 0, find.index('libname = openal;')) < find.index('libname = openal;') < \
     find.index('RtlDetermineDosPathNameType_U( libname )')
-# In the PE build too, where __SWITCH__ is not defined: outside every #ifdef.
+# In the PE build, which programs run and where __SWITCH__ is not defined, and
+# only there: the runtime's own copy has no RtlDoesFileExists_U to link.
 for at in (loader.index('static const WCHAR *wine_nx_chosen_openal('), loader.index('libname = openal;')):
-    lines = loader[:at].splitlines()
-    assert sum(bool(re.match(r'\s*#\s*if', l)) for l in lines) == \
-        sum(bool(re.match(r'\s*#\s*endif', l)) for l in lines), 'the OpenAL choice is under an #ifdef'
+    open_ifs = []
+    for kind, what in re.findall(r'^\s*#\s*(if\w*|else|endif)\b[ \t]*(\w*)', loader[:at], re.M):
+        if kind == 'else': open_ifs[-1] = {'ifdef': 'ifndef', 'ifndef': 'ifdef'}.get(open_ifs[-1][0], 'else'), open_ifs[-1][1]
+        elif kind == 'endif': open_ifs.pop()
+        else: open_ifs.append((kind, what))
+    assert open_ifs == [('ifndef', '__SWITCH__')], open_ifs
 chosen = loader[loader.index('static const WCHAR *wine_nx_chosen_openal('):]
 chosen = chosen[:chosen.index('\n}\n') + 3]
 openal_test = r'''
