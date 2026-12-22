@@ -1,0 +1,2223 @@
+/* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
+ *
+ * Frame generation for a Vulkan or Direct3D program: frames of the moments
+ * between two of its own, made on the GPU from the motion between them, and
+ * the screen's refreshes shared out among them (framegen_pace.h).
+ *
+ * The program's swapchain has pictures made here, not the screen's. What it
+ * draws goes this way:
+ *
+ * - vkQueuePresentKHR, on the program's thread and queue: what the picture
+ *   shows is compared with the one before it (tools/framegen). How each part
+ *   of it moved, from either to the other, is left in two small fields beside
+ *   the picture, with what keeps its place on the screen (the overlay: a
+ *   speedometer, a map, text). It costs the GPU one and a half to three
+ *   milliseconds a frame on the console, straight after the frame itself.
+ * - The pacing thread wakes a few milliseconds ahead of each refresh of the
+ *   screen. It takes the moment of the program's world that refresh is to
+ *   show, makes the frame for it from the two real ones round it, or takes
+ *   one of them as it is, scales it into the screen's image, has the keyboard
+ *   and the menus drawn over, and presents it. That is on a queue of its own,
+ *   a second one of the same family: the GPU takes turns between the two, so
+ *   the program's next frame does not hold the picture back.
+ * - vkAcquireNextImageKHR: a picture the pacing thread is done with. The
+ *   semaphore and the fence are signalled on the second queue, after all that
+ *   read the picture there.
+ *
+ * What fits no motion (another scene: the cut's judge counts them) is not
+ * mixed: the nearer real frame is shown. A program that comes near the
+ * screen's rate gets its frames shown as they are, without the work for their
+ * motion. Anything Vulkan refuses here ends frame generation for that
+ * swapchain: the program is told it is out of date, makes another, and that
+ * one is made without after a few of those.
+ *
+ * tests/framegen.c runs all of it on a computer, over Mesa's lavapipe, against
+ * a screen in memory.
+ */
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+
+#include "framegen.h"
+#include "framegen_pace.h"
+#include "framegen_spv.h"
+#include "../../dlls/win32u/winnx_fps.h"
+
+#define FG_IMAGES     WINE_NX_FRAMEGEN_IMAGES
+#define FG_LEVELS     5         /* of the search for motion, each half the size of the one before */
+#define FG_FINEST     640.0f    /* the finest is at most this wide, and at most half the picture */
+#define FG_JOBS       3         /* pictures for the screen on their way at once */
+#define FG_SCREEN     8         /* images a screen's swapchain has at most */
+#define FG_WAITING    2         /* the program's frames that may wait to be shown before it is held back */
+#define FG_LEAD       5.0       /* ms ahead of a refresh its picture is begun, at first */
+#define FG_LEAD_LEAST 2.5
+#define FG_LEAD_MOST  0.75      /* of a refresh */
+#define FG_LEAD_SPARE 1.5       /* ms more than the pictures lately took, as low latency's frames have */
+#define FG_CHECK      5000.0    /* ms between two made frames measured for the log */
+#define FG_REFUSED    3         /* swapchains it went wrong for before a device does without */
+
+enum
+{
+    PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_SLOPE, PASS_SPREAD, PASS_DENSE,
+    PASS_JUDGE, PASS_PICTURE, PASS_COPY, PASS_CHECK, PASSES
+};
+
+/* The shaders, and how many rows each of their groups does (8 columns all). */
+#define FG_PASS(name, rows) { framegen_##name##_spv, sizeof(framegen_##name##_spv), rows }
+static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes[PASSES] =
+{
+    FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8), FG_PASS(patch, 4),
+    FG_PASS(slope, 4), FG_PASS(spread, 4), FG_PASS(dense, 8), FG_PASS(judge, 4), FG_PASS(picture, 8), FG_PASS(copy, 8),
+    FG_PASS(check, 8),
+};
+
+#define FG_SAMPLED    6         /* bindings 0 to 5 of a pass's set are pictures it reads, */
+#define FG_STORED     2         /* 8 and 9 ones it writes, */
+#define FG_BUFFER     10        /* and this what it counts */
+#define FG_PUSH       80        /* bytes of parameters, at most */
+#define FG_COUNTS     256       /* bytes of counts apart */
+/* The passes of one real frame: marks, overlay, crowd, the levels, for each
+ * level a patch, a slope and a spread both ways (two spreads at the finest),
+ * a field both ways, and the judge. */
+#define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2 + 1)
+#define FG_JOB_SETS   3
+
+#define FG_INSTANCE_FUNCS(F) F(GetPhysicalDeviceMemoryProperties) F(GetPhysicalDeviceProperties) \
+    F(GetPhysicalDeviceQueueFamilyProperties)
+#define FG_DEVICE_FUNCS(F) F(AcquireNextImageKHR) F(AllocateCommandBuffers) F(AllocateDescriptorSets) \
+    F(AllocateMemory) F(BeginCommandBuffer) F(BindBufferMemory) F(BindImageMemory) F(CmdBindDescriptorSets) \
+    F(CmdBindPipeline) F(CmdClearColorImage) F(CmdCopyBufferToImage) F(CmdDispatch) F(CmdPipelineBarrier) \
+    F(CmdPushConstants) F(CmdResetQueryPool) F(CmdWriteTimestamp) F(CreateBuffer) F(CreateCommandPool) \
+    F(CreateComputePipelines) F(CreateDescriptorPool) F(CreateDescriptorSetLayout) F(CreateFence) F(CreateImage) \
+    F(CreateImageView) F(CreatePipelineLayout) F(CreateQueryPool) F(CreateSampler) F(CreateSemaphore) \
+    F(CreateShaderModule) F(DestroyBuffer) F(DestroyCommandPool) F(DestroyDescriptorPool) \
+    F(DestroyDescriptorSetLayout) F(DestroyFence) F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) \
+    F(DestroyPipelineLayout) F(DestroyQueryPool) F(DestroySampler) F(DestroySemaphore) F(DestroyShaderModule) \
+    F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetFenceStatus) F(GetImageMemoryRequirements) \
+    F(GetQueryPoolResults) F(GetSwapchainImagesKHR) F(MapMemory) F(QueuePresentKHR) F(QueueSubmit) F(QueueWaitIdle) \
+    F(ResetFences) F(UpdateDescriptorSets) F(WaitForFences)
+
+struct funcs
+{
+#define F(name) PFN_vk##name name;
+    FG_INSTANCE_FUNCS(F) FG_DEVICE_FUNCS(F)
+#undef F
+};
+
+struct wine_nx_framegen_device
+{
+    struct wine_nx_framegen_device_info info;
+    struct funcs vk;
+    pthread_mutex_t lock;           /* round the second queue */
+    VkPhysicalDeviceMemoryProperties memory;
+    double tick;                    /* ms of the GPU's clock's units; 0 without one */
+    VkSampler sampler;
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout layout;
+    VkPipeline pipelines[PASSES];
+    int ready;
+    int refused;                    /* swapchains Vulkan let down */
+};
+
+/* A picture of frame generation's own. All of them stay in the general layout. */
+struct image
+{
+    VkImage image;
+    VkImageView view;
+};
+
+/* Pictures that share an allocation. */
+struct arena
+{
+    VkDeviceMemory memory;
+    VkDeviceSize size;
+    uint32_t types;
+    unsigned int count;
+    struct { struct image *image; VkFormat view; VkDeviceSize at; int own; } placed[64];
+};
+
+/* A pass's descriptor set and what it was last given. */
+struct bound
+{
+    VkDescriptorSet set;
+    VkImageView sampled[FG_SAMPLED], stored[FG_STORED];
+    VkDeviceSize counts;            /* where in the buffer, plus one */
+};
+
+struct counts { uint32_t known, bad, pairs, rough; };           /* judge.comp */
+struct sums { uint32_t earlier, later, apart, light; };         /* check.comp */
+
+/* One of the program's images, and what is known of the picture in it. */
+struct slot
+{
+    struct arena arena;
+    struct image picture, field[2], overlay, crowd;
+    VkImageView linear;             /* the picture read as light, for the scaler */
+    VkCommandBuffer work, restore;
+    VkFence fence;                  /* the work's, and so the picture's */
+    struct bound sets[FG_WORK_SETS];
+    enum { SLOT_FREE, SLOT_PROGRAM, SLOT_QUEUED } state;
+    uint64_t freed;                 /* counted, for the one free the longest */
+    int shown_before;               /* it left the layout the program gave it back in */
+    int timed;
+};
+
+/* One of the program's frames, from its present until no refresh needs it. */
+struct frame
+{
+    unsigned int slot;
+    uint64_t number;                /* from 1 */
+    double stamp;                   /* its moment */
+    int motion;                     /* how it differs from the one before is worked out */
+    int ready;                      /* the GPU is done with it, */
+    int cut;                        /* and found another scene in it */
+};
+
+/* A picture for the screen. */
+struct job
+{
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkSemaphore acquired;
+    struct bound sets[FG_JOB_SETS];
+    VkDescriptorSet scale;
+    int timed, checked;
+};
+
+struct stats
+{
+    double since;
+    unsigned int frames, refreshes, made, own, held, cuts, late, skipped, checks, works, pictures, shown;
+    double behind, work, picture, latency;
+    unsigned long long earlier, later, apart, light;
+};
+
+struct wine_nx_framegen
+{
+    struct wine_nx_framegen_device *device;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *next;  /* under live_lock */
+
+    pthread_mutex_t lock;
+    pthread_cond_t freed;           /* a slot, or the end */
+    pthread_t thread;
+    int started, ended, stop;       /* the pacing thread; atomic */
+    VkResult failed;                /* what Vulkan refused; the program's calls answer out of date */
+    int halted;
+
+    /* under lock */
+    struct framegen_pace pace;
+    struct frame frames[FG_IMAGES];
+    unsigned int frame_count;
+    uint64_t numbers, turns;
+    unsigned int steps;             /* the refreshes a frame takes, for a program that keeps to whole ones */
+    int making;
+    double vsync, period;           /* the screen's */
+    double turn, turn_phase;        /* when the program's next frame may go on */
+    double hooked;                  /* when Direct3D's present last asked for it */
+    unsigned int second_frames;     /* the program's since fg->second */
+    double lead;
+    uint64_t shown;                 /* the number of the frame on the screen, */
+    double shown_t;                 /* and how far it is on the way to the next */
+    struct stats stats;
+
+    /* the program's presents alone */
+    unsigned int seen;              /* frames looked at in a row */
+    unsigned int last;              /* the slot of the latest */
+    int have_motion;                /* its fields are known */
+    double last_stamp, last_apart;
+
+    /* the pacing thread's alone */
+    double latencies[64];
+    unsigned int latency_count;
+    uint64_t job_count;
+    double checked_at;
+    double second;                  /* the frames shown since then, made ones among them */
+    unsigned int second_shown, second_made;
+
+    unsigned int slot_count, screen_count;
+    struct slot slots[FG_IMAGES];
+    struct job jobs[FG_JOBS];
+    VkImage screen[FG_SCREEN];
+    VkImageView screen_view[FG_SCREEN];
+    VkSemaphore screen_done[FG_SCREEN];
+
+    int same_size;                  /* no scaler: the picture is the screen's size */
+    VkSampler scale_sampler;
+    VkDescriptorSetLayout scale_set_layout;
+    VkPipelineLayout scale_layout;
+    VkPipeline scale[2];
+
+    /* the search for motion */
+    float scale_down;               /* the frame's pixels in one of the finest level's */
+    uint32_t size[FG_LEVELS + 1][2], cells[FG_LEVELS + 1][2];
+    struct arena arena;
+    struct image state, marks[2], feature[2][FG_LEVELS + 1];
+    struct image patch[FG_LEVELS + 1][2][2], grow[FG_LEVELS + 1][2][2];
+    struct image made, between;     /* a frame made, before it is scaled; between the two scalers */
+    VkImageView made_linear;
+
+    VkCommandPool work_pool, job_pool;
+    VkDescriptorPool set_pool;
+    VkQueryPool queries;
+    VkBuffer counts;
+    VkDeviceMemory counts_memory;
+    unsigned char *counts_mapped;
+
+    /* the counter's label, copied into each picture: "30/60 FPS" */
+    VkBuffer label;
+    VkDeviceMemory label_memory;
+    uint32_t *label_mapped;         /* NULL without the counter */
+    uint32_t label_width, label_height;
+    uint32_t label_across;          /* how much of it is in use, 0 while there is nothing to say */
+    unsigned int label_rate, label_shown;
+};
+
+int wine_nx_framegen;
+
+/* The swapchains there are. Taken before any one's lock, never after. */
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct wine_nx_framegen *live;
+static unsigned int shown_rate;
+
+extern void wine_nx_runtime_trace( const char *line ) __attribute__((weak));
+#ifdef __SWITCH__
+/* carafe_diag.c: what the thread made next is called in the [NATIVE-CPU] line. */
+extern __thread const char *carafe_native_thread_name;
+#endif
+
+static void __attribute__((format(printf, 1, 2))) trace( const char *format, ... )
+{
+    char line[512];
+    va_list args;
+
+    if (!&wine_nx_runtime_trace) return;
+    va_start( args, format );
+    vsnprintf( line, sizeof(line), format, args );
+    va_end( args );
+    wine_nx_runtime_trace( line );
+}
+
+double wine_nx_framegen_now( void )
+{
+#ifdef __SWITCH__
+    return armGetSystemTick() * 1000.0 / armGetSystemTickFreq();
+#else
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return now.tv_sec * 1000.0 + now.tv_nsec / 1000000.0;
+#endif
+}
+
+static void sleep_for( double ms )
+{
+    struct timespec time;
+
+    if (ms <= 0.0) return;
+#ifdef __SWITCH__
+    svcSleepThread( (s64)(ms * 1000000.0) );
+    (void)time;
+#else
+    time.tv_sec = (time_t)(ms / 1000.0);
+    time.tv_nsec = (long)((ms - time.tv_sec * 1000.0) * 1000000.0);
+    while (nanosleep( &time, &time ) && errno == EINTR) {}
+#endif
+}
+
+/* Until the condition is signalled, or ms are over. */
+static void wait_for( pthread_cond_t *cond, pthread_mutex_t *lock, double ms )
+{
+#ifdef __SWITCH__
+    /* libnx's relative wait: newlib's pthread_cond_timedwait reads the
+     * realtime clock, which fails until the time service has set it. */
+    condvarWaitTimeout( &cond->cond, &lock->normal, (u64)(ms * 1000000.0) );
+#else
+    struct timespec until;
+
+    clock_gettime( CLOCK_REALTIME, &until );
+    until.tv_nsec += (long)(fmod( ms, 1000.0 ) * 1000000.0);
+    until.tv_sec += (time_t)(ms / 1000.0) + until.tv_nsec / 1000000000l;
+    until.tv_nsec %= 1000000000l;
+    pthread_cond_timedwait( cond, lock, &until );
+#endif
+}
+
+/* The pacing thread's way to take a lock. The program's threads are gone at
+ * its end, and one of them may have left with it held. */
+static int take( struct wine_nx_framegen *fg, pthread_mutex_t *lock )
+{
+    while (pthread_mutex_trylock( lock ))
+    {
+        if (__atomic_load_n( &fg->stop, __ATOMIC_ACQUIRE )) return 0;
+        sleep_for( 0.05 );
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The device */
+
+static VkResult make_pipelines( struct wine_nx_framegen_device *device )
+{
+    const struct funcs *vk = &device->vk;
+    VkComputePipelineCreateInfo pipeline = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    VkShaderModuleCreateInfo code = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkShaderModule module;
+    double begun = wine_nx_framegen_now();
+    VkResult res;
+    unsigned int i;
+
+    if (device->ready) return VK_SUCCESS;
+    pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline.stage.pName = "main";
+    pipeline.layout = device->layout;
+    pipeline.basePipelineIndex = -1;
+    for (i = 0; i < PASSES; i++)
+    {
+        if (device->pipelines[i]) continue;
+        code.codeSize = passes[i].size;
+        code.pCode = passes[i].code;
+        if ((res = vk->CreateShaderModule( device->info.device, &code, NULL, &module ))) return res;
+        pipeline.stage.module = module;
+        res = vk->CreateComputePipelines( device->info.device, VK_NULL_HANDLE, 1, &pipeline, NULL,
+                                          &device->pipelines[i] );
+        vk->DestroyShaderModule( device->info.device, module, NULL );
+        if (res) return res;
+    }
+    device->ready = 1;
+    trace( "[FRAMEGEN] its %u shaders are ready, after %.0f ms", PASSES, wine_nx_framegen_now() - begun );
+    return VK_SUCCESS;
+}
+
+struct wine_nx_framegen_device *wine_nx_framegen_device_create( const struct wine_nx_framegen_device_info *info )
+{
+    VkDescriptorSetLayoutCreateInfo sets = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, FG_PUSH };
+    VkDescriptorSetLayoutBinding bindings[FG_SAMPLED + FG_STORED + 1];
+    struct wine_nx_framegen_device *device;
+    VkQueueFamilyProperties families[16];
+    VkPhysicalDeviceProperties properties;
+    uint32_t count = 16, i;
+    pthread_mutexattr_t attr;
+    const char *missing = NULL;
+    struct funcs *vk;
+
+    if (!(device = calloc( 1, sizeof(*device) ))) return NULL;
+    device->info = *info;
+    vk = &device->vk;
+#define F(name) if (!(vk->name = (PFN_vk##name)info->instance_proc( info->instance, "vk" #name ))) missing = "vk" #name;
+    FG_INSTANCE_FUNCS(F)
+#undef F
+#define F(name) if (!(vk->name = (PFN_vk##name)info->device_proc( info->device, "vk" #name ))) missing = "vk" #name;
+    FG_DEVICE_FUNCS(F)
+#undef F
+    if (missing)
+    {
+        trace( "[FRAMEGEN] off for this device: no %s", missing );
+        free( device );
+        return NULL;
+    }
+    pthread_mutexattr_init( &attr );
+    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+    pthread_mutex_init( &device->lock, &attr );
+    pthread_mutexattr_destroy( &attr );
+    vk->GetPhysicalDeviceMemoryProperties( info->physical, &device->memory );
+    vk->GetPhysicalDeviceProperties( info->physical, &properties );
+    vk->GetPhysicalDeviceQueueFamilyProperties( info->physical, &count, families );
+    if (info->family < count && families[info->family].timestampValidBits >= 48)
+        device->tick = properties.limits.timestampPeriod / 1000000.0;
+
+    sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    memset( bindings, 0, sizeof(bindings) );
+    for (i = 0; i < FG_SAMPLED + FG_STORED + 1; i++)
+    {
+        bindings[i].binding = i < FG_SAMPLED ? i : i < FG_SAMPLED + FG_STORED ? 8 + i - FG_SAMPLED : FG_BUFFER;
+        bindings[i].descriptorType = i < FG_SAMPLED ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+                                     i < FG_SAMPLED + FG_STORED ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
+                                                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    sets.bindingCount = FG_SAMPLED + FG_STORED + 1;
+    sets.pBindings = bindings;
+    layout.setLayoutCount = 1;
+    layout.pSetLayouts = &device->set_layout;
+    layout.pushConstantRangeCount = 1;
+    layout.pPushConstantRanges = &push;
+    if (vk->CreateSampler( info->device, &sampler, NULL, &device->sampler ) ||
+        vk->CreateDescriptorSetLayout( info->device, &sets, NULL, &device->set_layout ) ||
+        vk->CreatePipelineLayout( info->device, &layout, NULL, &device->layout ))
+    {
+        trace( "[FRAMEGEN] off for this device: it could not set up its shaders' layout" );
+        wine_nx_framegen_device_destroy( device );
+        return NULL;
+    }
+    return device;
+}
+
+void wine_nx_framegen_device_destroy( struct wine_nx_framegen_device *device )
+{
+    const struct funcs *vk;
+    struct wine_nx_framegen *fg;
+    unsigned int i;
+
+    if (!device) return;
+    vk = &device->vk;
+    /* A program that destroys its device before its swapchains: they are not
+     * its device's any more, and the pacing thread has to go. */
+    for (;;)
+    {
+        pthread_mutex_lock( &live_lock );
+        for (fg = live; fg && fg->device != device; fg = fg->next) {}
+        pthread_mutex_unlock( &live_lock );
+        if (!fg) break;
+        wine_nx_framegen_destroy( fg );
+    }
+    for (i = 0; i < PASSES; i++) vk->DestroyPipeline( device->info.device, device->pipelines[i], NULL );
+    vk->DestroyPipelineLayout( device->info.device, device->layout, NULL );
+    vk->DestroyDescriptorSetLayout( device->info.device, device->set_layout, NULL );
+    vk->DestroySampler( device->info.device, device->sampler, NULL );
+    pthread_mutex_destroy( &device->lock );
+    free( device );
+}
+
+void wine_nx_framegen_device_lock( struct wine_nx_framegen_device *device )
+{
+    pthread_mutex_lock( &device->lock );
+}
+
+void wine_nx_framegen_device_unlock( struct wine_nx_framegen_device *device )
+{
+    pthread_mutex_unlock( &device->lock );
+}
+
+/* ------------------------------------------------------------------------- */
+/* What a swapchain is made of */
+
+static uint32_t memory_type( const struct wine_nx_framegen_device *device, uint32_t types, VkMemoryPropertyFlags wanted )
+{
+    uint32_t i;
+
+    for (i = 0; i < device->memory.memoryTypeCount; i++)
+        if ((types & (1u << i)) && (device->memory.memoryTypes[i].propertyFlags & wanted) == wanted) return i;
+    return ~0u;
+}
+
+/* A picture that is to have a place in arena; own: frame generation's own. */
+static VkResult image_make( struct wine_nx_framegen *fg, struct arena *arena, struct image *image, VkFormat format,
+                            VkFormat view, uint32_t width, uint32_t height, VkImageUsageFlags usage,
+                            VkImageCreateFlags flags, int own )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkMemoryRequirements need;
+    VkResult res;
+
+    info.flags = flags;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent.width = width;
+    info.extent.height = height;
+    info.extent.depth = 1;
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (arena->count == sizeof(arena->placed) / sizeof(arena->placed[0])) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if ((res = vk->CreateImage( fg->device->info.device, &info, NULL, &image->image ))) return res;
+    vk->GetImageMemoryRequirements( fg->device->info.device, image->image, &need );
+    if (!arena->count) arena->types = ~0u;
+    arena->types &= need.memoryTypeBits;
+    arena->size = (arena->size + need.alignment - 1) / need.alignment * need.alignment;
+    arena->placed[arena->count].image = image;
+    arena->placed[arena->count].view = view;
+    arena->placed[arena->count].at = arena->size;
+    arena->placed[arena->count].own = own;
+    arena->count++;
+    arena->size += need.size;
+    return VK_SUCCESS;
+}
+
+/* One written by one pass and read by others. */
+static VkResult own_make( struct wine_nx_framegen *fg, struct arena *arena, struct image *image, VkFormat format,
+                          uint32_t width, uint32_t height )
+{
+    return image_make( fg, arena, image, format, format, width, height,
+                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, 1 );
+}
+
+static VkResult view_make( struct wine_nx_framegen *fg, VkImage image, VkFormat format, VkImageUsageFlags usage,
+                           VkImageView *view )
+{
+    VkImageViewUsageCreateInfo limited = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
+    VkImageViewCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+
+    /* A view of another format is made for what that format can do. */
+    limited.usage = usage;
+    if (usage) info.pNext = &limited;
+    info.image = image;
+    info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    info.format = format;
+    info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    info.subresourceRange.levelCount = info.subresourceRange.layerCount = 1;
+    return fg->device->vk.CreateImageView( fg->device->info.device, &info, NULL, view );
+}
+
+/* The memory for the pictures placed in arena, and their views. */
+static VkResult arena_fill( struct wine_nx_framegen *fg, struct arena *arena )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkResult res;
+    unsigned int i;
+
+    info.allocationSize = arena->size;
+    info.memoryTypeIndex = memory_type( fg->device, arena->types, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+    if (info.memoryTypeIndex == ~0u) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if ((res = vk->AllocateMemory( fg->device->info.device, &info, NULL, &arena->memory ))) return res;
+    for (i = 0; i < arena->count; i++)
+    {
+        struct image *image = arena->placed[i].image;
+
+        if ((res = vk->BindImageMemory( fg->device->info.device, image->image, arena->memory, arena->placed[i].at )) ||
+            (res = view_make( fg, image->image, arena->placed[i].view, 0, &image->view )))
+            return res;
+    }
+    return VK_SUCCESS;
+}
+
+static void arena_free( struct wine_nx_framegen *fg, struct arena *arena )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkDevice device = fg->device->info.device;
+    unsigned int i;
+
+    for (i = 0; i < arena->count; i++)
+    {
+        vk->DestroyImageView( device, arena->placed[i].image->view, NULL );
+        vk->DestroyImage( device, arena->placed[i].image->image, NULL );
+    }
+    vk->FreeMemory( device, arena->memory, NULL );
+}
+
+static VkFormat plain_format( VkFormat format )
+{
+    return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM :
+           format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM :
+           VK_FORMAT_UNDEFINED;
+}
+
+static VkFormat light_format( VkFormat format )
+{
+    return plain_format( format ) == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+static VkResult make_images( struct wine_nx_framegen *fg )
+{
+    const struct wine_nx_framegen_info *info = &fg->info;
+    const VkFormat half = VK_FORMAT_R16G16B16A16_SFLOAT, byte = VK_FORMAT_R8G8B8A8_UNORM;
+    uint32_t width = info->extent.width, height = info->extent.height, w, h;
+    unsigned int i, l, d, k;
+    VkResult res;
+
+    fg->scale_down = width / FG_FINEST > 2.0f ? width / FG_FINEST : 2.0f;
+    w = (uint32_t)ceilf( width / fg->scale_down );
+    h = (uint32_t)ceilf( height / fg->scale_down );
+    for (l = 1; l <= FG_LEVELS; l++, w = (w + 1) / 2, h = (h + 1) / 2)
+    {
+        fg->size[l][0] = w;
+        fg->size[l][1] = h;
+        fg->cells[l][0] = (w + 3) / 4;
+        fg->cells[l][1] = (h + 3) / 4;
+    }
+    w = fg->size[1][0];
+    h = fg->size[1][1];
+
+    for (i = 0; i < fg->slot_count; i++)
+    {
+        struct slot *slot = &fg->slots[i];
+
+        if ((res = image_make( fg, &slot->arena, &slot->picture, info->format, plain_format( info->format ), width, height,
+                               info->usage | VK_IMAGE_USAGE_SAMPLED_BIT,
+                               info->flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0 )) ||
+            (res = own_make( fg, &slot->arena, &slot->field[0], half, w, h )) ||
+            (res = own_make( fg, &slot->arena, &slot->field[1], half, w, h )) ||
+            (res = own_make( fg, &slot->arena, &slot->overlay, byte, w, h )) ||
+            (res = own_make( fg, &slot->arena, &slot->crowd, byte, (width + 7) / 8, (height + 7) / 8 )))
+            return res;
+        if ((res = arena_fill( fg, &slot->arena ))) return res;
+        if (info->scale_linear && !fg->same_size &&
+            (res = view_make( fg, slot->picture.image, light_format( info->format ), VK_IMAGE_USAGE_SAMPLED_BIT,
+                              &slot->linear )))
+            return res;
+    }
+
+    if ((res = own_make( fg, &fg->arena, &fg->state, half, w, h )) ||
+        (res = own_make( fg, &fg->arena, &fg->marks[0], byte, w, h )) ||
+        (res = own_make( fg, &fg->arena, &fg->marks[1], byte, w, h )))
+        return res;
+    for (l = 1; l <= FG_LEVELS; l++)
+        for (k = 0; k < 2; k++)
+        {
+            if ((res = own_make( fg, &fg->arena, &fg->feature[k][l], half, fg->size[l][0], fg->size[l][1] ))) return res;
+            for (d = 0; d < 2; d++)
+                if ((res = own_make( fg, &fg->arena, &fg->patch[l][d][k], half, fg->cells[l][0], fg->cells[l][1] )) ||
+                    (res = own_make( fg, &fg->arena, &fg->grow[l][d][k], half, fg->cells[l][0], fg->cells[l][1] )))
+                    return res;
+        }
+    /* A made frame on its way to the scaler; and at the screen's size only
+     * when it is measured for the log. It is read as light through a view of
+     * a format no picture can be written in. */
+    if ((res = image_make( fg, &fg->arena, &fg->made, byte, byte, width, height,
+                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1 )))
+        return res;
+    if (!fg->same_size && info->scale_size[1] &&
+        (res = own_make( fg, &fg->arena, &fg->between, byte, info->screen.width, info->screen.height )))
+        return res;
+    if ((res = arena_fill( fg, &fg->arena ))) return res;
+    if (info->scale_linear && !fg->same_size &&
+        (res = view_make( fg, fg->made.image, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_USAGE_SAMPLED_BIT, &fg->made_linear )))
+        return res;
+    return VK_SUCCESS;
+}
+
+/* The scaler: win32u's shaders, between the picture and the screen's image. */
+static VkResult make_scaler( struct wine_nx_framegen *fg )
+{
+    const struct funcs *vk = &fg->device->vk;
+    const struct wine_nx_framegen_info *info = &fg->info;
+    VkDevice device = fg->device->info.device;
+    VkDescriptorSetLayoutCreateInfo sets = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkComputePipelineCreateInfo pipeline = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    VkShaderModuleCreateInfo code = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(info->scale_push) };
+    VkDescriptorSetLayoutBinding bindings[3];
+    VkShaderModule module;
+    unsigned int i;
+    VkResult res;
+
+    if (fg->same_size) return VK_SUCCESS;
+    sampler.magFilter = sampler.minFilter = info->scale_nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.addressModeU = sampler.addressModeV = sampler.addressModeW =
+        info->scale_border ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    memset( bindings, 0, sizeof(bindings) );
+    for (i = 0; i < 3; i++)
+    {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    sets.bindingCount = info->scale_size[1] ? 3 : 2;
+    sets.pBindings = bindings;
+    layout.setLayoutCount = 1;
+    layout.pSetLayouts = &fg->scale_set_layout;
+    layout.pushConstantRangeCount = 1;
+    layout.pPushConstantRanges = &push;
+    if ((res = vk->CreateSampler( device, &sampler, NULL, &fg->scale_sampler )) ||
+        (res = vk->CreateDescriptorSetLayout( device, &sets, NULL, &fg->scale_set_layout )) ||
+        (res = vk->CreatePipelineLayout( device, &layout, NULL, &fg->scale_layout )))
+        return res;
+    pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline.stage.pName = "main";
+    pipeline.layout = fg->scale_layout;
+    pipeline.basePipelineIndex = -1;
+    for (i = 0; i < 2 && info->scale_size[i]; i++)
+    {
+        code.codeSize = info->scale_size[i];
+        code.pCode = info->scale_code[i];
+        if ((res = vk->CreateShaderModule( device, &code, NULL, &module ))) return res;
+        pipeline.stage.module = module;
+        res = vk->CreateComputePipelines( device, VK_NULL_HANDLE, 1, &pipeline, NULL, &fg->scale[i] );
+        vk->DestroyShaderModule( device, module, NULL );
+        if (res) return res;
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult make_sets( struct wine_nx_framegen *fg )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkDevice device = fg->device->info.device;
+    const uint32_t count = fg->slot_count * FG_WORK_SETS + FG_JOBS * FG_JOB_SETS;
+    VkDescriptorPoolSize sizes[3] =
+    {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * FG_SAMPLED + FG_JOBS },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count * FG_STORED + FG_JOBS * 2 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count },
+    };
+    VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    VkDescriptorSetAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    unsigned int i, k;
+    VkResult res;
+
+    pool.maxSets = count + FG_JOBS;
+    pool.poolSizeCount = 3;
+    pool.pPoolSizes = sizes;
+    if ((res = vk->CreateDescriptorPool( device, &pool, NULL, &fg->set_pool ))) return res;
+    info.descriptorPool = fg->set_pool;
+    info.descriptorSetCount = 1;
+    info.pSetLayouts = &fg->device->set_layout;
+    for (i = 0; i < fg->slot_count; i++)
+        for (k = 0; k < FG_WORK_SETS; k++)
+            if ((res = vk->AllocateDescriptorSets( device, &info, &fg->slots[i].sets[k].set ))) return res;
+    for (i = 0; i < FG_JOBS; i++)
+        for (k = 0; k < FG_JOB_SETS; k++)
+            if ((res = vk->AllocateDescriptorSets( device, &info, &fg->jobs[i].sets[k].set ))) return res;
+    if (fg->same_size) return VK_SUCCESS;
+    info.pSetLayouts = &fg->scale_set_layout;
+    for (i = 0; i < FG_JOBS; i++)
+        if ((res = vk->AllocateDescriptorSets( device, &info, &fg->jobs[i].scale ))) return res;
+    return VK_SUCCESS;
+}
+
+/* A buffer the processor sees too, cleared. */
+static VkResult make_mapped( struct wine_nx_framegen *fg, VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *buffer,
+                             VkDeviceMemory *memory, void **mapped )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkDevice device = fg->device->info.device;
+    VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements need;
+    VkResult res;
+
+    info.size = size;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if ((res = vk->CreateBuffer( device, &info, NULL, buffer ))) return res;
+    vk->GetBufferMemoryRequirements( device, *buffer, &need );
+    allocate.allocationSize = need.size;
+    allocate.memoryTypeIndex = memory_type( fg->device, need.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+    if (allocate.memoryTypeIndex == ~0u) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if ((res = vk->AllocateMemory( device, &allocate, NULL, memory )) ||
+        (res = vk->BindBufferMemory( device, *buffer, *memory, 0 )) ||
+        (res = vk->MapMemory( device, *memory, 0, VK_WHOLE_SIZE, 0, mapped )))
+        return res;
+    memset( *mapped, 0, size );
+    return VK_SUCCESS;
+}
+
+/* Where the shaders count, a place for each slot, then one for each job; and
+ * the counter's label, whose size is right for a screen of 720 lines and goes
+ * with the screen's. */
+static VkResult make_buffers( struct wine_nx_framegen *fg )
+{
+    const uint32_t lines = fg->info.screen.height;
+    void *mapped;
+    VkResult res;
+
+    if ((res = make_mapped( fg, (FG_IMAGES + FG_JOBS) * FG_COUNTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &fg->counts,
+                            &fg->counts_memory, &mapped )))
+        return res;
+    fg->counts_mapped = mapped;
+    fg->label_width = WINE_NX_FPS_W * lines / 720;
+    fg->label_height = WINE_NX_FPS_H * lines / 720;
+    if (!fg->info.counter || !fg->label_height || 2 * fg->label_width > fg->info.screen.width) return VK_SUCCESS;
+    if ((res = make_mapped( fg, 4 * fg->label_width * fg->label_height, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &fg->label,
+                            &fg->label_memory, &mapped )))
+        return res;
+    fg->label_mapped = mapped;
+    return VK_SUCCESS;
+}
+
+static VkImageMemoryBarrier image_barrier( VkImage image, VkImageLayout from, VkAccessFlags from_access, VkImageLayout to,
+                                           VkAccessFlags to_access )
+{
+    VkImageMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+
+    barrier.srcAccessMask = from_access;
+    barrier.dstAccessMask = to_access;
+    barrier.oldLayout = from;
+    barrier.newLayout = to;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = barrier.subresourceRange.layerCount = 1;
+    return barrier;
+}
+
+/* What the passes before have written, the ones after read. */
+static void pass_barrier( struct wine_nx_framegen *fg, VkCommandBuffer cmd )
+{
+    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    fg->device->vk.CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                       1, &barrier, 0, NULL, 0, NULL );
+}
+
+static VkResult begin( struct wine_nx_framegen *fg, VkCommandBuffer cmd, VkCommandBufferUsageFlags usage )
+{
+    VkCommandBufferBeginInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+
+    info.flags = usage;
+    return fg->device->vk.BeginCommandBuffer( cmd, &info );
+}
+
+static VkResult submit( struct wine_nx_framegen *fg, VkCommandBuffer cmd, VkSemaphore wait, VkSemaphore signal,
+                        VkFence fence )
+{
+    VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
+    info.waitSemaphoreCount = wait != VK_NULL_HANDLE;
+    info.pWaitSemaphores = &wait;
+    info.pWaitDstStageMask = &stage;
+    info.commandBufferCount = cmd != NULL;
+    info.pCommandBuffers = &cmd;
+    info.signalSemaphoreCount = signal != VK_NULL_HANDLE;
+    info.pSignalSemaphores = &signal;
+    return fg->device->vk.QueueSubmit( fg->device->info.queue, 1, &info, fence );
+}
+
+/* The command buffers, fences and semaphores; frame generation's own pictures
+ * into their layout, empty; and the program's back into the one it left them
+ * in, for when it gets them again. */
+static VkResult make_commands( struct wine_nx_framegen *fg )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkDevice device = fg->device->info.device;
+    VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandBufferAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkFenceCreateInfo fence = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkSemaphoreCreateInfo semaphore = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkQueryPoolCreateInfo queries = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    VkImageSubresourceRange whole = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkMemoryBarrier cleared = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    VkClearColorValue nothing;
+    VkImageMemoryBarrier barrier;
+    VkCommandBuffer cmd;
+    unsigned int i, k;
+    VkResult res;
+
+    memset( &nothing, 0, sizeof(nothing) );
+    pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool.queueFamilyIndex = fg->device->info.family;
+    if ((res = vk->CreateCommandPool( device, &pool, NULL, &fg->work_pool )) ||
+        (res = vk->CreateCommandPool( device, &pool, NULL, &fg->job_pool )))
+        return res;
+    info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    info.commandBufferCount = 1;
+    info.commandPool = fg->work_pool;
+    for (i = 0; i < fg->slot_count; i++)
+    {
+        struct slot *slot = &fg->slots[i];
+
+        if ((res = vk->AllocateCommandBuffers( device, &info, &slot->work )) ||
+            (res = vk->AllocateCommandBuffers( device, &info, &slot->restore )) ||
+            (res = vk->CreateFence( device, &fence, NULL, &slot->fence )) ||
+            (res = begin( fg, slot->restore, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT )))
+            return res;
+        barrier = image_barrier( slot->picture.image, VK_IMAGE_LAYOUT_GENERAL, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0 );
+        vk->CmdPipelineBarrier( slot->restore, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                0, NULL, 0, NULL, 1, &barrier );
+        if ((res = vk->EndCommandBuffer( slot->restore ))) return res;
+    }
+    info.commandPool = fg->job_pool;
+    for (i = 0; i < FG_JOBS; i++)
+        if ((res = vk->AllocateCommandBuffers( device, &info, &fg->jobs[i].cmd )) ||
+            (res = vk->CreateFence( device, &fence, NULL, &fg->jobs[i].fence )) ||
+            (res = vk->CreateSemaphore( device, &semaphore, NULL, &fg->jobs[i].acquired )))
+            return res;
+    for (i = 0; i < fg->screen_count; i++)
+        if ((res = vk->CreateSemaphore( device, &semaphore, NULL, &fg->screen_done[i] ))) return res;
+    if (fg->device->tick)
+    {
+        queries.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        queries.queryCount = 2 * (FG_IMAGES + FG_JOBS);
+        if ((res = vk->CreateQueryPool( device, &queries, NULL, &fg->queries ))) return res;
+    }
+
+    cmd = fg->jobs[0].cmd;
+    if ((res = begin( fg, cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ))) return res;
+    for (i = 0; i <= fg->slot_count; i++)
+    {
+        struct arena *arena = i < fg->slot_count ? &fg->slots[i].arena : &fg->arena;
+
+        for (k = 0; k < arena->count; k++)
+        {
+            if (!arena->placed[k].own) continue;
+            barrier = image_barrier( arena->placed[k].image->image, VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_IMAGE_LAYOUT_GENERAL,
+                                     VK_ACCESS_TRANSFER_WRITE_BIT );
+            vk->CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                    0, NULL, 0, NULL, 1, &barrier );
+            vk->CmdClearColorImage( cmd, arena->placed[k].image->image, VK_IMAGE_LAYOUT_GENERAL, &nothing, 1, &whole );
+        }
+    }
+    cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    cleared.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vk->CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                            1, &cleared, 0, NULL, 0, NULL );
+    if ((res = vk->EndCommandBuffer( cmd ))) return res;
+    pthread_mutex_lock( &fg->device->lock );
+    res = submit( fg, cmd, VK_NULL_HANDLE, VK_NULL_HANDLE, fg->jobs[0].fence );
+    pthread_mutex_unlock( &fg->device->lock );
+    if (res) return res;
+    if ((res = vk->WaitForFences( device, 1, &fg->jobs[0].fence, VK_TRUE, 5000000000ull ))) return res;
+    return vk->ResetFences( device, 1, &fg->jobs[0].fence );
+}
+
+/* ------------------------------------------------------------------------- */
+/* The passes */
+
+/* A pass over width x height of what it writes (or counts), at rest. */
+struct pass
+{
+    unsigned int which;
+    VkImageView sampled[FG_SAMPLED], stored[FG_STORED];
+    int counts;                 /* the place it counts in, plus one */
+    uint32_t width, height;
+    const void *push;
+    uint32_t push_size;
+};
+
+static void run( struct wine_nx_framegen *fg, VkCommandBuffer cmd, struct bound *bound, const struct pass *pass )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkWriteDescriptorSet writes[FG_SAMPLED + FG_STORED + 1];
+    VkDescriptorImageInfo images[FG_SAMPLED + FG_STORED];
+    VkDescriptorBufferInfo buffer;
+    unsigned int i, count = 0;
+
+    memset( writes, 0, sizeof(writes) );
+    for (i = 0; i < FG_SAMPLED + FG_STORED; i++)
+    {
+        const int sampled = i < FG_SAMPLED;
+        VkImageView view = sampled ? pass->sampled[i] : pass->stored[i - FG_SAMPLED];
+        VkImageView *had = sampled ? &bound->sampled[i] : &bound->stored[i - FG_SAMPLED];
+
+        if (!view || view == *had) continue;
+        *had = view;
+        images[i].sampler = sampled ? fg->device->sampler : VK_NULL_HANDLE;
+        images[i].imageView = view;
+        images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        writes[count].dstBinding = sampled ? i : 8 + i - FG_SAMPLED;
+        writes[count].descriptorType = sampled ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[count++].pImageInfo = &images[i];
+    }
+    if (pass->counts && bound->counts != (VkDeviceSize)pass->counts)
+    {
+        bound->counts = pass->counts;
+        buffer.buffer = fg->counts;
+        buffer.offset = (VkDeviceSize)(pass->counts - 1) * FG_COUNTS;
+        buffer.range = sizeof(struct counts);
+        writes[count].dstBinding = FG_BUFFER;
+        writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[count++].pBufferInfo = &buffer;
+    }
+    for (i = 0; i < count; i++)
+    {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = bound->set;
+        writes[i].descriptorCount = 1;
+    }
+    if (count) vk->UpdateDescriptorSets( fg->device->info.device, count, writes, 0, NULL );
+    vk->CmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->device->pipelines[pass->which] );
+    vk->CmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->device->layout, 0, 1, &bound->set, 0, NULL );
+    vk->CmdPushConstants( cmd, fg->device->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pass->push_size, pass->push );
+    vk->CmdDispatch( cmd, (pass->width + 7) / 8, (pass->height + passes[pass->which].rows - 1) / passes[pass->which].rows, 1 );
+}
+
+#define PUSH(p) .push = &(p), .push_size = sizeof(p)
+
+/* What the frame in slot shows, for the ones to come: what keeps its place on
+ * the screen, and the levels the search goes through. */
+static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *slot, struct bound *set )
+{
+    const uint32_t width = fg->info.extent.width, height = fg->info.extent.height, *one = fg->size[1];
+    const unsigned int now = fg->seen & 1;
+    const float rate = 1.0f / (fg->seen + 1);
+    struct { float size[2], frame[2], scale, rate; } marks =
+        { { one[0], one[1] }, { width, height }, fg->scale_down, rate > 1.0f / 16 ? rate : 1.0f / 16 };
+    struct { float size[2], enough; } overlay = { { one[0], one[1] }, fg->seen >= 6 };
+    struct { float size[2], frame[2]; } crowd = { { (width + 7) / 8, (height + 7) / 8 }, { width, height } };
+    struct { float size[2], frame[2], scale; } finest = { { one[0], one[1] }, { width, height }, fg->scale_down };
+    struct { float size[2], from[2]; } level;
+    struct pass pass;
+    unsigned int l;
+
+    pass = (struct pass){ .which = PASS_MARKS, .sampled = { slot->picture.view },
+                          .stored = { fg->state.view, fg->marks[now].view }, .width = one[0], .height = one[1], PUSH(marks) };
+    run( fg, slot->work, set++, &pass );
+    pass_barrier( fg, slot->work );
+    pass = (struct pass){ .which = PASS_OVERLAY, .sampled = { fg->marks[now].view, fg->marks[!now].view },
+                          .stored = { slot->overlay.view }, .width = one[0], .height = one[1], PUSH(overlay) };
+    run( fg, slot->work, set++, &pass );
+    pass_barrier( fg, slot->work );
+    pass = (struct pass){ .which = PASS_CROWD, .sampled = { slot->overlay.view }, .stored = { slot->crowd.view },
+                          .width = (width + 7) / 8, .height = (height + 7) / 8, PUSH(crowd) };
+    run( fg, slot->work, set++, &pass );
+    pass = (struct pass){ .which = PASS_FEATURE1, .sampled = { slot->picture.view, slot->overlay.view },
+                          .stored = { fg->feature[now][1].view }, .width = one[0], .height = one[1], PUSH(finest) };
+    run( fg, slot->work, set++, &pass );
+    pass_barrier( fg, slot->work );
+    for (l = 2; l <= FG_LEVELS; l++)
+    {
+        level.size[0] = fg->size[l][0];
+        level.size[1] = fg->size[l][1];
+        level.from[0] = fg->size[l - 1][0];
+        level.from[1] = fg->size[l - 1][1];
+        pass = (struct pass){ .which = PASS_FEATURE, .sampled = { fg->feature[now][l - 1].view },
+                              .stored = { fg->feature[now][l].view }, .width = fg->size[l][0], .height = fg->size[l][1],
+                              PUSH(level) };
+        run( fg, slot->work, set++, &pass );
+        pass_barrier( fg, slot->work );
+    }
+    return set;
+}
+
+/* How the picture in slot came of the one in before, and the other way: from
+ * the coarsest level to the finest, patches of it, then a field. history: how
+ * before came of the one before it is known, that pair 1 / pace times as far
+ * apart. */
+static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struct slot *before, int history, float pace,
+                           struct bound *set )
+{
+    const float width = fg->info.extent.width, height = fg->info.extent.height;
+    const unsigned int now = fg->seen & 1;
+    struct { float size[2], frame[2], cells[2], field[2], coarse[2], scale, above, history, way, probes, turn, pace; } patch;
+    struct { float cells[2], scale; } slope;
+    struct { float size[2], frame[2], cells[2], scale; } spread;
+    struct { float size[2], frame[2], cells[2], scale, history, way, pace; } dense;
+    struct { float cells[2]; } judge = { { fg->cells[1][0], fg->cells[1][1] } };
+    unsigned int l, d, i, f = 0, g = 0;
+    struct pass pass;
+
+    memset( &patch, 0, sizeof(patch) );
+    patch.frame[0] = spread.frame[0] = dense.frame[0] = width;
+    patch.frame[1] = spread.frame[1] = dense.frame[1] = height;
+    patch.field[0] = 1.0f / (fg->size[1][0] * fg->scale_down);
+    patch.field[1] = 1.0f / (fg->size[1][1] * fg->scale_down);
+    patch.history = dense.history = history;
+    patch.pace = dense.pace = pace;
+    patch.turn = fg->seen % 1024;
+    for (l = FG_LEVELS; l; l--)
+    {
+        const float scale = fg->scale_down * (1 << (l - 1));
+        const uint32_t *size = fg->size[l], *cells = fg->cells[l];
+        const int top = l == FG_LEVELS;
+
+        patch.size[0] = spread.size[0] = size[0];
+        patch.size[1] = spread.size[1] = size[1];
+        patch.cells[0] = slope.cells[0] = spread.cells[0] = cells[0];
+        patch.cells[1] = slope.cells[1] = spread.cells[1] = cells[1];
+        patch.scale = slope.scale = spread.scale = scale;
+        patch.above = !top;
+        patch.coarse[0] = top ? 1.0f : 1.0f / (fg->cells[l + 1][0] * 8 * scale);
+        patch.coarse[1] = top ? 1.0f : 1.0f / (fg->cells[l + 1][1] * 8 * scale);
+        patch.probes = l == 2 || l == 3 ? 6.0f : 0.0f;
+        for (d = 0; d < 2; d++)
+        {
+            VkImageView here = fg->feature[d ? now : !now][l].view, there = fg->feature[d ? !now : now][l].view;
+
+            /* f and g are where the level above left its patches */
+            patch.way = d ? -1.0f : 1.0f;
+            pass = (struct pass){ .which = PASS_PATCH, .stored = { fg->patch[l][d][0].view, fg->grow[l][d][0].view },
+                                  .sampled = { here, there, top ? here : fg->patch[l + 1][d][f].view,
+                                               top ? here : fg->grow[l + 1][d][g].view,
+                                               top ? here : fg->patch[l + 1][!d][f].view, before->field[1].view },
+                                  .width = cells[0], .height = cells[1], PUSH(patch) };
+            run( fg, slot->work, set++, &pass );
+        }
+        pass_barrier( fg, slot->work );
+        for (d = 0; d < 2; d++)
+        {
+            pass = (struct pass){ .which = PASS_SLOPE, .sampled = { fg->patch[l][d][0].view, fg->grow[l][d][0].view },
+                                  .stored = { fg->grow[l][d][1].view }, .width = cells[0], .height = cells[1], PUSH(slope) };
+            run( fg, slot->work, set++, &pass );
+        }
+        pass_barrier( fg, slot->work );
+        f = 0;
+        g = 1;
+        for (i = 0; i < (l == 1 ? 2 : 1); i++)
+        {
+            for (d = 0; d < 2; d++)
+            {
+                VkImageView here = fg->feature[d ? now : !now][l].view, there = fg->feature[d ? !now : now][l].view;
+
+                pass = (struct pass){ .which = PASS_SPREAD, .sampled = { here, there, fg->patch[l][d][f].view,
+                                                                         fg->grow[l][d][g].view },
+                                      .stored = { fg->patch[l][d][!f].view, fg->grow[l][d][!g].view },
+                                      .width = cells[0], .height = cells[1], PUSH(spread) };
+                run( fg, slot->work, set++, &pass );
+            }
+            pass_barrier( fg, slot->work );
+            f = !f;
+            g = !g;
+        }
+    }
+    dense.size[0] = fg->size[1][0];
+    dense.size[1] = fg->size[1][1];
+    dense.cells[0] = fg->cells[1][0];
+    dense.cells[1] = fg->cells[1][1];
+    dense.scale = fg->scale_down;
+    for (d = 0; d < 2; d++)
+    {
+        dense.way = d ? -1.0f : 1.0f;
+        pass = (struct pass){ .which = PASS_DENSE, .stored = { slot->field[d].view },
+                              .sampled = { fg->feature[d ? now : !now][1].view, fg->feature[d ? !now : now][1].view,
+                                           fg->patch[1][d][f].view, fg->grow[1][d][g].view, before->field[1].view },
+                              .width = fg->size[1][0], .height = fg->size[1][1], PUSH(dense) };
+        run( fg, slot->work, set++, &pass );
+    }
+    pass = (struct pass){ .which = PASS_JUDGE, .sampled = { fg->patch[1][0][f].view }, .counts = (int)(slot - fg->slots) + 1,
+                          .width = fg->cells[1][0], .height = fg->cells[1][1], PUSH(judge) };
+    run( fg, slot->work, set++, &pass );
+}
+
+static void stamp_begin( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query )
+{
+    if (!fg->queries) return;
+    fg->device->vk.CmdResetQueryPool( cmd, fg->queries, query, 2 );
+    fg->device->vk.CmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fg->queries, query );
+}
+
+static void stamp_end( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query )
+{
+    if (fg->queries) fg->device->vk.CmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fg->queries, query + 1 );
+}
+
+/* The GPU's time between the two, in ms; 0 when it did not say. */
+static double stamp_read( struct wine_nx_framegen *fg, uint32_t query )
+{
+    uint64_t times[2];
+
+    if (!fg->queries || fg->device->vk.GetQueryPoolResults( fg->device->info.device, fg->queries, query, 2, sizeof(times),
+                                                            times, sizeof(times[0]), VK_QUERY_RESULT_64_BIT ))
+        return 0.0;
+    return times[1] > times[0] ? (times[1] - times[0]) * fg->device->tick : 0.0;
+}
+
+/* What is done on the program's queue once it has drawn the picture in slot. */
+static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int features, int motion, int history,
+                             float pace )
+{
+    const struct funcs *vk = &fg->device->vk;
+    const uint32_t query = 2 * (uint32_t)(slot - fg->slots);
+    VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    VkImageMemoryBarrier barrier;
+    struct bound *set = slot->sets;
+    VkResult res;
+
+    if ((res = begin( fg, slot->work, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ))) return res;
+    /* The semaphores the program presents with are waited for by every stage. */
+    barrier = image_barrier( slot->picture.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_ACCESS_SHADER_READ_BIT );
+    vk->CmdPipelineBarrier( slot->work, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                            0, NULL, 0, NULL, 1, &barrier );
+    slot->timed = features;
+    if (features)
+    {
+        stamp_begin( fg, slot->work, query );
+        /* the state and the marks of the frame before, written on this queue */
+        pass_barrier( fg, slot->work );
+        set = record_features( fg, slot, set );
+        if (motion)
+        {
+            memset( fg->counts_mapped + (slot - fg->slots) * FG_COUNTS, 0, sizeof(struct counts) );
+            record_motion( fg, slot, &fg->slots[fg->last], history, pace, set );
+        }
+        after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        vk->CmdPipelineBarrier( slot->work, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL );
+        stamp_end( fg, slot->work, query );
+    }
+    return vk->EndCommandBuffer( slot->work );
+}
+
+/* ------------------------------------------------------------------------- */
+/* The program's calls */
+
+/* Under fg->lock: nothing goes on. The program is told its swapchain is out of
+ * date, and makes another. */
+static void fail_locked( struct wine_nx_framegen *fg, const char *what, VkResult res )
+{
+    if (fg->failed) return;
+    fg->failed = res;
+    /* The screen's own reasons: it was resized, or another took it. */
+    if (res != VK_ERROR_OUT_OF_DATE_KHR && res != VK_ERROR_SURFACE_LOST_KHR) fg->device->refused++;
+    trace( "[FRAMEGEN] ended for this swapchain: %s answered %d%s", what, (int)res,
+           fg->device->refused >= FG_REFUSED ? "; not tried again on this device" : "" );
+    pthread_cond_broadcast( &fg->freed );
+}
+
+static void fail( struct wine_nx_framegen *fg, const char *what, VkResult res )
+{
+    pthread_mutex_lock( &fg->lock );
+    fail_locked( fg, what, res );
+    pthread_mutex_unlock( &fg->lock );
+}
+
+/* Whether the program is held to the screen's rate, or half of it. */
+static int held_to( const struct wine_nx_framegen *fg )
+{
+    int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED );
+
+    return mode == WINE_NX_FRAMEGEN_LOCKED ? 2 : mode == WINE_NX_FRAMEGEN_ADAPTIVE || fg->info.vsync ? 1 : 0;
+}
+
+/* Under fg->lock: when the program's next frame may go on, of stride refreshes
+ * each. In step with the screen; a frame that was a little late leaves the
+ * next one that much less. */
+static double next_turn( struct wine_nx_framegen *fg, double now, int stride )
+{
+    double period = fg->period, at;
+
+    if (!stride || period <= 0.0) return now;
+    if (fg->turn)
+    {
+        at = fg->turn + stride * period;
+        at = fg->vsync + fg->turn_phase + floor( (at - fg->vsync - fg->turn_phase) / period + 0.5 ) * period;
+        if (now < at + 0.75 * period && at < now + (stride + 0.5) * period)
+        {
+            fg->turn = at;
+            return at > now ? at : now;
+        }
+    }
+    fg->turn = now;
+    fg->turn_phase = now - fg->vsync - floor( (now - fg->vsync) / period ) * period;
+    return now;
+}
+
+uint32_t wine_nx_framegen_images( const struct wine_nx_framegen *fg, VkImage images[WINE_NX_FRAMEGEN_IMAGES] )
+{
+    unsigned int i;
+
+    for (i = 0; images && i < fg->slot_count; i++) images[i] = fg->slots[i].picture.image;
+    return fg->slot_count;
+}
+
+/* Under fg->lock: the slot free the longest, slot_count without one. A program
+ * held to the screen's rate waits while enough of its frames do. */
+static unsigned int free_slot( struct wine_nx_framegen *fg )
+{
+    unsigned int i, best = fg->slot_count, waiting = 0;
+
+    if (!fg->making && held_to( fg ))
+    {
+        for (i = 0; i < fg->frame_count; i++) waiting += fg->frames[i].number > fg->shown;
+        if (waiting >= FG_WAITING) return best;
+    }
+    for (i = 0; i < fg->slot_count; i++)
+        if (fg->slots[i].state == SLOT_FREE && (best == fg->slot_count || fg->slots[i].freed < fg->slots[best].freed))
+            best = i;
+    return best;
+}
+
+VkResult wine_nx_framegen_acquire( struct wine_nx_framegen *fg, uint64_t timeout, VkSemaphore semaphore, VkFence fence,
+                                   uint32_t *image )
+{
+    double until = timeout == UINT64_MAX ? 0.0 : wine_nx_framegen_now() + timeout / 1000000.0, left = 100.0;
+    unsigned int slot;
+    VkCommandBuffer cmd;
+    VkResult res;
+
+    pthread_mutex_lock( &fg->lock );
+    for (;;)
+    {
+        if (fg->failed || fg->halted)
+        {
+            pthread_mutex_unlock( &fg->lock );
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        if ((slot = free_slot( fg )) < fg->slot_count) break;
+        if (timeout != UINT64_MAX && (left = until - wine_nx_framegen_now()) <= 0.0)
+        {
+            pthread_mutex_unlock( &fg->lock );
+            return timeout ? VK_TIMEOUT : VK_NOT_READY;
+        }
+        wait_for( &fg->freed, &fg->lock, left < 100.0 ? left : 100.0 );
+    }
+    fg->slots[slot].state = SLOT_PROGRAM;
+    cmd = fg->slots[slot].shown_before ? fg->slots[slot].restore : NULL;
+    fg->slots[slot].shown_before = 0;           /* once: the program may give it back as it is */
+    pthread_mutex_unlock( &fg->lock );
+
+    /* After everything that read it on that queue. */
+    pthread_mutex_lock( &fg->device->lock );
+    res = submit( fg, cmd, VK_NULL_HANDLE, semaphore, fence );
+    pthread_mutex_unlock( &fg->device->lock );
+    if (res)
+    {
+        fail( fg, "vkQueueSubmit for an image", res );
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    *image = slot;
+    return VK_SUCCESS;
+}
+
+void wine_nx_framegen_release( struct wine_nx_framegen *fg, uint32_t count, const uint32_t *images )
+{
+    uint32_t i;
+
+    pthread_mutex_lock( &fg->lock );
+    for (i = 0; i < count; i++)
+    {
+        if (images[i] >= fg->slot_count || fg->slots[images[i]].state != SLOT_PROGRAM) continue;
+        fg->slots[images[i]].state = SLOT_FREE;
+        fg->slots[images[i]].freed = ++fg->turns;
+    }
+    pthread_cond_broadcast( &fg->freed );
+    pthread_mutex_unlock( &fg->lock );
+}
+
+/* Waits for the program's semaphores with cmd, or with nothing, on its queue. */
+static VkResult submit_waiting( struct wine_nx_framegen *fg, VkQueue queue, uint32_t wait_count, const VkSemaphore *waits,
+                                VkCommandBuffer cmd, VkFence fence )
+{
+    VkPipelineStageFlags few[16], *stages = few;
+    VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkResult res;
+    uint32_t i;
+
+    if (wait_count > sizeof(few) / sizeof(few[0]) && !(stages = malloc( wait_count * sizeof(*stages) )))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (i = 0; i < wait_count; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    info.waitSemaphoreCount = wait_count;
+    info.pWaitSemaphores = waits;
+    info.pWaitDstStageMask = stages;
+    info.commandBufferCount = cmd != NULL;
+    info.pCommandBuffers = &cmd;
+    res = fg->device->vk.QueueSubmit( queue, 1, &info, fence );
+    if (stages != few) free( stages );
+    return res;
+}
+
+VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, uint32_t image, uint32_t wait_count,
+                                   const VkSemaphore *waits, VkFence fence )
+{
+    const struct funcs *vk = &fg->device->vk;
+    double at = wine_nx_framegen_now(), stamp, apart, turn = 0.0;
+    int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ), making, motion, history = 0, switched = 0;
+    double interval, period;
+    float pace = 1.0f;
+    struct slot *slot;
+    struct frame *frame;
+    VkResult res;
+
+    pthread_mutex_lock( &fg->lock );
+    if (fg->failed || fg->halted || image >= fg->slot_count || fg->slots[image].state != SLOT_PROGRAM ||
+        fg->frame_count == FG_IMAGES)
+    {
+        pthread_mutex_unlock( &fg->lock );
+        submit_waiting( fg, queue, wait_count, waits, NULL, fence );
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    slot = &fg->slots[image];
+    stamp = framegen_pace_frame( &fg->pace, at );
+    making = framegen_pace_making( &fg->pace, fg->period );
+    if (mode == WINE_NX_FRAMEGEN_LOCKED) making = 1;
+    if (mode == WINE_NX_FRAMEGEN_OFF) making = 0;
+    if (making != fg->making)
+    {
+        /* From here on the search has what it needs of each frame, or does
+         * without: what it kept is from another time. */
+        fg->making = making;
+        fg->seen = 0;
+        fg->pace.running = 0;
+        switched = 1;
+    }
+    interval = fg->pace.interval;
+    period = fg->period;
+    if (fg->pace.frames == 1) fg->seen = 0;     /* after a pause: nothing between the two */
+    fg->steps = framegen_pace_steps( &fg->pace, fg->period, held_to( fg ) );
+    motion = making && fg->seen;
+    apart = stamp - fg->last_stamp;
+    if (motion && fg->have_motion && fg->last_apart > 0.0)
+    {
+        history = 1;
+        pace = (float)(apart / fg->last_apart);
+        pace = pace < 0.5f ? 0.5f : pace > 2.0f ? 2.0f : pace;
+        /* Not from another scene, if that is known by now. */
+        if (fg->frame_count && fg->frames[fg->frame_count - 1].ready && fg->frames[fg->frame_count - 1].cut) history = 0;
+    }
+    pthread_mutex_unlock( &fg->lock );
+    if (switched)
+        trace( "[FRAMEGEN] %s: %.1f ms a frame, %.2f ms a refresh", making ? "frames are made" : "the program's frames as they come",
+               interval, period );
+
+    res = record_work( fg, slot, making, motion, history, pace );
+    if (!res) res = vk->ResetFences( fg->device->info.device, 1, &slot->fence );
+    if (!res) res = submit_waiting( fg, queue, wait_count, waits, slot->work, slot->fence );
+    if (res)
+    {
+        submit_waiting( fg, queue, wait_count, waits, NULL, fence );
+        fail( fg, "the work for a frame", res );
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    if (fence) vk->QueueSubmit( queue, 0, NULL, fence );
+    fg->last = image;
+    fg->last_stamp = stamp;
+    fg->last_apart = motion ? apart : 0.0;
+    fg->have_motion = motion;
+    if (making) fg->seen++;
+
+    pthread_mutex_lock( &fg->lock );
+    slot->state = SLOT_QUEUED;
+    slot->shown_before = 1;
+    frame = &fg->frames[fg->frame_count++];
+    memset( frame, 0, sizeof(*frame) );
+    frame->slot = image;
+    frame->number = ++fg->numbers;
+    frame->stamp = stamp;
+    frame->motion = motion;
+    fg->stats.frames++;
+    fg->second_frames++;
+    /* A program Direct3D does not hold at its present is held at this one. */
+    if (at - fg->hooked > 250.0) turn = next_turn( fg, wine_nx_framegen_now(), held_to( fg ) );
+    pthread_mutex_unlock( &fg->lock );
+    if (turn) sleep_for( turn - wine_nx_framegen_now() );
+    return VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The pacing thread */
+
+/* Whether a frame shows another scene than the one before: the parts of it
+ * that fit nothing there, and of neighbours that go different ways. In racing
+ * games at 30 frames a second the two come to 0.21 at most, at 15 to 0.42;
+ * from one track to another to 0.78 and more. */
+static int is_cut( const struct counts *counts, unsigned int cells )
+{
+    return counts->known * 20 > cells && counts->pairs &&
+           (float)counts->bad / counts->known + (float)counts->rough / counts->pairs > 0.5f;
+}
+
+/* Under fg->lock: the frames the GPU is done with; in order, so the first not
+ * done ends it. */
+static unsigned int look_at_frames( struct wine_nx_framegen *fg )
+{
+    unsigned int i, all = fg->cells[1][0] * fg->cells[1][1];
+    struct counts counts;
+    struct slot *slot;
+    VkResult res;
+    double time;
+
+    for (i = 0; i < fg->frame_count; i++)
+    {
+        struct frame *frame = &fg->frames[i];
+
+        if (frame->ready) continue;
+        slot = &fg->slots[frame->slot];
+        if ((res = fg->device->vk.GetFenceStatus( fg->device->info.device, slot->fence )) == VK_NOT_READY) break;
+        if (res)
+        {
+            fail_locked( fg, "a frame's fence", res );
+            break;
+        }
+        frame->ready = 1;
+        if (frame->motion)
+        {
+            memcpy( &counts, fg->counts_mapped + frame->slot * FG_COUNTS, sizeof(counts) );
+            frame->cut = is_cut( &counts, all );
+            fg->stats.cuts += frame->cut;
+        }
+        if (slot->timed && (time = stamp_read( fg, 2 * frame->slot )) > 0.0)
+        {
+            fg->stats.work += time;
+            fg->stats.works++;
+        }
+    }
+    return i;
+}
+
+/* What a refresh shows. */
+struct choice
+{
+    unsigned int earlier, later;    /* slots */
+    uint64_t number;
+    double t;                       /* 0: the earlier one itself */
+};
+
+/* Under fg->lock: what the refresh at vsync shows; 0 when that is what is on
+ * the screen already, or nothing yet. */
+static int choose( struct wine_nx_framegen *fg, double vsync, struct choice *choice )
+{
+    unsigned int ready = look_at_frames( fg ), i, k, from;
+    double stamps[FG_IMAGES], moment, t = 0.0;
+
+    if (!ready || fg->failed) return 0;
+    if (fg->making)
+    {
+        for (i = 0; i < ready; i++) stamps[i] = fg->frames[i].stamp;
+        moment = framegen_pace_refresh( &fg->pace, vsync, fg->period, stamps[ready - 1] );
+        i = framegen_pace_pick( stamps, ready, moment, fg->steps, &t );
+        if (t > 0.0 && (!fg->frames[i + 1].motion || fg->frames[i + 1].cut))
+        {
+            /* Nothing to make it from: the nearer one. */
+            if (t >= 0.5) i++;
+            t = 0.0;
+        }
+        fg->stats.behind += vsync - moment;
+    }
+    else
+    {
+        /* As they come: the first not shown yet, or a later one when more of
+         * them wait than are let to; without VSync the latest. */
+        for (i = 0; i + 1 < ready && fg->frames[i].number <= fg->shown; i++) {}
+        if (!held_to( fg )) i = ready - 1;
+        while (i + 1 < ready && fg->frame_count - i > FG_WAITING + 1) i++;
+        fg->stats.behind += vsync - fg->frames[i].stamp;
+    }
+    fg->stats.refreshes++;
+    /* The ones before it have been shown, or never will be. */
+    for (k = 0; k < i; k++)
+    {
+        fg->slots[fg->frames[k].slot].state = SLOT_FREE;
+        fg->slots[fg->frames[k].slot].freed = ++fg->turns;
+    }
+    if (i)
+    {
+        for (from = i, k = 0; from < fg->frame_count; from++, k++) fg->frames[k] = fg->frames[from];
+        fg->frame_count -= i;
+        pthread_cond_broadcast( &fg->freed );
+    }
+    choice->earlier = fg->frames[0].slot;
+    choice->later = t > 0.0 ? fg->frames[1].slot : choice->earlier;
+    choice->number = fg->frames[0].number;
+    choice->t = t;
+    if (choice->number < fg->shown || (choice->number == fg->shown && t <= fg->shown_t))
+    {
+        fg->stats.held++;
+        return 0;
+    }
+    return 1;
+}
+
+static void scale_picture( struct wine_nx_framegen *fg, struct job *job, VkImageView picture, VkImageView screen )
+{
+    const struct funcs *vk = &fg->device->vk;
+    const uint32_t across = (fg->info.screen.width + 7) / 8, down = (fg->info.screen.height + 7) / 8;
+    VkDescriptorImageInfo images[3] =
+    {
+        { fg->scale_sampler, picture, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, screen, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, fg->between.view, VK_IMAGE_LAYOUT_GENERAL },
+    };
+    VkWriteDescriptorSet writes[3];
+    unsigned int i;
+
+    memset( writes, 0, sizeof(writes) );
+    for (i = 0; i < 3; i++)
+    {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = job->scale;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[i].pImageInfo = &images[i];
+    }
+    vk->UpdateDescriptorSets( fg->device->info.device, fg->scale[1] ? 3 : 2, writes, 0, NULL );
+    vk->CmdBindDescriptorSets( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale_layout, 0, 1, &job->scale, 0, NULL );
+    vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fg->info.scale_push),
+                          fg->info.scale_push );
+    vk->CmdBindPipeline( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale[0] );
+    vk->CmdDispatch( job->cmd, across, down, 1 );
+    if (!fg->scale[1]) return;
+    pass_barrier( fg, job->cmd );
+    vk->CmdBindPipeline( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale[1] );
+    vk->CmdDispatch( job->cmd, across, down, 1 );
+}
+
+/* The counter's label over it, in the corner that DXVK's own is not in. */
+static void put_label( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t image )
+{
+    const struct funcs *vk = &fg->device->vk;
+    const uint32_t margin = 8 * fg->info.screen.height / 720;
+    VkBufferImageCopy copy = { .bufferRowLength = fg->label_width };
+    VkImageMemoryBarrier barrier;
+
+    barrier = image_barrier( fg->screen[image], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_ACCESS_TRANSFER_WRITE_BIT );
+    vk->CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                            1, &barrier );
+    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.imageSubresource.layerCount = 1;
+    copy.imageOffset.x = fg->info.screen.width - margin - fg->label_across;
+    copy.imageOffset.y = margin;
+    copy.imageExtent.width = fg->label_across;
+    copy.imageExtent.height = fg->label_height;
+    copy.imageExtent.depth = 1;
+    vk->CmdCopyBufferToImage( cmd, fg->label, fg->screen[image], VK_IMAGE_LAYOUT_GENERAL, 1, &copy );
+}
+
+/* The picture for a refresh into the screen's image. */
+static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, const struct choice *choice, uint32_t image )
+{
+    const struct funcs *vk = &fg->device->vk;
+    const uint32_t width = fg->info.extent.width, height = fg->info.extent.height;
+    const uint32_t query = 2 * (FG_IMAGES + (uint32_t)(job - fg->jobs));
+    struct slot *earlier = &fg->slots[choice->earlier], *later = &fg->slots[choice->later];
+    struct { float frame[2], field[2], t; } picture =
+        { { width, height }, { 1.0f / (fg->size[1][0] * fg->scale_down), 1.0f / (fg->size[1][1] * fg->scale_down) },
+          (float)choice->t };
+    struct { float size[2]; } copy = { { width, height } }, check = { { width / 8, height / 8 } };
+    VkImageView plain = earlier->picture.view, light = earlier->linear;
+    const int label = fg->label_across != 0;
+    VkMemoryBarrier seen = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    VkImageMemoryBarrier barrier;
+    struct pass pass;
+    int direct;
+    VkResult res;
+
+    job->checked = choice->t > 0.0 && wine_nx_framegen_now() - fg->checked_at > FG_CHECK;
+    direct = fg->same_size && choice->t > 0.0 && !job->checked;
+    if ((res = begin( fg, job->cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ))) return res;
+    /* What the program's queue wrote is seen here (its fence has said that it
+     * is there), and the picture made last has been read. */
+    seen.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    seen.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    barrier = image_barrier( fg->screen[image], VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_ACCESS_SHADER_WRITE_BIT );
+    vk->CmdPipelineBarrier( job->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                            1, &seen, 0, NULL, 1, &barrier );
+    stamp_begin( fg, job->cmd, query );
+    job->timed = 1;
+    if (choice->t > 0.0)
+    {
+        pass = (struct pass){ .which = PASS_PICTURE, .stored = { direct ? fg->screen_view[image] : fg->made.view },
+                              .sampled = { earlier->picture.view, later->picture.view, later->field[0].view,
+                                           later->field[1].view, later->overlay.view, later->crowd.view },
+                              .width = width, .height = height, PUSH(picture) };
+        run( fg, job->cmd, &job->sets[0], &pass );
+        if (!direct) pass_barrier( fg, job->cmd );
+        plain = fg->made.view;
+        light = fg->made_linear;
+        if (job->checked)
+        {
+            fg->checked_at = wine_nx_framegen_now();
+            memset( fg->counts_mapped + (FG_IMAGES + (job - fg->jobs)) * FG_COUNTS, 0, sizeof(struct sums) );
+            pass = (struct pass){ .which = PASS_CHECK, .sampled = { fg->made.view, earlier->picture.view, later->picture.view },
+                                  .counts = FG_IMAGES + (int)(job - fg->jobs) + 1, .width = width / 8, .height = height / 8,
+                                  PUSH(check) };
+            run( fg, job->cmd, &job->sets[1], &pass );
+        }
+    }
+    if (fg->same_size && !direct)
+    {
+        pass = (struct pass){ .which = PASS_COPY, .sampled = { plain }, .stored = { fg->screen_view[image] },
+                              .width = width, .height = height, PUSH(copy) };
+        run( fg, job->cmd, &job->sets[2], &pass );
+    }
+    else if (!fg->same_size) scale_picture( fg, job, fg->info.scale_linear ? light : plain, fg->screen_view[image] );
+    stamp_end( fg, job->cmd, query );
+    if (label) put_label( fg, job->cmd, image );
+    seen.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    barrier = image_barrier( fg->screen[image], VK_IMAGE_LAYOUT_GENERAL,
+                             label ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0 );
+    vk->CmdPipelineBarrier( job->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (label ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0),
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | (job->checked ? VK_PIPELINE_STAGE_HOST_BIT : 0), 0,
+                            job->checked, &seen, 0, NULL, 1, &barrier );
+    return vk->EndCommandBuffer( job->cmd );
+}
+
+/* How long pictures took lately, from when the thread was to wake until the
+ * GPU was done with them: all but the two slowest of the last 64. */
+static double lead_from( const double *latencies, unsigned int count )
+{
+    double most[3] = { 0.0, 0.0, 0.0 };
+    unsigned int i;
+
+    if (count > 64) count = 64;
+    for (i = 0; i < count; i++)
+    {
+        double latency = latencies[i];
+
+        if (latency > most[0]) { most[2] = most[1]; most[1] = most[0]; most[0] = latency; }
+        else if (latency > most[1]) { most[2] = most[1]; most[1] = latency; }
+        else if (latency > most[2]) most[2] = latency;
+    }
+    return (count < 16 ? most[0] : most[2]) + FG_LEAD_SPARE;
+}
+
+/* The refresh at vsync, begun at woke. */
+static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
+{
+    const struct funcs *vk = &fg->device->vk;
+    VkDevice device = fg->device->info.device;
+    VkPresentInfoKHR present = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    struct job *job = &fg->jobs[fg->job_count % FG_JOBS];
+    const char *what = "the screen's next image";
+    struct choice choice;
+    VkSemaphore done;
+    double ended, picture = 0.0;
+    struct sums sums;
+    uint32_t image;
+    VkResult res;
+    int show;
+
+    if (!take( fg, &fg->lock )) return;
+    show = choose( fg, vsync, &choice );
+    pthread_mutex_unlock( &fg->lock );
+    if (!show) return;
+
+    res = vk->AcquireNextImageKHR( device, fg->info.swapchain, (uint64_t)(0.5 * fg->period * 1000000.0), job->acquired,
+                                   VK_NULL_HANDLE, &image );
+    if (res == VK_TIMEOUT || res == VK_NOT_READY)
+    {
+        if (!take( fg, &fg->lock )) return;
+        fg->stats.skipped++;
+        pthread_mutex_unlock( &fg->lock );
+        return;
+    }
+    if (res >= VK_SUCCESS)
+    {
+        fg->job_count++;
+        what = "a picture for the screen";
+        res = record_picture( fg, job, &choice, image );
+    }
+    if (!res)
+    {
+        if (!take( fg, &fg->device->lock )) return;
+        res = submit( fg, job->cmd, job->acquired, fg->screen_done[image], job->fence );
+        pthread_mutex_unlock( &fg->device->lock );
+    }
+    if (!res)
+    {
+        done = fg->screen_done[image];
+        if (fg->info.overlay) done = fg->info.overlay( fg->info.context, fg->device->info.queue, image, done );
+        present.waitSemaphoreCount = 1;
+        present.pWaitSemaphores = &done;
+        present.swapchainCount = 1;
+        present.pSwapchains = &fg->info.swapchain;
+        present.pImageIndices = &image;
+        what = "vkQueuePresentKHR to the screen";
+        if (!take( fg, &fg->device->lock )) return;
+        res = vk->QueuePresentKHR( fg->device->info.queue, &present );
+        pthread_mutex_unlock( &fg->device->lock );
+        if (res >= VK_SUCCESS)
+        {
+            res = vk->WaitForFences( device, 1, &job->fence, VK_TRUE, 1000000000ull );
+            what = "a picture's fence";
+        }
+        if (!res) res = vk->ResetFences( device, 1, &job->fence );
+    }
+    ended = wine_nx_framegen_now();
+    if (!res && job->timed) picture = stamp_read( fg, 2 * (FG_IMAGES + (uint32_t)(job - fg->jobs)) );
+
+    if (!take( fg, &fg->lock )) return;
+    if (res)
+    {
+        fail_locked( fg, what, res );
+        pthread_mutex_unlock( &fg->lock );
+        return;
+    }
+    fg->shown = choice.number;
+    fg->shown_t = choice.t;
+    fg->latencies[fg->latency_count++ % 64] = ended - woke;
+    if (fg->latency_count == 128) fg->latency_count = 64;
+    fg->lead = lead_from( fg->latencies, fg->latency_count );
+    if (fg->lead > FG_LEAD_MOST * fg->period) fg->lead = FG_LEAD_MOST * fg->period;
+    if (fg->lead < FG_LEAD_LEAST) fg->lead = FG_LEAD_LEAST;
+    if (choice.t > 0.0) fg->stats.made++;
+    else fg->stats.own++;
+    fg->stats.late += ended > vsync;
+    fg->stats.latency += ended - woke;
+    if (picture > 0.0)
+    {
+        fg->stats.picture += picture;
+        fg->stats.pictures++;
+    }
+    if (job->checked)
+    {
+        memcpy( &sums, fg->counts_mapped + (FG_IMAGES + (job - fg->jobs)) * FG_COUNTS, sizeof(sums) );
+        fg->stats.earlier += sums.earlier;
+        fg->stats.later += sums.later;
+        fg->stats.apart += sums.apart;
+        fg->stats.light += sums.light;
+        fg->stats.checks++;
+    }
+    fg->second_shown++;
+    fg->second_made += choice.t > 0.0;
+    pthread_mutex_unlock( &fg->lock );
+}
+
+/* What the counter's label says: the program's frames a second and those shown,
+ * the one number when they are the same. No picture is being made now. */
+static void draw_label( struct wine_nx_framegen *fg, unsigned int rate, unsigned int shown )
+{
+    const uint32_t width = fg->label_width, height = fg->label_height;
+    uint32_t drawn[WINE_NX_FPS_W * WINE_NX_FPS_H], x, y, color;
+
+    if (!fg->label_mapped || (rate == fg->label_rate && shown == fg->label_shown)) return;
+    fg->label_rate = rate;
+    fg->label_shown = shown;
+    fg->label_across = rate ? wine_nx_fps_draw( rate, shown, drawn ) * width / WINE_NX_FPS_W : 0;
+    if (!rate) return;
+    for (y = 0; y < height; y++)
+    {
+        for (x = 0; x < width; x++)
+        {
+            /* Red and blue change places for the screen, and its box, which is
+             * copied and not blended, is black. */
+            color = drawn[y * WINE_NX_FPS_H / height * WINE_NX_FPS_W + x * WINE_NX_FPS_W / width];
+            fg->label_mapped[y * width + x] = 0xff000000 | (color & 0xff) << 16 | (color & 0xff00) | (color >> 16 & 0xff);
+        }
+    }
+}
+
+/* A second is over, in which the program had so many frames. */
+static void count_rates( struct wine_nx_framegen *fg, double now, unsigned int frames )
+{
+    const double seconds = (now - fg->second) / 1000.0;
+    const unsigned int shown = (unsigned int)(fg->second_shown / seconds + 0.5);
+
+    __atomic_store_n( &shown_rate, shown, __ATOMIC_RELAXED );
+    draw_label( fg, (unsigned int)(frames / seconds + 0.5), fg->second_made ? shown : 0 );
+    fg->second = now;
+    fg->second_shown = fg->second_made = 0;
+}
+
+static void *pacing_thread( void *arg )
+{
+    struct wine_nx_framegen *fg = arg;
+    double served = 0.0, now, vsync, period, lead, at;
+    unsigned int frames;
+    int failed, over;
+
+#ifdef __SWITCH__
+    /* Ahead of the program's threads, as the screen does not wait: it has a
+     * few tenths of a millisecond to do at each refresh. */
+    svcSetThreadPriority( CUR_THREAD_HANDLE, 0x24 );
+    svcSetThreadCoreMask( CUR_THREAD_HANDLE, 2, 7 );
+#endif
+    while (!__atomic_load_n( &fg->stop, __ATOMIC_ACQUIRE ))
+    {
+        now = wine_nx_framegen_now();
+        if (!fg->info.clock || !fg->info.clock( fg->info.context, &vsync, &period ) || period < 4.0 || period > 50.0)
+        {
+            /* Refreshes nobody tells of: 60 a second, by the clock. The
+             * screen's swapchain is one that waits, then, and says so. */
+            period = 1000.0 / 60.0;
+            vsync = floor( now / period ) * period;
+        }
+        if (!take( fg, &fg->lock )) break;
+        fg->vsync = vsync;
+        fg->period = period;
+        lead = fg->lead;
+        failed = fg->failed != VK_SUCCESS;
+        frames = fg->second_frames;
+        if ((over = now - fg->second >= 1000.0)) fg->second_frames = 0;
+        pthread_mutex_unlock( &fg->lock );
+        if (over) count_rates( fg, now, frames );
+        /* The next refresh there is time for, if half of what is set aside. */
+        at = vsync + ceil( (now + 0.5 * lead - vsync) / period ) * period;
+        if (at < served + 0.5 * period) at += period;
+        sleep_for( at - lead - now );
+        served = at;
+        if (failed || __atomic_load_n( &fg->stop, __ATOMIC_ACQUIRE )) continue;
+        refresh( fg, at, now > at - lead ? now : at - lead );
+    }
+    __atomic_store_n( &fg->ended, 1, __ATOMIC_RELEASE );
+    return NULL;
+}
+
+static int start_thread( struct wine_nx_framegen *fg )
+{
+    pthread_attr_t attr;
+    int ret;
+
+    pthread_attr_init( &attr );
+    /* What is drawn over the frames has its shaders compiled on this thread,
+     * and Mesa recurses deeply doing it. */
+    pthread_attr_setstacksize( &attr, 1024 * 1024 );
+#ifdef __SWITCH__
+    carafe_native_thread_name = "framegen";
+#endif
+    ret = pthread_create( &fg->thread, &attr, pacing_thread, fg );
+#ifdef __SWITCH__
+    carafe_native_thread_name = NULL;
+#endif
+    pthread_attr_destroy( &attr );
+    if (ret) return 0;
+    __atomic_store_n( &fg->started, 1, __ATOMIC_RELEASE );
+    return 1;
+}
+
+/* Joined, so that its stack goes back to the heap; bounded, as a thread stuck
+ * in the driver must not keep the program from closing. */
+static void stop_thread( struct wine_nx_framegen *fg )
+{
+    int i;
+
+    __atomic_store_n( &fg->stop, 1, __ATOMIC_RELEASE );
+    if (!__atomic_exchange_n( &fg->started, 0, __ATOMIC_ACQ_REL )) return;
+    for (i = 0; i < 6000 && !__atomic_load_n( &fg->ended, __ATOMIC_ACQUIRE ); i++) sleep_for( 0.5 );
+    if (__atomic_load_n( &fg->ended, __ATOMIC_ACQUIRE )) pthread_join( fg->thread, NULL );
+    else trace( "[FRAMEGEN] its thread did not end; its stack stays lent out" );
+}
+
+/* ------------------------------------------------------------------------- */
+/* The swapchain */
+
+VkResult wine_nx_framegen_create( struct wine_nx_framegen_device *device, const struct wine_nx_framegen_info *info,
+                                  struct wine_nx_framegen **ret )
+{
+    struct wine_nx_framegen *fg;
+    const struct funcs *vk = &device->vk;
+    unsigned int i;
+    VkResult res;
+
+    *ret = NULL;
+    if (device->refused >= FG_REFUSED || !plain_format( info->format ) || info->extent.width < 64 || info->extent.height < 64)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!(fg = calloc( 1, sizeof(*fg) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    fg->device = device;
+    fg->info = *info;
+    fg->same_size = info->extent.width == info->screen.width && info->extent.height == info->screen.height;
+    /* Two round the moment shown, one or two after them that wait or are not
+     * done yet, and those the program draws in. */
+    fg->slot_count = info->images + 4 > 7 ? info->images + 4 : 7;
+    if (fg->slot_count > FG_IMAGES) fg->slot_count = FG_IMAGES;
+    fg->period = 1000.0 / 60.0;
+    fg->lead = FG_LEAD;
+    fg->hooked = -1000.0;
+    fg->stats.since = fg->second = wine_nx_framegen_now();
+    fg->checked_at = fg->second - FG_CHECK;
+    pthread_mutex_init( &fg->lock, NULL );
+    pthread_cond_init( &fg->freed, NULL );
+
+    fg->screen_count = FG_SCREEN;
+    res = vk->GetSwapchainImagesKHR( device->info.device, info->swapchain, &fg->screen_count, fg->screen );
+    if (res == VK_INCOMPLETE) res = VK_ERROR_FEATURE_NOT_PRESENT;
+    for (i = 0; !res && i < fg->screen_count; i++)
+        res = view_make( fg, fg->screen[i], VK_FORMAT_B8G8R8A8_UNORM, 0, &fg->screen_view[i] );
+    if (!res) res = make_pipelines( device );
+    if (!res) res = make_images( fg );
+    if (!res) res = make_scaler( fg );
+    if (!res) res = make_sets( fg );
+    if (!res) res = make_buffers( fg );
+    if (!res) res = make_commands( fg );
+    if (!res && !start_thread( fg )) res = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (res)
+    {
+        device->refused++;
+        trace( "[FRAMEGEN] not for this swapchain: Vulkan answered %d", (int)res );
+        wine_nx_framegen_destroy( fg );
+        return res;
+    }
+    pthread_mutex_lock( &live_lock );
+    fg->next = live;
+    live = fg;
+    pthread_mutex_unlock( &live_lock );
+    trace( "[FRAMEGEN] %s: the program draws %ux%u into %u images of its own, shown on a screen of %ux%u%s; motion is "
+           "looked for at %ux%u", wine_nx_framegen == WINE_NX_FRAMEGEN_LOCKED ? "locked to half the screen's rate" :
+           wine_nx_framegen ? "adaptive" : "off for now", info->extent.width, info->extent.height, fg->slot_count,
+           info->screen.width, info->screen.height, fg->same_size ? "" : info->scale_size[1] ? " (two scaling passes)" : " (scaled)",
+           fg->size[1][0], fg->size[1][1] );
+    *ret = fg;
+    return VK_SUCCESS;
+}
+
+void wine_nx_framegen_halt( struct wine_nx_framegen *fg )
+{
+    const struct funcs *vk;
+    unsigned int i;
+
+    if (!fg) return;
+    vk = &fg->device->vk;
+    pthread_mutex_lock( &fg->lock );
+    if (fg->halted)
+    {
+        pthread_mutex_unlock( &fg->lock );
+        return;
+    }
+    fg->halted = 1;
+    pthread_cond_broadcast( &fg->freed );
+    pthread_mutex_unlock( &fg->lock );
+    stop_thread( fg );
+    pthread_mutex_lock( &fg->device->lock );
+    vk->QueueWaitIdle( fg->device->info.queue );
+    pthread_mutex_unlock( &fg->device->lock );
+    for (i = 0; i < fg->screen_count; i++)
+    {
+        vk->DestroyImageView( fg->device->info.device, fg->screen_view[i], NULL );
+        fg->screen_view[i] = VK_NULL_HANDLE;
+    }
+}
+
+void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
+{
+    const struct funcs *vk;
+    struct wine_nx_framegen **link;
+    VkDevice device;
+    unsigned int i;
+
+    if (!fg) return;
+    vk = &fg->device->vk;
+    device = fg->device->info.device;
+    pthread_mutex_lock( &live_lock );
+    for (link = &live; *link && *link != fg; link = &(*link)->next) {}
+    if (*link) *link = fg->next;
+    if (!live) __atomic_store_n( &shown_rate, 0, __ATOMIC_RELAXED );
+    pthread_mutex_unlock( &live_lock );
+    wine_nx_framegen_halt( fg );
+    /* The work on the program's own queue. */
+    for (i = 0; i < fg->frame_count; i++)
+        vk->WaitForFences( device, 1, &fg->slots[fg->frames[i].slot].fence, VK_TRUE, 1000000000ull );
+
+    vk->DestroyBuffer( device, fg->counts, NULL );
+    vk->FreeMemory( device, fg->counts_memory, NULL );
+    vk->DestroyBuffer( device, fg->label, NULL );
+    vk->FreeMemory( device, fg->label_memory, NULL );
+    vk->DestroyQueryPool( device, fg->queries, NULL );
+    vk->DestroyDescriptorPool( device, fg->set_pool, NULL );
+    vk->DestroyCommandPool( device, fg->work_pool, NULL );
+    vk->DestroyCommandPool( device, fg->job_pool, NULL );
+    for (i = 0; i < FG_JOBS; i++)
+    {
+        vk->DestroyFence( device, fg->jobs[i].fence, NULL );
+        vk->DestroySemaphore( device, fg->jobs[i].acquired, NULL );
+    }
+    for (i = 0; i < FG_SCREEN; i++) vk->DestroySemaphore( device, fg->screen_done[i], NULL );
+    for (i = 0; i < 2; i++) vk->DestroyPipeline( device, fg->scale[i], NULL );
+    vk->DestroyPipelineLayout( device, fg->scale_layout, NULL );
+    vk->DestroyDescriptorSetLayout( device, fg->scale_set_layout, NULL );
+    vk->DestroySampler( device, fg->scale_sampler, NULL );
+    vk->DestroyImageView( device, fg->made_linear, NULL );
+    arena_free( fg, &fg->arena );
+    for (i = 0; i < fg->slot_count; i++)
+    {
+        vk->DestroyFence( device, fg->slots[i].fence, NULL );
+        vk->DestroyImageView( device, fg->slots[i].linear, NULL );
+        arena_free( fg, &fg->slots[i].arena );
+    }
+    pthread_cond_destroy( &fg->freed );
+    pthread_mutex_destroy( &fg->lock );
+    free( fg );
+}
+
+/* ------------------------------------------------------------------------- */
+/* The runtime's side */
+
+void wine_nx_framegen_configure( int mode )
+{
+    __atomic_store_n( &wine_nx_framegen, mode == WINE_NX_FRAMEGEN_LOCKED || mode == WINE_NX_FRAMEGEN_ADAPTIVE ?
+                      mode : WINE_NX_FRAMEGEN_OFF, __ATOMIC_RELAXED );
+}
+
+int wine_nx_framegen_active( void )
+{
+    return __atomic_load_n( &live, __ATOMIC_RELAXED ) != NULL;
+}
+
+unsigned int wine_nx_framegen_shown( void )
+{
+    return __atomic_load_n( &shown_rate, __ATOMIC_RELAXED );
+}
+
+int wine_nx_framegen_turn( void )
+{
+    struct wine_nx_framegen *fg;
+    double now, turn = 0.0;
+
+    if (!__atomic_load_n( &live, __ATOMIC_RELAXED )) return 0;
+    pthread_mutex_lock( &live_lock );
+    /* The one the program presents to, if it has more: the newest. */
+    if ((fg = live))
+    {
+        pthread_mutex_lock( &fg->lock );
+        if (!fg->failed && !fg->halted)
+        {
+            now = fg->hooked = wine_nx_framegen_now();
+            turn = next_turn( fg, now, held_to( fg ) );
+        }
+        pthread_mutex_unlock( &fg->lock );
+    }
+    pthread_mutex_unlock( &live_lock );
+    if (!turn) return 0;
+    sleep_for( turn - wine_nx_framegen_now() );
+    return 1;
+}
+
+int wine_nx_framegen_report( char *line, size_t size )
+{
+    static const char *const modes[] = { "off", "locked", "adaptive" };
+    struct wine_nx_framegen *fg;
+    struct stats stats;
+    double now = wine_nx_framegen_now(), seconds, lead, period;
+    unsigned int making, pixels;
+    int used;
+
+    pthread_mutex_lock( &live_lock );
+    if (!(fg = live))
+    {
+        pthread_mutex_unlock( &live_lock );
+        return 0;
+    }
+    pthread_mutex_lock( &fg->lock );
+    stats = fg->stats;
+    memset( &fg->stats, 0, sizeof(fg->stats) );
+    fg->stats.since = now;
+    lead = fg->lead;
+    period = fg->period;
+    making = fg->making;
+    pixels = (fg->info.extent.width / 8) * (fg->info.extent.height / 8);
+    pthread_mutex_unlock( &fg->lock );
+    pthread_mutex_unlock( &live_lock );
+    seconds = (now - stats.since) / 1000.0;
+    if (!stats.frames || seconds < 0.1) return 0;
+
+    used = snprintf( line, size, "[FRAMEGEN] %s, %s: %.1f of the program's frames a second shown as %.1f (%.1f made, %.1f its own), "
+                     "%u refreshes held, %u cuts, %u late, %u skipped; %.1f ms behind, begun %.1f ms ahead of a refresh every "
+                     "%.2f ms, done after %.1f", modes[__atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED )],
+                     making ? "making frames" : "none made now", stats.frames / seconds, (stats.made + stats.own) / seconds,
+                     stats.made / seconds, stats.own / seconds, stats.held, stats.cuts, stats.late, stats.skipped,
+                     stats.refreshes ? stats.behind / stats.refreshes : 0.0, lead, period,
+                     stats.made + stats.own ? stats.latency / (stats.made + stats.own) : 0.0 );
+    if (used > 0 && (size_t)used < size && (stats.works || stats.pictures))
+        used += snprintf( line + used, size - used, "; the GPU's %.2f ms a frame and %.2f a picture",
+                          stats.works ? stats.work / stats.works : 0.0, stats.pictures ? stats.picture / stats.pictures : 0.0 );
+    if (used > 0 && (size_t)used < size && stats.checks && pixels)
+    {
+        double each = 3.0 * pixels * stats.checks;
+
+        used += snprintf( line + used, size - used, "; a made one is %.1f of 255 from the one before and %.1f from the one after, "
+                          "they %.1f apart, brightness %.0f", stats.earlier / each, stats.later / each, stats.apart / each,
+                          stats.light / each );
+    }
+    return used;
+}
+
+void wine_nx_framegen_stop( void )
+{
+    struct wine_nx_framegen *fg;
+    int i;
+
+    /* The program's threads are gone, and may have left with it held. */
+    for (i = 0; i < 200 && pthread_mutex_trylock( &live_lock ); i++) sleep_for( 1.0 );
+    for (fg = live; fg; fg = fg->next) stop_thread( fg );
+    if (i < 200) pthread_mutex_unlock( &live_lock );
+}

@@ -1591,6 +1591,7 @@ static void tasks_panel_build( const char **title, int *count )
     unsigned int frames = wine_nx_frames_shown();
     unsigned int card = &wine_nx_sd_bytes ? (unsigned int)( __atomic_load_n( &wine_nx_sd_bytes, __ATOMIC_RELAXED ) >> 20 ) : 0;
     unsigned int fps = 0, read = 0, total = 0, n, i;
+    char shown[16] = "";
 
     if (last_build && now != last_build)
     {
@@ -1603,9 +1604,13 @@ static void tasks_panel_build( const char **title, int *count )
     last_frames = frames;
     last_mb = card;
 
+#ifdef WINE_NX_MESA_SWITCH
+    /* With frame generation the screen's as well, "35/60 fps". */
+    if (wine_nx_framegen_active()) snprintf( shown, sizeof(shown), "/%u", wine_nx_framegen_shown() );
+#endif
     n = wine_nx_tasks_snapshot( tasks, TASKS_ROWS, &total );
-    snprintf( tasks_title, sizeof(tasks_title), "Tasks: %u threads, %u.%u cores, %u fps",
-              n, total / 1000, total % 1000 / 10, fps );
+    snprintf( tasks_title, sizeof(tasks_title), "Tasks: %u threads, %u.%u cores, %u%s fps",
+              n, total / 1000, total % 1000 / 10, fps, shown );
     for (i = 0; i < n; i++)
     {
         snprintf( tasks_names[i], sizeof(tasks_names[0]), "%u %s", tasks[i].tid,
@@ -6326,6 +6331,14 @@ static int return_to_launcher( void )
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
     {
+        /* Frame generation's threads (framegen.c), which show the frames of a
+         * swapchain the program left behind; before low latency's, which they
+         * have the screen's refreshes from. */
+        extern void wine_nx_framegen_stop( void ) __attribute__((weak));
+
+        if (&wine_nx_framegen_stop) wine_nx_framegen_stop();
+    }
+    {
         /* low_latency.c's two threads and carafe_diag.c's GPU sampler and
          * benchmarks: never closed, their stacks stayed lent to the kernel,
          * two of 44 KB and up to two of 156 KB in Prince of Persia's quits, and
@@ -7282,6 +7295,7 @@ int main( int argc, char **argv )
         wine_nx_upscaling_configure( 0, 0.4f );
         wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );
         wine_nx_gl_framegen_configure( 0 );
+        wine_nx_framegen_configure( 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
         unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
         unsetenv( "NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS" );
@@ -7382,6 +7396,7 @@ int main( int argc, char **argv )
                                          settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,
                                          launcher_fxaa_presets[settings.fxaa_quality] );
             wine_nx_gl_framegen_configure( settings.gl_framegen );
+            wine_nx_framegen_configure( settings.gl_framegen );
             /* The program's texture filtering: nvc0 and NVK read these for
              * each sampler they make (nv50_state.c, nvk_sampler.c), so the program's OpenGL, Direct3D
              * and Vulkan all have them. */
@@ -7584,11 +7599,11 @@ int main( int argc, char **argv )
               "game's frames, 45 or 40 to 60 Hz in steps of 5, through SaltyNX, while FPSLocker has no target"
               : ", but it goes through FPSLocker's bridge, which fpslocker=0 turns off" );
 #ifdef WINE_NX_MESA_SWITCH
-    log_line( "[INIT] OpenGL frame generation %s (gl-framegen)%s",
+    log_line( "[INIT] frame generation %s (gl-framegen)%s",
               wine_nx_gl_framegen == 2 ? "adaptive" : wine_nx_gl_framegen ? "locked" : "off",
-              wine_nx_gl_framegen == 2 ? ": frames made between an OpenGL game's while it is slower than the "
-              "screen, its own as they come otherwise" : wine_nx_gl_framegen ? ": a frame made between each two of "
-              "an OpenGL game's, shown a refresh ahead of the later one; VSync on, low latency's turns two refreshes apart" : "" );
+              wine_nx_gl_framegen == 2 ? ": frames made between a game's, OpenGL, Vulkan or Direct3D, while it is "
+              "slower than the screen, its own as they come otherwise" : wine_nx_gl_framegen ? ": a frame made "
+              "between each two of a game's, OpenGL, Vulkan or Direct3D, which is held to half the screen's rate" : "" );
 #endif
     log_line( "[INIT] yield backoff %s (yield-backoff)%s", wine_nx_yield_backoff ? "on" : "off",
               wine_nx_yield_backoff ? ": after 2 ms of quick Sleep(0) or SwitchToThread, each sleeps 100 us" : "" );

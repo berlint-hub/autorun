@@ -76,12 +76,16 @@ assert 'threadCreate( thread, entry, NULL, NULL, 0x4000, 0x24, 2 )' in glue
 # and at most two refreshes for its turn (low_latency_begin). Frames handed
 # over at Direct3D's present and not yet queued count as the GPU's.
 pace = body(glue, 'static void ll_pace( int64_t handed, int on, int present, int stride )')
-assert pace.index('ll_state = 2;') < pace.index('state = ll_start();')  # starting is not failing
+assert pace.index('ll_begin();') < pace.index('if (ll_state != 1)')
+begin = body(glue, 'static void ll_begin(void)')
+assert begin.index('if (ll_state) return;') < begin.index('ll_state = 2;')
+assert (begin.index('ll_state = 2;') < begin.index('mutexUnlock( &ll_lock );') <
+        begin.index('state = ll_start();') < begin.index('mutexLock( &ll_lock );'))  # starting is not failing
 assert 'if (ll_state != 1)' in pace
 assert 'condvarWaitTimeout( &ll_ready_wake, &ll_lock' in pace
 assert 'low_latency_begin( &ll, handed, now, ll_in_flight() )' in pace
 assert pace.index('mutexUnlock( &ll_lock );\n    if (begin > now) svcSleepThread(') > 0
-assert 'll_pending_tail = ll_pending_head;' in pace[:pace.index('if (!ll_state)')]
+assert 'll_pending_tail = ll_pending_head;' in pace[:pace.index('ll_begin();')]
 assert 'll_pending[ll_pending_head++ % LOW_LATENCY_PENDING] = handed;' in pace
 assert 'if (!present) ll.lag = 0;' in pace  # an OpenGL swap's frames have no hand-over
 assert 'return (ll_head - ll_tail) + (ll_pending_head - ll_pending_tail);' in body(glue, 'static unsigned int ll_in_flight(')
@@ -100,6 +104,15 @@ assert ('handed - ll_swap_last < (int64_t)(armGetSystemTickFreq() / 4))\n'
         '        on = on && ll_swap_interval == 1;\n    else\n        on = on && interval == 1;') in present
 assert present.index('on = on && interval == 1;') < present.index('ll_pace( handed, on, 1, 1 );')
 assert present.rstrip().endswith('return 1;')
+# While frame generation (framegen.c) shows the frames, a frame's turn is its;
+# low latency only counts the frame, even where it cannot run itself.
+assert (present.index('if (wine_nx_framegen_active && wine_nx_framegen_active())') <
+        present.index('ll_pace( handed, 0, 1, 1 );') < present.index('wine_nx_framegen_turn();') <
+        present.index('if (ll_state < 0)'))
+# The screen's refreshes, for it: known, not yet, or not to be had.
+refresh = body(glue, 'int wine_nx_low_latency_refresh( double *vsync, double *period )')
+assert refresh.index('ll_begin();') < refresh.index('if (ll_state != 2 && !ll_vsync_started) ret = -1;')
+assert '*vsync = (double)ll.vsync / ll.ms;' in refresh and '*period = (double)ll.period / ll.ms;' in refresh
 assert 'if (gpu_target > now + 2 * turn) gpu_target = now + 2 * turn;' in header
 assert 'if (target - now > 2 * turn) target = now + turn;' in header
 

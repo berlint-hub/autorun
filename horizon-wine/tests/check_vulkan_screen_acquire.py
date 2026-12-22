@@ -88,14 +88,25 @@ struct swapchain
     struct { VkImageView blit_view; } *fs_hack_images;
     uint32_t n_images;
     void *nx_osk;
+    struct wine_nx_framegen *nx_framegen;
 };
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle ) { return handle; }
 static void nx_vk_trace( const char *format, ... ) { (void)format; }
+/* Frame generation, whose own images the program holds then; what it does with
+ * a present is check_vulkan_framegen.py's. */
+static unsigned halted, halted_before_destroy, destroyed, released;
+static void wine_nx_framegen_halt( struct wine_nx_framegen *framegen ) { halted += framegen != NULL; }
+static BOOL nx_framegen_presentable( VkQueue queue, const VkPresentInfoKHR *info )
+{ (void)queue; (void)info; return TRUE; }
+static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain )
+{ (void)device; (void)swapchain; }
 static void nx_osk_free( struct vulkan_device *device, void *osk ) { (void)device; (void)osk; }
 static unsigned gone;
 static void nx_swapchain_gone( void ) { gone++; }
 static void destroy_swapchain( VkDevice device, VkSwapchainKHR swapchain, const void *allocator )
-{ (void)device; (void)swapchain; (void)allocator; }
+{ (void)device; (void)swapchain; (void)allocator; destroyed++; halted_before_destroy = halted; }
+static void release_images( VkDevice device, const VkReleaseSwapchainImagesInfoEXT *info )
+{ (void)device; released += info->imageIndexCount; }
 
 /* The host swapchain: an image is free only once one was presented. */
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -249,8 +260,25 @@ int main( void )
     assert( acquired_result == VK_ERROR_OUT_OF_DATE_KHR || acquired_result == VK_SUCCESS );
     assert( presented_result == VK_ERROR_OUT_OF_DATE_KHR || presented_result == VK_SUCCESS );
     assert( nx_vkAcquireNextImageKHR( NULL, &chain, UINT64_MAX, NULL, NULL, &index ) == VK_ERROR_OUT_OF_DATE_KHR );
-    puts( "Vulkan screen: acquires that wait in slices, a timeout, and an acquire, a present and a GDI "
-          "displacement on three threads that all end passed" );
+
+    /* What the program holds of a displaced swapchain is given back to the
+     * screen; with frame generation it holds none of the screen's images, and
+     * the thread that does ends before the swapchain goes. */
+    device.p_vkReleaseSwapchainImagesEXT = release_images;
+    chain.nx_displaced = FALSE;
+    chain.nx_acquired = 5;
+    destroyed = 0;
+    nx_screen_swapchain = &chain;
+    wine_nx_vk_displace_screen();
+    assert( chain.nx_displaced && destroyed == 1 && released == 2 && !halted );
+    chain.nx_displaced = FALSE;
+    chain.nx_framegen = (struct wine_nx_framegen *)&chain;
+    chain.nx_acquired = 5;
+    nx_screen_swapchain = &chain;
+    wine_nx_vk_displace_screen();
+    assert( chain.nx_displaced && destroyed == 2 && released == 2 && halted_before_destroy == 1 );
+    puts( "Vulkan screen: acquires that wait in slices, a timeout, an acquire, a present and a GDI displacement "
+          "on three threads that all end, and what a displaced swapchain gives back passed" );
     return 0;
 }
 '''

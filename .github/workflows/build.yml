@@ -249,6 +249,32 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"
           "$RUNNER_TEMP/gl_framegen"
 
+      - name: Frame generation for a Vulkan program
+        # All of source/framegen.c on Mesa's lavapipe, with Khronos' validation:
+        # a program that draws a moving scene, and a screen in memory whose
+        # every refresh is read back and measured. It runs in real time, so a
+        # runner that is busy for a moment gets another go.
+        run: |
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+          cd horizon-wine
+          { echo '#include <stdint.h>'
+            sed -n '/^const uint32_t blit_comp_spv\[\]/,/^};/p' ../dlls/win32u/vulkan.c | sed 's/^const/static const/'
+          } > "$RUNNER_TEMP/blit_comp_spv.h"
+          cc -std=gnu11 -Wall -Wextra -Werror -O2 -g -I "$RUNNER_TEMP" tests/framegen.c -ldl -lm -lpthread \
+            -o "$RUNNER_TEMP/framegen"
+          for try in 1 2 3; do
+            VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)" "$RUNNER_TEMP/framegen" -v && break
+            test "$try" != 3
+          done
+          # And win32u's whole vulkan.c with it (tests/vulkan_framegen.c), below
+          # a program that calls it as winevulkan and DXVK do: the screen shows
+          # what it shows without frame generation, whatever goes over the
+          # frames, takes the screen away or cannot be had.
+          for try in 1 2 3; do
+            python3 tests/check_vulkan_framegen.py -v && break
+            test "$try" != 3
+          done
+
       - name: Reports, thread waits and the orchestrator
         # Carafe's diagnostics (PORTING.md, stages 2 and 3): what the [WAITS],
         # [FEX], [FRAMES] and [LATENCY] lines say, what a thread creation at the limit counts, the
@@ -265,11 +291,15 @@ jobs:
           # The automatic refresh rate against a game and a panel in memory
           # (source/refresh_auto.h).
           cc $flags -I source tests/refresh_auto.c -o "$RUNNER_TEMP/refresh_auto"
+          # Vulkan's frame generation: which moment each refresh shows, for
+          # games of every pace in memory (source/framegen_pace.h).
+          cc $flags -I source tests/framegen_pace.c -lm -o "$RUNNER_TEMP/framegen_pace"
           "$RUNNER_TEMP/carafe_reports"
           "$RUNNER_TEMP/frame_pacing"
           "$RUNNER_TEMP/thread_profile"
           "$RUNNER_TEMP/low_latency"
           "$RUNNER_TEMP/refresh_auto"
+          "$RUNNER_TEMP/framegen_pace"
           # Stage 4: what the orchestrator decides (Carafe's own test), that it
           # does nothing behind its switch, and how the two settings reach it.
           cc -std=c11 -O2 -Wall -Wextra -Werror -I source tests/orchestrator.c source/orchestrator_policy.c \

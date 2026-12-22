@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory() as temp:
     # The automatic refresh rate is off with no line in the file, and followed at once.
     assert setting_modes[('program', 'auto-refresh')] == 'now'
     assert values[('auto-refresh', '-')][0][EN] == 'Disabled' and values[('auto-refresh', '1')][0][EN] == 'Enabled'
-    # OpenGL frame generation is off with no line in the file, and followed at once.
+    # Frame generation is off with no line in the file, and followed at once.
     assert setting_modes[('program', 'gl-framegen')] == 'now'
     assert values[('gl-framegen', '-')][0][EN] == 'Disabled' and values[('gl-framegen', '1')][0][EN] == '2x, locked (30 to 60)'
     assert values[('gl-framegen', 'adaptive')][0][EN] == 'Adaptive'

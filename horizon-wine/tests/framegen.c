@@ -1,0 +1,1418 @@
+/* Host test: frame generation for a Vulkan program (source/framegen.c), all of
+ * it, on Mesa's lavapipe. The screen is one in memory: a swapchain of three
+ * images whose newest is shown at each of its refreshes, a timer's. The
+ * program draws a scene that moves sideways. What each refresh showed is read
+ * back, and where the scene was in it is measured: a screen that shows every
+ * moment in its turn moves by the same step each time.
+ *
+ *   framegen [-v] [test...]    -v: what frame generation logs, and each step
+ *
+ * With Khronos' validation layer installed, anything it says is a failure. */
+#include "../source/framegen.c"
+
+#include <dlfcn.h>
+
+#include "../../dlls/win32u/fshack_fsr_spv.h"
+
+/* win32u's plain scaler, cut out of dlls/win32u/vulkan.c by who builds this. */
+#if defined(__has_include)
+#if __has_include("blit_comp_spv.h")
+#include "blit_comp_spv.h"
+#define HAVE_BLIT 1
+#endif
+#endif
+
+#define WIDTH    320u
+#define HEIGHT   180u
+#define PERIOD   40.0       /* ms between the screen's refreshes; lavapipe has a picture to make in it */
+#define SHOTS    400u
+#define TURNS    10u        /* the program's frames on their way */
+#define EDGE     28u        /* pixels at the picture's edges the measuring leaves out: what comes in there */
+
+#define TEST_INSTANCE_FUNCS(F) F(CreateDevice) F(DestroyInstance) F(EnumeratePhysicalDevices) F(GetDeviceProcAddr) \
+    F(GetPhysicalDeviceFeatures)
+#define TEST_DEVICE_FUNCS(F) F(CmdCopyBufferToImage) F(CmdCopyImageToBuffer) F(DestroyDevice) F(DeviceWaitIdle) \
+    F(GetDeviceQueue)
+
+static struct
+{
+#define F(name) PFN_vk##name name;
+    TEST_INSTANCE_FUNCS(F) TEST_DEVICE_FUNCS(F)
+#undef F
+} test;
+static struct funcs real;                   /* the driver's own */
+
+static PFN_vkGetInstanceProcAddr instance_proc;
+static VkInstance instance;
+static VkPhysicalDevice physical;
+static VkDevice device;
+static VkQueue queue;                       /* lavapipe has one, the program's and frame generation's */
+static uint32_t family;
+static VkPhysicalDeviceMemoryProperties memory;
+static VkDebugUtilsMessengerEXT messenger;
+static pthread_mutex_t queue_lock;
+static VkCommandPool pool;                  /* the screen's and the overlay's; under queue_lock */
+
+static int verbose, failures, complaints;
+static const char *testing = "";
+
+#define CHECK(x) do { VkResult r_ = (x); if (r_) { fprintf( stderr, "%s:%d: %s: %d\n", __FILE__, __LINE__, #x, r_ ); exit( 1 ); } } while (0)
+
+static void __attribute__((format(printf, 2, 3))) expect( int good, const char *format, ... )
+{
+    va_list args;
+
+    if (good && !verbose) return;
+    printf( "%s%s: ", good ? "  ok    " : "  WRONG ", testing );
+    va_start( args, format );
+    vprintf( format, args );
+    va_end( args );
+    printf( "\n" );
+    fflush( stdout );
+    if (!good) failures++;
+}
+
+/* What the runtime writes to its log. */
+void wine_nx_runtime_trace( const char *line )
+{
+    if (verbose) printf( "        %s\n", line );
+}
+
+/* ------------------------------------------------------------------------- */
+/* The screen */
+
+enum { SCREEN_FREE, SCREEN_ACQUIRED, SCREEN_QUEUED, SCREEN_SHOWN };
+
+struct shot
+{
+    unsigned char *pixels;
+    int fresh;                  /* a new picture at this refresh */
+};
+
+static struct screen
+{
+    uint32_t width, height;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    pthread_t thread;
+    int stop, recording;
+    struct
+    {
+        VkImage image;
+        VkBuffer buffer;
+        VkDeviceMemory memory, buffer_memory;
+        void *mapped;
+        VkCommandBuffer cmd;
+        VkFence fence;
+        int state, used;
+    } images[3];
+    int queued, shown;
+    double vsync;
+    unsigned int refreshes, presents, dropped, empty;
+    unsigned int fail_after;    /* presents until it answers this; 0 never */
+    VkResult fail_with;
+    struct shot shots[SHOTS];
+    unsigned int shot_count;
+} screen;
+
+static VkDeviceMemory memory_for( VkMemoryRequirements need, VkMemoryPropertyFlags wanted )
+{
+    VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkDeviceMemory ret;
+    uint32_t i;
+
+    for (i = 0; i < memory.memoryTypeCount; i++)
+        if ((need.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) break;
+    info.allocationSize = need.size;
+    info.memoryTypeIndex = i;
+    CHECK( real.AllocateMemory( device, &info, NULL, &ret ) );
+    return ret;
+}
+
+static void *staging_make( VkDeviceSize size, VkBuffer *buffer, VkDeviceMemory *buffer_memory )
+{
+    VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryRequirements need;
+    void *mapped;
+
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    CHECK( real.CreateBuffer( device, &info, NULL, buffer ) );
+    real.GetBufferMemoryRequirements( device, *buffer, &need );
+    *buffer_memory = memory_for( need, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+    CHECK( real.BindBufferMemory( device, *buffer, *buffer_memory, 0 ) );
+    CHECK( real.MapMemory( device, *buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped ) );
+    return mapped;
+}
+
+static VkCommandBuffer cmd_make( VkCommandPool from )
+{
+    VkCommandBufferAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkCommandBuffer cmd;
+
+    info.commandPool = from;
+    info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    info.commandBufferCount = 1;
+    CHECK( real.AllocateCommandBuffers( device, &info, &cmd ) );
+    return cmd;
+}
+
+static VkFence fence_make( void )
+{
+    VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence;
+
+    CHECK( real.CreateFence( device, &info, NULL, &fence ) );
+    return fence;
+}
+
+static VkSemaphore semaphore_make( void )
+{
+    VkSemaphoreCreateInfo info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkSemaphore semaphore;
+
+    CHECK( real.CreateSemaphore( device, &info, NULL, &semaphore ) );
+    return semaphore;
+}
+
+static VkCommandPool pool_make( void )
+{
+    VkCommandPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandPool ret;
+
+    info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    info.queueFamilyIndex = family;
+    CHECK( real.CreateCommandPool( device, &info, NULL, &ret ) );
+    return ret;
+}
+
+static void cmd_begin( VkCommandBuffer cmd )
+{
+    VkCommandBufferBeginInfo info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+
+    CHECK( real.BeginCommandBuffer( cmd, &info ) );
+}
+
+static void layout_change( VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkAccessFlags from_access,
+                           VkPipelineStageFlags from_stage, VkImageLayout to, VkAccessFlags to_access,
+                           VkPipelineStageFlags to_stage )
+{
+    VkImageMemoryBarrier barrier = image_barrier( image, from, from_access, to, to_access );
+
+    real.CmdPipelineBarrier( cmd, from_stage, to_stage, 0, 0, NULL, 0, NULL, 1, &barrier );
+}
+
+static VkBufferImageCopy whole_copy( uint32_t width, uint32_t height )
+{
+    VkBufferImageCopy copy = { 0 };
+
+    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.imageSubresource.layerCount = 1;
+    copy.imageExtent.width = width;
+    copy.imageExtent.height = height;
+    copy.imageExtent.depth = 1;
+    return copy;
+}
+
+static VkResult VKAPI_CALL hook_QueueSubmit( VkQueue to, uint32_t count, const VkSubmitInfo *infos, VkFence fence )
+{
+    VkResult res;
+
+    pthread_mutex_lock( &queue_lock );
+    res = real.QueueSubmit( to, count, infos, fence );
+    pthread_mutex_unlock( &queue_lock );
+    return res;
+}
+
+static VkResult VKAPI_CALL hook_QueueWaitIdle( VkQueue of )
+{
+    VkResult res;
+
+    pthread_mutex_lock( &queue_lock );
+    res = real.QueueWaitIdle( of );
+    pthread_mutex_unlock( &queue_lock );
+    return res;
+}
+
+static VkResult VKAPI_CALL hook_GetSwapchainImagesKHR( VkDevice of, VkSwapchainKHR swapchain, uint32_t *count, VkImage *images )
+{
+    unsigned int i;
+
+    (void)of; (void)swapchain;
+    for (i = 0; images && i < 3; i++) images[i] = screen.images[i].image;
+    *count = 3;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL hook_AcquireNextImageKHR( VkDevice of, VkSwapchainKHR swapchain, uint64_t timeout,
+                                                     VkSemaphore semaphore, VkFence fence, uint32_t *image )
+{
+    double until = wine_nx_framegen_now() + timeout / 1000000.0, left;
+    VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    unsigned int i;
+
+    (void)of; (void)swapchain;
+    pthread_mutex_lock( &screen.lock );
+    for (;;)
+    {
+        for (i = 0; i < 3 && screen.images[i].state != SCREEN_FREE; i++) {}
+        if (i < 3) break;
+        if ((left = until - wine_nx_framegen_now()) <= 0.0)
+        {
+            pthread_mutex_unlock( &screen.lock );
+            return timeout ? VK_TIMEOUT : VK_NOT_READY;
+        }
+        wait_for( &screen.changed, &screen.lock, left );
+    }
+    screen.images[i].state = SCREEN_ACQUIRED;
+    pthread_mutex_unlock( &screen.lock );
+    if (screen.images[i].used)
+    {
+        CHECK( real.WaitForFences( device, 1, &screen.images[i].fence, VK_TRUE, UINT64_MAX ) );
+        CHECK( real.ResetFences( device, 1, &screen.images[i].fence ) );
+        screen.images[i].used = 0;
+    }
+    info.signalSemaphoreCount = semaphore != VK_NULL_HANDLE;
+    info.pSignalSemaphores = &semaphore;
+    *image = i;
+    return hook_QueueSubmit( queue, 1, &info, fence );
+}
+
+static VkResult VKAPI_CALL hook_QueuePresentKHR( VkQueue to, const VkPresentInfoKHR *present )
+{
+    const uint32_t i = present->pImageIndices[0];
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkBufferImageCopy copy = whole_copy( screen.width, screen.height );
+    VkCommandBuffer cmd = screen.images[i].cmd;
+    VkResult refused;
+
+    if (present->swapchainCount != 1 || i > 2 || screen.images[i].state != SCREEN_ACQUIRED)
+        expect( 0, "an image presented that was not acquired" );
+    screen.presents++;
+    pthread_mutex_lock( &screen.lock );
+    refused = screen.fail_after && !--screen.fail_after ? screen.fail_with : VK_SUCCESS;
+    pthread_mutex_unlock( &screen.lock );
+    if (refused) return refused;
+    pthread_mutex_lock( &queue_lock );
+    cmd_begin( cmd );
+    layout_change( cmd, screen.images[i].image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT );
+    test.CmdCopyImageToBuffer( cmd, screen.images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, screen.images[i].buffer,
+                               1, &copy );
+    CHECK( real.EndCommandBuffer( cmd ) );
+    info.waitSemaphoreCount = present->waitSemaphoreCount;
+    info.pWaitSemaphores = present->pWaitSemaphores;
+    info.pWaitDstStageMask = &stage;
+    info.commandBufferCount = 1;
+    info.pCommandBuffers = &cmd;
+    CHECK( real.QueueSubmit( to, 1, &info, screen.images[i].fence ) );
+    pthread_mutex_unlock( &queue_lock );
+    pthread_mutex_lock( &screen.lock );
+    screen.images[i].used = 1;
+    screen.images[i].state = SCREEN_QUEUED;
+    if (screen.queued >= 0)
+    {
+        /* Never shown: the newest is. */
+        screen.images[screen.queued].state = SCREEN_FREE;
+        screen.dropped++;
+        pthread_cond_broadcast( &screen.changed );
+    }
+    screen.queued = i;
+    pthread_mutex_unlock( &screen.lock );
+    return VK_SUCCESS;
+}
+
+static void *screen_thread( void *arg )
+{
+    double next = wine_nx_framegen_now() + PERIOD;
+    struct shot *shot;
+    int fresh;
+
+    (void)arg;
+    while (!__atomic_load_n( &screen.stop, __ATOMIC_ACQUIRE ))
+    {
+        sleep_for( next - wine_nx_framegen_now() );
+        pthread_mutex_lock( &screen.lock );
+        fresh = 0;
+        if (screen.queued >= 0 && !real.GetFenceStatus( device, screen.images[screen.queued].fence ))
+        {
+            if (screen.shown >= 0) screen.images[screen.shown].state = SCREEN_FREE;
+            screen.shown = screen.queued;
+            screen.images[screen.shown].state = SCREEN_SHOWN;
+            screen.queued = -1;
+            fresh = 1;
+        }
+        else if (screen.queued >= 0) screen.empty++;
+        screen.vsync = next;
+        screen.refreshes++;
+        if (screen.recording && screen.shown >= 0 && screen.shot_count < SHOTS)
+        {
+            shot = &screen.shots[screen.shot_count++];
+            if (!shot->pixels) shot->pixels = malloc( 4 * screen.width * screen.height );
+            memcpy( shot->pixels, screen.images[screen.shown].mapped, 4 * screen.width * screen.height );
+            shot->fresh = fresh;
+        }
+        pthread_cond_broadcast( &screen.changed );
+        pthread_mutex_unlock( &screen.lock );
+        next += PERIOD;
+    }
+    return NULL;
+}
+
+static int screen_clock( void *context, double *vsync, double *period )
+{
+    if (context != &screen) expect( 0, "the clock's context" );
+    pthread_mutex_lock( &screen.lock );
+    *vsync = screen.vsync;
+    *period = screen.vsync ? PERIOD : 0.0;
+    pthread_mutex_unlock( &screen.lock );
+    return *period > 0.0;
+}
+
+static void screen_open( uint32_t width, uint32_t height )
+{
+    VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkMemoryRequirements need;
+    unsigned int i;
+
+    memset( &screen, 0, sizeof(screen) );
+    screen.width = width;
+    screen.height = height;
+    screen.queued = screen.shown = -1;
+    pthread_mutex_init( &screen.lock, NULL );
+    pthread_cond_init( &screen.changed, NULL );
+    pool = pool_make();
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_B8G8R8A8_UNORM;
+    info.extent.width = width;
+    info.extent.height = height;
+    info.extent.depth = info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    for (i = 0; i < 3; i++)
+    {
+        CHECK( real.CreateImage( device, &info, NULL, &screen.images[i].image ) );
+        real.GetImageMemoryRequirements( device, screen.images[i].image, &need );
+        screen.images[i].memory = memory_for( need, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+        CHECK( real.BindImageMemory( device, screen.images[i].image, screen.images[i].memory, 0 ) );
+        screen.images[i].mapped = staging_make( 4 * width * height, &screen.images[i].buffer, &screen.images[i].buffer_memory );
+        screen.images[i].cmd = cmd_make( pool );
+        screen.images[i].fence = fence_make();
+    }
+    pthread_create( &screen.thread, NULL, screen_thread, NULL );
+}
+
+static void screen_close( void )
+{
+    unsigned int i;
+
+    __atomic_store_n( &screen.stop, 1, __ATOMIC_RELEASE );
+    pthread_join( screen.thread, NULL );
+    pthread_mutex_lock( &queue_lock );
+    CHECK( test.DeviceWaitIdle( device ) );
+    pthread_mutex_unlock( &queue_lock );
+    for (i = 0; i < 3; i++)
+    {
+        real.DestroyImage( device, screen.images[i].image, NULL );
+        real.FreeMemory( device, screen.images[i].memory, NULL );
+        real.DestroyBuffer( device, screen.images[i].buffer, NULL );
+        real.FreeMemory( device, screen.images[i].buffer_memory, NULL );
+        real.DestroyFence( device, screen.images[i].fence, NULL );
+    }
+    real.DestroyCommandPool( device, pool, NULL );
+    for (i = 0; i < SHOTS; i++) free( screen.shots[i].pixels );
+    pthread_cond_destroy( &screen.changed );
+    pthread_mutex_destroy( &screen.lock );
+}
+
+static void record_shots( int on )
+{
+    pthread_mutex_lock( &screen.lock );
+    if (on) screen.shot_count = 0;
+    screen.recording = on;
+    pthread_mutex_unlock( &screen.lock );
+}
+
+static PFN_vkVoidFunction VKAPI_CALL hook_device_proc( VkDevice of, const char *name )
+{
+    if (!strcmp( name, "vkQueueSubmit" )) return (PFN_vkVoidFunction)hook_QueueSubmit;
+    if (!strcmp( name, "vkQueueWaitIdle" )) return (PFN_vkVoidFunction)hook_QueueWaitIdle;
+    if (!strcmp( name, "vkGetSwapchainImagesKHR" )) return (PFN_vkVoidFunction)hook_GetSwapchainImagesKHR;
+    if (!strcmp( name, "vkAcquireNextImageKHR" )) return (PFN_vkVoidFunction)hook_AcquireNextImageKHR;
+    if (!strcmp( name, "vkQueuePresentKHR" )) return (PFN_vkVoidFunction)hook_QueuePresentKHR;
+    return test.GetDeviceProcAddr( of, name );
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scenes: noise of three sizes, wide enough to move over */
+
+#define SCENE_WIDTH 2048u
+
+static float scenes[2][HEIGHT][SCENE_WIDTH][3];
+
+static float noise( unsigned int seed, int x, int y )
+{
+    unsigned int h = seed * 374761393u + (unsigned int)x * 668265263u + (unsigned int)y * 2246822519u;
+
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return ((h ^ (h >> 16)) & 0xffff) / 65535.0f;
+}
+
+static float smooth( unsigned int seed, float x, float y, int wrap )
+{
+    int ix = (int)floorf( x ), iy = (int)floorf( y );
+    float fx = x - ix, fy = y - iy, a, b;
+
+    fx = fx * fx * (3.0f - 2.0f * fx);
+    fy = fy * fy * (3.0f - 2.0f * fy);
+    a = noise( seed, ix % wrap, iy ) * (1.0f - fx) + noise( seed, (ix + 1) % wrap, iy ) * fx;
+    b = noise( seed, ix % wrap, iy + 1 ) * (1.0f - fx) + noise( seed, (ix + 1) % wrap, iy + 1 ) * fx;
+    return a * (1.0f - fy) + b * fy;
+}
+
+static void scenes_make( void )
+{
+    unsigned int s, x, y, c;
+
+    for (s = 0; s < 2; s++)
+        for (y = 0; y < HEIGHT; y++)
+            for (x = 0; x < SCENE_WIDTH; x++)
+                for (c = 0; c < 3; c++)
+                {
+                    unsigned int seed = 7 + 31 * s + 101 * c;
+                    float v = 0.5f * smooth( seed, x / 32.0f, y / 32.0f, SCENE_WIDTH / 32 ) +
+                              0.3f * smooth( seed + 1, x / 16.0f, y / 16.0f, SCENE_WIDTH / 16 ) +
+                              0.2f * smooth( 3 + 31 * s, x / 8.0f, y / 8.0f, SCENE_WIDTH / 8 );
+
+                    scenes[s][y][x][c] = 0.1f + 0.8f * v;
+                }
+}
+
+/* The scene shift pixels on, BGRA. */
+static void scene_draw( unsigned int scene, double shift, unsigned char *pixels )
+{
+    const int whole = (int)floor( shift );
+    const float part = (float)(shift - whole);
+    unsigned int x, y, c;
+
+    for (y = 0; y < HEIGHT; y++)
+        for (x = 0; x < WIDTH; x++)
+        {
+            const float *a = scenes[scene][y][(x + whole) % SCENE_WIDTH], *b = scenes[scene][y][(x + whole + 1) % SCENE_WIDTH];
+
+            for (c = 0; c < 3; c++)
+                pixels[4 * (y * WIDTH + x) + 2 - c] = (unsigned char)(255.0f * (a[c] + (b[c] - a[c]) * part) + 0.5f);
+            pixels[4 * (y * WIDTH + x) + 3] = 255;
+        }
+}
+
+/* How far, in 255ths, a picture is from the scene at shift. */
+static double scene_apart( const unsigned char *pixels, uint32_t width, unsigned int scene, double shift )
+{
+    const int whole = (int)floor( shift );
+    const float part = (float)(shift - whole);
+    const uint32_t times = width / WIDTH;
+    double sum = 0.0;
+    unsigned int x, y, c, i, k, count = 0;
+
+    for (y = EDGE; y < HEIGHT - EDGE; y += 3)
+        for (x = EDGE; x < WIDTH - EDGE; x += 2)
+        {
+            const float *a = scenes[scene][y][(x + whole) % SCENE_WIDTH], *b = scenes[scene][y][(x + whole + 1) % SCENE_WIDTH];
+
+            for (c = 0; c < 3; c++)
+            {
+                float is = 0.0f;
+
+                for (i = 0; i < times; i++)
+                    for (k = 0; k < times; k++)
+                        is += pixels[4 * ((y * times + i) * width + x * times + k) + 2 - c];
+                is = is / (times * times) - 255.0f * (a[c] + (b[c] - a[c]) * part);
+                sum += is * is;
+                count++;
+            }
+        }
+    return sqrt( sum / count );
+}
+
+/* Where the scene is in a picture, looked for between low and high. */
+static double scene_where( const unsigned char *pixels, uint32_t width, unsigned int scene, double low, double high,
+                           double *apart )
+{
+    double best = low, least = 1e9, at, off, step;
+
+    if (low < 0.0) low = 0.0;
+    for (at = floor( low ); at <= high; at += 1.0)
+        if ((off = scene_apart( pixels, width, scene, at )) < least)
+        {
+            least = off;
+            best = at;
+        }
+    for (step = 0.5; step > 0.05; step /= 2.0)
+    {
+        double middle = best;
+
+        for (at = middle - step; at <= middle + step; at += 2.0 * step)
+            if (at >= 0.0 && (off = scene_apart( pixels, width, scene, at )) < least)
+            {
+                least = off;
+                best = at;
+            }
+    }
+    if (apart) *apart = least;
+    return best;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The program */
+
+struct program
+{
+    VkCommandPool pool;
+    struct
+    {
+        VkSemaphore acquired, drawn;
+        VkFence done, presented;
+        VkCommandBuffer cmd;
+        VkBuffer buffer;
+        VkDeviceMemory memory;
+        void *mapped;
+        int used;
+    } turns[TURNS];
+    unsigned int turn;
+    int shown_before[FG_IMAGES];
+    VkImage images[FG_IMAGES];
+    int with_fences;
+};
+
+static void program_open( struct program *p )
+{
+    unsigned int i;
+
+    memset( p, 0, sizeof(*p) );
+    p->pool = pool_make();
+    p->with_fences = 1;
+    for (i = 0; i < TURNS; i++)
+    {
+        p->turns[i].acquired = semaphore_make();
+        p->turns[i].drawn = semaphore_make();
+        p->turns[i].done = fence_make();
+        p->turns[i].presented = fence_make();
+        p->turns[i].cmd = cmd_make( p->pool );
+        p->turns[i].mapped = staging_make( 4 * WIDTH * HEIGHT, &p->turns[i].buffer, &p->turns[i].memory );
+    }
+}
+
+static void program_close( struct program *p )
+{
+    unsigned int i;
+
+    pthread_mutex_lock( &queue_lock );
+    CHECK( test.DeviceWaitIdle( device ) );
+    pthread_mutex_unlock( &queue_lock );
+    for (i = 0; i < TURNS; i++)
+    {
+        real.DestroySemaphore( device, p->turns[i].acquired, NULL );
+        real.DestroySemaphore( device, p->turns[i].drawn, NULL );
+        real.DestroyFence( device, p->turns[i].done, NULL );
+        real.DestroyFence( device, p->turns[i].presented, NULL );
+        real.DestroyBuffer( device, p->turns[i].buffer, NULL );
+        real.FreeMemory( device, p->turns[i].memory, NULL );
+    }
+    real.DestroyCommandPool( device, p->pool, NULL );
+}
+
+/* The program's next frame, as one of Vulkan's own goes. */
+static VkResult program_frame( struct program *p, struct wine_nx_framegen *fg, unsigned int scene, double shift )
+{
+    const unsigned int t = p->turn++ % TURNS;
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkBufferImageCopy copy = whole_copy( WIDTH, HEIGHT );
+    VkCommandBuffer cmd = p->turns[t].cmd;
+    uint32_t image;
+    VkResult res;
+
+    if (p->turns[t].used)
+    {
+        VkFence fences[2] = { p->turns[t].done, p->turns[t].presented };
+
+        CHECK( real.WaitForFences( device, p->with_fences ? 2 : 1, fences, VK_TRUE, UINT64_MAX ) );
+        CHECK( real.ResetFences( device, p->with_fences ? 2 : 1, fences ) );
+        p->turns[t].used = 0;
+    }
+    wine_nx_framegen_images( fg, p->images );
+    if ((res = wine_nx_framegen_acquire( fg, UINT64_MAX, p->turns[t].acquired, VK_NULL_HANDLE, &image ))) return res;
+    scene_draw( scene, shift, p->turns[t].mapped );
+    cmd_begin( cmd );
+    layout_change( cmd, p->images[image], p->shown_before[image] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
+                   0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT );
+    test.CmdCopyBufferToImage( cmd, p->turns[t].buffer, p->images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy );
+    layout_change( cmd, p->images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+    CHECK( real.EndCommandBuffer( cmd ) );
+    info.waitSemaphoreCount = info.commandBufferCount = info.signalSemaphoreCount = 1;
+    info.pWaitSemaphores = &p->turns[t].acquired;
+    info.pWaitDstStageMask = &stage;
+    info.pCommandBuffers = &cmd;
+    info.pSignalSemaphores = &p->turns[t].drawn;
+    CHECK( hook_QueueSubmit( queue, 1, &info, p->turns[t].done ) );
+    p->turns[t].used = 1;
+    p->shown_before[image] = 1;
+    return wine_nx_framegen_present( fg, queue, image, 1, &p->turns[t].drawn,
+                                     p->with_fences ? p->turns[t].presented : VK_NULL_HANDLE );
+}
+
+/* ------------------------------------------------------------------------- */
+/* What it is run with */
+
+static struct wine_nx_framegen_device *fg_device( void )
+{
+    struct wine_nx_framegen_device_info info = { instance, physical, device, instance_proc, hook_device_proc, family, queue };
+
+    return wine_nx_framegen_device_create( &info );
+}
+
+static struct wine_nx_framegen_info fg_info( void )
+{
+    struct wine_nx_framegen_info info;
+
+    memset( &info, 0, sizeof(info) );
+    info.swapchain = (VkSwapchainKHR)(uintptr_t)&screen;
+    info.screen.width = screen.width;
+    info.screen.height = screen.height;
+    info.extent.width = WIDTH;
+    info.extent.height = HEIGHT;
+    info.format = VK_FORMAT_B8G8R8A8_UNORM;
+    info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.images = 3;
+    info.clock = screen_clock;
+    info.context = &screen;
+    return info;
+}
+
+struct run
+{
+    double shift, speed;        /* the scene's, a frame */
+    double frame;               /* ms the program takes for one, at least */
+    double uneven;              /* and how much that varies, either way */
+    int turns;                  /* Direct3D's: it is held at wine_nx_framegen_turn */
+};
+
+/* frames of the program; what it did wrong. */
+static VkResult program_run( struct program *p, struct wine_nx_framegen *fg, struct run *how, unsigned int frames )
+{
+    double next = wine_nx_framegen_now(), swing;
+    unsigned int i;
+    VkResult res;
+
+    for (i = 0; i < frames; i++)
+    {
+        if ((res = program_frame( p, fg, 0, how->shift ))) return res;
+        if (verbose > 1) printf( "        frame at %7.2f: %6.2f ms a frame, %2u in a row %u refreshes each, %5.1f ms behind, lead %.1f\n",
+                                 how->shift, fg->pace.interval, fg->pace.even, fg->pace.steps, framegen_pace_behind( &fg->pace ), fg->lead );
+        swing = (i % 3 == 1) ? how->uneven : (i % 3 == 2) ? -how->uneven : 0.0;
+        /* The scene is where it is at the frame's moment. */
+        how->shift += how->speed;
+        if (how->turns) wine_nx_framegen_turn();
+        if (how->frame)
+        {
+            next += how->frame;
+            sleep_for( next + swing - wine_nx_framegen_now() );
+        }
+    }
+    return VK_SUCCESS;
+}
+
+/* The steps the scene made from refresh to refresh in the shots taken: their
+ * mean; what part of them is off the step they should be by more than a
+ * quarter of it (a computer that is busy for a moment is late for a refresh,
+ * which is two of them); how many went back; and how far a picture was from
+ * the scene, at most. */
+struct steps { double mean, off, back, apart; unsigned int count; };
+
+static struct steps measure( double low, double high, double step )
+{
+    struct steps ret = { 0 };
+    double before = 0.0, at, apart = 0.0, sum = 0.0;
+    unsigned int i;
+
+    for (i = 0; i < screen.shot_count; i++)
+    {
+        if (screen.shots[i].fresh || !i)
+            at = scene_where( screen.shots[i].pixels, screen.width, 0, i ? before - 8.0 : low, i ? before + 40.0 : high, &apart );
+        else at = before;
+        if (verbose > 1) printf( "        shot %3u: at %7.2f, %5.2f on, %5.1f off%s\n", i, at, i ? at - before : 0.0, apart,
+                                 screen.shots[i].fresh ? "" : ", held" );
+        if (i)
+        {
+            sum += at - before;
+            ret.off += fabs( at - before - step ) > 0.25 * step;
+            ret.back += at - before < -0.3;
+            ret.count++;
+        }
+        if (apart > ret.apart) ret.apart = apart;
+        before = at;
+    }
+    if (!ret.count) return ret;
+    ret.mean = sum / ret.count;
+    ret.off = 100.0 * ret.off / ret.count;
+    return ret;
+}
+
+static struct wine_nx_framegen *fg_open( struct wine_nx_framegen_device *dev, const struct wine_nx_framegen_info *info, int mode )
+{
+    struct wine_nx_framegen *fg = NULL;
+    VkResult res;
+
+    wine_nx_framegen_configure( mode );
+    res = wine_nx_framegen_create( dev, info, &fg );
+    expect( !res && fg, "a swapchain with frame generation (%d)", res );
+    if (!fg) exit( 1 );
+    return fg;
+}
+
+static void show_report( void )
+{
+    char line[1024];
+
+    if (wine_nx_framegen_report( line, sizeof(line) ) && verbose) printf( "        %s\n", line );
+}
+
+/* ------------------------------------------------------------------------- */
+/* The tests */
+
+/* A program that could do more, held to half the screen's rate: its own frames
+ * and the ones halfway take turns, and every refresh is the same step on. */
+static void locked( int turns )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps;
+    struct stats stats;
+    struct run how = { .speed = 8.0, .turns = turns };
+    unsigned int shown;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    show_report();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 30 ) );
+    record_shots( 0 );
+    shown = wine_nx_framegen_shown();
+    pthread_mutex_lock( &fg->lock );
+    stats = fg->stats;
+    pthread_mutex_unlock( &fg->lock );
+    show_report();
+    steps = measure( 60.0, how.shift, 4.0 );
+    expect( steps.count > 50, "%u refreshes shown", steps.count );
+    expect( fabs( steps.mean - 4.0 ) < 0.25, "the scene moves %.2f a refresh, half of the 8 a frame", steps.mean );
+    expect( steps.off < 12.0, "%.0f%% of the refreshes are off that", steps.off );
+    expect( !steps.back, "none goes back" );
+    expect( steps.apart < 12.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    expect( stats.made > 20 && stats.own > 20, "%u made and %u of its own", stats.made, stats.own );
+    expect( shown >= 20 && shown <= 27, "%u shown a second", shown );
+    wine_nx_framegen_destroy( fg );
+    expect( !wine_nx_framegen_turn() && !wine_nx_framegen_active(), "nothing to wait for without it" );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+static void test_locked( void ) { locked( 0 ); }
+static void test_locked_turns( void ) { locked( 1 ); }
+
+/* One that is slower than the screen, 1.6 refreshes a frame and unevenly. */
+static void test_adaptive( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps;
+    struct run how = { .speed = 9.6, .frame = 1.6 * PERIOD, .uneven = 8.0, .turns = 1 };
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_ADAPTIVE );
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    show_report();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 40 ) );
+    record_shots( 0 );
+    show_report();
+    steps = measure( 60.0, how.shift, 6.0 );
+    expect( steps.count > 50, "%u refreshes shown", steps.count );
+    expect( fabs( steps.mean - 6.0 ) < 0.4, "the scene moves %.2f a refresh, 9.6 a frame of 1.6", steps.mean );
+    expect( steps.off < 15.0, "%.0f%% of the refreshes are off that", steps.off );
+    expect( !steps.back, "none goes back" );
+    expect( steps.apart < 12.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* One that reaches the screen's rate: its frames as they are, each once. */
+static void test_fast( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps;
+    struct stats stats;
+    struct run how = { .speed = 5.0, .turns = 1 };
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_ADAPTIVE );
+    CHECK( program_run( &p, fg, &how, 20 ) );
+    show_report();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 50 ) );
+    record_shots( 0 );
+    pthread_mutex_lock( &fg->lock );
+    stats = fg->stats;
+    pthread_mutex_unlock( &fg->lock );
+    show_report();
+    steps = measure( 50.0, how.shift, 5.0 );
+    expect( !stats.made, "%u made for a program at the screen's rate", stats.made );
+    expect( fabs( steps.mean - 5.0 ) < 0.3, "the scene moves %.2f a refresh, 5 a frame", steps.mean );
+    expect( steps.off < 15.0, "%.0f%% of the refreshes are off that", steps.off );
+    expect( !steps.back, "none goes back" );
+    expect( steps.apart < 3.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* Switched off meanwhile, and on again: without VSync the newest frame at each
+ * refresh, and the program is not held. */
+static void test_off( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps;
+    struct stats stats;
+    struct run how = { .speed = 2.0, .frame = 12.0, .turns = 1 };
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 20 ) );
+    show_report();
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    CHECK( program_run( &p, fg, &how, 20 ) );
+    show_report();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 80 ) );
+    record_shots( 0 );
+    pthread_mutex_lock( &fg->lock );
+    stats = fg->stats;
+    pthread_mutex_unlock( &fg->lock );
+    show_report();
+    steps = measure( 0.0, how.shift, 6.0 );
+    expect( !stats.made && stats.frames >= 78, "%u made while off, %u frames presented", stats.made, stats.frames );
+    expect( steps.mean > 4.5, "the scene moves %.2f a refresh: more than two frames of 2", steps.mean );
+    expect( !steps.back, "none goes back" );
+    expect( steps.apart < 3.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    /* and on again */
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    how.frame = 0.0;
+    how.speed = 8.0;
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    show_report();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    record_shots( 0 );
+    show_report();
+    steps = measure( how.shift - 40 * 8.0, how.shift, 4.0 );
+    expect( fabs( steps.mean - 4.0 ) < 0.4 && steps.off < 15.0, "on again, %.2f a refresh, %.0f%% of them off that", steps.mean,
+            steps.off );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* Another scene from one frame to the next: no picture is a mix of both. */
+static void test_cut( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    double shift = 0.0, apart[2], worst = 0.0;
+    unsigned int i, scene = 0, cuts, seen[2] = { 0, 0 };
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    for (i = 0; i < 60; i++)
+    {
+        if (i == 10) record_shots( 1 );
+        if (i > 10 && i % 12 == 0) scene = !scene;
+        CHECK( program_frame( &p, fg, scene, shift ) );
+        shift += 6.0;
+    }
+    record_shots( 0 );
+    pthread_mutex_lock( &fg->lock );
+    cuts = fg->stats.cuts;
+    pthread_mutex_unlock( &fg->lock );
+    show_report();
+    for (i = 0; i < screen.shot_count; i++)
+    {
+        if (!screen.shots[i].fresh) continue;
+        scene_where( screen.shots[i].pixels, screen.width, 0, 0.0, shift, &apart[0] );
+        scene_where( screen.shots[i].pixels, screen.width, 1, 0.0, shift, &apart[1] );
+        scene = apart[1] < apart[0];
+        seen[scene]++;
+        if (apart[scene] > worst) worst = apart[scene];
+        if (verbose > 1) printf( "        shot %3u: %5.1f off the one, %5.1f the other\n", i, apart[0], apart[1] );
+    }
+    expect( cuts == 4, "%u cuts seen of 4", cuts );
+    expect( seen[0] > 10 && seen[1] > 10, "both scenes shown, %u and %u times", seen[0], seen[1] );
+    expect( worst < 14.0, "a picture is one or the other, %.1f of 255 off at most", worst );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* What is drawn over the frames, as the keyboard and the menus are. */
+static struct { VkCommandBuffer cmd[3]; VkSemaphore drawn[3]; VkFence fence[3]; int used[3]; VkBuffer buffer;
+                VkDeviceMemory memory; unsigned int count; struct wine_nx_framegen_device *dev; } over;
+
+static VkSemaphore draw_over( void *context, VkQueue to, uint32_t image, VkSemaphore wait )
+{
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkBufferImageCopy copy = whole_copy( 16, 16 );
+    VkCommandBuffer cmd = over.cmd[image];
+
+    if (context != &screen || to != queue) expect( 0, "what is drawn over gets its context and queue" );
+    if (over.used[image])
+    {
+        CHECK( real.WaitForFences( device, 1, &over.fence[image], VK_TRUE, UINT64_MAX ) );
+        CHECK( real.ResetFences( device, 1, &over.fence[image] ) );
+    }
+    over.used[image] = 1;
+    over.count++;
+    copy.imageOffset.x = copy.imageOffset.y = 8;
+    wine_nx_framegen_device_lock( over.dev );
+    pthread_mutex_lock( &queue_lock );
+    cmd_begin( cmd );
+    layout_change( cmd, screen.images[image].image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT );
+    test.CmdCopyBufferToImage( cmd, over.buffer, screen.images[image].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy );
+    layout_change( cmd, screen.images[image].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+    CHECK( real.EndCommandBuffer( cmd ) );
+    info.waitSemaphoreCount = info.commandBufferCount = info.signalSemaphoreCount = 1;
+    info.pWaitSemaphores = &wait;
+    info.pWaitDstStageMask = &stage;
+    info.pCommandBuffers = &cmd;
+    info.pSignalSemaphores = &over.drawn[image];
+    CHECK( real.QueueSubmit( to, 1, &info, over.fence[image] ) );
+    pthread_mutex_unlock( &queue_lock );
+    wine_nx_framegen_device_unlock( over.dev );
+    return over.drawn[image];
+}
+
+/* A screen twice as large, the picture through win32u's scalers, and something
+ * drawn over: 0 FSR, 1 the plain one. */
+static void scaled( int plain )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps;
+    struct run how = { .speed = 8.0, .turns = 1 };
+    unsigned int i, white = 0, fresh = 0;
+    void *mapped;
+
+    screen_open( 2 * WIDTH, 2 * HEIGHT );
+    program_open( &p );
+    memset( &over, 0, sizeof(over) );
+    over.dev = dev = fg_device();
+    mapped = staging_make( 4 * 16 * 16, &over.buffer, &over.memory );
+    memset( mapped, 0xff, 4 * 16 * 16 );
+    for (i = 0; i < 3; i++)
+    {
+        over.cmd[i] = cmd_make( pool );
+        over.drawn[i] = semaphore_make();
+        over.fence[i] = fence_make();
+    }
+    info = fg_info();
+    info.format = plain ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_SRGB;
+    info.overlay = draw_over;
+    info.scale_push[2] = 2 * WIDTH;
+    info.scale_push[3] = 2 * HEIGHT;
+    info.scale_push[4] = WIDTH;
+    info.scale_push[5] = HEIGHT;
+    if (plain)
+    {
+#ifdef HAVE_BLIT
+        info.scale_code[0] = blit_comp_spv;
+        info.scale_size[0] = sizeof(blit_comp_spv);
+        info.scale_linear = info.scale_border = 1;
+#endif
+    }
+    else
+    {
+        info.scale_code[0] = easu_comp_spv;
+        info.scale_size[0] = sizeof(easu_comp_spv);
+        info.scale_code[1] = rcas_comp_spv;
+        info.scale_size[1] = sizeof(rcas_comp_spv);
+        info.scale_push[6] = exp2f( -2.0f * (1.0f - 0.2f) );
+    }
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    show_report();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 20 ) );
+    record_shots( 0 );
+    show_report();
+    if (plain)
+        /* The program drew blue where this one has red. */
+        for (i = 0; i < screen.shot_count; i++)
+        {
+            unsigned int k;
+
+            for (k = 0; k < 16 * WIDTH * HEIGHT; k += 4)
+            {
+                unsigned char red = screen.shots[i].pixels[k];
+
+                screen.shots[i].pixels[k] = screen.shots[i].pixels[k + 2];
+                screen.shots[i].pixels[k + 2] = red;
+            }
+        }
+    steps = measure( 60.0, how.shift, 4.0 );
+    for (i = 0; i < screen.shot_count; i++)
+    {
+        const unsigned char *in = screen.shots[i].pixels + 4 * (16 * screen.width + 16);
+
+        fresh += screen.shots[i].fresh;
+        white += screen.shots[i].fresh && in[0] == 255 && in[1] == 255 && in[2] == 255;
+    }
+    expect( steps.count > 30 && fabs( steps.mean - 4.0 ) < 0.3, "the scene moves %.2f a refresh, half of the 8 a frame",
+            steps.mean );
+    expect( steps.off < 18.0, "%.0f%% of the refreshes are off that", steps.off );
+    expect( steps.apart < 14.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    expect( fresh && white == fresh, "what goes over them is in %u of %u", white, fresh );
+    wine_nx_framegen_destroy( fg );
+    pthread_mutex_lock( &queue_lock );
+    CHECK( test.DeviceWaitIdle( device ) );
+    pthread_mutex_unlock( &queue_lock );
+    for (i = 0; i < 3; i++)
+    {
+        real.DestroySemaphore( device, over.drawn[i], NULL );
+        real.DestroyFence( device, over.fence[i], NULL );
+    }
+    real.DestroyBuffer( device, over.buffer, NULL );
+    real.FreeMemory( device, over.memory, NULL );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+static void test_scaled_fsr( void ) { scaled( 0 ); }
+#ifdef HAVE_BLIT
+static void test_scaled_plain( void ) { scaled( 1 ); }
+#endif
+
+struct waiter { struct wine_nx_framegen *fg; VkSemaphore semaphore; VkResult res; double took; };
+
+static void *wait_for_image( void *arg )
+{
+    struct waiter *waiter = arg;
+    double begun = wine_nx_framegen_now();
+    uint32_t image;
+
+    waiter->res = wine_nx_framegen_acquire( waiter->fg, UINT64_MAX, waiter->semaphore, VK_NULL_HANDLE, &image );
+    waiter->took = wine_nx_framegen_now() - begun;
+    return NULL;
+}
+
+/* The calls one by one, a swapchain in another's place, and the end. */
+static void test_calls( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg, *next;
+    struct program p;
+    struct run how = { .speed = 8.0 };
+    struct waiter waiter;
+    pthread_t thread;
+    VkFence fence;
+    VkSemaphore semaphores[FG_IMAGES + 1];
+    VkImage images[FG_IMAGES];
+    uint32_t image, taken[FG_IMAGES], count, i;
+    double begun;
+    VkResult res;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    fence = fence_make();
+    for (i = 0; i <= FG_IMAGES; i++) semaphores[i] = semaphore_make();
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_ADAPTIVE );
+    count = wine_nx_framegen_images( fg, images );
+    expect( count == 7 && wine_nx_framegen_images( fg, NULL ) == 7, "%u images for a program that asks for 3", count );
+    for (i = 0; i < count; i++)
+        expect( images[i] && !wine_nx_framegen_acquire( fg, 0, semaphores[i], i ? VK_NULL_HANDLE : fence, &taken[i] ) &&
+                taken[i] == i, "image %u at once", i );
+    CHECK( real.WaitForFences( device, 1, &fence, VK_TRUE, 1000000000ull ) );
+    begun = wine_nx_framegen_now();
+    res = wine_nx_framegen_acquire( fg, 0, semaphores[count], VK_NULL_HANDLE, &image );
+    expect( res == VK_NOT_READY && wine_nx_framegen_now() - begun < 20.0, "none left: %d", res );
+    begun = wine_nx_framegen_now();
+    res = wine_nx_framegen_acquire( fg, 30000000, semaphores[count], VK_NULL_HANDLE, &image );
+    begun = wine_nx_framegen_now() - begun;
+    expect( res == VK_TIMEOUT && begun > 28.0 && begun < 150.0, "nor in 30 ms: %d after %.0f", res, begun );
+    /* one given back is there for who waits */
+    waiter.fg = fg;
+    waiter.semaphore = semaphores[count];
+    pthread_create( &thread, NULL, wait_for_image, &waiter );
+    sleep_for( 50.0 );
+    wine_nx_framegen_release( fg, 1, &taken[2] );
+    pthread_join( thread, NULL );
+    expect( !waiter.res && waiter.took > 40.0 && waiter.took < 150.0, "one given back: %d after %.0f ms", waiter.res, waiter.took );
+    /* the swapchain another takes the place of: who waits in it hears of it */
+    waiter.semaphore = VK_NULL_HANDLE;
+    pthread_create( &thread, NULL, wait_for_image, &waiter );
+    sleep_for( 50.0 );
+    wine_nx_framegen_halt( fg );
+    pthread_join( thread, NULL );
+    expect( waiter.res == VK_ERROR_OUT_OF_DATE_KHR, "out of date: %d after %.0f ms", waiter.res, waiter.took );
+    next = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( real.ResetFences( device, 1, &fence ) );
+    res = wine_nx_framegen_present( fg, queue, 0, 1, &semaphores[0], fence );
+    expect( res == VK_ERROR_OUT_OF_DATE_KHR, "a present to the old one: %d", res );
+    CHECK( real.WaitForFences( device, 1, &fence, VK_TRUE, 1000000000ull ) );
+    wine_nx_framegen_destroy( fg );
+    CHECK( program_run( &p, next, &how, 12 ) );
+    expect( screen.presents > 10, "%u pictures from the one after it", screen.presents );
+
+    /* The screen refuses: the program is told, and its fence still signalled. */
+    pthread_mutex_lock( &screen.lock );
+    screen.fail_after = 3;
+    screen.fail_with = VK_ERROR_OUT_OF_DATE_KHR;
+    pthread_mutex_unlock( &screen.lock );
+    for (i = 0; i < 40 && !(res = program_run( &p, next, &how, 1 )); i++) {}
+    expect( res == VK_ERROR_OUT_OF_DATE_KHR && i < 12, "refused by the screen: %d after %u frames", res, i );
+    expect( !dev->refused, "which is not frame generation's fault" );
+    wine_nx_framegen_destroy( next );
+    program_close( &p );
+    screen_close();
+
+    /* Vulkan refuses three times over: the device does without. */
+    screen_open( WIDTH, HEIGHT );
+    for (i = 0; i < FG_REFUSED; i++)
+    {
+        program_open( &p );
+        info = fg_info();
+        screen.fail_after = 2;
+        screen.fail_with = VK_ERROR_DEVICE_LOST;
+        fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+        for (count = 0; count < 40 && !(res = program_run( &p, fg, &how, 1 )); count++) {}
+        expect( res == VK_ERROR_OUT_OF_DATE_KHR && count < 12, "refused by Vulkan: %d after %u frames", res, count );
+        wine_nx_framegen_destroy( fg );
+        program_close( &p );
+        /* the image that was never presented */
+        pthread_mutex_lock( &screen.lock );
+        for (count = 0; count < 3; count++)
+            if (screen.images[count].state == SCREEN_ACQUIRED) screen.images[count].state = SCREEN_FREE;
+        pthread_mutex_unlock( &screen.lock );
+    }
+    res = wine_nx_framegen_create( dev, &info, &fg );
+    expect( res == VK_ERROR_FEATURE_NOT_PRESENT && !fg, "not again then: %d", res );
+    wine_nx_framegen_device_destroy( dev );
+
+    /* The end: the threads end though one that is gone holds the lock. */
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 6 ) );
+    pthread_mutex_lock( &fg->lock );
+    begun = wine_nx_framegen_now();
+    wine_nx_framegen_stop();
+    begun = wine_nx_framegen_now() - begun;
+    expect( fg->ended && !fg->started && begun < 1000.0, "its thread ends in %.0f ms", begun );
+    pthread_mutex_unlock( &fg->lock );
+    program_close( &p );
+    /* and the device goes with its swapchain still there */
+    wine_nx_framegen_device_destroy( dev );
+    expect( !live, "none left" );
+    pthread_mutex_lock( &queue_lock );
+    CHECK( test.DeviceWaitIdle( device ) );
+    pthread_mutex_unlock( &queue_lock );
+    for (i = 0; i <= FG_IMAGES; i++) real.DestroySemaphore( device, semaphores[i], NULL );
+    real.DestroyFence( device, fence, NULL );
+    screen_close();
+}
+
+/* ------------------------------------------------------------------------- */
+
+static VkBool32 VKAPI_CALL complain( VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT types,
+                                     const VkDebugUtilsMessengerCallbackDataEXT *data, void *arg )
+{
+    (void)types; (void)arg;
+    if (!(severity & (VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)))
+        return VK_FALSE;
+    if (complaints++ < 12) printf( "  WRONG %s: %s\n", testing, data->pMessage );
+    fflush( stdout );
+    return VK_FALSE;
+}
+
+static int vulkan_open( void )
+{
+    static const char *const layer = "VK_LAYER_KHRONOS_validation";
+    static const char *instance_extensions[2] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_EXTENSION_NAME };
+    static const char *device_extensions[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    static const VkValidationFeatureEnableEXT more[1] = { VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT };
+    VkValidationFeaturesEXT checks = { .sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT };
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
+    VkInstanceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkDebugUtilsMessengerCreateInfoEXT debug = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
+    VkDeviceQueueCreateInfo queues = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+    VkDeviceCreateInfo device_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    VkPhysicalDeviceFeatures features = { 0 }, has;
+    VkPhysicalDeviceProperties properties;
+    VkLayerProperties layers[64];
+    PFN_vkCreateInstance create;
+    PFN_vkEnumerateInstanceLayerProperties list;
+    PFN_vkCreateDebugUtilsMessengerEXT create_messenger;
+    uint32_t count = 64, i, validated = 0;
+    float priority = 1.0f;
+    pthread_mutexattr_t attr;
+    void *library = dlopen( "libvulkan.so.1", RTLD_NOW );
+
+    if (!library || !(instance_proc = (PFN_vkGetInstanceProcAddr)dlsym( library, "vkGetInstanceProcAddr" ))) return 0;
+    list = (PFN_vkEnumerateInstanceLayerProperties)instance_proc( NULL, "vkEnumerateInstanceLayerProperties" );
+    create = (PFN_vkCreateInstance)instance_proc( NULL, "vkCreateInstance" );
+    if (list && list( &count, layers ) >= 0)
+        for (i = 0; i < count; i++) validated |= !strcmp( layers[i].layerName, layer );
+    if (getenv( "FRAMEGEN_NO_VALIDATION" )) validated = 0;
+    app.apiVersion = VK_API_VERSION_1_1;
+    info.pApplicationInfo = &app;
+    info.enabledExtensionCount = validated ? 2 : 1;
+    info.ppEnabledExtensionNames = instance_extensions;
+    info.enabledLayerCount = validated;
+    info.ppEnabledLayerNames = &layer;
+    checks.enabledValidationFeatureCount = 1;
+    checks.pEnabledValidationFeatures = more;
+    if (validated) info.pNext = &checks;
+    if (create( &info, NULL, &instance )) return 0;
+#define F(name) test.name = (PFN_vk##name)instance_proc( instance, "vk" #name );
+    TEST_INSTANCE_FUNCS(F)
+#undef F
+#define F(name) real.name = (PFN_vk##name)instance_proc( instance, "vk" #name );
+    FG_INSTANCE_FUNCS(F)
+#undef F
+    if (validated)
+    {
+        debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+        debug.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+        debug.pfnUserCallback = complain;
+        create_messenger = (PFN_vkCreateDebugUtilsMessengerEXT)instance_proc( instance, "vkCreateDebugUtilsMessengerEXT" );
+        CHECK( create_messenger( instance, &debug, NULL, &messenger ) );
+    }
+    count = 1;
+    if (test.EnumeratePhysicalDevices( instance, &count, &physical ) < 0 || !count) return 0;
+    real.GetPhysicalDeviceMemoryProperties( physical, &memory );
+    real.GetPhysicalDeviceProperties( physical, &properties );
+    test.GetPhysicalDeviceFeatures( physical, &has );
+    features.shaderStorageImageWriteWithoutFormat = has.shaderStorageImageWriteWithoutFormat;
+    queues.queueFamilyIndex = family = 0;
+    queues.queueCount = 1;
+    queues.pQueuePriorities = &priority;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queues;
+    device_info.enabledExtensionCount = 1;
+    device_info.ppEnabledExtensionNames = device_extensions;
+    device_info.pEnabledFeatures = &features;
+    CHECK( test.CreateDevice( physical, &device_info, NULL, &device ) );
+#define F(name) test.name = (PFN_vk##name)test.GetDeviceProcAddr( device, "vk" #name );
+    TEST_DEVICE_FUNCS(F)
+#undef F
+#define F(name) real.name = (PFN_vk##name)test.GetDeviceProcAddr( device, "vk" #name );
+    FG_DEVICE_FUNCS(F)
+#undef F
+    test.GetDeviceQueue( device, family, 0, &queue );
+    pthread_mutexattr_init( &attr );
+    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+    pthread_mutex_init( &queue_lock, &attr );
+    printf( "frame generation on %s%s\n", properties.deviceName, validated ? ", with Khronos' validation" : "" );
+    return 1;
+}
+
+int main( int argc, char **argv )
+{
+    static const struct { const char *name; void (*test)( void ); } tests[] =
+    {
+        { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
+        { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "fsr", test_scaled_fsr },
+#ifdef HAVE_BLIT
+        { "plain", test_scaled_plain },
+#endif
+    };
+    PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;
+    unsigned int i;
+    int k, chosen = 0;
+
+    setvbuf( stdout, NULL, _IOLBF, 0 );
+    for (k = 1; k < argc; k++)
+        if (!strcmp( argv[k], "-v" )) verbose++;
+        else chosen = 1;
+    if (!vulkan_open())
+    {
+        printf( "no Vulkan here\n" );
+        return 1;
+    }
+    scenes_make();
+    for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
+    {
+        int had = failures + complaints, wanted = !chosen;
+
+        for (k = 1; k < argc; k++) wanted |= !strcmp( argv[k], tests[i].name );
+        if (!wanted) continue;
+        testing = tests[i].name;
+        if (verbose) printf( "%s\n", testing );
+        tests[i].test();
+        printf( "%-10s %s\n", testing, failures + complaints == had ? "ok" : "FAILED" );
+    }
+    test.DestroyDevice( device, NULL );
+    if (messenger)
+    {
+        destroy_messenger = (PFN_vkDestroyDebugUtilsMessengerEXT)instance_proc( instance, "vkDestroyDebugUtilsMessengerEXT" );
+        destroy_messenger( instance, messenger, NULL );
+    }
+    test.DestroyInstance( instance, NULL );
+    if (failures || complaints) printf( "%d wrong, %d complaints\n", failures, complaints );
+    return failures || complaints;
+}

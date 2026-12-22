@@ -2505,9 +2505,9 @@ static void fex_options_menu( struct launcher *l, struct program *p )
 
 /* Returns 1 when the program is to be started. */
 /* The sections of Game Settings, in the order they stand in the list. */
-/* Frame generation's section: LSFG-VK's rows for Vulkan, and with
- * mesa-switch's EGL, which presents from its swap hook, the OpenGL frame
- * generation's (gl_framegen.h, winnx_opengl.c). */
+/* Frame generation's section: with mesa-switch Autorun's own, for OpenGL
+ * (gl_framegen.h, winnx_opengl.c), Vulkan and Direct3D (framegen.c, vulkan.c),
+ * and LSFG-VK's rows. */
 #if defined(WINE_NX_LSFG) || defined(WINE_NX_MESA_SWITCH)
 #define LAUNCHER_FRAME_GENERATION
 #endif
@@ -2944,7 +2944,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                      "down about a second after the game slows and up a few seconds after it has room again, "
                      "seldom, as the screen is a little darker at a lower rate. Needs SaltyNX, the game started "
                      "from its HOME menu shortcut, and no target in FPSLocker (with one, FPSLocker's display sync "
-                     "sets the rate); off while OpenGL frame generation is on." );
+                     "sets the rate); off while frame generation is on." );
             row->kind = UI_ROW_SWITCH;
             row->on = p->settings.auto_refresh;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
@@ -3063,15 +3063,15 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled" );
 
 #ifdef WINE_NX_MESA_SWITCH
-        ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation",
-                 "Makes a frame between each two of an OpenGL game's from the motion between them, Autorun's own, "
-                 "and shows it a refresh ahead of the later one. Locked does so for every frame: the game runs at "
-                 "half the screen's rate (30, as FPSLocker's 30) and is shown at 60, evenly, low latency's turns "
-                 "two refreshes apart. "
-                 "Adaptive does so only while the game cannot keep up with the screen, below about 48 frames a "
-                 "second of its own, and shows its own frames as they come, with low latency, while it can. "
-                 "Costs the GPU a few milliseconds a frame and adds about one refresh of latency while frames are "
-                 "made. VSync stays on. Needs no Lossless.dll; Carafe's menu changes it as the game runs." );
+        ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "Frame generation",
+                 "Makes frames between the game's own from the motion between them, for OpenGL, Vulkan and Direct3D "
+                 "games. Adaptive does so while the game is slower than the screen, below about 48 frames a second: "
+                 "a Vulkan or Direct3D game at 35 is shown at 60, every refresh a picture of its own moment, and an "
+                 "OpenGL game is held to 30 and shown at 60. A game that keeps up is shown as it is. Locked holds "
+                 "the game to half the screen's rate (30) all the time, for the most even picture. Costs the GPU a "
+                 "few milliseconds a frame and adds up to one of the game's frames of latency. Autorun's own: needs "
+                 "no Lossless.dll, and LSFG-VK goes before it for Vulkan and Direct3D when both are on. Carafe's "
+                 "menu changes it as the game runs, for Vulkan and Direct3D if the game was started with it on." );
         row->kind = UI_ROW_DROPDOWN;
         snprintf( row->value, sizeof(row->value), "%s", launcher_gl_framegen_labels[p->settings.gl_framegen] );
         row->choices = LAUNCHER_GL_FRAMEGEN_COUNT;

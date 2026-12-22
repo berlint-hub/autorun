@@ -66,8 +66,12 @@ extern void wine_nx_audio_profile_choose(const char* value) __attribute__((weak)
 extern int wine_nx_low_latency __attribute__((weak));
 /* Automatic refresh rate (saltynx.c): read ten times a second. */
 extern int wine_nx_auto_refresh __attribute__((weak));
-/* OpenGL frame generation (winnx_opengl.c): read at each frame of the screen. */
+/* Frame generation, for OpenGL (winnx_opengl.c), Vulkan and Direct3D
+ * (framegen.c): read at each frame. */
 extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));
+extern void wine_nx_framegen_configure(int mode) __attribute__((weak));
+extern int wine_nx_framegen_active(void) __attribute__((weak));
+extern unsigned int wine_nx_vk_presents __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
 
 static pthread_mutex_t g_tick_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1881,17 +1885,24 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
         }
         note("[CARAFE] settings menu: automatic refresh rate %s while the game runs", on ? "on" : "off");
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
-        /* The next frame of the screen follows it; "-" is off, "1" locked. */
+        /* The next frame of the screen follows it; "-" is off, "1" locked. A
+         * Vulkan or Direct3D program that began with it off, whose device was
+         * made without what it needs, has it from its next start. */
         const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
         int mode = strcmp(val, "1") == 0 ? 1 : strcasecmp(val, "adaptive") == 0 ? 2 : 0;
+        bool later = mode && &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
+            && !(wine_nx_framegen_active != NULL && wine_nx_framegen_active());
         applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
         removeChange(CarafeFileProgram, setting->key);
         carafeSaveChanges();
         if (wine_nx_gl_framegen_configure != NULL) {
             wine_nx_gl_framegen_configure(mode);
         }
-        note("[CARAFE] settings menu: OpenGL frame generation %s while the game runs",
-             mode == 2 ? "adaptive" : mode ? "locked" : "off");
+        if (wine_nx_framegen_configure != NULL) {
+            wine_nx_framegen_configure(mode);
+        }
+        note("[CARAFE] settings menu: frame generation %s while the game runs%s",
+             mode == 2 ? "adaptive" : mode ? "locked" : "off", later ? ", for this one from its next start" : "");
     }
 }
 

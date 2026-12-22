@@ -1,0 +1,31 @@
+/* Each patch tries its neighbours' motions, carried on to here, and betters the best of them. */
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(binding = 0) uniform sampler2D here;
+layout(binding = 1) uniform sampler2D there;
+layout(binding = 2) uniform sampler2D found;
+layout(binding = 3) uniform sampler2D found_grow;
+layout(binding = 8, rgba16f) uniform writeonly image2D result;
+layout(binding = 9, rgba16f) uniform writeonly image2D result_grow;
+PARAMS { vec2 size; vec2 frame; vec2 cells; float scale; };
+#include "patch.glsl"
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), last = ivec2(cells) - 1;
+    if (any(greaterThan(at, last))) return;
+    load(at);
+    vec2 own = texelFetch(found, at, 0).rg, best = own; vec4 best_grow = vec4(0.0); fit f; f.e = UNKNOWN; f.step_ = vec2(0.0); f.n = 0.0; float least = 1e9;
+    for (int i = 0; i < 9; i++)
+    {
+        int k = i == 0 ? 4 : i < 5 ? i - 1 : i;     /* its own first */
+        ivec2 q = clamp(at + ivec2(k % 3, k / 3) - 1, ivec2(0), last);
+        if (i > 0 && q == at) continue;
+        vec4 g = texelFetch(found_grow, q, 0); vec2 v = carry(texelFetch(found, q, 0).rg, g, vec2(at - q) * 4.0 * scale);
+        fit h = measure(v, g); float s = min(h.e, WORST) + 0.01 * min(length(v - own) / scale, 4.0);
+        if (s < least) { least = s; best = v; best_grow = g; f = h; }
+    }
+    vec2 start = best;
+    better(best, best_grow, f);
+    if (f.e > WORST) best = start;
+    imageStore(result, at, vec4(best, f.e, f.n));
+    imageStore(result_grow, at, best_grow);
+}

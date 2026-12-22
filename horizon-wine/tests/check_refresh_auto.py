@@ -3,7 +3,7 @@
 for the panel's rate (source/saltynx.c), what it learns the game's own time for
 a frame from (win32u's OpenGL swap, low latency for Direct3D's present), the
 panel's lowest rate by the console's model, when it stands aside (docked,
-FPSLocker's target, OpenGL frame generation) and puts the panel back, and the
+FPSLocker's target, frame generation) and puts the panel back, and the
 program's setting in the launcher, the runtime and Carafe's menu. What it
 decides is tests/refresh_auto.c's."""
 import re
@@ -46,12 +46,13 @@ assert '#define REFRESH_AUTO_STEP          5' in header and '#define REFRESH_AUT
 assert '#include <switch.h>' not in header  # runs on a computer
 
 # The bridge: the setting read ten times a second; in handheld mode, without
-# FPSLocker's target and without OpenGL frame generation, the rate it decides
+# FPSLocker's target and without frame generation, the rate it decides
 # is what SaltyNX is asked for, the same way display sync's is.
 assert '#include "refresh_auto.h"' in bridge
 assert '\nint wine_nx_auto_refresh;\n' in bridge
 assert 'extern unsigned int wine_nx_gl_frame_work_us __attribute__((weak));' in bridge
 assert 'extern int wine_nx_gl_framegen __attribute__((weak));' in bridge
+assert 'extern int wine_nx_framegen_active( void ) __attribute__((weak));' in bridge
 assert 'extern unsigned int wine_nx_low_latency_work_us( void ) __attribute__((weak));' in bridge
 lowest = body(bridge, 'static int panel_lowest( void )')
 assert 'setsysInitialize()' in lowest and 'setsysExit();' in lowest
@@ -61,6 +62,10 @@ assert 'refresh_auto_init( &automatic, panel_lowest() );' in main
 assert main.index('refresh_auto_init( &automatic, panel_lowest() );') < main.index('while (!__atomic_load_n( &bridge_stop')
 assert 'automatic_wanted = __atomic_load_n( &wine_nx_auto_refresh, __ATOMIC_RELAXED );' in main
 assert 'if (automatic_wanted && !docked && !target && !framegen)' in main
+# Frame generation on, but not for this Vulkan program's swapchain, is no reason.
+assert main.index('framegen = &wine_nx_gl_framegen ?') < \
+       main.index('if (vk[slot] != vk[oldest] && !(wine_nx_framegen_active && wine_nx_framegen_active())) framegen = 0;') < \
+       main.index('if (automatic_wanted && !docked && !target && !framegen)')
 on = main[main.index('if (automatic_wanted && !docked && !target && !framegen)'):]
 on = on[:on.index('\n            else\n')]
 # The game's own time: OpenGL's (and wined3d's) while it swapped in the last
@@ -127,5 +132,5 @@ assert '"$RUNNER_TEMP/refresh_auto"' in workflow and 'check_refresh_auto' in wor
 assert 'tests/refresh_auto.c' in console and 'tests/check_refresh_auto.py' in console
 
 print('automatic refresh rate: the bridge asks SaltyNX for the rate the game keeps up with, in handheld mode, '
-      'without FPSLocker\'s target or OpenGL frame generation; the game\'s own time from OpenGL and low latency; '
+      'without FPSLocker\'s target or frame generation; the game\'s own time from OpenGL and low latency; '
       '45 or 40 Hz by the model; the panel back to 60; the setting in the launcher, the runtime and Carafe\'s menu')

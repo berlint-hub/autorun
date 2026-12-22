@@ -87,6 +87,9 @@ struct swapchain {
     BOOL nx_loupe_usable;
     struct nx_loupe_overlay *nx_loupe;
 };
+/* Without frame generation, which has a queue of its own (win32u's). */
+static void nx_overlay_wait_idle(struct vulkan_device *device, struct swapchain *swapchain)
+{ (void)swapchain; device->p_vkDeviceWaitIdle(device->host.device); }
 static struct swapchain chain;
 static struct swapchain *swapchain_from_handle(VkSwapchainKHR handle)
 { assert(handle == H(VkSwapchainKHR, 0x50)); return &chain; }

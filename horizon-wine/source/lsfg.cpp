@@ -234,6 +234,11 @@ extern "C" void wine_nx_lsfg_configure(int active, int perf, int flow)
     std::fclose(file);
 }
 
+extern "C" int wine_nx_lsfg_wanted(void)
+{
+    return enabled;
+}
+
 extern "C" void wine_nx_lsfg_device_features(VkInstance instance, VkPhysicalDevice physical,
                                              VkPhysicalDeviceFeatures *features)
 {

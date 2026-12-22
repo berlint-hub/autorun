@@ -1,0 +1,34 @@
+/* How the motion changes from patch to patch: the plane through this one and those of its neighbours that go with it. */
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(binding = 0) uniform sampler2D found;
+layout(binding = 1) uniform sampler2D found_grow;
+layout(binding = 8, rgba16f) uniform writeonly image2D result;
+PARAMS { vec2 cells; float scale; };
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), last = ivec2(cells) - 1;
+    if (any(greaterThan(at, last))) return;
+    vec4 own = texelFetch(found, at, 0), grow = texelFetch(found_grow, at, 0);
+    float cell = 4.0 * scale; const float KEEP = 0.05;
+    for (int turn = 0; turn < 2; turn++)
+    {
+        /* least squares of v(q) - v(p) = grow (q - p) + c, held a little to what it was; the second time without those that stood out */
+        float s1 = 0.0; vec2 s = vec2(0.0), sv = vec2(0.0), xv = vec2(0.0), yv = vec2(0.0); vec3 ss = vec3(0.0);
+        for (int i = 0; i < 9; i++)
+        {
+            ivec2 o = ivec2(i % 3, i / 3) - 1, q = at + o, c = clamp(q, ivec2(0), last);
+            vec4 f = texelFetch(found, c, 0); vec2 p = vec2(o), d = f.rg - own.rg, left = (d - (grow.xy * p.x + grow.zw * p.y) * cell) / (3.0 * scale);
+            float w = f.a / (0.05 + f.b * f.b), l = dot(left, left); w = mix(0.0, w / (1.0 + l * l), all(equal(q, c)));
+            s1 += w; s += w * p; ss += w * p.xxy * p.xyy; sv += w * d; xv += w * p.x * d; yv += w * p.y * d;
+        }
+        if (s1 < 1e-3) break;
+        float i = 1.0 / s1; s *= i; sv *= i; ss = ss * i - s.xxy * s.xyy + vec3(KEEP, 0.0, KEEP);
+        xv = xv * i - s.x * sv + KEEP * grow.xy * cell; yv = yv * i - s.y * sv + KEEP * grow.zw * cell;
+        float det = ss.x * ss.z - ss.y * ss.y;
+        if (det < 1e-6) break;
+        grow = vec4(ss.z * xv - ss.y * yv, ss.x * yv - ss.y * xv) / (det * cell);
+    }
+    float most = max(length(grow.xy), length(grow.zw));
+    if (most > 0.9) grow *= 0.9 / most;
+    imageStore(result, at, grow);
+}

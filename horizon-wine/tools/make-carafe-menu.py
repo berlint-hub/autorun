@@ -504,18 +504,17 @@ def build_menu(horizon_wine: Path) -> str:
         "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, from 45 Hz on "
         "an OLED (40 Hz on the other models) to 60 Hz, so each frame is shown for one refresh. Changes seldom, as "
         "the screen is a little darker at a lower rate. Needs SaltyNX and no target in FPSLocker; off while "
-        "OpenGL frame generation is on. Takes effect immediately.",
+        "frame generation is on. Takes effect immediately.",
         [("-", "Disabled"), ("1", "Enabled")],
         unset="0",
     )
     emit_setting(
         lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",
-        "OpenGL frame generation",
-        "Makes a frame between each two of an OpenGL game's from the motion between them and shows it a refresh "
-        "ahead. Locked: for every frame, the game at 30 shown at 60, with low latency. Adaptive: only while the "
-        "game cannot keep up with the screen, its own frames as they come otherwise. Costs the GPU a few "
-        "milliseconds a frame and adds about one refresh of latency while frames are made. Takes effect "
-        "immediately.",
+        "Frame generation",
+        "Makes frames between the game's own, for OpenGL, Vulkan and Direct3D. Adaptive: while the game is slower "
+        "than the screen, 35 frames a second shown as 60. Locked: the game held to 30 and shown as 60, the most "
+        "even picture. Adds up to one frame of latency. A Vulkan or Direct3D game that started with it off has it "
+        "from its next start.",
         [("-", "Disabled"), ("1", "2x, locked (30 to 60)"), ("adaptive", "Adaptive")],
         unset="0",
     )

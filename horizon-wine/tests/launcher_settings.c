@@ -567,7 +567,7 @@ static void test_settings( const char *dir )
     assert( settings.auto_refresh == 1 );
     settings.auto_refresh = 0;
 
-    /* OpenGL frame generation: off unless the file says 1, written only on. */
+    /* Frame generation: off unless the file says 1 or adaptive, written only on. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
     assert( settings.gl_framegen == 0 );
