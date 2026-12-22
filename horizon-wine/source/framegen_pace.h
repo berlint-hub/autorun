@@ -18,7 +18,8 @@
  *   that. The moments it is handed over are evened with a phase-locked loop
  *   (framegen_pace_frame): the interval it expects, moved by part of what it
  *   was wrong by. A frame off by more than half an interval was late in the
- *   game's world too, and keeps its own time.
+ *   game's world too, and keeps its own time. Three in a row late, or early,
+ *   by a good part of one, and it is the game's pace that changed.
  * - The clock. The moment of the game's world a refresh shows runs on by a
  *   refresh each time, as real time does (framegen_pace_refresh). It is as
  *   far behind as the later frame of the pair needs to be there: each frame
@@ -45,8 +46,10 @@
 #include <string.h>
 
 #define FRAMEGEN_PACE_PHASE     0.6     /* of what a frame was off by, how much its stamp follows */
-#define FRAMEGEN_PACE_RATE      0.06    /* and the interval */
+#define FRAMEGEN_PACE_RATE      0.06    /* and the interval, once it is known: the first frames weigh more */
 #define FRAMEGEN_PACE_LATE      0.5     /* of an interval: off by more, a frame was late in the game's world too */
+#define FRAMEGEN_PACE_ASIDE     0.2     /* off by more than this part, */
+#define FRAMEGEN_PACE_ASTRAY    3       /* so many in a row the same way, and the interval is another */
 #define FRAMEGEN_PACE_BREAK     250.0   /* no frame for this long: a load, begin anew */
 #define FRAMEGEN_PACE_SHORTEST  4.0     /* an interval, at least */
 #define FRAMEGEN_PACE_FRAMES    32      /* the frames whose ages count */
@@ -61,7 +64,9 @@
 #define FRAMEGEN_PACE_ON        1.25    /* frames are made from this many refreshes a frame on, */
 #define FRAMEGEN_PACE_OFF       1.1     /* until this few */
 #define FRAMEGEN_PACE_EVEN      0.012   /* a whole number of refreshes a frame, give or take this part, */
-#define FRAMEGEN_PACE_SETTLED   24      /* for this many frames */
+#define FRAMEGEN_PACE_SETTLED   24      /* for this many frames, */
+#define FRAMEGEN_PACE_HELD      0.02    /* or this part at once, when it is the number the game is held to, */
+#define FRAMEGEN_PACE_LEAVE     0.04    /* until it is this far off */
 #define FRAMEGEN_PACE_STEPS     4       /* refreshes a frame at most, for that */
 
 struct framegen_pace
@@ -71,6 +76,10 @@ struct framegen_pace
     double stamp;           /* and its moment */
     double interval;        /* between two, evened; 0 while unknown */
     unsigned int frames;    /* since it began anew */
+    unsigned int known;     /* the frames the interval is from */
+    unsigned int astray;    /* in a row aside from when they were expected, */
+    int way;                /* late (1) or early (-1), */
+    double from;            /* and when the one before those was handed over */
     unsigned int even;      /* in a row a whole number of refreshes apart */
     unsigned int steps;     /* that number */
     /* the screen's refreshes */
@@ -93,11 +102,12 @@ static inline void framegen_pace_restart( struct framegen_pace *p )
 /* A frame was handed over at that time: its moment. */
 static inline double framegen_pace_frame( struct framegen_pace *p, double at )
 {
-    double since = at - p->at, off;
+    double since = at - p->at, off, far, rate;
+    int way;
 
     if (!p->frames || since > FRAMEGEN_PACE_BREAK || since < 0.0)
     {
-        p->frames = 0;
+        p->frames = p->astray = 0;
         p->interval = 0.0;
         p->stamp = at;
     }
@@ -105,20 +115,36 @@ static inline double framegen_pace_frame( struct framegen_pace *p, double at )
     {
         p->interval = since < FRAMEGEN_PACE_SHORTEST ? FRAMEGEN_PACE_SHORTEST : since;
         p->stamp += p->interval;
+        p->known = 1;
     }
     else
     {
         off = at - (p->stamp + p->interval);
-        if (off > FRAMEGEN_PACE_LATE * p->interval || off < -FRAMEGEN_PACE_LATE * p->interval)
-        {
-            /* Never back past the frame before. */
-            p->stamp = at > p->stamp + 1.0 ? at : p->stamp + 1.0;
-            p->interval += 0.1 * ((since < 2.0 * p->interval ? since : 2.0 * p->interval) - p->interval);
-        }
+        way = off > 0.0 ? 1 : -1;
+        far = way * off / p->interval;
+        if (far < FRAMEGEN_PACE_ASIDE) p->astray = 0;
+        else if (p->astray && way == p->way) p->astray++;
         else
         {
-            p->stamp += p->interval + FRAMEGEN_PACE_PHASE * off;
-            p->interval += FRAMEGEN_PACE_RATE * off;
+            p->astray = 1;
+            p->way = way;
+            p->from = p->at;
+        }
+        /* Never back past the frame before. */
+        if (far > FRAMEGEN_PACE_LATE) p->stamp = at > p->stamp + 1.0 ? at : p->stamp + 1.0;
+        else p->stamp += p->interval + FRAMEGEN_PACE_PHASE * off;
+        if (p->astray == FRAMEGEN_PACE_ASTRAY)
+        {
+            p->interval = (at - p->from) / p->astray;
+            p->known = p->astray;
+            p->astray = 0;
+        }
+        else if (far > FRAMEGEN_PACE_LATE)
+            p->interval += 0.1 * ((since < 2.0 * p->interval ? since : 2.0 * p->interval) - p->interval);
+        else
+        {
+            rate = 1.0 / ++p->known;
+            p->interval += (rate > FRAMEGEN_PACE_RATE ? rate : FRAMEGEN_PACE_RATE) * off;
         }
         if (p->interval < FRAMEGEN_PACE_SHORTEST) p->interval = FRAMEGEN_PACE_SHORTEST;
     }
@@ -197,15 +223,18 @@ static inline double framegen_pace_refresh( struct framegen_pace *p, double vsyn
 }
 
 /* The refreshes a frame takes, for a program whose frames have kept to a whole
- * number of them, 0 for any other. Asked once a frame. */
-static inline unsigned int framegen_pace_steps( struct framegen_pace *p, double period )
+ * number of them, 0 for any other. held: how many it is held to, 0 when it is
+ * not. Asked once a frame. */
+static inline unsigned int framegen_pace_steps( struct framegen_pace *p, double period, unsigned int held )
 {
     unsigned int steps = (unsigned int)(p->interval / period + 0.5);
-    double off = p->interval - steps * period;
+    double off = p->interval - steps * period, within = FRAMEGEN_PACE_EVEN;
 
-    if (steps < 1 || steps > FRAMEGEN_PACE_STEPS || steps != p->steps ||
-        off > FRAMEGEN_PACE_EVEN * p->interval || off < -FRAMEGEN_PACE_EVEN * p->interval)
-        p->even = 0;
+    if (off < 0.0) off = -off;
+    held = held > 1 && steps == held;
+    if (held) within = p->even == FRAMEGEN_PACE_SETTLED ? FRAMEGEN_PACE_LEAVE : FRAMEGEN_PACE_HELD;
+    if (steps < 1 || steps > FRAMEGEN_PACE_STEPS || steps != p->steps || off > within * p->interval) p->even = 0;
+    else if (held) p->even = FRAMEGEN_PACE_SETTLED;
     else if (p->even < FRAMEGEN_PACE_SETTLED) p->even++;
     p->steps = steps;
     return p->even == FRAMEGEN_PACE_SETTLED ? steps : 0;

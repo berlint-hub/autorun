@@ -249,6 +249,24 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"
           "$RUNNER_TEMP/gl_framegen"
 
+      - name: Frame generation for a Vulkan program
+        # All of source/framegen.c on Mesa's lavapipe, with Khronos' validation:
+        # a program that draws a moving scene, and a screen in memory whose
+        # every refresh is read back and measured. It runs in real time, so a
+        # runner that is busy for a moment gets another go.
+        run: |
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+          cd horizon-wine
+          { echo '#include <stdint.h>'
+            sed -n '/^const uint32_t blit_comp_spv\[\]/,/^};/p' ../dlls/win32u/vulkan.c | sed 's/^const/static const/'
+          } > "$RUNNER_TEMP/blit_comp_spv.h"
+          cc -std=gnu11 -Wall -Wextra -Werror -O2 -g -I "$RUNNER_TEMP" tests/framegen.c -ldl -lm -lpthread \
+            -o "$RUNNER_TEMP/framegen"
+          for try in 1 2 3; do
+            VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)" "$RUNNER_TEMP/framegen" -v && break
+            test "$try" != 3
+          done
+
       - name: Reports, thread waits and the orchestrator
         # Carafe's diagnostics (PORTING.md, stages 2 and 3): what the [WAITS],
         # [FEX], [FRAMES] and [LATENCY] lines say, what a thread creation at the limit counts, the

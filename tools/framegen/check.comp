@@ -1,0 +1,20 @@
+/* What a made frame is worth, for the log: how far it is from each of the two real ones, how far those are apart, and how
+ * bright it is. Every 8th pixel across and down, summed over the three colours, in 255ths. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D made;
+layout(binding = 1) uniform sampler2D earlier;
+layout(binding = 2) uniform sampler2D later;
+layout(std430, binding = 10) buffer sums { uint from_earlier; uint from_later; uint apart; uint light; };
+PARAMS { vec2 size; };
+uint levels(vec3 c) { return uint(dot(c, vec3(255.0)) + 0.5); }
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    at = at * 8 + 4;
+    vec3 m = texelFetch(made, at, 0).rgb, a = texelFetch(earlier, at, 0).rgb, b = texelFetch(later, at, 0).rgb;
+    atomicAdd(from_earlier, levels(abs(m - a)));
+    atomicAdd(from_later, levels(abs(m - b)));
+    atomicAdd(apart, levels(abs(a - b)));
+    atomicAdd(light, levels(m));
+}

@@ -90,7 +90,7 @@ static struct run play( enum game game, int made )
         {
             moment[known] = framegen_pace_frame( &pace, handed[known] );
             assert( !known || moment[known] > moment[known - 1] );
-            steps = framegen_pace_steps( &pace, PERIOD );
+            steps = framegen_pace_steps( &pace, PERIOD, 0 );
         }
         while (usable + 1 < known && ready[usable + 1] <= now) usable++;
         assert( known < FRAMES );
@@ -218,6 +218,43 @@ static void making(void)
     assert( framegen_pace_making( &pace, 1000.0 / 90.0 ) );
 }
 
+/* The interval is found again within a few frames of its change, and steps of
+ * whole refreshes with it for a program held to them. */
+static void settles(void)
+{
+    struct framegen_pace pace;
+    double at = 100.0, stamp = 0.0;
+    unsigned int i, steps = 0;
+
+    framegen_pace_restart( &pace );
+    /* The first two at once, as nothing holds the program yet. */
+    framegen_pace_frame( &pace, at );
+    framegen_pace_frame( &pace, at += 6.0 );
+    for (i = 0; i < 6; i++)
+    {
+        stamp = framegen_pace_frame( &pace, at += 2.0 * PERIOD );
+        steps = framegen_pace_steps( &pace, PERIOD, 2 );
+    }
+    assert( fabs( pace.interval - 2.0 * PERIOD ) < 0.3 && fabs( stamp - at ) < 0.3 && steps == 2 );
+    /* A few milliseconds early or late change nothing of that, */
+    for (i = 0; i < 400; i++)
+    {
+        at += 2.0 * PERIOD;
+        framegen_pace_frame( &pace, at + 2.5 * noise() );
+        assert( framegen_pace_steps( &pace, PERIOD, 2 ) == 2 );
+    }
+    /* a program too slow to be held is not one in whole steps, */
+    for (i = 0; i < 40; i++) framegen_pace_frame( &pace, at += 36.0 ), steps = framegen_pace_steps( &pace, PERIOD, 2 );
+    assert( !steps && fabs( pace.interval - 36.0 ) < 0.2 );
+    /* and from a menu at 60 a second into a race at 30 it takes as few. */
+    for (i = 0; i < 100; i++) framegen_pace_frame( &pace, at += PERIOD );
+    assert( fabs( pace.interval - PERIOD ) < 0.1 );
+    for (i = 0; i < 8; i++) framegen_pace_frame( &pace, at += 33.0 );
+    assert( fabs( pace.interval - 33.0 ) < 1.0 );
+    for (i = 0; i < 8; i++) framegen_pace_frame( &pace, at += PERIOD );
+    assert( fabs( pace.interval - PERIOD ) < 1.0 );
+}
+
 static void picks(void)
 {
     static const double stamps[4] = {100.0, 130.0, 160.0, 190.0};
@@ -242,6 +279,7 @@ int main(void)
     games();
     stops();
     making();
+    settles();
     puts( "what each refresh shows: ok" );
     return 0;
 }

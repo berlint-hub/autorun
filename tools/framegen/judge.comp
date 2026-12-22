@@ -1,8 +1,9 @@
-/* What the pair is worth, for the processor: how many patches could be told, how many of those fit nothing (a cut to
- * another scene), how many move at all. */
+/* What the pair is worth, for the processor: how many patches could be told and how many of those fit nothing; how many
+ * have a neighbour, to the right or below, that could be told too, and in how many of these pairs the two move quite
+ * differently. A cut to another scene has many of both: what fits by chance fits each patch elsewhere. */
 layout(local_size_x = 8, local_size_y = 4) in;
 layout(binding = 0) uniform sampler2D found;
-layout(std430, binding = 10) buffer verdict { uint known; uint bad; uint moving; uint far_; };
+layout(std430, binding = 10) buffer verdict { uint known; uint bad; uint pairs; uint rough; };
 PARAMS { vec2 cells; };
 void main()
 {
@@ -12,7 +13,12 @@ void main()
     if (f.a < 0.2) return;
     atomicAdd(known, 1u);
     if (f.b > 0.75) atomicAdd(bad, 1u);
-    float l = length(f.rg);
-    if (l > 0.5) atomicAdd(moving, 1u);
-    if (l > 8.0) atomicAdd(far_, 1u);
+    for (int i = 0; i < 2; i++)
+    {
+        ivec2 to = at + ivec2(1 - i, i);
+        vec4 g = texelFetch(found, min(to, ivec2(cells) - 1), 0);
+        if (any(greaterThanEqual(to, ivec2(cells))) || g.a < 0.2) continue;
+        atomicAdd(pairs, 1u);
+        if (distance(f.rg, g.rg) > 4.0 + 0.25 * max(length(f.rg), length(g.rg))) atomicAdd(rough, 1u);
+    }
 }
