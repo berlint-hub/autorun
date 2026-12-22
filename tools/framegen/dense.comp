@@ -20,7 +20,7 @@ void main()
         ivec2 o = ivec2(i & 1, i >> 1), q = clamp(k + o, ivec2(0), ivec2(cells) - 1);
         vec4 f = texelFetch(found, q, 0), g = texelFetch(found_grow, q, 0); vec2 away = p - (vec2(q) * 4.0 + 2.0) * scale, v = f.rg + g.xy * away.x + g.zw * away.y;
         vec2 e = p + v, b = textureLod(there, e * to_uv, 0.0).ra, near = mix(1.1 - part, part + 0.1, vec2(o));
-        float d = all(greaterThanEqual(e, vec2(0.0))) && all(lessThanEqual(e, frame)) ? abs(b.x - a.r) * (1.0 - a.a) * (1.0 - b.y) + 0.1 * max(a.a, b.y) : 0.1;
+        float d = mix(0.1, abs(b.x - a.r) * (1.0 - a.a) * (1.0 - b.y) + 0.1 * max(a.a, b.y), all(lessThanEqual(abs(e - 0.5 * frame), 0.5 * frame)));
         float w = near.x * near.y / max(d, 0.004);
         sum += w * v; ws += w; es += w * f.b;
     }
