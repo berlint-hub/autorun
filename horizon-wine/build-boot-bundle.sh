@@ -5,15 +5,15 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 horizon_wine="$root/horizon-wine"
 work="$horizon_wine/toolchains/boot-payloads"
 output="${1:-$work/bundle}"
-ams_rev=4e3f37038d9e82dde7054897213ab32b2ecf651f
+ams_rev=5a18bc2f00f87a53d229c65d8060e29eeff40b17
 libnx_rev=20cbcfd90567f7bf84df7725f27e345e2164fa6b
-hoc_rev=7960dd9be629c9ea8f99b26633cf3a3cfedbb34d
-ams="$work/atmosphere-1.12.2"
-hoc="$work/hoc-2.6.0"
-hoc_ams="$work/atmosphere-hoc-1.12.2-2.6.0"
-release="$work/atmosphere-1.12.2.zip"
+hoc_rev=a8e50a2728a80027fe1f29d04c76b7b4acbe4219
+ams="$work/atmosphere-1.12.3"
+hoc="$work/hoc-2.6.2"
+hoc_ams="$work/atmosphere-hoc-1.12.3-2.6.2"
+release="$work/atmosphere-1.12.3.zip"
 libnx="$work/libnx-20cbcfd"
-hoc_dist="$work/hoc-2.6.0.zip"
+hoc_dist="$work/hoc-2.6.2.zip"
 build=out/nintendo_nx_arm64_armv8a/release
 
 for tool in git make hactool python3 curl; do
@@ -28,10 +28,17 @@ if [ ! -d "$libnx/.git" ]; then
 fi
 [ "$(git -C "$libnx" rev-parse HEAD)" = "$libnx_rev" ] || { echo 'libnx revision mismatch' >&2; exit 1; }
 if [ ! -d "$ams/.git" ]; then
-    git clone --depth 1 --branch 1.12.2 https://github.com/Atmosphere-NX/Atmosphere.git "$ams"
+    # The commit its release archive names. The 1.12.3 tag is one behind it.
+    git init "$ams"
+    git -C "$ams" fetch --depth 1 https://github.com/Atmosphere-NX/Atmosphere.git "$ams_rev"
+    git -C "$ams" checkout --detach FETCH_HEAD
 fi
 if [ ! -d "$hoc/.git" ]; then
-    git clone --depth 1 --branch 2.6.0-rel https://github.com/Horizon-OC/Horizon-OC.git "$hoc"
+    # The 2.6.0 branch, which 2.6.2 is released from. The 2.6.2 tag is on the
+    # 3.0.0 work instead, whose settings lie elsewhere under the same revision.
+    git init "$hoc"
+    git -C "$hoc" fetch --depth 1 https://github.com/Horizon-OC/Horizon-OC.git "$hoc_rev"
+    git -C "$hoc" checkout --detach FETCH_HEAD
 fi
 [ "$(git -C "$ams" rev-parse HEAD)" = "$ams_rev" ] || { echo 'Atmosphere revision mismatch' >&2; exit 1; }
 [ "$(git -C "$hoc" rev-parse HEAD)" = "$hoc_rev" ] || { echo 'HOC release revision mismatch' >&2; exit 1; }
@@ -73,11 +80,11 @@ hactool -t kip1 "--uncompressed=$work/loader-hoc.kip" \
     "$hoc_ams/stratosphere/loader/$build/loader.kip" >/dev/null
 if [ ! -f "$release" ]; then
     curl -fL --retry 3 -o "$release" \
-        'https://github.com/Atmosphere-NX/Atmosphere/releases/download/1.12.2/atmosphere-1.12.2-master-4e3f37038%2Bhbl-2.4.5%2Bhbmenu-3.6.1.zip'
+        'https://github.com/Atmosphere-NX/Atmosphere/releases/download/1.12.3/atmosphere-1.12.3-master-5a18bc2f0%2Bhbl-2.4.5%2Bhbmenu-3.6.1.zip'
 fi
 if [ ! -f "$hoc_dist" ]; then
     curl -fL --retry 3 -o "$hoc_dist" \
-        'https://github.com/Horizon-OC/Horizon-OC/releases/download/2.6.0-rel/dist.zip'
+        'https://github.com/Horizon-OC/Horizon-OC/releases/download/2.6.2/dist.zip'
 fi
 # devkitPro's own name for it: .exe under MSYS2, none on Linux and macOS.
 nm="$DEVKITA64/bin/aarch64-none-elf-nm"
