@@ -18,9 +18,9 @@
  *   that changes, from the game's start: FPSLocker asks it only when its
  *   target is changed, and SaltyNX itself only for a game it injected.
  * - with the program's Automatic refresh rate on (refresh_auto.h), in handheld
- *   mode, without a target of FPSLocker's and without OpenGL frame
- *   generation, the panel rate that follows the game's frame rate, asked of
- *   SaltyNX the same way.
+ *   mode, without a target of FPSLocker's and without frame generation, the
+ *   panel rate that follows the game's frame rate, asked of SaltyNX the same
+ *   way.
  * When the program ends, the panel goes back to 60 Hz if display sync or the
  * automatic refresh rate moved it off 60: SaltyNX does that itself only for a
  * game it injected.
@@ -42,9 +42,11 @@ extern unsigned int wine_nx_vk_presents __attribute__((weak));    /* vulkan.c */
 /* For the automatic refresh rate: the game's own time for a frame, outside the
  * waits for the screen (OpenGL and wined3d, winnx_opengl.c; low latency's,
  * low_latency.c, for Direct3D's present), in microseconds, 0 not measured;
- * and OpenGL frame generation, which keeps its own pace with the screen. */
+ * and frame generation, which keeps its own pace with the screen: its setting,
+ * and whether a Vulkan program's frames go through it. */
 extern unsigned int wine_nx_gl_frame_work_us __attribute__((weak));  /* winnx_opengl.c */
 extern int wine_nx_gl_framegen __attribute__((weak));                /* winnx_opengl.c */
+extern int wine_nx_framegen_active( void ) __attribute__((weak));    /* framegen.c */
 extern unsigned int wine_nx_low_latency_work_us( void ) __attribute__((weak));  /* low_latency.c */
 
 /* For the present paths: FPSLocker's target for the console's mode (0 none)
@@ -310,11 +312,13 @@ static void *bridge_main( void *arg )
                 panel_moved = 1;
 
             /* The automatic refresh rate, in handheld mode, while FPSLocker
-             * has no target (its display sync then sets the rate) and OpenGL
-             * frame generation is off (it keeps its own pace with the screen):
-             * the rate that follows the game's frames. Off, a panel it left
-             * off 60 Hz goes back there unless display sync sets it. */
+             * has no target (its display sync then sets the rate) and frame
+             * generation is off or not for this Vulkan program (it keeps its
+             * own pace with the screen): the rate that follows the game's
+             * frames. Off, a panel it left off 60 Hz goes back there unless
+             * display sync sets it. */
             framegen = &wine_nx_gl_framegen ? __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED ) : 0;
+            if (vk[slot] != vk[oldest] && !(wine_nx_framegen_active && wine_nx_framegen_active())) framegen = 0;
             automatic_wanted = __atomic_load_n( &wine_nx_auto_refresh, __ATOMIC_RELAXED );
             if (automatic_wanted && !docked && !target && !framegen)
             {
@@ -344,7 +348,7 @@ static void *bridge_main( void *arg )
                     automatic_left = 1;
                     bridge_trace( "[FPSLOCKER] automatic refresh rate: off for now (%s), %u changes of the panel's "
                                   "rate, %u steps up undone", !automatic_wanted ? "the setting" : docked ? "docked" :
-                                  target ? "FPSLocker's target" : "OpenGL frame generation", automatic.changes,
+                                  target ? "FPSLocker's target" : "frame generation", automatic.changes,
                                   automatic.undone );
                 }
                 /* Display sync: the panel rate the target needs, asked of

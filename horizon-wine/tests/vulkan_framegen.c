@@ -12,6 +12,7 @@
  *
  * How the frames made look and when they are shown is tests/framegen.c's. */
 #include "../../dlls/win32u/vulkan.c"
+#include "../../dlls/win32u/winnx_fps.h"
 
 #include <dlfcn.h>
 #include <math.h>
@@ -59,7 +60,7 @@ static void sleep_ms( double ms )
 /* The rest of the runtime */
 
 static pthread_mutex_t traced_lock = PTHREAD_MUTEX_INITIALIZER;
-static char traced[8192];       /* what was logged since the test began, its last part */
+static char traced[8192];       /* what was logged since the program began, its last part */
 
 void wine_nx_runtime_trace( const char *line )
 {
@@ -187,6 +188,38 @@ int wine_nx_loupe_state( int *x, int *y, int *width, int *height, int *zoom )
     return finger;
 }
 void wine_nx_loupe_drawable_add( int delta ) { loupes += delta; }
+
+/* The DXVK HUD setting. */
+int wine_nx_fps_counter;
+
+/* LSFG-VK, which is not built here (it needs a file of the user's own): what
+ * is given to it when it is on. */
+struct wine_nx_lsfg { unsigned int presents; };
+static struct wine_nx_lsfg lsfg;
+static int lsfg_on, lsfg_swapchains;
+
+int wine_nx_lsfg_wanted(void) { return lsfg_on; }
+void wine_nx_lsfg_device_features( VkInstance instance, VkPhysicalDevice physical, VkPhysicalDeviceFeatures *features ) {}
+int wine_nx_lsfg_prepare_swapchain( VkInstance instance, VkPhysicalDevice physical, VkSwapchainCreateInfoKHR *info )
+{
+    return lsfg_on;
+}
+struct wine_nx_lsfg *wine_nx_lsfg_create( VkInstance instance, VkPhysicalDevice physical, VkDevice device,
+                                          VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR *info )
+{
+    lsfg_swapchains++;
+    return &lsfg;
+}
+void wine_nx_lsfg_destroy( struct wine_nx_lsfg *state )
+{
+    if (state) lsfg_swapchains--;
+}
+int wine_nx_lsfg_present( struct wine_nx_lsfg *state, VkQueue queue, unsigned int family, int generate,
+                          const VkPresentInfoKHR *info, VkResult *result )
+{
+    if (state) state->presents++;
+    return 0;
+}
 
 /* ------------------------------------------------------------------------- */
 /* The console's driver, from lavapipe */
@@ -1059,6 +1092,7 @@ static void program_open( struct program *p, uint32_t width, uint32_t height, Vk
     VkDevice device;
     unsigned int i;
 
+    traced[0] = 0;
     memset( p, 0, sizeof(*p) );
     pthread_mutex_init( &p->lock, NULL );
     p->extent.width = width;
@@ -1099,7 +1133,6 @@ static void program_open( struct program *p, uint32_t width, uint32_t height, Vk
         p->turns[i].unix_cmd.device = p->device;
         p->turns[i].mapped = staging_make( 4 * width * height, &p->turns[i].buffer, &p->turns[i].memory );
     }
-    traced[0] = 0;
 }
 
 static VkResult program_acquire( struct program *p )
@@ -1281,6 +1314,40 @@ static double apart( const unsigned char *a, const unsigned char *b, unsigned in
     return sum / (3.0 * SCREEN_WIDTH * SCREEN_HEIGHT);
 }
 
+/* What the frame rate counter's label in a picture says: the program's frames
+ * a second and those shown, 0 for a single number. 0 if there is none. */
+static int read_counter( const unsigned char *pixels, unsigned int *rate, unsigned int *shown )
+{
+    const unsigned int width = WINE_NX_FPS_W * SCREEN_HEIGHT / 720, height = WINE_NX_FPS_H * SCREEN_HEIGHT / 720;
+    const unsigned int margin = 8 * SCREEN_HEIGHT / 720;
+    uint32_t label[WINE_NX_FPS_W * WINE_NX_FPS_H];
+    unsigned int across, x, y, i;
+
+    /* The widest first: "9 FPS" looks like the end of "10/19 FPS". */
+    for (i = 64 * 65; i--;)
+    {
+        *rate = i % 64 + 1;
+        *shown = i / 64;
+        across = wine_nx_fps_draw( *rate, *shown, label ) * width / WINE_NX_FPS_W;
+        for (y = 0; y < height; y++)
+        {
+            const unsigned char *row = pixels + 4 * ((margin + y) * SCREEN_WIDTH + SCREEN_WIDTH - margin - across);
+
+            for (x = 0; x < across; x++)
+            {
+                const int ink = label[y * WINE_NX_FPS_H / height * WINE_NX_FPS_W + x * WINE_NX_FPS_W / width] == WINE_NX_FPS_INK;
+
+                /* pale yellow on black, blue first */
+                if (row[4 * x] != (ink ? 0x60 : 0) || row[4 * x + 1] != (ink ? 0xff : 0) || row[4 * x + 2] != (ink ? 0xff : 0))
+                    break;
+            }
+            if (x < across) break;
+        }
+        if (y == height) return 1;
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /* The tests */
 
@@ -1306,6 +1373,17 @@ static void test_without( void )
     expect( !swapchain_of( &p )->nx_framegen, "nor has the next swapchain it" );
     for (i = 0; i < 4; i++) program_frame( &p, 4.0 );
     program_close( &p, 0 );
+    /* LSFG-VK, on as well, makes the frames */
+    lsfg_on = 1;
+    lsfg.presents = 0;
+    program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+    expect( driver.queue_count == 1 && logged( "LSFG-VK is on" ), "nor a device that LSFG-VK is on for" );
+    program_swapchain( &p, 0 );
+    expect( !swapchain_of( &p )->nx_framegen && lsfg_swapchains == 1, "whose swapchains go to that" );
+    for (i = 0; i < 4; i++) program_frame( &p, 4.0 );
+    expect( lsfg.presents == 4 && !p.recreated, "and their presents" );
+    program_close( &p, 0 );
+    lsfg_on = 0;
 }
 
 /* What a program's swapchain gets, its rate, and the frames between. */
@@ -1462,6 +1540,81 @@ static void test_over( void )
         record_shots( 0 );
         expect( apart( screen.shots[2].pixels, without, &inside ) < 0.5, "and gone with it" );
         program_close( &p, 0 );
+    }
+    free( without );
+}
+
+/* The frame rate counter, when DXVK's is on: the program's rate and the one
+ * shown over each picture, and nothing else of the picture is another. */
+static void test_counter( void )
+{
+    unsigned char *without = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    unsigned int i, kind, x, y, rate, shown, fresh, right, single, off, least, most;
+    const unsigned int lines = (8 + WINE_NX_FPS_H) * SCREEN_HEIGHT / 720 + 1;
+    const unsigned int columns = (8 + WINE_NX_FPS_W) * SCREEN_HEIGHT / 720 + 1;
+    struct program p;
+    double times[256];
+
+    for (kind = 0; kind < 2; kind++)
+    {
+        /* scaled to the screen, and of its size */
+        wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+        program_open( &p, kind ? SCREEN_WIDTH : WIDTH, kind ? SCREEN_HEIGHT : HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+        p.shift = 100.0;
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 26; i++) program_frame( &p, 0.0 );
+        record_shots( 1 );
+        while (shots() < 3) program_frame( &p, 0.0 );
+        record_shots( 0 );
+        memcpy( without, screen.shots[2].pixels, 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+        expect( !read_counter( without, &rate, &shown ), "no counter without the setting" );
+        program_close( &p, 0 );
+
+        wine_nx_fps_counter = 1;
+        program_open( &p, kind ? SCREEN_WIDTH : WIDTH, kind ? SCREEN_HEIGHT : HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+        p.shift = 100.0;
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 26; i++) program_frame( &p, 0.0 );
+        record_shots( 1 );
+        while (shots() < 24) program_frame( &p, 0.0 );
+        record_shots( 0 );
+        for (i = fresh = right = off = 0; i < screen.shot_count; i++)
+        {
+            const unsigned char *pixels = screen.shots[i].pixels;
+
+            if (!screen.shots[i].fresh) continue;
+            fresh++;
+            right += read_counter( pixels, &rate, &shown ) && rate >= 8 && rate <= 11 && shown >= 16 && shown <= 22;
+            for (y = 0; y < SCREEN_HEIGHT; y++)
+                for (x = 0; x < SCREEN_WIDTH; x++)
+                    if ((y > lines || x + columns < SCREEN_WIDTH) &&
+                        memcmp( pixels + 4 * (y * SCREEN_WIDTH + x), without + 4 * (y * SCREEN_WIDTH + x), 3 )) off++;
+        }
+        expect( fresh > 16 && right == fresh, "the counter is right on %u of %u pictures, %u/%u on the last", right, fresh,
+                rate, shown );
+        expect( !off, "%u pixels beside it are other ones", off );
+        /* and the one number while no frames are made, what a second of those
+         * frames had */
+        wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+        for (i = single = 0; i < ARRAY_SIZE(times) && (!single || shots() < 4); i++)
+        {
+            times[i] = wine_nx_framegen_now();
+            if (!single && times[i] - times[0] > 2200.0) record_shots( single = 1 );
+            sleep_ms( 20.0 );   /* as fast as it can it has more than read_counter reads */
+            program_frame( &p, 0.0 );
+        }
+        record_shots( 0 );
+        for (y = 0, least = ~0u, most = 0; times[i - 1] - times[y] >= 1000.0; y++)
+        {
+            for (x = y; times[x] - times[y] < 1000.0; x++) ;
+            least = min( least, x - y );
+            most = max( most, x - y );
+        }
+        single = read_counter( screen.shots[3].pixels, &rate, &shown );
+        expect( single && !shown && rate + 1 >= least && rate <= most + 1, "%u and %u with it off, for %u to %u",
+                rate, shown, least, most );
+        program_close( &p, 0 );
+        wine_nx_fps_counter = 0;
     }
     free( without );
 }
@@ -1790,8 +1943,8 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "over", test_over },
-        { "displaced", test_displaced }, { "device", test_device }, { "refused", test_refused }, { "blind", test_blind },
-        { "end", test_end },
+        { "counter", test_counter }, { "displaced", test_displaced }, { "device", test_device }, { "refused", test_refused },
+        { "blind", test_blind }, { "end", test_end },
     };
     static struct user_driver_funcs funcs;
     void *library = dlopen( "libvulkan.so.1", RTLD_NOW );

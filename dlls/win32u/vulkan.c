@@ -479,6 +479,13 @@ static BOOL nx_framegen_add_queue( struct vulkan_physical_device *physical_devic
     float *priorities;
 
     if (!wine_nx_framegen) return FALSE;
+#ifdef WINE_NX_LSFG
+    if (wine_nx_lsfg_wanted())
+    {
+        nx_vk_trace( "[FRAMEGEN] not on this device: LSFG-VK is on, and makes its frames" );
+        return FALSE;
+    }
+#endif
     physical_device->instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical_device->host.physical_device,
                                                                           &count, families );
     for (uint32_t i = 0; i < create_info->queueCreateInfoCount; i++)
@@ -3403,6 +3410,7 @@ static BOOL nx_swapchain_displaced( const struct swapchain *swapchain )
 
 #ifdef WINE_NX_MESA_SWITCH
 extern int wine_nx_low_latency_refresh( double *vsync, double *period ) __attribute__((weak));
+extern int wine_nx_fps_counter __attribute__((weak));       /* the DXVK HUD setting (runtime.c) */
 
 static VkSemaphore nx_framegen_overlay( void *context, VkQueue host_queue, uint32_t image, VkSemaphore wait );
 
@@ -3476,6 +3484,8 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
     info.clock = nx_framegen_clock;
     info.overlay = nx_framegen_overlay;
     info.context = swapchain;
+    /* DXVK's HUD knows the program's frame rate alone. */
+    info.counter = swapchain->nx_osk_usable && &wine_nx_fps_counter && wine_nx_fps_counter;
     swapchain->nx_framegen_device = framegen;
     if ((res = wine_nx_framegen_create( framegen->framegen, &info, &swapchain->nx_framegen )))
     {

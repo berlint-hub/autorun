@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Frame generation for an OpenGL program (source/gl_framegen.h).
+"""Frame generation for an OpenGL program (source/gl_framegen.h), and the
+setting it shares with a Vulkan or Direct3D program's (source/framegen.c).
 
 The passes themselves run over Mesa in tests/gl_framegen.c; this holds how
 they are reached: the program's setting to the runtime and Carafe's menu, the
 runtime to win32u, win32u making the frame in the swap's hook after the
 post-processing and presenting it from there (mesa-switch's
 horizon_egl_present_from_hook) under the overlays, ahead of the program's,
-and the pacing that goes with it.
+and the pacing that goes with it. The other way is tests/framegen.c's and
+tests/vulkan_framegen.c's; here only that the setting reaches it as well.
 """
 from pathlib import Path
 import re
@@ -132,23 +134,43 @@ assert '!strcasecmp( value, "adaptive" ) ? 2 : launcher_setting_state( kv, "gl-f
 assert 'launcher_kv_set( kv, "gl-framegen", launcher_gl_framegen_values[settings->gl_framegen] )' in settings
 config = (wine / 'source/graphics_config.h').read_text()
 assert 'void wine_nx_gl_framegen_configure(int mode);' in config
+assert 'void wine_nx_framegen_configure(int mode);' in config
 runtime = (wine / 'source/runtime.c').read_text()
-assert runtime.index('wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );\n        wine_nx_gl_framegen_configure( 0 );') < \
-    runtime.index('wine_nx_gl_framegen_configure( settings.gl_framegen );')
-assert '[INIT] OpenGL frame generation %s (gl-framegen)%s' in runtime
+assert runtime.index('wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );\n        wine_nx_gl_framegen_configure( 0 );\n'
+                     '        wine_nx_framegen_configure( 0 );') < \
+    runtime.index('wine_nx_gl_framegen_configure( settings.gl_framegen );\n'
+                  '            wine_nx_framegen_configure( settings.gl_framegen );')
+assert '[INIT] frame generation %s (gl-framegen)%s' in runtime
 launcher = (wine / 'source/launcher.c').read_text()
 assert '#if defined(WINE_NX_LSFG) || defined(WINE_NX_MESA_SWITCH)\n#define LAUNCHER_FRAME_GENERATION' in launcher
-assert 'ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "OpenGL frame generation",' in launcher
+assert 'ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "Frame generation",' in launcher
 assert 'selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_GL_FRAMEGEN_COUNT,' in launcher
 carafe = (wine / 'source/carafe_settings.c').read_text()
 assert 'extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));' in carafe
+assert 'extern void wine_nx_framegen_configure(int mode) __attribute__((weak));' in carafe
 live = carafe[carafe.index('} else if (strcasecmp(setting->key, "gl-framegen") == 0) {'):]
 live = live[:live.index('    }\n}\n')]
-assert 'wine_nx_gl_framegen_configure(mode);' in live
+assert 'wine_nx_gl_framegen_configure(mode);' in live and 'wine_nx_framegen_configure(mode);' in live
 menu = (wine / 'tools/make-carafe-menu.py').read_text()
-assert 'lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",' in menu
+assert 'lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",\n        "Frame generation",' in menu
+
+# The same three numbers on both sides, and a [FRAMEGEN] line in the reports.
+module = (wine / 'source/framegen.h').read_text()
+assert 'enum { WINE_NX_FRAMEGEN_OFF, WINE_NX_FRAMEGEN_LOCKED, WINE_NX_FRAMEGEN_ADAPTIVE };' in module
+assert re.search(r'NX_FRAMEGEN_OFF[^;]*NX_FRAMEGEN_LOCKED[^;]*NX_FRAMEGEN_ADAPTIVE', winnx)
+diag = (wine / 'source/carafe_diag.c').read_text()
+report = body(diag, 'static void reportFramePacing(void) {')
+assert report.index('wine_nx_low_latency_report(lines') < report.index('wine_nx_framegen_report(lines, sizeof(lines)) > 0')
+# LSFG-VK goes before it, and its file missing or the GPU without what it
+# needs is not LSFG-VK being on.
+lsfg = (wine / 'source/lsfg.cpp').read_text()
+assert 'extern "C" int wine_nx_lsfg_wanted(void)\n{\n    return enabled;\n}' in lsfg
+vulkan = (root / 'dlls/win32u/vulkan.c').read_text()
+device = vulkan[vulkan.index('static VkResult win32u_vkCreateDevice('):vulkan.index('static void win32u_vkDestroyDevice(')]
+assert device.index('wine_nx_lsfg_device_features(') < device.index('nx_framegen_add_queue(')
 
 ci = (root / '.github/workflows/build.yml').read_text()
 assert 'tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"' in ci
 print('OpenGL frame generation: the passes and their state, the swap hook making and presenting the frame under '
-      'the overlays, pacing and low latency, the mesa-switch commit, the setting, the runtime and Carafe\'s menu')
+      'the overlays, pacing and low latency, the mesa-switch commit, and the setting for it and for Vulkan\'s: the '
+      'launcher, the runtime and Carafe\'s menu')

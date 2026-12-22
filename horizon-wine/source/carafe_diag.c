@@ -31,6 +31,7 @@ void carafe_diag_dump(void) __attribute__((weak));
 void carafe_alert_dump(void) __attribute__((weak));
 void wine_nx_runtime_trace(const char* msg) __attribute__((weak));
 int wine_nx_low_latency_report(char* line, size_t size) __attribute__((weak));
+int wine_nx_framegen_report(char* line, size_t size) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
 int wine_nx_program_profiling(void) __attribute__((weak));
 
@@ -374,6 +375,10 @@ static void reportFramePacing(void) {
     /* And how long frames waited for the screen, or for their turn with
      * low latency (low_latency.c). */
     if (wine_nx_low_latency_report && wine_nx_low_latency_report(lines, sizeof(lines)) > 0)
+        wine_nx_runtime_trace(lines);
+    /* And what frame generation made of a Vulkan or Direct3D program's
+     * (framegen.c). */
+    if (wine_nx_framegen_report && wine_nx_framegen_report(lines, sizeof(lines)) > 0)
         wine_nx_runtime_trace(lines);
 }
 

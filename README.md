@@ -22,9 +22,10 @@ copies to the SD card and start them from Autorun's library.
   ([mesa-switch](https://github.com/danfromtico/mesa-switch)), and Direct3D 8
   to 11 run through [DXVK](https://github.com/doitsujin/dxvk), Direct3D 12
   through [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton).
-- **Frame generation** with [LSFG-VK](https://git.lsfg-vk.dev/lsfg-vk-archive.git),
-  for Vulkan games, with your own copy of Lossless Scaling; and Autorun's own,
-  open, for OpenGL games: a game kept at 30 frames a second is shown at 60.
+- **Frame generation**, Autorun's own and open, for OpenGL, Vulkan and
+  Direct3D games: a game at 35 frames a second is shown at 60. Or with
+  [LSFG-VK](https://git.lsfg-vk.dev/lsfg-vk-archive.git) for Vulkan and
+  Direct3D games, with your own copy of Lossless Scaling.
 - **The Windows DLLs games need** are downloaded and kept up to date by the app.
 - **Game fixes**: the app recognises games that need extra setup on the Switch
   and offers their fix before the game starts. See
@@ -309,18 +310,36 @@ build chosen in the menu reads it. None of this has been seen on a console yet.
 
 ### Frame generation
 
+**Frame generation** in a game's **Frame Generation** options makes frames
+between the game's own, from the motion between them, so that a slower game
+moves as smoothly as the screen can show it. It is Autorun's own, needs no
+other file, and works for OpenGL, Vulkan and Direct3D games. It is off until
+you turn it on:
+
+- **Adaptive** makes frames while the game is slower than the screen, below
+  about 48 frames a second. A Vulkan or Direct3D game (DXVK, VKD3D-Proton) at
+  35 is then shown at 60, each refresh of the screen with a picture of its own
+  moment; an OpenGL game is held to 30 and shown at 60. A game that keeps up
+  with the screen is shown as it is.
+- **2x, locked (30 to 60)** holds the game to 30 frames a second all the time
+  and makes one between each two. It is the most even picture, for a game that
+  can always do 30.
+
+The picture is up to one of the game's frames later while frames are made, and
+the GPU works a few milliseconds more for each. With the DXVK HUD on, the
+screen's top right corner shows a Vulkan or Direct3D game's own rate and the
+one shown, `35/60 FPS`; an OpenGL game's counter says the same in the top left.
+The settings menu changes it while the game runs, for a Vulkan or Direct3D game
+if it was on when the game started. `[FRAMEGEN]` lines in the game's log say
+what it did. For Vulkan and Direct3D it has only run on a computer so far, not
+yet on a console.
+
 LSFG-VK doubles the frame rate of Vulkan games (DXVK and VKD3D-Proton count) by
 drawing a frame between each two the game draws. It needs Lossless Scaling's
 `Lossless.dll`, which Autorun does not include: copy it from your own
 installation to `switch/wine/lsfg/Lossless.dll`, then turn on **LSFG-VK (2x)** in
-the game's **Frame Generation** options.
-
-OpenGL games have their own **OpenGL frame generation** setting: **2x, locked
-(30 to 60)** holds the game to 30 FPS and makes a frame between each two (low
-latency then paces the game to each pair of refreshes), and
-**Adaptive** makes frames only while the game cannot keep up with the screen
-(below about 48 FPS) and otherwise shows the game's frames unlocked, with low
-latency on.
+the game's **Frame Generation** options. With both on, LSFG-VK makes a Vulkan or
+Direct3D game's frames.
 
 ### FPSLocker
 
@@ -354,7 +373,7 @@ stays at 60 Hz and shows each frame twice.
 It goes through SaltyNX as FPSLocker's display sync does, so it needs Autorun
 started as an application (a game's HOME menu shortcut). With a target set in
 FPSLocker, FPSLocker's display sync decides the rate instead; docked and with
-OpenGL frame generation on it stands aside, and the screen goes back to 60 Hz.
+frame generation on it stands aside, and the screen goes back to 60 Hz.
 `[FPSLOCKER] automatic refresh rate` lines in the game's log say each change
 and why. It is off until you turn it on.
 

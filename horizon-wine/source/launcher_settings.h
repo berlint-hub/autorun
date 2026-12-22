@@ -298,9 +298,10 @@ struct launcher_settings
     int lsfg_enabled;
     int lsfg_performance;
     int lsfg_flow;
-    /* Frame generation for an OpenGL program (gl_framegen.h, winnx_opengl.c):
-     * a frame made between each two of its own, shown a refresh ahead; 1 for
-     * every frame, 2 only while the program is slower than the screen. */
+    /* Frame generation: for an OpenGL program (gl_framegen.h, winnx_opengl.c),
+     * whose key it was first, and for a Vulkan or Direct3D one (framegen.c,
+     * vulkan.c): frames made between its own; 1 for every frame, the program
+     * held to half the screen's rate, 2 while it is slower than the screen. */
     int gl_framegen;
     int upscaling;
     int upscaling_sharpness;
@@ -384,8 +385,8 @@ static const float launcher_aa_thresholds[] = { 0.07f, 0.05f, 0.10f, 0.15f };
 static const char *const launcher_fxaa_labels[] = { "Default (12)", "Fast (10)", "High (13)", "Highest (15)" };
 static const char *const launcher_fxaa_values[] = { NULL, "10", "13", "15" };
 static const int launcher_fxaa_presets[] = { 12, 10, 13, 15 };
-/* OpenGL frame generation: off, locked at half the screen's rate (gl-framegen=1
- * as it was first written), or adaptive. */
+/* Frame generation: off, locked at half the screen's rate (gl-framegen=1 as it
+ * was first written), or adaptive. */
 static const char *const launcher_gl_framegen_labels[] = { "Disabled", "2x, locked (30 to 60)", "Adaptive" };
 static const char *const launcher_gl_framegen_values[] = { NULL, "1", "adaptive" };
 static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };

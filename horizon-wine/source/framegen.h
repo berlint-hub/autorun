@@ -83,6 +83,9 @@ struct wine_nx_framegen_info
      * NULL. On frame generation's thread, which is not one of Wine's. */
     VkSemaphore (*overlay)( void *context, VkQueue queue, uint32_t image, VkSemaphore wait );
     void *context;
+    /* The program's frame rate and the one shown go in the top right corner of
+     * the screen, whose images can be copied into. */
+    int counter;
 };
 
 double wine_nx_framegen_now( void );

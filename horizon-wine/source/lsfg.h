@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 struct wine_nx_lsfg;
+/* Whether the program's frames go through it: its setting on and its file there. */
+int wine_nx_lsfg_wanted(void);
 void wine_nx_lsfg_device_features(VkInstance instance, VkPhysicalDevice physical,
                                  VkPhysicalDeviceFeatures *features);
 int wine_nx_lsfg_prepare_swapchain(VkInstance instance, VkPhysicalDevice physical,

@@ -23,7 +23,7 @@ more = shlex.split(os.environ.get('FRAMEGEN_CFLAGS', ''))
 
 # As horizon-wine/CMakeLists.txt has win32u's Vulkan compiled for the console.
 switches = ['__SWITCH__', '__WINESRC__', 'WINE_UNIX_LIB', '_WIN64', '_NTSYSTEM_', '_ACRTIMP=', 'WINBASEAPI=',
-            'WINE_NO_TRACE_MSGS', 'WINE_NO_DEBUG_MSGS', 'WINE_NX_MESA_SWITCH']
+            'WINE_NO_TRACE_MSGS', 'WINE_NO_DEBUG_MSGS', 'WINE_NX_MESA_SWITCH', 'WINE_NX_LSFG']
 includes = ['horizon-wine/syntax', 'include', 'dlls/ntdll', 'dlls/ntdll/unix', 'dlls/win32u']
 
 with tempfile.TemporaryDirectory(prefix='wine-nx-vk-framegen-') as directory:
