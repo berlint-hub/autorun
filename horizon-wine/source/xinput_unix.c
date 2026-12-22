@@ -248,6 +248,17 @@ static void nx_xinput_read( struct nx_xinput_state_params *params )
     {
         game_vibration_low = game_vibration_high = 0;
         nx_vibration_update( armGetSystemTick() );
+        if (profile.pad_always)
+        {
+            /* A pad with nothing held: what it was holding is let go. */
+            if (memcmp( &params->state.Gamepad, &last_gamepad, sizeof(last_gamepad) ))
+            {
+                last_gamepad = params->state.Gamepad;
+                packet++;
+            }
+            params->connected = 1;
+            params->state.dwPacketNumber = packet;
+        }
         pthread_mutex_unlock( &pad_mutex );
         return;
     }
@@ -318,7 +329,7 @@ int wine_nx_xinput_presented( void )
     struct input_profile profile;
 
     nx_xinput_profile( &profile );
-    return profile.mode != INPUT_KEYBOARD_MOUSE;
+    return profile.mode != INPUT_KEYBOARD_MOUSE || profile.pad_always;
 }
 
 int wine_nx_xinput_player( XINPUT_GAMEPAD *gamepad )

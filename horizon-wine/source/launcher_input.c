@@ -523,7 +523,13 @@ static const struct
     { NULL, "Keyboard / mouse preset",
       "A ready mapping for a game made for keyboard and mouse: first-person shooter, action RPG, or "
       "point-and-click and strategy. Mouse buttons on ZR and ZL, W A S D on the left stick." },
+    { "gamepad-always", "Gamepad always connected",
+      "In keyboard and mouse mode the game still sees a controller, with nothing pressed. For a game that looks "
+      "for one only as it starts: Input mode can then be changed in the settings menu while it runs. A game that "
+      "hides its mouse pointer or shows controller buttons because of it wants this off." },
     { "keyboard-auto", "On-screen keyboard", "Automatic: open when a text field gains focus." },
+    { "keyboard-opacity", "On-screen keyboard opacity",
+      "Below 100% the game shows through the keyboard; its letters and the selected key stay clear." },
     { "left-deadzone", "Left stick deadzone", "Ignore small movements near the stick centre." },
     { "right-deadzone", "Right stick deadzone", "Ignore small movements near the stick centre." },
     { "mouse-speed", "Mouse speed", "How fast the analog stick moves the mouse pointer." },
@@ -566,7 +572,8 @@ static int option_count( int row )
     if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS || row == INPUT_ROW_PRESET || row == INPUT_ROW_SHORTCUTS) return 0;
     if (vibration_row( row )) return 0;
     if (row == INPUT_ROW_MODE || row == INPUT_ROW_BUTTON_LAYOUT || row == INPUT_ROW_KEYBOARD ||
-        row == INPUT_ROW_MOUSE_ACCEL) return 2;
+        row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_PAD_ALWAYS) return 2;
+    if (row == INPUT_ROW_KEYBOARD_OPACITY) return INPUT_KEYBOARD_OPACITY_COUNT;
     if (row == INPUT_ROW_MOUSE_SPEED) return INPUT_MOUSE_SPEED_COUNT;
     return 6;
 }
@@ -577,7 +584,9 @@ static int option_value( int row, const struct input_profile *p )
     {
     case INPUT_ROW_MODE: return p->mode;
     case INPUT_ROW_BUTTON_LAYOUT: return p->face_layout;
+    case INPUT_ROW_PAD_ALWAYS: return p->pad_always;
     case INPUT_ROW_KEYBOARD: return p->keyboard_auto;
+    case INPUT_ROW_KEYBOARD_OPACITY: return p->keyboard_opacity;
     case INPUT_ROW_LEFT_ZONE: return p->deadzone[0];
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
@@ -598,6 +607,7 @@ static int option_choice_value( int row, int item )
 {
     if (row == INPUT_ROW_MODE) return item + INPUT_CONTROLLER;
     if (row == INPUT_ROW_MOUSE_SPEED) return input_mouse_speed_values[item];
+    if (row == INPUT_ROW_KEYBOARD_OPACITY) return INPUT_KEYBOARD_OPACITY_MIN + item * INPUT_KEYBOARD_OPACITY_STEP;
     if (row == INPUT_ROW_LEFT_ZONE || row == INPUT_ROW_RIGHT_ZONE) return item * 5;
     return item;
 }
@@ -607,7 +617,7 @@ static void option_label( int row, int value, char *out, size_t size )
     if (row == INPUT_ROW_MODE) snprintf(out, size, "%s", input_mode_labels[value - INPUT_CONTROLLER]);
     else if (row == INPUT_ROW_BUTTON_LAYOUT) snprintf(out, size, "%s", input_face_layout_labels[value ? 1 : 0]);
     else if (row == INPUT_ROW_KEYBOARD) snprintf(out, size, "%s", value ? "Automatic" : "Manual");
-    else if (row == INPUT_ROW_MOUSE_ACCEL) snprintf(out, size, "%s", value ? "On" : "Off");
+    else if (row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_PAD_ALWAYS) snprintf(out, size, "%s", value ? "On" : "Off");
     else if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) snprintf(out, size, "Configure");
     else if (row == INPUT_ROW_PRESET) snprintf(out, size, "Choose");
     else if (row == INPUT_ROW_SHORTCUTS) snprintf(out, size, value ? "%d set" : "None", value);

@@ -3969,6 +3969,7 @@ struct nx_osk_overlay
 };
 
 extern int wine_nx_osk_translucent( void ) __attribute__((weak));
+extern int wine_nx_osk_opaque( void ) __attribute__((weak));
 extern int wine_nx_cursor_state( int *x, int *y, int *visible ) __attribute__((weak));
 extern void wine_nx_cursor_bitmap( uint32_t *rgba ) __attribute__((weak));
 
@@ -4785,6 +4786,9 @@ static void nx_osk_present( struct vulkan_queue *queue, VkPresentInfoKHR *presen
         nx_menu_release( device, swapchain->nx_osk );
     }
     if (!has_frame) return;
+    /* A see-through keyboard only the blended way can show: it is whole from
+     * the next frame on. */
+    if (wine_nx_osk_opaque && wine_nx_osk_opaque()) return;
     if (frame.x < 0 || frame.y < 0 || frame.x + frame.width > (int)swapchain->nx_extent.width ||
         frame.y + frame.height > (int)swapchain->nx_extent.height)
         return;

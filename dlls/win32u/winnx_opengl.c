@@ -45,6 +45,7 @@ extern int wine_nx_vk_served __attribute__((weak));         /* winnx_vulkan.c */
 extern void wine_nx_gl_release_window( void );
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 extern int  wine_nx_osk_translucent( void ) __attribute__((weak));
+extern int  wine_nx_osk_opaque( void ) __attribute__((weak));
 extern int  wine_nx_cursor_state( int *x, int *y, int *visible ) __attribute__((weak));
 extern void wine_nx_cursor_bitmap( uint32_t *rgba ) __attribute__((weak));
 /* The program's DXVK HUD setting is on: Autorun draws the frame rate over its
@@ -1039,7 +1040,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
                 if (srgb) funcs->p_glDisable( GL_FRAMEBUFFER_SRGB );
                 drawn = wine_nx_osk_translucent && wine_nx_osk_translucent() && nx_menu_gl_draw( osk, &frame, height );
                 /* The picture's first row is its top; the window's first is its bottom. */
-                if (!drawn)
+                if (!drawn && !(wine_nx_osk_opaque && wine_nx_osk_opaque()))
                     p_glBlitFramebuffer( 0, 0, frame.width, frame.height, frame.x, height - frame.y,
                                          frame.x + frame.width, height - frame.y - frame.height, GL_COLOR_BUFFER_BIT, GL_NEAREST );
                 if (scissor) funcs->p_glEnable( GL_SCISSOR_TEST );

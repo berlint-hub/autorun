@@ -146,7 +146,24 @@ int main(void)
         mock_buttons = NX_PAD_B | NX_PAD_ZR;
         wine_nx_input_profile.mode = INPUT_KEYBOARD_MOUSE;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
-        assert(!state.connected);
+        assert(!state.connected && !wine_nx_xinput_presented());
+        /* Always connected: a pad with nothing held, whose buttons come with
+         * the mode, for a game that looks for one only as it starts. */
+        wine_nx_input_profile.pad_always = 1;
+        assert(wine_nx_xinput_presented());
+        state.state.dwPacketNumber = 0;
+        wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+        assert(state.connected && !state.state.Gamepad.wButtons && !state.state.Gamepad.bRightTrigger);
+        {
+            unsigned int idle = state.state.dwPacketNumber;
+
+            wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+            assert(state.connected && state.state.dwPacketNumber == idle);
+            wine_nx_input_profile.mode = INPUT_CONTROLLER;
+            wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
+            assert(state.connected && state.state.Gamepad.wButtons && state.state.dwPacketNumber != idle);
+        }
+        wine_nx_input_profile.pad_always = 0;
         wine_nx_input_profile.mode = INPUT_CONTROLLER;
         wine_nx_xinput_unix_funcs[nx_xinput_get_state](&state);
         assert(state.connected && state.state.Gamepad.wButtons);

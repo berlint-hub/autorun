@@ -989,6 +989,7 @@ void wine_nx_input_profile_set( const struct input_profile *in )
     /* A held trigger belongs to the old game. Stop output at the transition,
      * but preserve the pad edge state so that hold cannot retrigger it. */
     if (wine_nx_xinput_vibration_stop) wine_nx_xinput_vibration_stop();
+    wine_nx_osk_set_opacity( in->keyboard_opacity );
     if (tell)
         log_line( "[POINTER] input mode %d, mouse speed %d, deadzone %d/%d",
                   in->mode, in->mouse_speed, in->deadzone[0], in->deadzone[1] );

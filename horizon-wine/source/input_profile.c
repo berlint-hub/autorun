@@ -75,6 +75,7 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
         p->vibration_type[i] = INPUT_VIBRATION_PULSE;
     }
     p->keyboard_auto = !!keyboard_auto;
+    p->keyboard_opacity = 100;
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
     {
         if (i < INPUT_PAD_TARGET_COUNT) p->pad[i] = (struct input_binding){ { i + 1 }, 1 };
@@ -509,6 +510,8 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
     p->deadzone[0] = setting( kv, "left-deadzone", p->deadzone[0], 0, 25 );
     p->deadzone[1] = setting( kv, "right-deadzone", p->deadzone[1], 0, 25 );
     p->keyboard_auto = setting( kv, "keyboard-auto", p->keyboard_auto, 0, 1 );
+    p->pad_always = setting( kv, "gamepad-always", p->pad_always, 0, 1 );
+    p->keyboard_opacity = setting( kv, "keyboard-opacity", p->keyboard_opacity, INPUT_KEYBOARD_OPACITY_MIN, 100 );
     p->mouse_acceleration = setting( kv, "mouse-acceleration", p->mouse_acceleration, 0, 1 );
     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );
