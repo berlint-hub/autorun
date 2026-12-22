@@ -893,6 +893,22 @@ static int gl_postfx_fxaa_steps( int preset, float steps[12] )
     return count;
 }
 
+/* Whether the context takes calls now. Between glBegin and glEnd Mesa, as
+ * OpenGL has it, does nothing for most of them: a query leaves its answer as
+ * it was, glIsProgram says 0 for a program that is there and glCreateShader
+ * gives 0. A frame shown in that state (Prey does it once as a level comes up)
+ * looked as if the program had deleted ours, and as if none could be made
+ * again: post-processing was off for the rest of the run. No implementation
+ * has a largest texture below 64, so a -1 left in place says so. */
+#define GLPFX_MAX_TEXTURE_SIZE 0x0D33
+static inline int gl_postfx_takes_calls( void (*get_integerv)( unsigned int name, int *value ) )
+{
+    int size = -1;
+
+    get_integerv( GLPFX_MAX_TEXTURE_SIZE, &size );
+    return size > 0;
+}
+
 /* The programs, made once in the context; the program may delete names it
  * never made, so each is checked before use and made again. */
 static int gl_postfx_prepare( const struct gl_postfx_funcs *f, struct gl_postfx *fx, char *error, size_t size )
@@ -1276,6 +1292,7 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
     easu = upscale && (picture_width < width || picture_height < height);
     if (!easu) picture_width = width, picture_height = height;
     if ((!fxaa && !cmaa2 && !rcas && !easu) || fx->failed || width <= 0 || height <= 0) return 0;
+    if (!gl_postfx_takes_calls( f->GetIntegerv )) return 0;  /* this frame only */
     gl_postfx_save( f, &saved );
     if (!gl_postfx_prepare( f, fx, error, error_size ))
     {

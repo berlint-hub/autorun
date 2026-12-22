@@ -926,6 +926,18 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
     if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;
+    /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
+     * name of ours would look deleted. This frame goes without; the next is as
+     * always. */
+    if (!gl_postfx_takes_calls( (void (*)( unsigned int, int * ))funcs->p_glGetIntegerv ))
+    {
+        static BOOL said;
+
+        if (!said) nx_log( "[NXGL] a frame shown between glBegin and glEnd: the overlays and the post-processing leave it "
+                           "as it is" );
+        said = TRUE;
+        return;
+    }
 
     pthread_mutex_lock( &nx_osk_gl_lock );
     if (!__atomic_load_n( &p_glBlitFramebuffer, __ATOMIC_ACQUIRE ))

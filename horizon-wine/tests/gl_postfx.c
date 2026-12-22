@@ -454,6 +454,33 @@ static void test_names_and_sizes( struct gl_postfx *fx )
     no_error();
 }
 
+/* A frame shown between glBegin and glEnd, as Prey shows one when a level
+ * comes up: left as it is, with nothing given up. The next is processed, with
+ * the programs there were. */
+static void test_inside_begin( struct gl_postfx *fx )
+{
+    unsigned int fxaa, cmaa2;
+    char error[256] = "?";
+
+    draw_edge();
+    assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) );
+    fxaa = fx->fxaa;
+    cmaa2 = fx->cmaa2[0];
+    while (f.GetError()) {}
+    glBegin_( GLPFX_TRIANGLES );
+    assert( !gl_postfx_takes_calls( f.GetIntegerv ) );
+    assert( !gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) && !error[0] );
+    glEnd_();
+    assert( gl_postfx_takes_calls( f.GetIntegerv ) );
+    assert( !fx->failed && !fx->cmaa2_failed );
+    while (f.GetError()) {}
+    draw_edge();
+    assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_CMAA2, 0, error, sizeof(error) ) && !error[0] );
+    assert( fx->fxaa == fxaa && fx->cmaa2[0] == cmaa2 );
+    if (fx->aa != GL_POSTFX_AA_CMAA2) printf( "gl_postfx: inside glBegin with %s\n", gl_postfx_aa_name( fx->aa ) );
+    no_error();
+}
+
 int main( void )
 {
     static const EGLint config_attribs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
@@ -503,8 +530,9 @@ int main( void )
     test_state( &fx );
     test_compute_state( &fx );
     test_names_and_sizes( &fx );
+    test_inside_begin( &fx );
     glFinish_();
-    printf( "gl_postfx: FXAA, CMAA2, EASU, RCAS, the program's state and errors, names it deleted and a new size "
-            "passed\n" );
+    printf( "gl_postfx: FXAA, CMAA2, EASU, RCAS, the program's state and errors, names it deleted, a new size "
+            "and a frame inside glBegin passed\n" );
     return 0;
 }
