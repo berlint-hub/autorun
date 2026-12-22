@@ -1329,6 +1329,7 @@ VkResult wine_nx_framegen_acquire( struct wine_nx_framegen *fg, uint64_t timeout
     }
     fg->slots[slot].state = SLOT_PROGRAM;
     cmd = fg->slots[slot].shown_before ? fg->slots[slot].restore : NULL;
+    fg->slots[slot].shown_before = 0;           /* once: the program may give it back as it is */
     pthread_mutex_unlock( &fg->lock );
 
     /* After everything that read it on that queue. */

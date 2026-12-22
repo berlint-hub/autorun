@@ -541,28 +541,6 @@ static void nx_framegen_device_made( struct vulkan_device *device, uint32_t fami
     pthread_mutex_unlock( &nx_framegen_lock );
 }
 
-/* The device is about to go. */
-static void nx_framegen_device_gone( struct vulkan_device *device )
-{
-    struct nx_framegen_device *framegen = nx_framegen_find( device->host.device );
-    struct swapchain *swapchain, *next;
-
-    if (!framegen) return;
-    pthread_mutex_lock( &nx_framegen_lock );
-    list_remove( &framegen->entry );
-    LIST_FOR_EACH_ENTRY_SAFE( swapchain, next, &nx_framegen_swapchains, struct swapchain, nx_framegen_entry )
-    {
-        if (swapchain->nx_framegen_device != framegen) continue;
-        list_remove( &swapchain->nx_framegen_entry );
-        swapchain->nx_framegen_device = NULL;
-        swapchain->nx_framegen = NULL;
-    }
-    pthread_mutex_unlock( &nx_framegen_lock );
-    /* With the swapchains the program left on it. */
-    wine_nx_framegen_device_destroy( framegen->framegen );
-    free( framegen );
-}
-
 /* The swapchain's frames no longer go through frame generation; its thread
  * and what it drew with are gone after this. */
 static void nx_framegen_swapchain_gone( struct swapchain *swapchain )
@@ -573,6 +551,32 @@ static void nx_framegen_swapchain_gone( struct swapchain *swapchain )
     pthread_mutex_unlock( &nx_framegen_lock );
     wine_nx_framegen_destroy( swapchain->nx_framegen );
     swapchain->nx_framegen = NULL;
+}
+
+/* The device is about to go, and with it the swapchains the program left on
+ * it, whose threads look at both until they end. */
+static void nx_framegen_device_gone( struct vulkan_device *device )
+{
+    struct nx_framegen_device *framegen = nx_framegen_find( device->host.device );
+    struct swapchain *swapchain, *left;
+
+    if (!framegen) return;
+    do
+    {
+        left = NULL;
+        pthread_mutex_lock( &nx_framegen_lock );
+        LIST_FOR_EACH_ENTRY( swapchain, &nx_framegen_swapchains, struct swapchain, nx_framegen_entry )
+            if (swapchain->nx_framegen_device == framegen) left = swapchain;
+        pthread_mutex_unlock( &nx_framegen_lock );
+        if (!left) break;
+        nx_framegen_swapchain_gone( left );
+        left->nx_framegen_device = NULL;
+    } while (left);
+    pthread_mutex_lock( &nx_framegen_lock );
+    list_remove( &framegen->entry );
+    pthread_mutex_unlock( &nx_framegen_lock );
+    wine_nx_framegen_device_destroy( framegen->framegen );
+    free( framegen );
 }
 #endif
 
