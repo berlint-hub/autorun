@@ -632,6 +632,16 @@ def build_menu(horizon_wine: Path) -> str:
         unset=ABSENT,
     )
     emit_setting(
+        lines, "directsound", "program", "directsound", "restart", 0, "-", "-",
+        "DirectSound",
+        "3D sound and EAX for 32-bit games that use DirectSound, from the game's next start: echoes of a room and "
+        "sounds muffled behind a wall. Automatic is Wine's DirectSound, which has neither. Turn on 3D sound or EAX "
+        "in the game's own options too. With HRTF, set Audio profile to Neutral.",
+        [("-", "Automatic"), ("dsoal-hrtf", "3D sound and EAX (HRTF, headphones)"),
+         ("dsoal", "3D sound and EAX (no HRTF)")],
+        unset=ABSENT,
+    )
+    emit_setting(
         lines, "cpu", "program", "cpu", "restart", 0, "-", "-",
         "CPU translator",
         "Uses FEX for x86/x86-64 emulation or Box64 as fallback.",

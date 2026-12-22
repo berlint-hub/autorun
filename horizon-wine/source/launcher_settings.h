@@ -201,6 +201,18 @@ enum launcher_openal
     LAUNCHER_OPENAL_SOFT,
     LAUNCHER_OPENAL_COUNT
 };
+
+/* DirectSound, for a 32-bit program: 0 Wine's, which mixes in software and
+ * offers no 3D buffers of a sound card's and no EAX. 1 DSOAL's from the DLL
+ * repository, which offers both and draws them through OpenAL Soft, for
+ * headphones (HRTF). 2 the same without HRTF. */
+enum launcher_directsound
+{
+    LAUNCHER_DIRECTSOUND_DEFAULT,
+    LAUNCHER_DIRECTSOUND_DSOAL_HRTF,
+    LAUNCHER_DIRECTSOUND_DSOAL,
+    LAUNCHER_DIRECTSOUND_COUNT
+};
 static const char *const launcher_graphics_labels[] =
     { "mesa-switch (nvc0)", "mesa-switch (Zink)" };
 static const char *const launcher_graphics_values[] = { NULL, "zink" };
@@ -321,6 +333,8 @@ struct launcher_settings
      * Windows would have, or OpenAL Soft's from the DLL repository, which
      * draws 3D sound for headphones. See enum launcher_openal. */
     int openal;
+    /* Whose DirectSound the program gets: enum launcher_directsound. */
+    int directsound;
     /* Whether the program's own keys apply over the shared ones: -1 they do
      * when it has a file of them, which is what a card written before this
      * setting existed means; 0 Autorun's keys alone, the file kept for when it
@@ -388,6 +402,9 @@ static const char *const launcher_audio_profile_values[] = { "-", "neutral", "au
 static const char *const launcher_openal_labels[] =
     { "Automatic", "OpenAL Soft (HRTF, headphones)", "OpenAL Soft (no HRTF)" };
 static const char *const launcher_openal_values[] = { NULL, "soft-hrtf", "soft" };
+static const char *const launcher_directsound_labels[] =
+    { "Automatic", "3D sound and EAX (HRTF, headphones)", "3D sound and EAX (no HRTF)" };
+static const char *const launcher_directsound_values[] = { NULL, "dsoal-hrtf", "dsoal" };
 static const float launcher_sharpness_values[] = { 0.0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f };
 
 static inline int launcher_dxvk_config( const struct launcher_settings *settings, char *out, size_t size )
@@ -767,6 +784,10 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "openal", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_OPENAL_COUNT; i++)
             if (!strcasecmp( value, launcher_openal_values[i] )) settings->openal = i;
+    settings->directsound = 0;
+    if (launcher_kv_get( kv, "directsound", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_DIRECTSOUND_COUNT; i++)
+            if (!strcasecmp( value, launcher_directsound_values[i] )) settings->directsound = i;
 }
 
 /* Store settings, leaving out what matches the global settings. */
@@ -803,6 +824,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
         settings->audio_profile < 0 || settings->audio_profile >= LAUNCHER_AUDIO_PROFILE_COUNT ||
         settings->openal < 0 || settings->openal >= LAUNCHER_OPENAL_COUNT ||
+        settings->directsound < 0 || settings->directsound >= LAUNCHER_DIRECTSOUND_COUNT ||
         settings->picture_mode < -1 || settings->picture_mode > 3 ||
         settings->mode_emulation < -1 || settings->mode_emulation > 1) return 0;
     snprintf( delay, sizeof(delay), "%d", settings->touch_magnifier_delay );
@@ -881,7 +903,9 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "audio-profile", settings->audio_profile ?
                             launcher_audio_profile_values[settings->audio_profile] : NULL ) &&
            launcher_kv_set( kv, "openal", settings->openal ?
-                            launcher_openal_values[settings->openal] : NULL );
+                            launcher_openal_values[settings->openal] : NULL ) &&
+           launcher_kv_set( kv, "directsound", settings->directsound ?
+                            launcher_directsound_values[settings->directsound] : NULL );
 }
 
 /* A game's Reset to defaults: every value its menus set goes back to its

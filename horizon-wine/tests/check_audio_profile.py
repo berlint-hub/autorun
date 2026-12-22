@@ -48,6 +48,9 @@ typedef unsigned short USHORT;
 #define AMD64 0x8664
 #define ARM64 0xaa64
 #define RUNTIME_OPENAL_DLL "OpenAL32.dll"
+#define RUNTIME_DSOAL_DIR "dsoal"
+#define RUNTIME_DSOAL_DLL "dsound.dll"
+static int runtime_directsound;
 static int runtime_audio_auto_profile, runtime_handheld_speaker_clarity, runtime_headphone_crossfeed;
 static int runtime_openal;
 static int driver_set = -1;
@@ -63,7 +66,7 @@ static const char *const audio_driver_texts[] =
     function('wine_nx_audio_profile_choose').replace('if (wine_nx_audio_profile_set) ', '') + \
     function('openal_soft_directory') + function('openal_soft_installed') + \
     function('openal_soft_configure') + \
-    function('openal_search_path') + r'''
+    function('openal_soft_hrtf') + function('openal_search_path') + function('dsoal_search_path') + r'''
 static void environment( const char *crossfeed, const char *speakers, const char *automatic )
 {
     assert( !strcmp( getenv( "WINE_NX_HEADPHONE_CROSSFEED" ), crossfeed ) );
@@ -188,6 +191,56 @@ int main( void )
         assert( !strncmp( text, "[general]\nhrtf = false", 22 ) );
         puts( "openal: each machine its own build, on the path beside the program's own, HRTF in the alsoft.ini "
               "ALSOFT_CONF names" );
+
+        /* DSOAL: Wine's DirectSound unless asked for, only for a 32-bit
+         * program, and only with both its own DLL and OpenAL Soft's. */
+        runtime_openal = LAUNCHER_OPENAL_DEFAULT;
+        path[0] = 'x';
+        assert( !dsoal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) && path[0] == 'x' );
+        runtime_directsound = LAUNCHER_DIRECTSOUND_DSOAL_HRTF;
+        assert( !dsoal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) && path[0] == 'x' );
+        assert( strstr( logged, "not installed" ) );
+        snprintf( dll, sizeof(dll), "%s/" RUNTIME_DSOAL_DIR, WINE_DRIVE_C );
+        mkdir( dll, 0777 );
+        snprintf( dll, sizeof(dll), "%s/" RUNTIME_DSOAL_DIR "/" RUNTIME_DSOAL_DLL, WINE_DRIVE_C );
+        assert( (file = fopen( dll, "wb" )) );
+        fclose( file );
+        assert( !dsoal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) && path[0] == 'x' );
+        conf[0] = 0;
+        assert( dsoal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) );
+        assert( !strcmp( path, "C:\\" RUNTIME_DSOAL_DIR ";" ) );
+        assert( !strcmp( conf, "C:\\" RUNTIME_OPENAL_DIR32 "\\alsoft.ini" ) );
+        /* One alsoft.ini for both: HRTF if either asks for it. */
+        assert( openal_soft_hrtf( I386 ) && !openal_soft_hrtf( AMD64 ) );
+        runtime_openal = LAUNCHER_OPENAL_SOFT;
+        assert( openal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) && strstr( logged, "(HRTF)" ) );
+        runtime_directsound = LAUNCHER_DIRECTSOUND_DSOAL;
+        assert( dsoal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) && strstr( logged, "no HRTF" ) );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR32 "/alsoft.ini", WINE_DRIVE_C );
+        assert( (file = fopen( ini, "rb" )) );
+        read = fread( text, 1, sizeof(text), file );
+        fclose( file );
+        assert( !strncmp( text, "[general]\nhrtf = false", 22 ) );
+        runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
+        assert( openal_soft_hrtf( I386 ) );
+        puts( "directsound: DSOAL for a 32-bit program set to it, with OpenAL Soft's settings" );
+
+        /* The program's file, there and back. */
+        {
+            struct launcher_settings settings = {0};
+            struct launcher_kv kv = {0};
+            int i;
+
+            for (i = 0; i < LAUNCHER_DIRECTSOUND_COUNT; i++)
+            {
+                launcher_settings_read( &kv, &settings );
+                settings.directsound = i;
+                assert( launcher_settings_write( &kv, &settings ) );
+                settings.directsound = -1;
+                launcher_settings_read( &kv, &settings );
+                assert( settings.directsound == i );
+            }
+        }
     }
     return 0;
 }
@@ -210,6 +263,7 @@ with tempfile.TemporaryDirectory(prefix='audio-profile-') as temp:
 params = runtime[runtime.index('if (!openal_search_path( main_image_info.Machine'):]
 params = params[:params.index('params->EnvironmentSize')]
 assert 'strcat( graphics_path, openal_path );' in params
+assert params.index('strcat( graphics_path, dsoal_path );') < params.index('snprintf( dll_path, sizeof(dll_path),')
 dll_path = params[params.index('snprintf( dll_path, sizeof(dll_path),'):]
 dll_path = dll_path[:dll_path.index(');') + 2]
 assert 'C:\\\\windows\\\\system32' in dll_path and re.search(r'current_dir, graphics_path \);$', dll_path), \
@@ -227,7 +281,7 @@ assert 'RTL_CONSTANT_STRING( L"WINE_NX_GRAPHICS_PATH" )' in loader
 dlls = (wine / 'source/horizon_dlls.c').read_text()
 folders = dlls[dlls.index('const char *const horizon_dlls_folders[] ='):]
 folders = folders[:folders.index('NULL')]
-for name in ('RUNTIME_OPENAL_DIR32', 'RUNTIME_OPENAL_DIR64'):
+for name in ('RUNTIME_OPENAL_DIR32', 'RUNTIME_OPENAL_DIR64', 'RUNTIME_DSOAL_DIR'):
     folder = re.search(r'#define ' + name + r' "([^"]+)"', runtime).group(1)
     assert f'"drive_c/{folder}"' in folders, f'the DLL manager leaves drive_c/{folder} out'
 print('openal: on the LoadLibrary path and in DllPath, ALSOFT_CONF in the environment, both folders downloaded')

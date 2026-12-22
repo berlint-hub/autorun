@@ -170,6 +170,12 @@ runtime; the full package now ships the Mesa 26 one.
   leaves the 64-bit one out. Without it a 64-bit program keeps its own
   OpenAL, and `[AUDIO] OpenAL Soft for ... is not installed` says so. How the
   two are built is in [openal-soft-64-bit.md](../docs/openal-soft-64-bit.md).
+  A 32-bit game's **DirectSound** option (`directsound=dsoal-hrtf` or
+  `directsound=dsoal`) puts DSOAL's `dsound.dll` (`C:\dsoal`) on the same path
+  (`dsoal_search_path`). Wine's DirectSound offers no hardware 3D buffers and
+  no EAX; DSOAL offers both and draws them through `C:\openal-soft`, which it
+  opens by path, so a game's own old `OpenAL32.dll` is not in the way. Both
+  options share that build's `alsoft.ini`: HRTF is on if either asks for it.
 - **Input.** Single-finger and two-finger 40px scroll touchscreen input, docked
   USB mouse (`hidGetMouseStates` with left/right/middle buttons and wheel delta
   deduplication), raw mouse/wheel LL hooks in `horizon.c`/`server/queue.c`,
@@ -287,7 +293,7 @@ files sit next to its executable, named after it:
 
 | File | Content |
 |---|---|
-| `NAME.wine-nx.txt` | Title, hidden from the library, verbose traces, profiler, `windows` (compositor or framebuffer), `d3d=dxvk`, `cpu=box64`, `openal`, address space, own controls, and the game's other options |
+| `NAME.wine-nx.txt` | Title, hidden from the library, verbose traces, profiler, `windows` (compositor or framebuffer), `d3d=dxvk`, `cpu=box64`, `openal`, `directsound`, address space, own controls, and the game's other options |
 | `NAME.args.txt` | Its command-line arguments |
 | `NAME.keys.txt` | Its own controls, over `config/keys.txt` |
 | `NAME.box64.txt` | Box64 code generation options, one `BOX64_DYNAREC_*=value` per line |
@@ -835,6 +841,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [DXVK](https://github.com/doitsujin/dxvk) | Philip Rebohle, Joshua Ashton, Robin Kertels, Jeffrey Ellison and contributors | zlib/libpng | Direct3D over Vulkan, for programs set to `d3d=dxvk` |
 | [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton) | Hans-Kristian Arntzen and contributors | LGPL-2.1-or-later | Direct3D 12 over Vulkan |
 | [OpenAL Soft](https://github.com/kcat/openal-soft) | Chris Robinson and contributors | LGPL-2.0-or-later | A game's **OpenAL** option, with HRTF for headphones, from the DLL repository's build |
+| [DSOAL](https://github.com/kcat/dsoal) | Chris Robinson and contributors | LGPL-2.1-or-later | A 32-bit game's **DirectSound** option, from the DLL repository's build |
 | [LSFG-VK](https://git.lsfg-vk.dev/lsfg-vk-archive.git) | PancakeTAS and contributors | GPL-3.0-or-later | Frame generation for Vulkan games, with the player's own Lossless Scaling |
 | [libusbhsfs](https://github.com/ITotalJustice/libusbhsfs) | DarkMatterCore and contributors | ISC | USB drives as D: to H: |
 | [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) and [Horizon-OC](https://github.com/Horizon-OC/Horizon-OC) | SciresM and contributors; the Horizon-OC authors | GPL-2.0 | The boot changes Quick setup installs (`horizon-wine/build-boot-bundle.sh`) |

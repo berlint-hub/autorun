@@ -56,6 +56,8 @@ const char *const horizon_dlls_folders[] =
      * (RUNTIME_OPENAL_DIR64): known before the repository carries it, so
      * that a card does not leave it out as a folder of a later Autorun. */
     "drive_c/openal-soft64",
+    /* DSOAL, for a 32-bit program set to it (RUNTIME_DSOAL_DIR). */
+    "drive_c/dsoal",
     "drive_c/vkd3d64",
     "drive_c/physx/Engine/v2.7.1",
     "drive_c/physx/Engine/v2.7.2",
