@@ -287,8 +287,13 @@ assert 'RTL_CONSTANT_STRING( L"WINE_NX_GRAPHICS_PATH" )' in loader
 assert '"WINE_NX_GRAPHICS_PATH=\\0"' in block and '"WINE_NX_OPENAL=\\0"' in block
 assert block.index('"WINE_NX_GRAPHICS_PATH=') < block.index('"WINE_NX_OPENAL=') < block.index('"WINE_NX_WINDOW_')
 find = loader[loader.index('static NTSTATUS find_dll_file('):]
-assert find.index('find_basename_module( libname )') < find.index('libname = openal;') < \
+assert find.rindex('find_basename_module( libname )', 0, find.index('libname = openal;')) < find.index('libname = openal;') < \
     find.index('RtlDetermineDosPathNameType_U( libname )')
+# In the PE build too, where __SWITCH__ is not defined: outside every #ifdef.
+for at in (loader.index('static const WCHAR *wine_nx_chosen_openal('), loader.index('libname = openal;')):
+    lines = loader[:at].splitlines()
+    assert sum(bool(re.match(r'\s*#\s*if', l)) for l in lines) == \
+        sum(bool(re.match(r'\s*#\s*endif', l)) for l in lines), 'the OpenAL choice is under an #ifdef'
 chosen = loader[loader.index('static const WCHAR *wine_nx_chosen_openal('):]
 chosen = chosen[:chosen.index('\n}\n') + 3]
 openal_test = r'''

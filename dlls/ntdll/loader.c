@@ -4903,7 +4903,6 @@ done:
     return status;
 }
 
-#ifdef __SWITCH__
 /***********************************************************************
  *	wine_nx_chosen_openal
  *
@@ -4926,7 +4925,6 @@ static const WCHAR *wine_nx_chosen_openal( const WCHAR *libname, WCHAR *buffer, 
     if (!RtlDoesFileExists_U( buffer )) return NULL;
     return buffer;
 }
-#endif
 
 
 /***********************************************************************
@@ -4941,10 +4939,8 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     WCHAR *fullname = NULL;
     NTSTATUS status;
     ULONG wow64_old_value = 0;
-#ifdef __SWITCH__
     WCHAR openal_buffer[64];
     const WCHAR *openal;
-#endif
 
     *pwm = NULL;
     *redirected = FALSE;
@@ -4963,7 +4959,6 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
         }
         if ((*pwm = find_basename_module( libname ))) return STATUS_SUCCESS;
     }
-    if ((openal = wine_nx_chosen_openal( libname, openal_buffer, sizeof(openal_buffer) ))) libname = openal;
 #else
     if (!contains_path( libname ))
     {
@@ -4994,6 +4989,9 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
         }
     }
 #endif
+    /* After the loaded modules, and in the PE build too, which is the one a
+     * program runs: __SWITCH__ is only the runtime's own copy. */
+    if ((openal = wine_nx_chosen_openal( libname, openal_buffer, sizeof(openal_buffer) ))) libname = openal;
 
     /* Win 7/2008R2 and up seem to re-enable WoW64 FS redirection when loading libraries */
 #ifndef __SWITCH__
