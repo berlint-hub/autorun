@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as temp:
         reads.setdefault(name, set())
         if read == '1':
             reads[name].add(build)
-    assert len(reads) == 81 and all(reads.values()), [name for name, found in reads.items() if not found]
+    assert len(reads) == 82 and all(reads.values()), [name for name, found in reads.items() if not found]
     assert [text for key, text, _ in plain['value'] if key == 'dxvk-source'] == builds
     counts = {}
     for build in builds:
@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory() as temp:
     assert reads['d3d9.effectThread'] == {'carafe'} and reads['dxvk.gplAsyncCache'] == {'gplasync'}
     assert reads['dxvk.enableDyasync'] == {'sarek'} and reads['dxvk.shaderCompilationMethod'] == {'sarek', 'carafe'}
     assert reads['dxvk.maxMemoryBudget'] == set(builds)
-    assert sum(by == {'carafe'} for by in reads.values()) == 9, sorted(n for n, by in reads.items() if by == {'carafe'})
+    assert sum(by == {'carafe'} for by in reads.values()) == 10, sorted(n for n, by in reads.items() if by == {'carafe'})
 
     # FEX. What only the build with Carafe's patches reads shows with "FEX
     # build" on Carafe, and that row is there while the program runs on FEX.

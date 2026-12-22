@@ -152,7 +152,7 @@ with tempfile.TemporaryDirectory() as temp:
 
     # English is Autorun's own: an option of DXVK is called what dxvk.conf calls it.
     dxvk = [key for (_, key) in settings if re.match(r'(dxvk|dxgi|d3d9|d3d11)\.', key)]
-    assert len(dxvk) == 81 and all(settings[('program', key)][0][EN] == key for key in dxvk)
+    assert len(dxvk) == 82 and all(settings[('program', key)][0][EN] == key for key in dxvk)
     assert values[('vsync', '-')][0][EN] == 'Enabled' and values[('FEX_TSOENABLED', '-')][0][EN] == '0 - Off (Default)'
 
     # Every text of another language is Autorun's English left as it is (an
@@ -314,5 +314,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 157 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 158 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))
