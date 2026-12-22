@@ -44,6 +44,10 @@ struct horizon_backing;
 '''
 
 stubs = r'''
+/* Reservations in the runtime's heap have their own test (check_heap_reservation.py). */
+enum { HEAP_BLOCK_MMAP, HEAP_BLOCK_MMAP_FILE, HEAP_BLOCK_MUNMAP, HEAP_BLOCK_MPROTECT };
+static int heap_block_call( int op, void *start, size_t size, int prot )
+{ (void)op; (void)start; (void)size; (void)prot; return 0; }
 static const char *path_taken;
 static void *tryfixed_result;
 static int tryfixed_errno;

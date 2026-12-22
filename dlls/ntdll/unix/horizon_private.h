@@ -55,6 +55,10 @@ extern const char *horizon_hide_user_shared_data_address( ULONG_PTR address );
 extern void horizon_restore_user_shared_data_address( void );
 /* Logs the kernel's view of the low 4 GB once: megabytes per memory type and the largest free ranges. */
 extern void horizon_log_low_address_space( void );
+/* size bytes at an address of the heap's, reserved for the program: for a
+ * reservation no free range below 4 GB can hold (horizon_heap_blocks.h). From
+ * then on mmap, mprotect and munmap work on it as on any other. */
+extern void *horizon_reserve_from_heap( size_t size, size_t align );
 extern BOOL horizon_get_stack_region( void **start, void **limit );
 extern BOOL horizon_is_native_stack_range( const void *address, size_t size );
 /* Around re-protecting every view: the server's session views stay writable. */
