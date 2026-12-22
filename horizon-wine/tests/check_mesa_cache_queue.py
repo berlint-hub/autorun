@@ -404,10 +404,10 @@ int main( void )
     /* Two jobs with one home slot, the second done first: its own bytes off,
      * not those of the job in the slot. The fold as the module's. */
     {
-        static struct job pool[8192];
+        static struct job pool[65536];  /* some of 16 share the slot, on average: with 8192, one time in eight none did */
         struct job *a = &pool[0], *b = NULL;
         uint8_t ka[20] = { 1, 9 }, kb[20] = { 2, 9 };
-        for (unsigned int x = 1; x < 8192 && !b; x++)
+        for (unsigned int x = 1; x < 65536 && !b; x++)
         {
             uint64_t ha = (uint64_t)(uintptr_t)a * 0x9e3779b97f4a7c15ull;
             uint64_t hb = (uint64_t)(uintptr_t)&pool[x] * 0x9e3779b97f4a7c15ull;

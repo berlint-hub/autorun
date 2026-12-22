@@ -641,7 +641,8 @@ def build_menu(horizon_wine: Path) -> str:
         "would have, the game's own OpenAL32.dll or Wine's. OpenAL Soft is used in place of the game's own, often "
         "takes much less CPU, and with HRTF draws a sound's place for headphones, elevation included; a game "
         "that does not use OpenAL is not affected. With HRTF, set Audio profile to Neutral.",
-        [("-", "Automatic"), ("soft-hrtf", "OpenAL Soft (HRTF, headphones)"), ("soft", "OpenAL Soft (no HRTF)")],
+        [("-", "Automatic"), ("soft-hrtf", "OpenAL Soft (HRTF, headphones)"),
+         ("soft-hrtf-full", "OpenAL Soft (full HRTF, more CPU)"), ("soft", "OpenAL Soft (no HRTF)")],
         unset=ABSENT,
     )
     emit_setting(
@@ -651,6 +652,7 @@ def build_menu(horizon_wine: Path) -> str:
         "sounds muffled behind a wall. Automatic is Wine's DirectSound, which has neither. Turn on 3D sound or EAX "
         "in the game's own options too. With HRTF, set Audio profile to Neutral.",
         [("-", "Automatic"), ("dsoal-hrtf", "3D sound and EAX (HRTF, headphones)"),
+         ("dsoal-hrtf-full", "3D sound and EAX (full HRTF, more CPU)"),
          ("dsoal", "3D sound and EAX (no HRTF)")],
         unset=ABSENT,
     )

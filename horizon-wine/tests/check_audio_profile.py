@@ -176,11 +176,26 @@ int main( void )
         assert( (file = fopen( ini, "rb" )) );
         read = fread( text, 1, sizeof(text), file );
         fclose( file );
-        assert( read == sizeof("[general]\nhrtf = true\n\n[hrtf]\nenabled = true\n") - 1 );
-        assert( !strncmp( text, "[general]\nhrtf = true", 21 ) );
+        assert( read == sizeof("[general]\nhrtf = true\nhrtf-mode = ambi1\n\n[hrtf]\nenabled = true\n") - 1 );
+        assert( !memcmp( text, "[general]\nhrtf = true\nhrtf-mode = ambi1\n\n[hrtf]\nenabled = true\n", read ) );
         /* The 32-bit build's is its own. */
         snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR32 "/alsoft.ini", WINE_DRIVE_C );
         assert( !access( ini, F_OK ) );
+
+        /* In full, when chosen; either library's choice of it is enough. */
+        runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF_FULL;
+        assert( openal_soft_hrtf( AMD64 ) == 2 );
+        assert( openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) && strstr( logged, "full HRTF" ) );
+        snprintf( ini, sizeof(ini), "%s/" RUNTIME_OPENAL_DIR64 "/alsoft.ini", WINE_DRIVE_C );
+        assert( (file = fopen( ini, "rb" )) );
+        read = fread( text, 1, sizeof(text), file );
+        fclose( file );
+        assert( read == sizeof("[general]\nhrtf = true\nhrtf-mode = full\n\n[hrtf]\nenabled = true\n") - 1 );
+        assert( !memcmp( text, "[general]\nhrtf = true\nhrtf-mode = full\n\n[hrtf]\nenabled = true\n", read ) );
+        runtime_openal = LAUNCHER_OPENAL_SOFT_HRTF;
+        runtime_directsound = LAUNCHER_DIRECTSOUND_DSOAL_HRTF_FULL;
+        assert( openal_soft_hrtf( I386 ) == 2 && openal_soft_hrtf( AMD64 ) == 1 );
+        runtime_directsound = LAUNCHER_DIRECTSOUND_DEFAULT;
 
         runtime_openal = LAUNCHER_OPENAL_SOFT;
         assert( openal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) );
@@ -239,6 +254,15 @@ int main( void )
                 settings.directsound = -1;
                 launcher_settings_read( &kv, &settings );
                 assert( settings.directsound == i );
+            }
+            for (i = 0; i < LAUNCHER_OPENAL_COUNT; i++)
+            {
+                launcher_settings_read( &kv, &settings );
+                settings.openal = i;
+                assert( launcher_settings_write( &kv, &settings ) );
+                settings.openal = -1;
+                launcher_settings_read( &kv, &settings );
+                assert( settings.openal == i );
             }
         }
     }
