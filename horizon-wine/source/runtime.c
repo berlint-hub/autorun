@@ -2806,8 +2806,8 @@ static int openal_soft_installed( USHORT machine, char *dll, size_t size )
  * costs more than a card probe would like at every start. Returns 0 when it
  * could not be written.
  *
- * HRTF is mixed through first-order ambisonics rather than with a filter for
- * every sound (hrtf-mode's default, full): the filters then run on four
+ * hrtf is openal_soft_hrtf's. 1 mixes through first-order ambisonics rather
+ * than with a filter for every sound (2, OpenAL Soft's own default): the filters then run on four
  * channels however many sounds play. In DiRT the mixer with full took 43% of
  * a core, the one DXVK's worker ran on, and the game waited for that. Measured
  * with 24 sounds, ambi1 is about a fifth of full's work; a sound's place is
@@ -2821,14 +2821,21 @@ static int openal_soft_configure( int hrtf, const char *dll )
         "\n"
         "[hrtf]\n"
         "enabled = true\n";
+    static const char with_full_hrtf[] =
+        "[general]\n"
+        "hrtf = true\n"
+        "hrtf-mode = full\n"
+        "\n"
+        "[hrtf]\n"
+        "enabled = true\n";
     static const char without_hrtf[] =
         "[general]\n"
         "hrtf = false\n"
         "\n"
         "[hrtf]\n"
         "enabled = false\n";
-    const char *wanted = hrtf ? with_hrtf : without_hrtf;
-    size_t wanted_size = hrtf ? sizeof(with_hrtf) - 1 : sizeof(without_hrtf) - 1;
+    const char *wanted = hrtf == 2 ? with_full_hrtf : hrtf ? with_hrtf : without_hrtf;
+    size_t wanted_size = strlen( wanted );
     char path[512], current[256];
     FILE *file;
     size_t read;
@@ -2852,13 +2859,16 @@ static int openal_soft_configure( int hrtf, const char *dll )
     return read == wanted_size;
 }
 
-/* Whether OpenAL Soft draws for headphones. A program can be set to it for its
+/* Whether OpenAL Soft draws for headphones: 0 no, 1 yes, 2 in full. A program can be set to it for its
  * OpenAL, its DirectSound or both, with one alsoft.ini: asked for by either,
- * it is on. */
+ * it is on, and in full if either asks for that. */
 static int openal_soft_hrtf( USHORT machine )
 {
-    return runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF ||
-           (machine == 0x014c && runtime_directsound == LAUNCHER_DIRECTSOUND_DSOAL_HRTF);
+    int directsound = machine == 0x014c ? runtime_directsound : LAUNCHER_DIRECTSOUND_DEFAULT;
+
+    if (runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF_FULL ||
+        directsound == LAUNCHER_DIRECTSOUND_DSOAL_HRTF_FULL) return 2;
+    return runtime_openal == LAUNCHER_OPENAL_SOFT_HRTF || directsound == LAUNCHER_DIRECTSOUND_DSOAL_HRTF;
 }
 
 /* The program's OpenAL, from its settings (enum launcher_openal): 0 whatever
@@ -2898,6 +2908,7 @@ static int openal_search_path( USHORT machine, char *out, size_t size, char *con
     if ((size_t)snprintf( conf, conf_size, "C:\\%s\\alsoft.ini", dir ) >= conf_size) return 0;
     if ((size_t)snprintf( out, size, "C:\\%s;", dir ) >= size) return 0;
     log_line( "[AUDIO] OpenAL Soft from C:\\%s, in place of the program's own, %s", dir,
+              openal_soft_hrtf( machine ) == 2 ? "sound placed for headphones (full HRTF)" :
               openal_soft_hrtf( machine ) ? "sound placed for headphones (HRTF)"
                                           : "no HRTF, the program's own panning" );
     return 1;
@@ -2930,6 +2941,7 @@ static int dsoal_search_path( USHORT machine, char *out, size_t size, char *conf
     if ((size_t)snprintf( conf, conf_size, "C:\\" RUNTIME_OPENAL_DIR32 "\\alsoft.ini" ) >= conf_size) return 0;
     if ((size_t)snprintf( out, size, "C:\\" RUNTIME_DSOAL_DIR ";" ) >= size) return 0;
     log_line( "[AUDIO] DirectSound from C:\\" RUNTIME_DSOAL_DIR " (DSOAL): 3D sound and EAX, %s",
+              openal_soft_hrtf( machine ) == 2 ? "placed for headphones (full HRTF)" :
               openal_soft_hrtf( machine ) ? "placed for headphones (HRTF)" : "no HRTF" );
     return 1;
 }

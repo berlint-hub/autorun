@@ -18,6 +18,7 @@ Autorun's launcher gives a program an `OpenAL` setting (General, under
 |---|---|
 | `Automatic` | nothing; the program gets its own `OpenAL32.dll`, or Wine's |
 | `OpenAL Soft (HRTF, headphones)` | uses OpenAL Soft in place of the program's own `OpenAL32.dll`: its directory goes on the DLL search path (first in `DllPath`, and in `PATH` and `WINE_NX_GRAPHICS_PATH`) and `WINE_NX_OPENAL` names the file; writes `hrtf = true` and `hrtf-mode = ambi1` (about a fifth of the default mode's work with 24 sounds) to its `alsoft.ini` and names that file in `ALSOFT_CONF` |
+| `OpenAL Soft (full HRTF, more CPU)` | the same, with `hrtf-mode = full`: a filter for every sound |
 | `OpenAL Soft (no HRTF)` | the same, with `hrtf = false` |
 
 The directory has to be on both search paths. `DllPath` is where a program's
