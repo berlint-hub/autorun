@@ -93,7 +93,7 @@ static void versions(void)
         {
             "dxvk.shaderCompilationMethod", "dxvk.allCompilerWorkers", "dxvk.skipRedundantPipelineBinds",
             "dxvk.frameRateMethod", "dxvk.frameRatePacing", "d3d9.unchangedStateFastPath", "d3d9.frontEndThread",
-            "d3d9.effectThread", "d3d9.effectPassMerge", "d3d9.managedBufferCopies",
+            "d3d9.effectThread", "d3d9.effectPassMerge", "d3d9.managedBufferCopies", "d3d9.dynamicLocksAhead",
         };
         const struct dxvk_option *option;
 

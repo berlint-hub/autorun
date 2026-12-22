@@ -477,6 +477,9 @@ const struct dxvk_option dxvk_options[] =
     OPTION( "d3d9.managedBufferCopies",
             "Carafe's DXVK build: locks of managed buffers use a copy instead of waiting for the front end thread.",
             boolean, 30101, 0, 0, 0, 1, 2, "True" ),
+    OPTION( "d3d9.dynamicLocksAhead",
+            "Carafe's DXVK build from 3.1.1-4: locks of dynamic buffers do not wait for the front end thread. Turn it off if a game's picture breaks.",
+            boolean, 30101, 0, 0, 0, 1, 2, "True" ),
 };
 #undef OPTION
 
