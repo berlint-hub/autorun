@@ -337,6 +337,9 @@ static struct range_entry *free_ranges;
 static struct range_entry *free_ranges_end;
 #ifdef __SWITCH__
 static struct range_entry horizon_free_range_exclusions[2];
+/* The kernel's own regions where they lie below 4 GB, kept as system views: in
+ * them only what horizon_reserve_from_heap gives is the program's. */
+static struct range_entry horizon_low_regions[2];
 static unsigned int horizon_free_range_exclusion_count;
 #endif
 
@@ -2349,6 +2352,23 @@ static void unregister_view( struct file_view *view )
 }
 
 
+#ifdef __SWITCH__
+static void horizon_cover_low_region( void *base, size_t size );
+
+/* The kernel region below 4 GB that holds the whole range. */
+static const struct range_entry *horizon_low_region( const void *base, size_t size )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(horizon_low_regions); i++)
+        if ((const char *)base >= (const char *)horizon_low_regions[i].base &&
+            (const char *)base + size <= (const char *)horizon_low_regions[i].end)
+            return &horizon_low_regions[i];
+    return NULL;
+}
+#endif
+
+
 /***********************************************************************
  *           delete_view
  *
@@ -2356,11 +2376,19 @@ static void unregister_view( struct file_view *view )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
+#ifdef __SWITCH__
+    void *base = view->base;
+    size_t size = view->size;
+    BOOL cover = !(view->protect & VPROT_SYSTEM) && horizon_low_region( base, size );
+#endif
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     set_page_vprot( view->base, view->size, 0 );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
     unregister_view( view );
     free_view( view );
+#ifdef __SWITCH__
+    if (cover) horizon_cover_low_region( base, size );
+#endif
 }
 
 
@@ -3158,6 +3186,88 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
 }
 
 
+#ifdef __SWITCH__
+/***********************************************************************
+ *           horizon_cover_low_region
+ *
+ * Make a range of a kernel region that was the program's a system view again,
+ * one with the system views beside it. virtual_mutex must be held by caller.
+ */
+static void horizon_cover_low_region( void *base, size_t size )
+{
+    const struct range_entry *region = horizon_low_region( base, size );
+    char *start = base, *end = start + size;
+    struct file_view *view, *side;
+
+    if (start > (char *)region->base && (side = find_view( start - page_size, page_size )) &&
+        side->protect == VPROT_SYSTEM && horizon_low_region( side->base, side->size ) == region)
+    {
+        start = side->base;
+        delete_view( side );
+    }
+    if (end < (char *)region->end && (side = find_view( end, page_size )) &&
+        side->protect == VPROT_SYSTEM && horizon_low_region( side->base, side->size ) == region)
+    {
+        end = (char *)side->base + side->size;
+        delete_view( side );
+    }
+    if (create_view( &view, start, end - start, VPROT_SYSTEM ))
+        ERR( "could not keep Wine out of %p-%p\n", start, end );
+    else view->guest_ctx_id = 0;  /* outlives the child process that freed it */
+}
+
+
+/***********************************************************************
+ *           horizon_map_view_from_heap
+ *
+ * A view in the runtime's heap, for a reservation no free range is large
+ * enough for: DiRT's 640 MB in a 32-bit address space, half of which is the
+ * heap's. virtual_mutex must be held by caller.
+ */
+static NTSTATUS horizon_map_view_from_heap( struct file_view **view_ret, size_t size, unsigned int type,
+                                            unsigned int vprot, ULONG_PTR limit_low, ULONG_PTR limit_high,
+                                            size_t align_mask )
+{
+    const size_t smallest = 64 * 1024 * 1024;
+    struct file_view *view;
+    char *base, *limit = user_space_limit;
+    NTSTATUS status;
+
+    if (!horizon_low_regions[0].end && !horizon_low_regions[1].end) return STATUS_NO_MEMORY;
+    if (size < smallest || (type & MEM_PHYSICAL) ||
+        (vprot & (VPROT_WRITEWATCH | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER | SEC_NOCACHE)))
+        return STATUS_NO_MEMORY;
+    if (limit_high && limit_high < (ULONG_PTR)limit) limit = (char *)limit_high + 1;
+    if (!(base = horizon_reserve_from_heap( size, align_mask + 1 ))) return STATUS_NO_MEMORY;
+    if (!horizon_low_region( base, size ) || (ULONG_PTR)base < limit_low || base + size > limit)
+    {
+        munmap( base, size );
+        return STATUS_NO_MEMORY;
+    }
+    /* Out of the system view over the region, which stays on both sides. */
+    while ((view = find_view_range( base, size )))
+    {
+        char *start = max( (char *)view->base, base );
+        char *end = min( (char *)view->base + view->size, base + size );
+
+        assert( view->protect & VPROT_SYSTEM );
+        if ((size_t)(end - start) == view->size) delete_view( view );
+        else if ((status = remove_pages_from_view( view, start, end - start ))) goto failed;
+    }
+    if (!(status = create_view( view_ret, base, size, vprot )))
+    {
+        if (!(vprot & VPROT_COMMITTED) || !mprotect_range( base, size, 0, 0 )) return STATUS_SUCCESS;
+        delete_view( *view_ret );  /* covers it again */
+        return STATUS_NO_MEMORY;
+    }
+failed:
+    munmap( base, size );
+    if (!find_view_range( base, size )) horizon_cover_low_region( base, size );
+    return status;
+}
+#endif
+
+
 /***********************************************************************
  *           free_pages_preserve_placeholder
  *
@@ -3239,6 +3349,9 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
         set_page_vprot( base, size, 0 );
         if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( base, size );
         if (host_base < host_end) unmap_area( host_base, host_end - host_base );
+#ifdef __SWITCH__
+        if (horizon_low_region( base, size )) horizon_cover_low_region( base, size );
+#endif
     }
     return status;
 }
@@ -4684,6 +4797,8 @@ void virtual_init(void)
             low_end = min( end, (char *)limit_4g );
             if (start < low_end)
             {
+                horizon_low_regions[i].base = start;
+                horizon_low_regions[i].end = low_end;
                 if (create_view( &view, start, low_end - start, VPROT_SYSTEM ))
                     horizon_trace( "[VA] could not keep Wine out of %p-%p", start, low_end );
                 else
@@ -7098,6 +7213,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
                                     align ? align - 1 : granularity_mask );
+#ifdef __SWITCH__
+            if (status == STATUS_NO_MEMORY && !base && !is_dos_memory)
+                status = horizon_map_view_from_heap( &view, size, type, vprot, limit_low, limit_high,
+                                                     align ? align - 1 : granularity_mask );
+#endif
 
             if (status == STATUS_SUCCESS)
             {

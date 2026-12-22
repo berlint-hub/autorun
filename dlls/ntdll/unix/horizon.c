@@ -4186,6 +4186,9 @@ static void section_pages_free( void *ptr, size_t size )
 #define HORIZON_MEMFILE_ALLOC_PAGES(size) section_pages_alloc( size )
 #define HORIZON_MEMFILE_FREE_PAGES(ptr, size) section_pages_free( ptr, size )
 #include "horizon_memfile.h"
+#include "horizon_heap_blocks.h"
+enum heap_block_op { HEAP_BLOCK_MMAP, HEAP_BLOCK_MMAP_FILE, HEAP_BLOCK_MUNMAP, HEAP_BLOCK_MPROTECT };
+static int heap_block_call( enum heap_block_op op, void *start, size_t size, int prot );
 
 /* These freelists are protected by mapping_mutex, like the mapping tree. */
 static struct horizon_backing backing_slots[4096];
@@ -21386,6 +21389,9 @@ static BOOL horizon_transient_page_fault( ThreadExceptionDump *ctx, BOOL *gpu )
         if (R_FAILED( svcQueryMemory( &info, &page_info, ctx->far.x ) )) return FALSE;
         /* Only the heap: guest memory faults are Wine's to handle. */
         if (info.type != MemType_Heap) return FALSE;
+        /* Inaccessible with nothing using it is no window but the program's own
+         * reserved page (horizon_heap_blocks.h): its fault, and at once. */
+        if (!(info.perm & Perm_Rw) && !info.attr) return FALSE;
         /* The GPU's buffers are heap mapped for the device as well, and the
          * CPU writes them all the time: Mesa's command buffers, its uploads.
          * The refresh takes out a whole block of the page table, neighbours
@@ -22065,6 +22071,64 @@ int horizon_get_kernel_regions( void **starts, size_t *sizes, int max )
                        (unsigned long long)meminfo.addr, (unsigned long long)meminfo.size,
                        meminfo.type, meminfo.perm );
     return i;
+}
+
+/* What mmap and the rest do to a range in a block of the heap's: 1 when it was
+ * one and is done, -1 with errno when it was refused, 0 for any other range.
+ * Pages the program may run are only read here, by the translator. */
+static int heap_block_call( enum heap_block_op op, void *start, size_t size, int prot )
+{
+    const unsigned int perm = prot & PROT_WRITE ? Perm_Rw : prot & (PROT_READ | PROT_EXEC) ? Perm_R : Perm_None;
+    struct horizon_heap_block *block;
+    int whole = 0, ret = 1;
+
+    if (!__atomic_load_n( &horizon_heap_blocks, __ATOMIC_ACQUIRE )) return 0;
+    size = (size + 0xfff) & ~(size_t)0xfff;
+    if (!size) return 0;
+    pthread_mutex_lock( &mapping_mutex );
+    if (!(block = heap_block_find( start, size, &whole ))) ret = 0;
+    else if (!whole || ((ULONG_PTR)start & 0xfff) || op == HEAP_BLOCK_MMAP_FILE) ret = -1;
+    else if (op == HEAP_BLOCK_MUNMAP) heap_block_release( block, start, size );
+    else if (op == HEAP_BLOCK_MMAP) ret = heap_block_renew( block, start, size, perm ) ? -1 : 1;
+    else ret = heap_block_protect( block, start, size, perm ) ? -1 : 1;
+    pthread_mutex_unlock( &mapping_mutex );
+    if (ret < 0) errno = ENOMEM;
+    return ret;
+}
+
+/* What the runtime keeps of its heap: its own memory, the graphics driver's
+ * and what the program commits elsewhere all come out of the same 2 GB, and a
+ * program refused a reservation is better off than one that dies loading. */
+#define HORIZON_HEAP_BLOCK_LEAVES ((size_t)384 * 1024 * 1024)
+extern size_t wine_nx_native_heap_free_lower_bound(void) __attribute__((weak));
+
+void *horizon_reserve_from_heap( size_t size, size_t align )
+{
+    struct horizon_heap_block *block;
+    size_t left;
+    char msg[192];
+
+    if (!&wine_nx_native_heap_free_lower_bound) return NULL;
+    left = wine_nx_native_heap_free_lower_bound();
+    if (left < size || left - size < HORIZON_HEAP_BLOCK_LEAVES)
+    {
+        snprintf( msg, sizeof(msg), "[VA] no free range holds %lu MB, and the heap's %lu MB free are too few to "
+                  "take it from", (unsigned long)(size >> 20), (unsigned long)(left >> 20) );
+        wine_nx_runtime_trace( msg );
+        return NULL;
+    }
+    pthread_mutex_lock( &mapping_mutex );
+    block = heap_block_create( size, align );
+    pthread_mutex_unlock( &mapping_mutex );
+    if (block)
+        snprintf( msg, sizeof(msg), "[VA] no free range holds %lu MB: reserved in the runtime's heap at %p, "
+                  "%lu MB of it left", (unsigned long)(size >> 20), block->base,
+                  (unsigned long)(wine_nx_native_heap_free_lower_bound() >> 20) );
+    else
+        snprintf( msg, sizeof(msg), "[VA] no free range holds %lu MB, nor does the heap in one piece (%lu MB free)",
+                  (unsigned long)(size >> 20), (unsigned long)(left >> 20) );
+    wine_nx_runtime_trace( msg );
+    return block ? block->base : NULL;
 }
 
 /* The lowest mapping overlapping [addr, addr + size). Unmapping and protecting
@@ -23501,6 +23565,7 @@ void horizon_release_code_mappings( unsigned int *released, unsigned int *failed
         if (unmap_code_memory_range( mapping->addr, source, mapping->size )) (*failed)++;
         else (*released)++;
     }
+    if (heap_blocks_make_plain()) (*failed)++;
     pthread_mutex_unlock( &mapping_mutex );
 }
 
@@ -23511,6 +23576,8 @@ int horizon_protect_fex_page( void *base, BOOL enable )
     int ret = -1;
     int prot = enable ? PROT_READ : PROT_READ | PROT_WRITE;
 
+    if ((ret = heap_block_call( HEAP_BLOCK_MPROTECT, base, 0x1000, prot ))) return ret > 0 ? 0 : -1;
+    ret = -1;
     pthread_mutex_lock( &mapping_mutex );
     mapping = find_overlap_mapping( base, 0x1000 );
     if (!mapping || mapping->addr > base ||
@@ -25326,7 +25393,11 @@ static void horizon_report_alias_probe( const void *start, size_t size )
 void *horizon_mmap( void *start, size_t size, int prot, int flags, int fd, off_t offset )
 {
     struct horizon_memfile *section;
+    int ret;
 
+    if ((flags & MAP_FIXED) &&
+        (ret = heap_block_call( flags & MAP_ANON ? HEAP_BLOCK_MMAP : HEAP_BLOCK_MMAP_FILE, start, size, prot )))
+        return ret > 0 ? start : MAP_FAILED;
     if (flags & MAP_ANON) fd = -1;
     else if (fd == -1)
     {
@@ -25380,6 +25451,7 @@ int horizon_munmap( void *start, size_t size )
         return -1;
     }
 
+    if ((ret = heap_block_call( HEAP_BLOCK_MUNMAP, start, size, PROT_NONE ))) return ret > 0 ? 0 : -1;
     pthread_mutex_lock( &mapping_mutex );
     ret = unmap_range_locked( start, size );
     pthread_mutex_unlock( &mapping_mutex );
@@ -25396,6 +25468,7 @@ int horizon_mprotect( void *start, size_t size, int prot )
         errno = EINVAL;
         return -1;
     }
+    if ((ret = heap_block_call( HEAP_BLOCK_MPROTECT, start, size, prot ))) return ret > 0 ? 0 : -1;
     pthread_mutex_lock( &mapping_mutex );
     ret = protect_range_locked( start, size, prot );
     pthread_mutex_unlock( &mapping_mutex );

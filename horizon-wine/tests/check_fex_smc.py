@@ -45,6 +45,10 @@ typedef int BOOL, Result, NTSTATUS;
 typedef uint8_t BYTE;
 typedef uintptr_t ULONG_PTR;
 typedef uint64_t u64;
+/* Reservations in the runtime's heap have their own test (check_heap_reservation.py). */
+enum { HEAP_BLOCK_MMAP, HEAP_BLOCK_MMAP_FILE, HEAP_BLOCK_MUNMAP, HEAP_BLOCK_MPROTECT };
+static int heap_block_call( int op, void *start, size_t size, int prot )
+{ (void)op; (void)start; (void)size; (void)prot; return 0; }
 static pthread_mutex_t mapping_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t virtual_mutex = PTHREAD_MUTEX_INITIALIZER;
 static const uintptr_t host_page_mask = 4095, host_page_size = 4096;
