@@ -33,6 +33,7 @@ fixture = r'''
 #include <sys/socket.h>
 #include <unistd.h>
 #define horizon_trace(...) ((void)0)
+#define horizon_server_pool_blocking() ((void)0)
 ''' + defines + r'''
 static unsigned int horizon_process_machine;
 static int sockets[2], poller_starts;

@@ -22,7 +22,7 @@ launcher = (root / 'horizon-wine/source/launcher.c').read_text()
 
 
 def definition(name):
-    match = re.search(r'^static (?:int|void|void \*|ssize_t)\s*' + name + r'\([^;{]*\)\s*\{', source, re.M)
+    match = re.search(r'^static (?:unsigned int|int|void|void \*|ssize_t)\s*' + name + r'\([^;{]*\)\s*\{', source, re.M)
     assert match, name
     pos, depth = match.end(), 1
     while depth:
@@ -60,6 +60,15 @@ for name, wait in (('horizon_server_sleep_locked', 'horizon_server_sleepers++;')
     body = definition(name)
     mark = 'if (horizon_server_pool_worker && !horizon_server_pool_blocked) horizon_server_pool_blocking_locked();'
     assert body.count(mark) == 1 and body.index(mark) < body.index(wait), name
+
+# So do the socket calls that wait outside the lock: a connect() to an address
+# nobody answers at and a new thread at its start gate were both threads of the
+# pool, and the request that opens the gate was never served (DiRT).
+connect = definition('horizon_sock_ioctl_connect')
+assert connect.index('if (!nonblocking)\n') < connect.index('horizon_server_pool_blocking();') < \
+       connect.index('fcntl( fd, F_SETFL, 0 );') < connect.index('ret = connect( fd,')
+poll = definition('horizon_sock_ioctl_poll')
+assert poll.index('if (timeout_ms) horizon_server_pool_blocking();') < poll.index('poll( pfds, count, timeout_ms )')
 
 # A client ends: the pipe forgets the pool before the connection is freed, and
 # only a client with a thread of its own takes one off the count of threads.
@@ -134,6 +143,7 @@ static struct horizon_zombie_list horizon_server_zombies = { PTHREAD_MUTEX_INITI
 static __thread struct horizon_server_connection *horizon_server_current;
 static __thread int horizon_server_pool_worker, horizon_server_pool_blocked;
 static int horizon_fast_sync_enabled, horizon_server_pool_wanted;
+static int hang_socket, in_socket;
 static int release_blocked, waiting_inside, overlaps, empty_serves, finishes, live_workers, started_workers;
 static int refuse_threads;
 /* As the runtime's quit_joinable: a thread that ends at a quit leaves itself
@@ -143,6 +153,7 @@ static pthread_t quit_joinable[64];
 static int quit_joinable_count;
 
 static void horizon_server_pool_blocking_locked( void );
+static void horizon_server_pool_blocking( void );
 
 static struct horizon_pipe *horizon_pipe_from_fd( int fd )
 {
@@ -197,7 +208,16 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
     number = connection->next++;
     pthread_mutex_unlock( &pipe->mutex );
     connection->order[*served % 4096] = number;
-    if (connection->blocks)
+    if (connection->blocks == 2)
+    {
+        /* a socket call, without the server's lock */
+        horizon_server_pool_blocking();
+        horizon_server_pool_blocking();  /* counted once */
+        __atomic_add_fetch( &in_socket, 1, __ATOMIC_SEQ_CST );
+        while (__atomic_load_n( &hang_socket, __ATOMIC_SEQ_CST )) usleep( 500 );
+        __atomic_sub_fetch( &in_socket, 1, __ATOMIC_SEQ_CST );
+    }
+    else if (connection->blocks)
     {
         pthread_mutex_lock( &horizon_server_objects_mutex );
         if (horizon_server_pool_worker && !horizon_server_pool_blocked) horizon_server_pool_blocking_locked();
@@ -421,6 +441,28 @@ int main( void )
     WAIT_FOR( __atomic_load_n( &live_workers, __ATOMIC_SEQ_CST ) == HORIZON_SERVER_POOL_SPARE );
     assert( !__atomic_load_n( &overlaps, __ATOMIC_SEQ_CST ) && !__atomic_load_n( &empty_serves, __ATOMIC_SEQ_CST ) );
 
+    /* One thread hangs in a socket call and the other waits at a start gate:
+     * the request that opens the gate, another client's, is served. */
+    release_blocked = 0;
+    __atomic_store_n( &hang_socket, 1, __ATOMIC_SEQ_CST );
+    clients[2].blocks = 2;
+    clients[3].blocks = 1;
+    client_write( 2 );
+    WAIT_FOR( __atomic_load_n( &in_socket, __ATOMIC_SEQ_CST ) == 1 );
+    client_write( 3 );
+    WAIT_FOR( (pool_counts( &workers, &idle, &blocked ), blocked == 2 && workers == 3) );
+    client_write( 7 );
+    WAIT_FOR( served_of( 7 ) == 1514 );
+    __atomic_store_n( &hang_socket, 0, __ATOMIC_SEQ_CST );
+    clients[2].blocks = clients[3].blocks = 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    release_blocked = 1;
+    pthread_cond_broadcast( &release_cond );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    WAIT_FOR( served_of( 2 ) == 1503 && served_of( 3 ) == 1502 );
+    WAIT_FOR( (pool_counts( &workers, &idle, &blocked ), workers == HORIZON_SERVER_POOL_SPARE && !blocked) );
+    WAIT_FOR( __atomic_load_n( &live_workers, __ATOMIC_SEQ_CST ) == HORIZON_SERVER_POOL_SPARE );
+
     /* The clients end, one with a request still unread: each is finished
      * once, after its last request, and its pipe no longer calls the pool. */
     client_write( 3 );
@@ -450,13 +492,13 @@ int main( void )
     assert( !horizon_server_zombies.head && !horizon_server_zombies.pending );
     assert( horizon_server_zombies.reaped + HORIZON_SERVER_POOL_SPARE ==
             (unsigned int)__atomic_load_n( &started_workers, __ATOMIC_SEQ_CST ) );
-    assert( __atomic_load_n( &started_workers, __ATOMIC_SEQ_CST ) == 5 );
+    assert( __atomic_load_n( &started_workers, __ATOMIC_SEQ_CST ) == 6 );
     puts( "server pool: shared threads, order, blocked threads, retiring, ending clients and quit passed" );
     return 0;
 }
 '''
 functions = ''.join(definition('horizon_server_pool_' + name) for name in (
-    'enabled', 'start_worker', 'append_locked', 'ready', 'blocking_locked', 'add', 'thread'))
+    'enabled', 'start_worker', 'append_locked', 'ready', 'mark_blocked', 'blocking', 'blocking_locked', 'add', 'thread'))
 functions = definition('horizon_cond_wait_quit') + functions
 functions = functions.replace('#ifndef HORIZON_STANDALONE_SYNTAX\n', '').replace('#endif\n', '')
 program = fixture + pool.group(0) + 'static void *horizon_server_pool_thread( void *param );\n' + functions + tests

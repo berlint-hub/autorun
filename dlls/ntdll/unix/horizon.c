@@ -3946,6 +3946,7 @@ static __thread int horizon_server_pool_worker;
 static __thread int horizon_server_pool_blocked;
 static __thread unsigned int horizon_server_pool_core_mask;
 static void horizon_server_pool_blocking_locked( void );
+static void horizon_server_pool_blocking( void );
 
 /* Sleeps with horizon_server_objects_mutex held until an object changes or
  * timeout (100ns, at most HORIZON_SERVER_WAIT_SLICE) passes. */
@@ -16747,7 +16748,15 @@ static unsigned int horizon_sock_ioctl_connect( unsigned int handle, const unsig
         if ((status = horizon_ws_sockaddr_to_unix_for( data + 8, addr_len, &sa, v6only, 1 ))) return status;
     }
 
-    if (!nonblocking) fcntl( fd, F_SETFL, 0 );
+    if (!nonblocking)
+    {
+        /* An address nobody answers at keeps connect() for more than a minute.
+         * Uncounted, this and a new thread at its start gate were both of the
+         * pool's threads, and the ResumeThread that opens the gate was never
+         * served: DiRT stopped while loading. */
+        horizon_server_pool_blocking();
+        fcntl( fd, F_SETFL, 0 );
+    }
     ret = connect( fd, (struct sockaddr *)&sa, sizeof(sa) );
     err = ret ? errno : 0;
     status = ret ? horizon_sock_errno_status( err ) : HORIZON_STATUS_SUCCESS;
@@ -16838,6 +16847,7 @@ static unsigned int horizon_sock_ioctl_poll( unsigned int handle, const unsigned
         timeout_ms = 0;
     }
 
+    if (timeout_ms) horizon_server_pool_blocking();
     while ((ret = poll( pfds, count, timeout_ms )) == -1 && errno == EINTR) {}
     if (ret == -1) return horizon_sock_errno_status( errno );
 
@@ -21099,7 +21109,9 @@ static int horizon_server_pool_ready( void *context )
     return !free_workers;
 }
 
-static void horizon_server_pool_blocking_locked( void )
+/* Counts this pool thread as blocked. Returns 1 when none is left for the
+ * other clients. */
+static int horizon_server_pool_mark_blocked( void )
 {
     unsigned int free_workers;
 
@@ -21108,7 +21120,20 @@ static void horizon_server_pool_blocking_locked( void )
     horizon_server_pool.blocked++;
     free_workers = horizon_server_pool.workers - horizon_server_pool.blocked;
     pthread_mutex_unlock( &horizon_server_pool.mutex );
-    if (free_workers) return;
+    return !free_workers;
+}
+
+/* Before a wait outside horizon_server_objects_mutex, as in a socket call that
+ * may not return for a minute. */
+static void horizon_server_pool_blocking( void )
+{
+    if (!horizon_server_pool_worker || horizon_server_pool_blocked) return;
+    if (horizon_server_pool_mark_blocked()) horizon_server_pool_start_worker();
+}
+
+static void horizon_server_pool_blocking_locked( void )
+{
+    if (!horizon_server_pool_mark_blocked()) return;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_server_pool_start_worker();
     pthread_mutex_lock( &horizon_server_objects_mutex );
