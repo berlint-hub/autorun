@@ -192,6 +192,7 @@ static void *test_calloc( size_t count, size_t size )
 }
 
 static void horizon_trace( const char *format, ... ) { (void)format; }
+static void horizon_server_pool_blocking( void ) {}
 static void wine_nx_runtime_trace( const char *message ) { (void)message; }
 static void horizon_report_async( const char *what, const struct horizon_async *async, unsigned int status )
 { (void)what; (void)async; (void)status; }
