@@ -436,8 +436,10 @@ disagree: with many of both the pair is a change of scene, and nothing is made
 between its frames. A picture is made in two passes: which of the motions goes
 through a place at that moment, and which of the two frames shows it, is chosen
 at a quarter of the width and height, and each pixel then reads both frames
-once. The shaders are in `tools/framegen`, compiled into `framegen_spv.h` by
-`tools/make_framegen_shaders.py`.
+once, a little nearer to the texel next to it than it is: halfway between two a
+picture loses its finest detail, and made ones would look softer than the
+game's own. The shaders are in `tools/framegen`, compiled into `framegen_spv.h`
+by `tools/make_framegen_shaders.py`.
 
 They are written for the console's GPU. A texture's value is there hundreds of
 clocks after it is asked for, and with the registers a patch needs only sixteen
@@ -459,12 +461,26 @@ that runs with real time, as far behind as the last frames were late), makes
 the frame for it out of the two round it, or takes one of them, scales it into
 the screen's image with the same shaders as without frame generation, has the
 keyboard, the menu, the cursor and the magnifier drawn over it and presents it.
-`adaptive` does so from 1.15 refreshes a frame on until the game is back at 1.05
-(52 and 57 frames a second at 60 Hz) and shows its own frames as they come
-otherwise; `1` holds the game, at DXVK's present, at OpenGL's swap or its own,
-to every second refresh. The picture is half to one of the game's frames later
-than without. With the DXVK HUD on, a label in the top right corner says the
-game's rate and the one shown.
+`adaptive` does so once the game has taken more than 1.07 refreshes a frame for
+0.4 seconds (56 frames a second at 60 Hz) and until it has kept to the screen's
+rate for eight, or more when that was too early before: each change is a hitch,
+so a game between 45 and 60 must not go from one to the other. It shows the
+game's own frames as they come otherwise; `1` holds the game, at DXVK's present,
+at OpenGL's swap or its own, to every second refresh. The picture is half to one
+of the game's frames later than without. With the DXVK HUD on, a label in the
+top right corner says the game's rate and the one shown.
+
+The moments frames are handed over do not say how far the game's world went
+between them when that goes in steps of its own: id Tech 4's (Doom 3, Prey, Quake
+4) in tics of 16 ms, others' in 60ths or 50ths of a second. At 47 frames a second
+one frame shows it 16 ms on and the next one 32, and evenly shown frames make an
+uneven motion. The judge therefore counts how many times as far as in the pair
+before each patch went, a pass takes the middle of that, and the thread looks for
+the tics that agree with it and with the moments of the last frames
+(`framegen_tics.h`: the least costly way through them). Once it has found some
+that fit well, and better than all others, the frames get their world's moments,
+and the search their distance for how things speed up. Games without tics are
+left as they are.
 
 Two things keep that delay from growing. What a load leaves behind does not
 count: its gaps would become the delay, the frames kept for that long would fill
@@ -511,10 +527,11 @@ An error from Vulkan ends it for the swapchain, which the game is told is out of
 date and makes again, and after three of them for the device. LSFG-VK, when it is
 on, goes before it for Vulkan and Direct3D. `[FRAMEGEN]` lines say all this, and
 every ten seconds how many frames came and were shown, how many of them were
-made, held or late, by how much and with what coming of it, how far behind the
+made, held or late, by how much and with what coming of it, whether the world
+goes in tics and how many frames were shown by them, how far behind the
 picture is, what the GPU takes for a frame and a picture and for the parts of
 both, and how far a made frame is from the two round it.
-`tests/framegen_pace.c` holds the pacing, `tests/framegen.c` the module over
+`tests/framegen_pace.c` holds the pacing and the tics, `tests/framegen.c` the module over
 Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
 or nvc0's EGL does and a driver made to look like the console's.

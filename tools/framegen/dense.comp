@@ -8,7 +8,8 @@ layout(binding = 2) uniform sampler2D found;
 layout(binding = 3) uniform sampler2D found_grow;
 layout(binding = 4) uniform sampler2D before;
 layout(binding = 8, rgba16f) uniform writeonly image2D result;
-PARAMS { vec2 size; vec2 cells; vec2 field; float scale; float history; float way; float pace; };
+#include "counts.glsl"
+PARAMS { vec2 size; vec2 cells; vec2 field; float scale; float history; float way; };
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy), first = at * 2;

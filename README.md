@@ -318,9 +318,11 @@ other file, and is the same for OpenGL, Vulkan and Direct3D games. It is off
 until you turn it on:
 
 - **Adaptive** makes frames while the game is slower than the screen, below
-  about 52 frames a second. A game at 35 is then shown at 60, each refresh of
-  the screen with a picture of its own moment. A game that keeps up with the
-  screen is shown as it is.
+  about 56 frames a second, and until it has kept up for some seconds. A game at
+  35 is then shown at 60, each refresh of the screen with a picture of its own
+  moment. A game that keeps up with the screen is shown as it is. The world of
+  some games moves in steps of its own, 62 a second in Doom 3, Prey and Quake 4,
+  at any frame rate: Adaptive sees it in their pictures and evens it out.
 - **2x, locked (30 to 60)** holds the game to 30 frames a second all the time
   and makes one between each two. It is the most even picture, for a game that
   can always do 30.

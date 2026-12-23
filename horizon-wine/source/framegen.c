@@ -56,6 +56,7 @@
 
 #include "framegen.h"
 #include "framegen_pace.h"
+#include "framegen_tics.h"
 #include "framegen_spv.h"
 #include "../../dlls/win32u/winnx_fps.h"
 #include "../../dlls/win32u/winnx_egl_presenter.h"
@@ -89,11 +90,12 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 #define FG_WAITING    2         /* the program's frames that may wait to be shown before it is held back */
 #define FG_CHECK      5000.0    /* ms between two made frames measured for the log */
 #define FG_REFUSED    3         /* swapchains it went wrong for before a device does without */
+#define FG_APART      0.35f     /* the parts of a picture may differ so much, as log2, in how much further they go (pace.comp) */
 
 enum
 {
     PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_SPREAD,
-    PASS_CHESS, PASS_DENSE, PASS_JUDGE, PASS_CHOOSE, PASS_MIX, PASS_COPY, PASS_CHECK, PASSES
+    PASS_CHESS, PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_COPY, PASS_CHECK, PASSES
 };
 
 /* The shaders, and how many rows each of their groups does (8 columns all). */
@@ -101,7 +103,8 @@ enum
 static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes[PASSES] =
 {
     FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8), FG_PASS(patch, 4),
-    FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(spread, 4), FG_PASS(chess, 4), FG_PASS(dense, 4), FG_PASS(judge, 4),
+    FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(spread, 4), FG_PASS(chess, 4), FG_PASS(judge, 4), FG_PASS(pace, 1),
+    FG_PASS(dense, 4),
     FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
 };
 
@@ -109,11 +112,12 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
 #define FG_STORED     2         /* 8 and 9 ones it writes, */
 #define FG_BUFFER     10        /* and this what it counts */
 #define FG_PUSH       80        /* bytes of parameters, at most */
-#define FG_COUNTS     256       /* bytes of counts apart */
+#define FG_COUNTS     512       /* bytes of counts apart */
 /* The passes of one real frame: marks, overlay, crowd, the levels, for each
- * level a patch, a slope and a spread both ways, a field both ways, and the
- * judge. The finest level's spread goes in rounds, all with the one set. */
-#define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 1)
+ * level a patch, a slope and a spread both ways, the judge, the pace, and a
+ * field both ways. The finest level's spread goes in rounds, all with the one
+ * set. */
+#define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2)
 #define FG_JOB_SETS   4
 #define FG_ROUNDS     4         /* of the finest level's spread, on every other patch each */
 #define FG_STAMPS     5         /* of the GPU's clock in the work for a frame, and for a picture */
@@ -180,7 +184,14 @@ struct bound
     VkDeviceSize counts;            /* where in the buffer, plus one */
 };
 
-struct counts { uint32_t known, bad, pairs, rough; };           /* judge.comp */
+struct counts                       /* counts.glsl */
+{
+    uint32_t known, bad, pairs, rough;
+    float further, apart;
+    uint32_t told;
+    float pace;
+    uint32_t ratios[64];
+};
 struct sums { uint32_t earlier, later, apart, light; };         /* check.comp */
 
 /* One of the program's images, and what is known of the picture in it. */
@@ -203,10 +214,20 @@ struct frame
 {
     unsigned int slot;
     uint64_t number;                /* from 1 */
-    double stamp;                   /* its moment */
+    double at;                      /* when it was handed over, */
+    double stamp;                   /* and its moment */
     int motion;                     /* how it differs from the one before is worked out */
     int ready;                      /* the GPU is done with it, */
     int cut;                        /* and found another scene in it */
+};
+
+/* What a search is told of the time between its frames. */
+struct timing
+{
+    int history;                    /* how the earlier one came of the one before it is known, */
+    float pace;                     /* and these are so many times as far apart, by their moments; */
+    int tics;                       /* or, as the game's world goes in steps of its own, as things went further, */
+    float lean;                     /* but for so much, as log2 */
 };
 
 /* A picture for the screen. */
@@ -226,6 +247,8 @@ struct stats
     double since;
     unsigned int frames, refreshes, made, own, held, cuts, late, skipped, checks, works, pictures, pictures_made;
     unsigned int busy, let_go, hurried;     /* had to wait for the screen's image; refreshes without; the clock moved on */
+    unsigned int switched;                  /* from making frames to the program's own, or back */
+    unsigned int seen, told, tics;          /* frames the search was done for; it could say how far things went; shown by that */
     double behind, latency, longest;                    /* the last two without the busy ones */
     double work[FG_STAMPS - 1], picture[FG_STAMPS - 1]; /* the GPU's ms from stamp to stamp */
     unsigned long long earlier, later, apart, light;
@@ -247,6 +270,7 @@ struct wine_nx_framegen
 
     /* under lock */
     struct framegen_pace pace;
+    struct framegen_world world;
     struct framegen_ahead ahead;
     struct frame frames[FG_IMAGES];
     unsigned int frame_count;
@@ -1188,10 +1212,8 @@ static int stamps_read( struct wine_nx_framegen *fg, uint32_t query, double sums
 }
 
 /* How the picture in slot came of the one in before, and the other way: from
- * the coarsest level to the finest, patches of it, then a field. history: how
- * before came of the one before it is known, that pair 1 / pace times as far
- * apart. */
-static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struct slot *before, int history, float pace,
+ * the coarsest level to the finest, patches of it, then a field. */
+static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struct slot *before, const struct timing *timing,
                            struct bound *set, uint32_t query )
 {
     const float width = fg->info.extent.width, height = fg->info.extent.height;
@@ -1199,8 +1221,11 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     struct { float size[2], frame[2], cells[2], field[2], coarse[2], scale, above, history, way, turn, pace; } patch;
     struct { float cells[2], scale; } slope;
     struct { float size[2], cells[2], scale, round; } spread;
-    struct { float size[2], cells[2], field[2], scale, history, way, pace; } dense;
-    struct { float cells[2]; } judge = { { fg->cells[1][0], fg->cells[1][1] } };
+    struct { float size[2], cells[2], field[2], scale, history, way; } dense;
+    struct { float cells[2], field[2], scale, history; } judge;
+    /* Known once things went as far as in one patch of sixteen by a pixel. */
+    struct { float enough, tics, lean; } time = { fg->cells[1][0] * fg->cells[1][1] / 16, timing->tics, timing->lean };
+    const int counts = (int)(slot - fg->slots) + 1;
     VkImageView level[2];           /* of the one before, and of this one */
     unsigned int l, d, i;
     struct pass pass;
@@ -1208,10 +1233,10 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     memset( &patch, 0, sizeof(patch) );
     patch.frame[0] = width;
     patch.frame[1] = height;
-    patch.field[0] = dense.field[0] = fg->field[0];
-    patch.field[1] = dense.field[1] = fg->field[1];
-    patch.history = dense.history = history;
-    patch.pace = dense.pace = pace;
+    patch.field[0] = judge.field[0] = dense.field[0] = fg->field[0];
+    patch.field[1] = judge.field[1] = dense.field[1] = fg->field[1];
+    patch.history = judge.history = dense.history = timing->history;
+    patch.pace = timing->pace;
     patch.turn = fg->seen % 1024;
     for (l = FG_LEVELS; l; l--)
     {
@@ -1270,31 +1295,36 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     stamp( fg, slot->work, query + 3 );
     dense.size[0] = fg->size[1][0];
     dense.size[1] = fg->size[1][1];
-    dense.cells[0] = fg->cells[1][0];
-    dense.cells[1] = fg->cells[1][1];
-    dense.scale = fg->scale_down;
+    judge.cells[0] = dense.cells[0] = fg->cells[1][0];
+    judge.cells[1] = dense.cells[1] = fg->cells[1][1];
+    judge.scale = dense.scale = fg->scale_down;
+    pass = (struct pass){ .which = PASS_JUDGE, .sampled = { fg->patch[1][0][0].view, before->field[1].view }, .counts = counts,
+                          .width = fg->cells[1][0], .height = fg->cells[1][1], PUSH(judge) };
+    run( fg, slot->work, set++, &pass );
+    pass_barrier( fg, slot->work );
+    pass = (struct pass){ .which = PASS_PACE, .counts = counts, .width = 1, .height = 1, PUSH(time) };
+    run( fg, slot->work, set++, &pass );
+    pass_barrier( fg, slot->work );
     for (d = 0; d < 2; d++)
     {
         dense.way = d ? -1.0f : 1.0f;
         pass = (struct pass){ .which = PASS_DENSE, .stored = { slot->field[d].view }, .border = 2,
                               .sampled = { level[d], level[!d], fg->patch[1][d][0].view, fg->grow[1][d][1].view,
-                                           before->field[1].view },
+                                           before->field[1].view }, .counts = counts,
                               .width = (fg->size[1][0] + 1) / 2, .height = (fg->size[1][1] + 1) / 2, PUSH(dense) };
         run( fg, slot->work, set++, &pass );
     }
-    pass = (struct pass){ .which = PASS_JUDGE, .sampled = { fg->patch[1][0][0].view }, .counts = (int)(slot - fg->slots) + 1,
-                          .width = fg->cells[1][0], .height = fg->cells[1][1], PUSH(judge) };
-    run( fg, slot->work, set++, &pass );
 }
 
 /* What is done on the program's queue once it has drawn the picture in slot. */
-static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int features, int motion, int history,
-                             float pace )
+static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int features, int motion,
+                             const struct timing *timing )
 {
     const struct funcs *vk = &fg->device->vk;
     const uint32_t query = FG_STAMPS * (uint32_t)(slot - fg->slots);
     VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     VkImageMemoryBarrier barrier;
+    struct counts counts = { 0 };
     struct bound *set = slot->sets;
     unsigned int i;
     VkResult res;
@@ -1318,8 +1348,9 @@ static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int
         stamp( fg, slot->work, query + 1 );
         if (motion)
         {
-            memset( fg->counts_mapped + (slot - fg->slots) * FG_COUNTS, 0, sizeof(struct counts) );
-            record_motion( fg, slot, &fg->slots[fg->last], history, pace, set, query );
+            counts.pace = timing->pace;
+            memcpy( fg->counts_mapped + (slot - fg->slots) * FG_COUNTS, &counts, sizeof(counts) );
+            record_motion( fg, slot, &fg->slots[fg->last], timing, set, query );
         }
         else for (i = 2; i < 4; i++) stamp( fg, slot->work, query + i );
         after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1504,9 +1535,9 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
 {
     const struct funcs *vk = &fg->device->vk;
     double at = wine_nx_framegen_now(), stamp, apart, turn = 0.0;
-    int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ), making, motion, history = 0, switched = 0;
+    int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ), making, motion, switched = 0;
+    struct timing timing = { .pace = 1.0f };
     double interval, period;
-    float pace = 1.0f;
     struct slot *slot;
     struct frame *frame;
     VkResult res;
@@ -1536,6 +1567,7 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
         fg->making = making;
         fg->seen = 0;
         fg->pace.running = 0;
+        fg->stats.switched++;
         switched = 1;
     }
     interval = fg->pace.interval;
@@ -1551,18 +1583,20 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     apart = stamp - fg->last_stamp;
     if (motion && fg->have_motion && fg->last_apart > 0.0)
     {
-        history = 1;
-        pace = (float)(apart / fg->last_apart);
-        pace = pace < 0.5f ? 0.5f : pace > 2.0f ? 2.0f : pace;
+        timing.history = 1;
+        timing.pace = (float)(apart / fg->last_apart);
+        timing.pace = timing.pace < 0.5f ? 0.5f : timing.pace > 2.0f ? 2.0f : timing.pace;
+        timing.tics = fg->world.kind != 0;
+        timing.lean = (float)framegen_world_lean( &fg->world );
         /* Not from another scene, if that is known by now. */
-        if (fg->frame_count && fg->frames[fg->frame_count - 1].ready && fg->frames[fg->frame_count - 1].cut) history = 0;
+        if (fg->frame_count && fg->frames[fg->frame_count - 1].ready && fg->frames[fg->frame_count - 1].cut) timing.history = 0;
     }
     pthread_mutex_unlock( &fg->lock );
     if (switched)
         trace( "[FRAMEGEN] %s: %.1f ms a frame, %.2f ms a refresh", making ? "frames are made" : "the program's frames as they come",
                interval, period );
 
-    res = record_work( fg, slot, making, motion, history, pace );
+    res = record_work( fg, slot, making, motion, &timing );
     if (!res) res = vk->ResetFences( fg->device->info.device, 1, &slot->fence );
     if (!res) res = submit_waiting( fg, queue, wait_count, waits, slot->work, slot->fence );
     if (res)
@@ -1585,6 +1619,7 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     memset( frame, 0, sizeof(*frame) );
     frame->slot = image;
     frame->number = ++fg->numbers;
+    frame->at = at;
     frame->stamp = stamp;
     frame->motion = motion;
     fg->stats.frames++;
@@ -1609,6 +1644,13 @@ static int is_cut( const struct counts *counts, unsigned int cells )
            (float)counts->bad / counts->known + (float)counts->rough / counts->pairs > 0.5f;
 }
 
+/* Whether each refresh shows the game's world as evenly as can be, frames of the
+ * game's or not. Locked is half of the ones and half of the others. */
+static int adaptive( void )
+{
+    return __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ) == WINE_NX_FRAMEGEN_ADAPTIVE;
+}
+
 /* Under fg->lock: the frames the GPU is done with; in order, so the first not
  * done ends it. */
 static unsigned int look_at_frames( struct wine_nx_framegen *fg )
@@ -1617,6 +1659,7 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
     struct counts counts;
     struct slot *slot;
     VkResult res;
+    int told;
 
     for (i = 0; i < fg->frame_count; i++)
     {
@@ -1631,11 +1674,21 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
             break;
         }
         frame->ready = 1;
+        told = 0;
         if (frame->motion)
         {
-            memcpy( &counts, fg->counts_mapped + frame->slot * FG_COUNTS, sizeof(counts) );
+            memcpy( &counts, fg->counts_mapped + frame->slot * FG_COUNTS, offsetof(struct counts, ratios) );
             frame->cut = is_cut( &counts, all );
+            told = !frame->cut && counts.told && counts.apart < FG_APART;
             fg->stats.cuts += frame->cut;
+            fg->stats.seen++;
+            fg->stats.told += told;
+        }
+        if (fg->making)
+        {
+            frame->stamp = framegen_world_frame( &fg->world, frame->at, frame->stamp, told, told ? counts.further : 0.0,
+                                                 adaptive() );
+            fg->stats.tics += fg->world.kind && adaptive();
         }
         if (slot->timed) fg->stats.works += stamps_read( fg, FG_STAMPS * frame->slot, fg->stats.work );
     }
@@ -1669,7 +1722,8 @@ static int choose( struct wine_nx_framegen *fg, double vsync, struct choice *cho
             moment = framegen_pace_hurry( &fg->pace, stamps[1] );
             fg->stats.hurried++;
         }
-        i = framegen_pace_pick( stamps, ready, moment, fg->steps, &t );
+        /* A world that goes in tics does not in refreshes. */
+        i = framegen_pace_pick( stamps, ready, moment, fg->world.kind && adaptive() ? 0 : fg->steps, &t );
         if (t > 0.0 && (!fg->frames[i + 1].motion || fg->frames[i + 1].cut))
         {
             /* Nothing to make it from: the nearer one. */
@@ -2284,6 +2338,7 @@ int wine_nx_framegen_report( char *line, size_t size )
     static const char *const modes[] = { "off", "locked", "adaptive" };
     struct wine_nx_framegen *fg;
     struct framegen_ahead ahead;
+    struct framegen_world world;
     struct stats stats;
     double now = wine_nx_framegen_now(), seconds, period, *work = stats.work, *picture = stats.picture, making_one;
     unsigned int making, pixels, at_once, late, i;
@@ -2300,6 +2355,7 @@ int wine_nx_framegen_report( char *line, size_t size )
     memset( &fg->stats, 0, sizeof(fg->stats) );
     fg->stats.since = now;
     ahead = fg->ahead;
+    world = fg->world;
     memset( fg->ahead.late, 0, sizeof(fg->ahead.late) );
     memset( fg->ahead.slipped, 0, sizeof(fg->ahead.slipped) );
     period = fg->period;
@@ -2328,6 +2384,15 @@ int wine_nx_framegen_report( char *line, size_t size )
                           ahead.slipped[0], ahead.slipped[1], ahead.slipped[2], ahead.slipped[3], ahead.slipped[4] );
     if (used > 0 && (size_t)used < size && stats.hurried)
         used += snprintf( line + used, size - used, "; the program waited for a picture and was let go on %u times", stats.hurried );
+    if (used > 0 && (size_t)used < size && stats.switched)
+        used += snprintf( line + used, size - used, "; from made frames to its own, or back, %u times", stats.switched );
+    if (used > 0 && (size_t)used < size && stats.told)
+    {
+        i = framegen_world_likely( &world );
+        used += snprintf( line + used, size - used, "; the world's steps, seen in %u of %u frames, are %.2f off the frames' own "
+                          "and %.2f off tics of %.2f ms (%.2f), %u shown by them", stats.told, stats.seen, sqrt( world.off ),
+                          sqrt( world.tics[i].off ), framegen_tics_long( i ), world.tics[i].cost, stats.tics );
+    }
     for (i = 0; i < FG_STAMPS - 1; i++) work[i] /= stats.works ? stats.works : 1;
     making_one = stats.pictures_made ? 1.0 / stats.pictures_made : 0.0;
     if (used > 0 && (size_t)used < size && (stats.works || stats.pictures))

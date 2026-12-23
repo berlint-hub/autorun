@@ -849,6 +849,8 @@ struct run
     double frame;               /* ms the program takes for one, at least */
     double uneven;              /* and how much that varies, either way */
     int turns;                  /* Direct3D's: it is held at wine_nx_framegen_turn */
+    double tic, began;          /* the world goes in tics of so many ms since then, speed is a tic's */
+    int forget;                 /* and frame generation is kept from finding them */
 };
 
 /* frames of the program; what it did wrong. */
@@ -860,12 +862,19 @@ static VkResult program_run( struct program *p, struct wine_nx_framegen *fg, str
 
     for (i = 0; i < frames; i++)
     {
+        if (how->tic) how->shift = how->speed * floor( (wine_nx_framegen_now() - how->began) / how->tic );
         if ((res = program_frame( p, fg, 0, how->shift ))) return res;
+        if (how->forget)
+        {
+            pthread_mutex_lock( &fg->lock );
+            framegen_world_restart( &fg->world );
+            pthread_mutex_unlock( &fg->lock );
+        }
         if (verbose > 1) printf( "        frame at %7.2f: %6.2f ms a frame, %2u in a row %u refreshes each, %5.1f ms behind, lead %.1f\n",
                                  how->shift, fg->pace.interval, fg->pace.even, fg->pace.steps, framegen_pace_behind( &fg->pace ), fg->ahead.lead );
         swing = (i % 3 == 1) ? how->uneven : (i % 3 == 2) ? -how->uneven : 0.0;
         /* The scene is where it is at the frame's moment. */
-        how->shift += how->speed;
+        if (!how->tic) how->shift += how->speed;
         if (how->turns) wine_nx_framegen_turn();
         if (how->frame)
         {
@@ -879,15 +888,16 @@ static VkResult program_run( struct program *p, struct wine_nx_framegen *fg, str
 /* The steps the scene made from refresh to refresh in the shots taken: their
  * mean; what part of them is off the step they should be by more than a
  * quarter of it (a computer that is busy for a moment is late for a refresh,
- * which is two of them); how many went back; and how far a picture was from
- * the scene, at most. */
-struct steps { double mean, off, back, apart; unsigned int count; };
+ * which is two of them); how many went back; how far a picture was from the
+ * scene, at most; and how uneven the steps are, but for the few that are far
+ * off: the root mean square of what they are off by, in parts of a step. */
+struct steps { double mean, off, back, apart, uneven; unsigned int count; };
 
 static struct steps measure( double low, double high, double step )
 {
     struct steps ret = { 0 };
-    double before = 0.0, at, apart = 0.0, sum = 0.0;
-    unsigned int i;
+    double before = 0.0, at, apart = 0.0, sum = 0.0, off;
+    unsigned int i, near = 0;
 
     for (i = 0; i < screen.shot_count; i++)
     {
@@ -899,7 +909,13 @@ static struct steps measure( double low, double high, double step )
         if (i)
         {
             sum += at - before;
-            ret.off += fabs( at - before - step ) > 0.25 * step;
+            off = fabs( at - before - step ) / step;
+            ret.off += off > 0.25;
+            if (off < 0.5)
+            {
+                ret.uneven += off * off;
+                near++;
+            }
             ret.back += at - before < -0.3;
             ret.count++;
         }
@@ -909,6 +925,7 @@ static struct steps measure( double low, double high, double step )
     if (!ret.count) return ret;
     ret.mean = sum / ret.count;
     ret.off = 100.0 * ret.off / ret.count;
+    if (near) ret.uneven = sqrt( ret.uneven / near );
     return ret;
 }
 
@@ -1010,6 +1027,54 @@ static void test_adaptive( void )
     expect( steps.off < 15.0, "%.0f%% of the refreshes are off that", steps.off );
     expect( !steps.back, "none goes back" );
     expect( steps.apart < 12.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* One whose world goes in tics of 20 ms, whatever its frames do: at 20 frames a
+ * second two of them go by in one frame and three in the next. Frames shown at
+ * their own moments, as they are until that is found out, make everything move
+ * by a fifth less than it should, then by a fifth more. */
+static void test_tics( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps[2];
+    struct run how = { .speed = 4.0, .frame = 50.0, .tic = 20.0 };
+    double from;
+    int i, kind = 0;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_ADAPTIVE );
+    how.began = wine_nx_framegen_now() - 4.0;
+    for (i = 0; i < 2; i++)
+    {
+        how.forget = !i;
+        CHECK( program_run( &p, fg, &how, i ? 60 : 16 ) );
+        show_report();
+        from = how.shift - 40.0;
+        record_shots( 1 );
+        CHECK( program_run( &p, fg, &how, 40 ) );
+        record_shots( 0 );
+        pthread_mutex_lock( &fg->lock );
+        kind = fg->world.kind;
+        pthread_mutex_unlock( &fg->lock );
+        show_report();
+        steps[i] = measure( from, how.shift, 8.0 );
+        expect( fabs( steps[i].mean - 8.0 ) < 0.5, "the scene moves %.2f a refresh, 4 a tic", steps[i].mean );
+        expect( !steps[i].back, "none goes back" );
+        expect( steps[i].apart < 12.0, "pictures are the scene's, %.1f of 255 off at most", steps[i].apart );
+    }
+    expect( kind && framegen_tics_long( kind - 1 ) == 20.0, "its tics are found (%d)", kind );
+    expect( steps[1].uneven < 0.1 && steps[1].uneven < 0.6 * steps[0].uneven, "the steps are uneven by %.0f%%, by the frames' "
+            "own moments by %.0f%%", 100.0 * steps[1].uneven, 100.0 * steps[0].uneven );
     wine_nx_framegen_destroy( fg );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
@@ -1735,7 +1800,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
         { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
-        { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "late", test_late }, { "load", test_load },
+        { "tics", test_tics }, { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "late", test_late }, { "load", test_load },
         { "fsr", test_scaled_fsr },
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain },
