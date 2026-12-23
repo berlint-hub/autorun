@@ -1,13 +1,15 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later. */
 /*
- * Frame generation for an OpenGL program: between two frames the program
- * made, a frame of the moment halfway, made from the motion between them, for
- * the screen to show a refresh before the second. A program kept at half the
- * screen's rate (30 frames a second on a 60 Hz panel) is then shown at its
- * rate. win32u draws it at the swap (winnx_opengl.c, nx_osk_draw_gl), on
- * Mesa's GL thread with the program's own context current, after the
- * post-processing (gl_postfx.h) and under the overlays, and presents it ahead
- * of the program's frame (mesa-switch's horizon_egl_present_from_hook).
+ * OpenGL's own frame generation, for when a program's frames cannot go through
+ * the one Vulkan and Direct3D programs have (framegen.c, dlls/win32u/
+ * winnx_gl_present.h): between two frames the program made, a frame of the
+ * moment halfway, made from the motion between them, for the screen to show a
+ * refresh before the second. A program kept at half the screen's rate (30
+ * frames a second on a 60 Hz panel) is then shown at its rate. win32u draws
+ * it at the swap (winnx_opengl.c, nx_osk_draw_gl), on Mesa's GL thread with
+ * the program's own context current, after the post-processing (gl_postfx.h)
+ * and under the overlays, and presents it ahead of the program's frame
+ * (mesa-switch's horizon_egl_present_from_hook).
  *
  * Each frame, as post-processing left it in the back buffer, is copied into
  * one of two textures; the other holds the frame before. From each a pyramid

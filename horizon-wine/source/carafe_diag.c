@@ -376,8 +376,7 @@ static void reportFramePacing(void) {
      * low latency (low_latency.c). */
     if (wine_nx_low_latency_report && wine_nx_low_latency_report(lines, sizeof(lines)) > 0)
         wine_nx_runtime_trace(lines);
-    /* And what frame generation made of a Vulkan or Direct3D program's
-     * (framegen.c). */
+    /* And what frame generation made of the program's (framegen.c). */
     if (wine_nx_framegen_report && wine_nx_framegen_report(lines, sizeof(lines)) > 0)
         wine_nx_runtime_trace(lines);
 }

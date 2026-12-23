@@ -455,7 +455,18 @@ code = ''.join(block(marker) for marker in (
 create = block('static VkResult win32u_vkCreateSwapchainKHR(')
 counted = create.index('wine_nx_loupe_drawable_add( 1 );')
 assert create.index('p_vkCreateSwapchainKHR(') < counted and 'return res;' not in create[counted:]
-assert 'wine_nx_loupe_drawable_add( -1 );' in block('void win32u_vkDestroySwapchainKHR(')
+# And it is taken back once, however often the overlays are let go of: a program's OpenGL gives the
+# screen back before its swapchain goes (winnx_gl_present.h), which is counted the same way.
+gone = block('static void nx_overlay_gone(')
+taken = gone.index('if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( -1 );')
+assert gone.index('swapchain->nx_loupe_usable = FALSE;') > taken
+assert 'nx_overlay_gone(' in block('void win32u_vkDestroySwapchainKHR(')
+opengl = (root / 'dlls/win32u/winnx_gl_present.h').read_text()
+create = opengl[opengl.index('static VkResult nx_gl_framegen_create('):opengl.index('static void nx_gl_swapchain_destroy(')]
+counted = create.index('if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( 1 );')
+assert create.index('nx_framegen_start(') < counted and 'return res;' not in create[counted:]
+destroy = opengl[opengl.index('static void nx_gl_swapchain_destroy('):]
+assert 'nx_overlay_gone(' in destroy[:destroy.index('\n}\n')] and opengl.count('wine_nx_loupe_drawable_add(') == 1
 defines = ''.join(line + '\n' for line in source.splitlines() if line.startswith('#define NX_LOUPE_'))
 with tempfile.TemporaryDirectory(prefix='vulkan-loupe-') as directory:
     directory = Path(directory)
