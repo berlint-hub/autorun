@@ -26,7 +26,8 @@ void main()
         vec2 away = p - (vec2(q) * 4.0 + 2.0) * scale, v = f.rg + g.xy * away.x + g.zw * away.y, share = mix(1.1 - part, part + 0.1, vec2(o));
         vec4 b = textureLod(there, uv + v * to_uv, 0.0);
         float d = dot(abs(b.rgb - a.rgb * b.a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, b.a)), w = share.x * share.y / max(d, 0.004);
-        sum += w * vec3(v, f.b); ws += w;
+        /* a patch that sees too little to say how well its motion fits (UNKNOWN in patch.glsl) is not one that it fits badly */
+        sum += w * vec3(v, abs(f.b - 0.6) < 1e-3 ? 0.4 : f.b); ws += w;
     }
     sum /= ws; float curve = 0.0;
     if (history > 0.5)

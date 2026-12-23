@@ -1,31 +1,68 @@
 /* The frame at t between two real ones. Each pixel looks where it was and where it will be along the motion that passes
- * through it (choose.comp), and takes what fits; what only one of the two shows comes from that one. */
+ * through it (choose.comp), and takes what fits; what only one of the two shows comes from that one.
+ * Nothing else here is done for as many pixels: what can be is worked out in choose.comp, for sixteen of them at once, and
+ * what only some places need is done only there. */
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D earlier;
 layout(binding = 1) uniform sampler2D later;
 layout(binding = 2) uniform sampler2D motion;
 layout(binding = 3) uniform sampler2D shares;
-layout(binding = 4) uniform sampler2D overlay;
-layout(binding = 5) uniform sampler2D crowd;
+layout(binding = 4) uniform sampler2D open_a;
+layout(binding = 5) uniform sampler2D open_b;
+layout(binding = 6) uniform sampler2D overlay;
 layout(binding = 8) uniform writeonly image2D result;
-PARAMS { vec2 frame; float t; };
-const float GAP = 0.1, SHARP = 30.0;
-/* A place in pixels, a little nearer to the pixel it is nearest to: halfway between two a picture loses its finest detail,
- * and the ones made would look softer than the game's own. */
-vec2 nearer(vec2 p) { vec2 first = floor(p), f = p - first; return first + f * f * (3.0 - 2.0 * f) + 0.5; }
+PARAMS { vec2 px; vec2 cell; vec2 cells; vec2 open; vec2 open_from; ivec2 frame; float t; float late; };
+#include "shares.glsl"
+const float SHARP = 30.0 * 1.442695;    /* misfits as powers of two: how many times what a motion brings is halved for its own */
+const float MEET = 1.0;                 /* pixels two motions differ by that are not to be mixed, */
+const float BAD = 4.0;                  /* if what they bring together fits as badly as this: what only one frame shows is little worse */
+ivec2 at;
+/* The place of a pixel in a frame, a little nearer to the pixel it is nearest to: halfway between two a picture loses its
+ * finest detail, and the ones made would look softer than the game's own. */
+vec2 nearer(vec2 p) { vec2 first = floor(p), f = p - first; return (first + f * f * (3.0 - 2.0 * f)) * px + 0.5 * px; }
+/* What a motion brings here, and its misfit. */
+vec4 look(vec4 m, vec4 share, const bool sharp)
+{
+    vec2 p0 = vec2(at) - (share.b + late) * m.xy, p1 = p0 + m.xy;
+    if (m.a > 0.0)
+    {
+        /* what of it the overlay covers in one frame comes from the other */
+        vec2 w = vec2((1.0 - share.r) * t, share.r * (1.0 - t)); w /= max(w.x, w.y); float less = (1.0 - w.x * w.y) * GAP;
+        w *= left_open(vec2(textureLod(open_a, p0 * open + open_from, 0.0).a, textureLod(open_b, p1 * open + open_from, 0.0).a));
+        vec2 k = weigh(w); share = vec4(w.y * t / (w.x * (1.0 - t) + w.y * t + 1e-3), k.x, 0.0, share.a + (k.y - less) / MOST);
+    }
+    vec3 c = textureLod(earlier, sharp ? nearer(p0) : (p0 + 0.5) * px, 0.0).rgb, d = textureLod(later, sharp ? nearer(p1) : (p1 + 0.5) * px, 0.0).rgb - c;
+    return vec4(c + share.r * d, SHARP / 3.0 * (share.g * dot(abs(d), vec3(1.0)) + 3.0 * MOST * share.a));
+}
 void main()
 {
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(at, ivec2(frame)))) return;
-    vec2 px = 1.0 / frame, uv = (vec2(at) + 0.5) * px;
-    vec3 c0 = texelFetch(earlier, at, 0).rgb, c1 = texelFetch(later, at, 0).rgb;
-    float cover = textureLod(overlay, uv, 0.0).r, d = dot(abs(c0 - c1), vec3(1.0 / 3.0)), near = smoothstep(0.05, 0.12, textureLod(crowd, uv, 0.0).r);
-    vec2 v = textureLod(motion, uv, 0.0).rg; vec4 w = textureLod(shares, uv, 0.0);
-    /* An overlay that changes (a digit) changes at once: a mix of two digits is neither. */
-    vec3 still = mix(c0, c1, mix(t, step(0.5, t), smoothstep(0.1, 0.3, d)));
-    vec2 p0 = vec2(at) - (w.b - 0.5 + t) * v, p1 = p0 + v;
-    vec3 m0 = textureLod(earlier, nearer(p0) * px, 0.0).rgb, m1 = textureLod(later, nearer(p1) * px, 0.0).rgb;
-    float e = dot(abs(m0 - m1), vec3(1.0 / 3.0)), both = w.r * w.g, s = both * e + (1.0 - both) * (GAP + (1.0 - max(w.r, w.g)) * (GAP + e)) + w.a;
-    float k0 = (w.r + 1e-3) * (1.0 - t), k1 = (w.g + 1e-3) * t, g = exp(-s * SHARP) + 1e-9, h = exp(-mix(2.0 * GAP + d, 0.15, near) * SHARP) + 1e-9;
-    imageStore(result, at, vec4(mix((g * (k0 * m0 + k1 * m1) / (k0 + k1) + h * still) / (g + h), still, cover), 1.0));
+    at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, frame))) return;
+    vec2 uv = (vec2(at) + 0.5) * px, p = (vec2(at) + 0.5) * cell; vec4 m = textureLod(motion, uv, 0.0), its = texelFetch(motion, ivec2(p), 0), c = look(m, textureLod(shares, uv, 0.0), true);
+    if (mix(0.0, c.a, dot(abs(m.xy - its.xy), vec2(1.0)) > MEET) > BAD)
+    {
+        /* Where motions meet it is one of them or the other that passes, not their mean, which would lead to neither place:
+         * each of the four round here brings what it has, and that is mixed, by how well it fits. */
+        p -= 0.5; vec2 first = floor(p), f = p - first; c = vec4(0.0);
+        for (int i = 0; i < 4; i++)
+        {
+            vec2 o = vec2(i & 1, i >> 1), q = (first + o + 0.5) / cells, g = mix(1.0 - f, f, o);
+            vec4 b = look(textureLod(motion, q, 0.0), textureLod(shares, q, 0.0), false); b.a = g.x * g.y * exp2(-b.a); c += vec4(b.rgb * b.a, b.a);
+        }
+        c = vec4(c.rgb / c.a, -log2(c.a));
+    }
+    if (max(m.a, c.a - mix(4.6, 1.3, m.b)) > 0.0)
+    {
+        /* Where nothing fits, and for the overlay: what is there. A mix of two digits is neither, so what changes much there
+         * changes at once, halfway. So does a place the overlay has gone from: until then it is as the earlier frame has it,
+         * for what moves here comes from the frame without the text, and would leave holes in it. And near a lot of overlay
+         * what changes much where the brightness swings is a letter: little else has to fit badly for it. */
+        vec3 c0 = texelFetch(earlier, at, 0).rgb, c1 = texelFetch(later, at, 0).rgb; vec4 on = textureLod(overlay, uv, 0.0);
+        vec2 q = vec2(at) * open + open_from, clear = left_open(vec2(textureLod(open_a, q, 0.0).a, textureLod(open_b, q, 0.0).a));
+        float d = dot(abs(c0 - c1), vec3(1.0 / 3.0)), much = smoothstep(0.1, 0.3, d), had = 1.0 - clear.x, gone = had * clear.y;
+        vec3 still = mix(c0, c1, mix(t, step(0.5, t), max(much, gone)));
+        float fits = SHARP * mix(2.0 * GAP + d, mix(0.15, 0.08, on.b * much), m.b) - c.a;
+        c.rgb = mix(c.rgb, still, max(max(1.0 / (1.0 + exp2(fits)), on.r), max(gone, had * much)));
+    }
+    imageStore(result, at, vec4(c.rgb, 1.0));
 }

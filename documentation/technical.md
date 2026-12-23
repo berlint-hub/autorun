@@ -438,8 +438,21 @@ through a place at that moment, and which of the two frames shows it, is chosen
 at a quarter of the width and height, and each pixel then reads both frames
 once, a little nearer to the texel next to it than it is: halfway between two a
 picture loses its finest detail, and made ones would look softer than the
-game's own. The shaders are in `tools/framegen`, compiled into `framegen_spv.h`
-by `tools/make_framegen_shaders.py`.
+game's own. Where two motions meet and what they bring together does not fit, a
+pixel tries the four round it instead of their mean, which leads to neither
+place: a weapon's or a character's edge would run otherwise.
+
+Text, digits and gauges need more than their mark. The scene that passes behind
+them comes from the frame in which they do not cover it, by a mask a little
+wider than the marks (the second level of the search has it anyway), and the
+search leaves out their edges. What changes there changes at once, halfway: a
+mix of two digits is neither, and where a line of text goes the earlier frame's
+place is kept as it is until then, words and all. A line that has just changed
+has no mark yet: near other overlay, what changes much at a place whose
+brightness has swung from one end to the other lately is a letter, and it is
+shown so too, as is what fits nothing in the other frame either way. The shaders
+are in `tools/framegen`, compiled into `framegen_spv.h` by
+`tools/make_framegen_shaders.py`.
 
 They are written for the console's GPU. A texture's value is there hundreds of
 clocks after it is asked for, and with the registers a patch needs only sixteen
@@ -450,7 +463,7 @@ each that come with one read; the finest level's patches pass on what they found
 to each other in place, every other one in turn as on a chessboard; and no pass
 is longer than a small part of a millisecond, since the GPU goes over to a
 picture that is due only between two of them. By a model of that core a frame of
-1280x720 takes about 1.2 ms and a picture 0.5, where the first version took 8 to
+1280x720 takes about 1.3 ms and a picture 0.7, where the first version took 8 to
 11 and about one on the console; the log says what each part really takes.
 
 A thread of the runtime's wakes a few milliseconds ahead of each refresh, as
@@ -527,10 +540,13 @@ An error from Vulkan ends it for the swapchain, which the game is told is out of
 date and makes again, and after three of them for the device. LSFG-VK, when it is
 on, goes before it for Vulkan and Direct3D. `[FRAMEGEN]` lines say all this, and
 every ten seconds how many frames came and were shown, how many of them were
-made, held or late, by how much and with what coming of it, whether the world
-goes in tics and how many frames were shown by them, how far behind the
-picture is, what the GPU takes for a frame and a picture and for the parts of
-both, and how far a made frame is from the two round it.
+made, held or late, by how much and with what coming of it, how far apart the
+game's frames came and how far its world went on from each picture shown to the
+next (the least and the most but for a twentieth of them, and the middle; as
+many ms as a refresh takes is even), whether the world goes in tics and how many
+frames were shown by them, how far behind the picture is, what the GPU takes for
+a frame and a picture and for the parts of both, and how far a made frame is
+from the two round it.
 `tests/framegen_pace.c` holds the pacing and the tics, `tests/framegen.c` the module over
 Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
