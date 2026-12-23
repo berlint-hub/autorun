@@ -320,9 +320,11 @@ until you turn it on:
 - **Adaptive** makes frames while the game is slower than the screen, below
   about 56 frames a second, and until it has kept up for some seconds. A game at
   35 is then shown at 60, each refresh of the screen with a picture of its own
-  moment. A game that keeps up with the screen is shown as it is. The world of
-  some games moves in steps of its own, 62 a second in Doom 3, Prey and Quake 4,
-  at any frame rate: Adaptive sees it in their pictures and evens it out.
+  moment. A game that keeps up with the screen is shown as it is. That moment is
+  the one the game drew, not when its frame was done: Adaptive knows when the
+  game began each of them and sees in the pictures how far things went, so motion
+  is even where the frames are not. It is for games whose world moves in steps of
+  its own too, 62 a second in Doom 3, Prey and Quake 4 at any frame rate.
 - **2x, locked (30 to 60)** holds the game to 30 frames a second all the time
   and makes one between each two. It is the most even picture, for a game that
   can always do 30.

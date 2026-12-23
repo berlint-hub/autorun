@@ -124,7 +124,8 @@ int wine_nx_framegen_turn( void );
 int wine_nx_framegen_active( void );
 /* The frames shown in the last second, made ones among them; 0 without. */
 unsigned int wine_nx_framegen_shown( void );
-/* The [FRAMEGEN] line since the last, into line; 0 without anything to say. */
+/* The [FRAMEGEN] lines since the last, into line, apart by \n; 0 without
+ * anything to say. */
 int wine_nx_framegen_report( char *line, size_t size );
 /* At the program's end, its threads gone: the threads here end, and nothing
  * more is done. What is asked for from then on, by a thread of Mesa's that

@@ -974,9 +974,15 @@ static struct stats stats_of( struct wine_nx_framegen *fg )
 
 static void show_report( void )
 {
-    char line[2048];
+    char lines[8192], *line = lines, *end;
 
-    if (wine_nx_framegen_report( line, sizeof(line) ) && verbose) printf( "        %s\n", line );
+    if (!wine_nx_framegen_report( lines, sizeof(lines) )) return;
+    for (; line; line = end)
+    {
+        if ((end = strchr( line, '\n' ))) *end++ = 0;
+        if (strlen( line ) > 1000) expect( 0, "a line of the log has %u characters", (unsigned int)strlen( line ) );
+        if (verbose) printf( "        %s\n", line );
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1112,6 +1118,138 @@ static void test_tics( void )
     expect( steps[1].uneven < 0.1 && steps[1].uneven < 0.6 * steps[0].uneven, "the steps are uneven by %.0f%%, by the frames' "
             "own moments by %.0f%%", 100.0 * steps[1].uneven, 100.0 * steps[0].uneven );
     wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* The driver's thread of a program that has one: it hands a frame over when it
+ * is due. */
+struct driver
+{
+    struct program *program;
+    struct wine_nx_framegen *fg;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t moved;
+    struct { double shift, due; } frames[8];
+    unsigned int in, out;
+    int forget, quit;           /* only when they are handed over is known of the frames */
+};
+
+static void *driver_run( void *arg )
+{
+    struct driver *d = arg;
+    double shift, due;
+
+    pthread_mutex_lock( &d->lock );
+    for (;;)
+    {
+        while (d->in == d->out && !d->quit) pthread_cond_wait( &d->moved, &d->lock );
+        if (d->in == d->out) break;
+        shift = d->frames[d->out % 8].shift;
+        due = d->frames[d->out % 8].due;
+        pthread_mutex_unlock( &d->lock );
+        sleep_for( due - wine_nx_framegen_now() );
+        CHECK( program_frame( d->program, d->fg, 0, shift ) );
+        pthread_mutex_lock( &d->lock );
+        if (d->forget)
+        {
+            pthread_mutex_lock( &d->fg->lock );
+            framegen_world_restart( &d->fg->world );
+            pthread_mutex_unlock( &d->fg->lock );
+        }
+        d->out++;
+        pthread_cond_broadcast( &d->moved );
+    }
+    pthread_mutex_unlock( &d->lock );
+    return NULL;
+}
+
+/* Frames of the program itself, whose world goes on by as much as passes
+ * between two of its beginnings, the first few of them without a turn after;
+ * the driver's thread hands every other one over 24 ms later than it could.
+ * Returns how far the world came. */
+static double driver_frames( struct driver *d, double speed, unsigned int frames, unsigned int without )
+{
+    static double shift = 60.0, before;
+    double now;
+    unsigned int i;
+
+    for (i = 0; i < frames; i++)
+    {
+        now = wine_nx_framegen_now();
+        if (before) shift += speed * (now - before > 100.0 ? 100.0 : now - before);
+        before = now;
+        sleep_for( 52.0 + 8.0 * (i % 3) );
+        pthread_mutex_lock( &d->lock );
+        while (d->in - d->out == 8) pthread_cond_wait( &d->moved, &d->lock );
+        d->frames[d->in % 8].shift = shift;
+        d->frames[d->in++ % 8].due = wine_nx_framegen_now() + (i % 2 ? 30.0 : 6.0);
+        pthread_cond_broadcast( &d->moved );
+        pthread_mutex_unlock( &d->lock );
+        if (i >= without) wine_nx_framegen_turn();
+    }
+    return shift;
+}
+
+/* One whose frames come in turns, for the driver's thread that hands them over,
+ * and whose world does not: everything moves evenly by when the program began
+ * them. A swap that presents nothing, and presents without a turn, do not
+ * confuse the two for long. */
+static void test_driver( void )
+{
+    static const char *const names[] = { "by when they are handed over", "by when they were begun", "after a turn of no frame",
+                                         "after two frames without a turn" };
+    const double speed = 0.15;
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct driver d = { .lock = PTHREAD_MUTEX_INITIALIZER, .moved = PTHREAD_COND_INITIALIZER };
+    struct program p;
+    struct steps steps[4];
+    unsigned int clock;
+    double from, to;
+    int i;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    d.program = &p;
+    d.fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_ADAPTIVE );
+    pthread_create( &d.thread, NULL, driver_run, &d );
+    for (i = 0; i < 4; i++)
+    {
+        pthread_mutex_lock( &d.lock );
+        d.forget = !i;
+        pthread_mutex_unlock( &d.lock );
+        if (i == 2) wine_nx_framegen_turn();
+        from = driver_frames( &d, speed, i ? 24 : 12, i == 3 ? 2 : 0 ) - 40.0;
+        show_report();
+        record_shots( 1 );
+        to = driver_frames( &d, speed, 30, 0 );
+        record_shots( 0 );
+        pthread_mutex_lock( &d.lock );
+        while (d.in != d.out) pthread_cond_wait( &d.moved, &d.lock );
+        pthread_mutex_unlock( &d.lock );
+        pthread_mutex_lock( &d.fg->lock );
+        clock = d.fg->world.clock;
+        pthread_mutex_unlock( &d.fg->lock );
+        show_report();
+        steps[i] = measure( from, to, speed * PERIOD );
+        expect( fabs( steps[i].mean - speed * PERIOD ) < 0.4, "%s, the scene moves %.2f a refresh of %.2f, clock %u", names[i],
+                steps[i].mean, speed * PERIOD, clock );
+        expect( !steps[i].back, "none goes back" );
+        expect( steps[i].apart < 12.0, "pictures are the scene's, %.1f of 255 off at most", steps[i].apart );
+        if (i) expect( steps[i].uneven < 0.1 && steps[i].uneven < 0.6 * steps[0].uneven, "the steps are uneven by %.0f%%, by when "
+                       "the frames are handed over by %.0f%%", 100.0 * steps[i].uneven, 100.0 * steps[0].uneven );
+    }
+    pthread_mutex_lock( &d.lock );
+    d.quit = 1;
+    pthread_cond_broadcast( &d.moved );
+    pthread_mutex_unlock( &d.lock );
+    pthread_join( d.thread, NULL );
+    wine_nx_framegen_destroy( d.fg );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
     screen_close();
@@ -1923,7 +2061,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
         { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
-        { "tics", test_tics }, { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
+        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
         { "late", test_late }, { "load", test_load }, { "fsr", test_scaled_fsr },
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain },

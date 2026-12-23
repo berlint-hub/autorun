@@ -1341,9 +1341,9 @@ static void program_close( struct program *p, int leave_swapchain )
 
 static void show_report( void )
 {
-    char line[1024];
+    char lines[8192];
 
-    if (wine_nx_framegen_report( line, sizeof(line) ) && verbose) printf( "        %s\n", line );
+    if (wine_nx_framegen_report( lines, sizeof(lines) ) && verbose) printf( "        %s\n", lines );
 }
 
 /* How many of the screen's refreshes are kept so far. */

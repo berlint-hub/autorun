@@ -483,17 +483,25 @@ at OpenGL's swap or its own, to every second refresh. The picture is half to one
 of the game's frames later than without. With the DXVK HUD on, a label in the
 top right corner says the game's rate and the one shown.
 
-The moments frames are handed over do not say how far the game's world went
-between them when that goes in steps of its own: id Tech 4's (Doom 3, Prey, Quake
-4) in tics of 16 ms, others' in 60ths or 50ths of a second. At 47 frames a second
-one frame shows it 16 ms on and the next one 32, and evenly shown frames make an
-uneven motion. The judge therefore counts how many times as far as in the pair
-before each patch went, a pass takes the middle of that, and the thread looks for
-the tics that agree with it and with the moments of the last frames
-(`framegen_tics.h`: the least costly way through them). Once it has found some
-that fit well, and better than all others, the frames get their world's moments,
-and the search their distance for how things speed up. Games without tics are
-left as they are.
+When a frame is handed over says little of how far the game's world went in it.
+The processor and the driver's threads take an uneven time first: frames come 10
+and 46 ms apart, one after the other, of a world that went on evenly, and when
+they are taken for what they seem, everything goes at nearly twice its speed and
+too slowly in turns, though 60 pictures a second are shown. Two things say more.
+Games ask for the time when their thread goes on after a present, and the runtime
+is what lets it go on, so that is written down for every frame. And the judge
+counts how many times as far as in the pair before each patch went; a pass takes
+the middle of that. `framegen_world.h` puts the two together. Each of the times a
+frame may be from is a clock: its hand-over, evened, its own beginning, the one
+after it or one of the two before, as an engine that draws on one thread what
+another worked out shows an earlier one. The clock that agrees with how far
+things went is taken, and what is uneven in it is evened by that. The world of
+some games goes in steps of its own on top: id Tech 4's (Doom 3, Prey, Quake 4)
+in tics of 16 ms, others' in 60ths or 50ths of a second. At 47 frames a second one
+frame shows it 16 ms on and the next one 32. So the tics that agree best are
+looked for as well (the least costly way through them), and taken once they fit
+much better than any clock. The frames get their world's moments, and the search
+their distance for how things speed up.
 
 Two things keep that delay from growing. What a load leaves behind does not
 count: its gaps would become the delay, the frames kept for that long would fill
@@ -543,11 +551,17 @@ every ten seconds how many frames came and were shown, how many of them were
 made, held or late, by how much and with what coming of it, how far apart the
 game's frames came and how far its world went on from each picture shown to the
 next (the least and the most but for a twentieth of them, and the middle; as
-many ms as a refresh takes is even), whether the world goes in tics and how many
-frames were shown by them, how far behind the picture is, what the GPU takes for
-a frame and a picture and for the parts of both, and how far a made frame is
-from the two round it.
-`tests/framegen_pace.c` holds the pacing and the tics, `tests/framegen.c` the module over
+many ms as a refresh takes is even), how well each of the clocks and the tics
+agree with how far things went and how many frames got their moment from which,
+how far behind the picture is, what the GPU takes for a frame and a picture and
+for the parts of both, and how far a made frame is from the two round it. The
+last 48 frames follow one by one, as many ms after the one before as each was
+handed over, begun and shown, with what told that (`h` its hand-over, `n` the
+beginning of the next, `b` its own, `p` and `q` those before it, `l` a limit of 30
+a second the game has itself, `t` tics) and how many times as far things went, as
+log2.
+`tests/framegen_pace.c` holds the pacing and the frames' moments, the latter for
+games that keep their time in sixteen ways, `tests/framegen.c` the module over
 Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
 or nvc0's EGL does and a driver made to look like the console's.
