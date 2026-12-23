@@ -4,9 +4,10 @@
  * than the screen, one that speeds up and slows down, one that stops for a
  * tenth of a second now and then, and one that comes near the screen's rate.
  * Then which moment of its world each frame shows (source/framegen_world.h), for
- * games that keep their time in many ways. Then games after a load, which wait
- * for the pictures they draw in; and when the pictures are begun, on a screen
- * that shows a late one a refresh later, and all that follow it.
+ * games that keep their time in many ways, and for what no game does. Then games
+ * after a load, which wait for the pictures they draw in; and when the pictures
+ * are begun, on a screen that shows a late one a refresh later, and all that
+ * follow it.
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
  *      -I source tests/framegen_pace.c -o /tmp/framegen_pace -lm
@@ -484,6 +485,51 @@ static void worlds(void)
     }
 }
 
+/* Whatever the search says of how far things went, for stretches of frames that
+ * come as they like: the moments are numbers and go on, near to when the frames
+ * were handed over, and what the next step is taken for stays near the clock's. */
+static void nonsense(void)
+{
+    static struct framegen_world w;
+    double at, moment, last, begun[FRAMEGEN_WORLD_BEGUN], gap, uneven, far, apart, further, farthest = 0.0, most = 0.0;
+    unsigned int run, i, k, left, kind;
+
+    for (run = 0; run < 100; run++)
+    {
+        seed = 77 + run;
+        framegen_world_restart( &w );
+        at = 1e8 * rnd() + 1000.0;
+        memset( begun, 0, sizeof(begun) );
+        last = gap = uneven = far = 0.0;
+        for (i = left = kind = 0; i < 3000; i++)
+        {
+            if (!left--)
+            {
+                left = 3 + (unsigned int)(80.0 * rnd());
+                kind = (unsigned int)(5.99 * rnd());
+                far = 2.0 * rnd() * rnd() * (rnd() < 0.5 ? -1.0 : 1.0);
+                gap = 8.0 + 50.0 * rnd();
+                uneven = rnd() < 0.3 ? 0.9 * rnd() : 0.1 * rnd();
+            }
+            at += gap * (i % 2 ? 1.0 + uneven : 1.0 - uneven) + rnd();
+            for (k = FRAMEGEN_WORLD_BEGUN - 1; k; k--) begun[k] = begun[k - 1];
+            begun[0] = rnd() < 0.02 ? 0.0 : at - 2.0 * rnd();
+            /* further each time, or in turns, less and less, as it likes, evenly, or in threes */
+            further = kind == 0 || (kind == 1 && i % 2) || (kind == 5 && i % 3) ? far : kind == 1 ? -far :
+                      kind == 2 ? far * (1.0 - left / 83.0) : kind == 3 ? far * (2.0 * rnd() - 1.0) : kind == 4 ? 0.0 :
+                      fmax( fmin( -2.0 * far, 2.0 ), -2.0 );
+            moment = framegen_world_frame( &w, at, at, begun, rnd() < 0.95, further, 1 );
+            assert( isfinite( moment ) && isfinite( w.step ) && isfinite( w.grows ) && (!i || moment > last) );
+            last = moment;
+            apart = w.clocks[w.clock].apart;
+            if (apart > 0.0) farthest = fmax( farthest, fabs( w.step - log2( apart ) ) );
+            most = fmax( most, fabs( moment - at ) );
+        }
+    }
+    printf( "nonsense: moments %.0f ms from the hand-over at most, a step 2^%.1f times the clock's\n", most, farthest );
+    assert( most <= FRAMEGEN_WORLD_BREAK + 1.0 && farthest <= FRAMEGEN_WORLD_FARTHEST + 0.5 );
+}
+
 /* The interval is found again within a few frames of its change, and steps of
  * whole refreshes with it for a program held to them. */
 static void settles(void)
@@ -793,6 +839,7 @@ int main(void)
     stops();
     making();
     worlds();
+    nonsense();
     settles();
     loads();
     screens();

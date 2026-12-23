@@ -78,10 +78,12 @@
 #define FRAMEGEN_WORLD_BACK     0.01    /* of the way to where the frames are handed over, a frame */
 
 /* The filter: how uneven a camera is at least and at most, as log2, and what is
- * not believed: so many times as far off as it should be, squared. */
+ * not believed: so many times as far off as it should be, squared, or a step so
+ * much longer or shorter than the clock's, as log2. */
 #define FRAMEGEN_WORLD_STEADY   0.06
 #define FRAMEGEN_WORLD_WILD     0.3
 #define FRAMEGEN_WORLD_BEYOND   12.0
+#define FRAMEGEN_WORLD_FARTHEST 3.0
 
 #define FRAMEGEN_TICS_KINDS     3
 #define FRAMEGEN_TICS_PLACES    32      /* where they may fall, in each of them */
@@ -247,9 +249,11 @@ static inline double framegen_world_filter( struct framegen_world *w, const stru
     moment = w->doubt[0] + 2.0 * slope * w->doubt[1] + slope * slope * rate;
     off = clock->moment - w->shown - ms;
     sum = moment + uneven + 0.05;
-    if (!told || off * off > FRAMEGEN_WORLD_BEYOND * sum)
+    if (!told || off * off > FRAMEGEN_WORLD_BEYOND * sum || fabs( step - log2( apart ) ) > FRAMEGEN_WORLD_FARTHEST)
     {
-        /* Nothing said that, or the camera went another way. */
+        /* Nothing said that, or the camera went another way. The longer a step,
+         * the less certain it is, so one that has got far off would be believed
+         * and lead to one that is further off yet. */
         ms = apart;
         step = log2( ms );
         slope = ms * ln2;
