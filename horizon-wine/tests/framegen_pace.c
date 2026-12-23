@@ -3,6 +3,9 @@
  * now and then late, one held to 30 a second, slow ones, some not much slower
  * than the screen, one that speeds up and slows down, one that stops for a
  * tenth of a second now and then, and one that comes near the screen's rate.
+ * Then games after a load, which wait for the pictures they draw in; and when
+ * the pictures are begun, on a screen that shows a late one a refresh later,
+ * and all that follow it.
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
  *      -I source tests/framegen_pace.c -o /tmp/framegen_pace -lm
@@ -279,13 +282,262 @@ static void picks(void)
     assert( framegen_pace_pick( stamps, 4, 170.0, 3, &t ) == 2 && fabs( t - 1.0 / 3.0 ) < 1e-9 );
 }
 
+/* A game that has only so many pictures to draw in, and gets one back when no
+ * refresh needs it any more: what a load leaves behind. */
+#define PICTURES 7
+#define LOAD_BEGINS 5000.0
+#define LOAD_ENDS 25000.0
+
+enum load { BIG_GAPS, SMALL_GAPS, ALL_GAPS, ONE_STOP, SLOWER, LOADS };
+static const char *loads_names[LOADS] = {"gaps of seconds", "of tenths", "of any length", "one stop", "15 a second"};
+
+/* What the frame begun at now takes the game, on top of being held. */
+static double load_time( enum load load, double now, int *stopped )
+{
+    double what = rnd();
+
+    if (load == ONE_STOP && now > LOAD_BEGINS && !*stopped)
+    {
+        *stopped = 1;
+        return 2500.0;
+    }
+    if (load == ONE_STOP || now < LOAD_BEGINS || now > LOAD_ENDS) return 20.0 + 4.0 * rnd();
+    if (load == SLOWER) return 60.0 + 10.0 * rnd();
+    if (load == BIG_GAPS) return 300.0 + 600.0 * rnd();
+    if (load == SMALL_GAPS) return 100.0 + 150.0 * rnd();
+    return what < 0.5 ? 5.0 + 20.0 * rnd() : what < 0.8 ? 60.0 + 100.0 * rnd() : 300.0 + 900.0 * rnd();
+}
+
+/* held: the refreshes a frame it is held to, 0 for none. */
+static void load( enum load load, unsigned int held )
+{
+    struct { double stamp, ready; } frames[PICTURES];
+    struct framegen_pace pace;
+    double vsync, now = 0.0, turn = 0.0, end = 5.0, gpu = 0.0, since = 0.0, waited = 0.0, usual = 0.0, behind = 0.0;
+    double normal = -1.0, clock, t, stamps[PICTURES];
+    unsigned int count = 0, ready, steps = 0, first, i, refreshes = 0, handed = 0, usually = 0;
+    int stopped = 0, waiting = 0, drawing = 1;
+
+    seed = 7 + load;
+    framegen_pace_restart( &pace );
+    for (vsync = 100.0; vsync < 45000.0; vsync += PERIOD)
+    {
+        /* The game, until this refresh's picture is chosen. */
+        while (!drawing || end <= vsync - LEAD)
+        {
+            if (!drawing)
+            {
+                if (now > vsync - LEAD) break;
+                if ((waiting = count == PICTURES)) break;
+                if (now > LOAD_ENDS) waited += now - since;
+                end = now + load_time( load, now, &stopped );
+                drawing = 1;
+                continue;
+            }
+            frames[count].stamp = framegen_pace_frame( &pace, end );
+            steps = framegen_pace_steps( &pace, PERIOD, held );
+            gpu = (gpu > end ? gpu : end) + 9.0;
+            frames[count++].ready = gpu;
+            handed += end > LOAD_ENDS + 1000.0;
+            usually += end > 1000.0 && end < LOAD_BEGINS;
+            now = end;
+            if (held)
+            {
+                turn += held * PERIOD;
+                if (now > turn + 0.75 * PERIOD) turn = now;
+                if (now < turn) now = turn;
+            }
+            since = now;
+            drawing = 0;
+        }
+        for (ready = 0; ready < count && frames[ready].ready <= vsync - LEAD; ready++) stamps[ready] = frames[ready].stamp;
+        if (!ready) continue;
+        clock = framegen_pace_refresh( &pace, vsync, PERIOD, stamps[ready - 1] );
+        if (waiting && ready == count && ready > 2) clock = framegen_pace_hurry( &pace, stamps[1] );
+        first = framegen_pace_pick( stamps, ready, clock, steps, &t );
+        for (i = first; i < count; i++) frames[i - first] = frames[i];
+        count -= first;
+        if (waiting && first) now = vsync - LEAD;
+        if (vsync > 2000.0 && vsync < LOAD_BEGINS)
+        {
+            usual += vsync - clock;
+            refreshes++;
+        }
+        if (vsync < LOAD_ENDS) continue;
+        behind = vsync - clock;
+        if (normal < 0.0 && behind < usual / refreshes + PERIOD) normal = vsync - LOAD_ENDS;
+        if (vsync > LOAD_ENDS + 1000.0) assert( behind < usual / refreshes + 2.0 * PERIOD );
+    }
+    printf( "%-16s %s: behind as before %.0f ms after the load, %.0f ms of waiting for a picture, %.1f frames a second (%.1f)\n",
+            loads_names[load], held ? "held" : "free", normal, waited, handed / 19.0, usually / 4.0 );
+    assert( normal >= 0.0 && normal < 800.0 && waited < 100.0 && handed / 19.0 > usually / 4.0 - 1.5 );
+}
+
+static void loads(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < LOADS; i++)
+    {
+        load( i, 2 );
+        load( i, 0 );
+    }
+}
+
+/* A screen of three images as the console's looks to be: it takes up the
+ * picture there is at a refresh and shows it from the next one on, or from the
+ * one after that when it was not done yet; no two at once; and an image is free
+ * once the next picture is shown. */
+struct panel
+{
+    double shown[4];        /* from when on each of the last four pictures was */
+    unsigned int count;
+    double done;            /* when the last was */
+};
+
+/* The image for the next picture is free from then on. */
+static double panel_free( const struct panel *p )
+{
+    return p->count < 3 ? 0.0 : p->shown[(p->count - 2) % 4];
+}
+
+static void panel_show( struct panel *p, double vsync, double done )
+{
+    double from = vsync + (done > vsync ? 2.0 : 1.0) * PERIOD;
+
+    if (p->count && from < p->shown[(p->count - 1) % 4] + PERIOD) from = p->shown[(p->count - 1) % 4] + PERIOD;
+    while (from < done) from += PERIOD;
+    p->shown[p->count++ % 4] = from;
+    p->done = done;
+}
+
+/* How the GPU gets on with pictures: what one takes that is begun so long
+ * before its refresh. */
+enum gpu { QUICK, HICCUPS, LOADED, IN_THE_WAY, KEEPS, GPUS };
+static const char *gpus[GPUS] = {"one late", "late every 20 s", "late every 1.5 s", "the game's work", "images kept"};
+
+struct outcome { unsigned int pictures, late, busy, without; double lead; };
+
+static struct outcome show( enum gpu gpu, unsigned int seconds, int cure )
+{
+    struct outcome ret = {0};
+    struct framegen_ahead ahead;
+    struct panel panel = {0};
+    double vsync, begun, start, done, takes;
+    unsigned int n;
+
+    seed = 11;
+    framegen_ahead_restart( &ahead );
+    for (n = 0; n < seconds * 60; n++)
+    {
+        vsync = 1000.0 + n * PERIOD;
+        begun = vsync - ahead.lead;
+        assert( ahead.lead >= FRAMEGEN_AHEAD_LEAST && ahead.lead <= FRAMEGEN_AHEAD_MOST * PERIOD );
+        start = gpu == KEEPS ? vsync + 0.5 : panel_free( &panel );
+        takes = 1.5 + 0.3 * rnd();
+        if ((gpu == QUICK && n == 600) || (gpu == HICCUPS && n % 1200 == 600) || (gpu == LOADED && n % 90 == 60)) takes += 18.0;
+        /* The game's work: from 4 ms before a refresh until 1 ms after it, and
+         * what is begun in it waits for its end. */
+        if (gpu == IN_THE_WAY && ahead.lead < 4.0) takes += ahead.lead + 1.0;
+        if (start > begun)
+        {
+            if (cure && framegen_ahead_let_go( &ahead, vsync ))
+            {
+                ret.without++;
+                continue;
+            }
+        }
+        done = (start > begun ? start : begun) + takes;
+        panel_show( &panel, vsync, done );
+        framegen_ahead_done( &ahead, begun, done, vsync, PERIOD, start > begun );
+        ret.pictures++;
+        ret.late += done > vsync;
+        ret.busy += start > begun;
+    }
+    ret.lead = ahead.lead;
+    return ret;
+}
+
+static void screens(void)
+{
+    /* the most late ones, and refreshes without a picture, in ten minutes */
+    static const unsigned int most[GPUS][2] = {{5, 1}, {150, 30}, {36000, 24}, {400, 80}, {36000, 24}};
+    struct framegen_ahead ahead;
+    unsigned int i;
+
+    for (i = 0; i < GPUS; i++)
+    {
+        struct outcome was = show( i, 600, 0 ), is = show( i, 600, 1 );
+
+        printf( "%-16s %u of %u pictures late (%u without the rules), %u refreshes without one, begun %.1f ms ahead\n", gpus[i],
+                is.late, is.pictures, was.late, is.without, is.lead );
+        assert( is.late < most[i][0] && is.without <= most[i][1] && is.without );
+        /* One late picture, and without them all that follow are. */
+        if (i != KEEPS && i != LOADED) assert( was.late > 34000 && is.late * 50 < was.late );
+        if (i == QUICK) assert( is.lead < 4.0 );
+    }
+    /* Not twice within two seconds, but after a pause of the program's. */
+    framegen_ahead_restart( &ahead );
+    for (i = 0; i < 3 * FRAMEGEN_AHEAD_STUCK; i++)
+    {
+        if (i % FRAMEGEN_AHEAD_STUCK == 0 && i)
+        {
+            if (i == 2 * FRAMEGEN_AHEAD_STUCK)
+            {
+                assert( !framegen_ahead_let_go( &ahead, 1000.0 + 2 * PERIOD ) );
+                framegen_ahead_forget( &ahead );
+            }
+            assert( framegen_ahead_let_go( &ahead, 1000.0 + 2 * PERIOD ) );
+        }
+        assert( !framegen_ahead_let_go( &ahead, 1000.0 + 2 * PERIOD ) );
+        framegen_ahead_done( &ahead, 990.0, 1003.0, 1000.0, PERIOD, 1 );
+    }
+    assert( !framegen_ahead_let_go( &ahead, 1000.0 + FRAMEGEN_AHEAD_SOON ) );
+    assert( framegen_ahead_let_go( &ahead, 1000.0 + 2.1 * FRAMEGEN_AHEAD_SOON ) );
+    /* Longer at once, but not for a single slow one nor for one that no start
+     * is early enough for; shorter little by little. */
+    framegen_ahead_restart( &ahead );
+    assert( ahead.lead == FRAMEGEN_AHEAD_FIRST );
+    framegen_ahead_done( &ahead, 100.0, 102.0, 110.0, PERIOD, 0 );
+    framegen_ahead_done( &ahead, 100.0, 109.0, 110.0, PERIOD, 0 );
+    framegen_ahead_done( &ahead, 100.0, 150.0, 110.0, PERIOD, 0 );
+    framegen_ahead_done( &ahead, 100.0, 150.0, 110.0, PERIOD, 0 );
+    assert( ahead.lead < FRAMEGEN_AHEAD_FIRST );
+    framegen_ahead_done( &ahead, 100.0, 107.0, 110.0, PERIOD, 0 );
+    assert( ahead.lead == 7.0 + FRAMEGEN_AHEAD_SPARE );
+    for (i = 5; i < FRAMEGEN_AHEAD_PICTURES * FRAMEGEN_AHEAD_TIMES; i++)
+        framegen_ahead_done( &ahead, 100.0, 102.0, 110.0, PERIOD, 0 );
+    assert( ahead.lead == 7.0 + FRAMEGEN_AHEAD_SPARE );
+    framegen_ahead_done( &ahead, 100.0, 102.0, 110.0, PERIOD, 0 );
+    assert( fabs( ahead.lead - 7.0 - FRAMEGEN_AHEAD_SPARE + FRAMEGEN_AHEAD_LESS ) < 1e-9 );
+    for (i = 0; i < 100; i++) framegen_ahead_done( &ahead, 100.0, 102.0, 110.0, PERIOD, 0 );
+    assert( ahead.lead == 2.0 + FRAMEGEN_AHEAD_SPARE );
+    /* What one that waited for its image took says nothing. */
+    for (i = 0; i < 4; i++) framegen_ahead_done( &ahead, 100.0, 111.0, 110.0, PERIOD, 1 );
+    assert( ahead.lead == 2.0 + FRAMEGEN_AHEAD_SPARE && ahead.stuck == 4 );
+    /* For the log: which late ones the screen kept its images after. */
+    framegen_ahead_restart( &ahead );
+    framegen_ahead_done( &ahead, 100.0, 111.0, 110.0, PERIOD, 0 );
+    for (i = 0; i < 5; i++) framegen_ahead_done( &ahead, 100.0, 105.0, 110.0, PERIOD, 0 );
+    framegen_ahead_done( &ahead, 100.0, 110.0 + 0.6 * PERIOD, 110.0, PERIOD, 0 );
+    framegen_ahead_done( &ahead, 100.0, 105.0, 110.0, PERIOD, 0 );
+    framegen_ahead_done( &ahead, 100.0, 112.0, 110.0, PERIOD, 1 );
+    framegen_ahead_done( &ahead, 100.0, 112.0, 110.0, PERIOD, 1 );
+    framegen_ahead_done( &ahead, 100.0, 110.0 + 2.5 * PERIOD, 110.0, PERIOD, 0 );
+    assert( ahead.late[0] == 1 && !ahead.late[1] && ahead.late[2] == 1 && !ahead.late[3] && ahead.late[4] == 1 );
+    assert( !ahead.slipped[0] && ahead.slipped[2] == 1 && !ahead.slipped[4] );
+}
+
 int main(void)
 {
+    setvbuf( stdout, NULL, _IOLBF, 0 );
     picks();
     games();
     stops();
     making();
     settles();
+    loads();
+    screens();
     puts( "what each refresh shows: ok" );
     return 0;
 }

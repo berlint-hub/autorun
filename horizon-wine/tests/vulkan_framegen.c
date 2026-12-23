@@ -295,6 +295,7 @@ static struct
     VkDebugUtilsMessengerEXT messenger;
     struct driver_queue queues[4];
     unsigned int queue_count;           /* as the device was asked for */
+    VkFence given[8];                   /* AcquireNextImageKHR was given, and not reset since; under screen.lock */
     int validated;
     /* what goes wrong */
     int no_more_queues, no_clock;
@@ -628,6 +629,31 @@ static VkResult drv_vkGetSwapchainImagesKHR( VkDevice device, VkSwapchainKHR han
     return VK_SUCCESS;
 }
 
+/* An image is never given back before the screen is done with it, so its fence
+ * is signalled as it is given one; lavapipe's only queue would get to that when
+ * it is done with all there is. */
+static VkResult drv_vkGetFenceStatus( VkDevice device, VkFence fence )
+{
+    unsigned int i;
+
+    pthread_mutex_lock( &screen.lock );
+    for (i = 0; i < ARRAY_SIZE(driver.given) && driver.given[i] != fence; i++) {}
+    pthread_mutex_unlock( &screen.lock );
+    return i < ARRAY_SIZE(driver.given) ? VK_SUCCESS : host.vkGetFenceStatus( device, fence );
+}
+
+static VkResult drv_vkResetFences( VkDevice device, uint32_t count, const VkFence *fences )
+{
+    unsigned int i, k;
+
+    pthread_mutex_lock( &screen.lock );
+    for (i = 0; i < count; i++)
+        for (k = 0; k < ARRAY_SIZE(driver.given); k++)
+            if (driver.given[k] == fences[i]) driver.given[k] = VK_NULL_HANDLE;
+    pthread_mutex_unlock( &screen.lock );
+    return host.vkResetFences( device, count, fences );
+}
+
 static VkResult drv_vkAcquireNextImageKHR( VkDevice device, VkSwapchainKHR handle, uint64_t timeout, VkSemaphore semaphore,
                                            VkFence fence, uint32_t *image )
 {
@@ -660,6 +686,14 @@ static VkResult drv_vkAcquireNextImageKHR( VkDevice device, VkSwapchainKHR handl
     }
     swapchain->images[i].state = IMAGE_ACQUIRED;
     swapchain->acquired = i;
+    if (fence)
+    {
+        unsigned int k;
+
+        for (k = 0; k < ARRAY_SIZE(driver.given) && driver.given[k]; k++) {}
+        if (k < ARRAY_SIZE(driver.given)) driver.given[k] = fence;
+        else expect( 0, "eight fences given for images and not reset" );
+    }
     pthread_mutex_unlock( &screen.lock );
     if (swapchain->images[i].used)
     {
@@ -934,8 +968,9 @@ PFN_vkVoidFunction wine_nx_vkGetDeviceProcAddr( VkDevice device, const char *nam
 {
 #define F(x) if (!strcmp( name, #x )) return (PFN_vkVoidFunction)drv_##x;
     F(vkAcquireNextImage2KHR) F(vkAcquireNextImageKHR) F(vkCreateImage) F(vkCreateSwapchainKHR) F(vkDestroyDevice)
-    F(vkDestroySwapchainKHR) F(vkDeviceWaitIdle) F(vkGetDeviceQueue) F(vkGetDeviceQueue2) F(vkGetSwapchainImagesKHR)
-    F(vkQueuePresentKHR) F(vkQueueSubmit) F(vkQueueSubmit2) F(vkQueueWaitIdle) F(vkReleaseSwapchainImagesKHR)
+    F(vkDestroySwapchainKHR) F(vkDeviceWaitIdle) F(vkGetDeviceQueue) F(vkGetDeviceQueue2) F(vkGetFenceStatus)
+    F(vkGetSwapchainImagesKHR) F(vkQueuePresentKHR) F(vkQueueSubmit) F(vkQueueSubmit2) F(vkQueueWaitIdle)
+    F(vkReleaseSwapchainImagesKHR) F(vkResetFences)
 #undef F
     if (!strcmp( name, "vkReleaseSwapchainImagesEXT" )) return (PFN_vkVoidFunction)drv_vkReleaseSwapchainImagesKHR;
     if (!strcmp( name, "vkQueueSubmit2KHR" )) return (PFN_vkVoidFunction)drv_vkQueueSubmit2;

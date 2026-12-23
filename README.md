@@ -326,12 +326,14 @@ until you turn it on:
   can always do 30.
 
 The picture is up to one of the game's frames later while frames are made, and
-the GPU works a few milliseconds more for each. With the DXVK HUD on, the
-screen's top right corner shows the game's own rate and the one shown,
-`35/60 FPS`. The settings menu changes it while the game runs: an OpenGL game at
-once, with either OpenGL driver, a Vulkan or Direct3D game if it was on when the
-game started. `[FRAMEGEN]` lines in the game's log say what it did. It has only
-run on a computer so far, not yet on a console. An OpenGL game whose frames
+the GPU works more: on the console 5 to 6 milliseconds for each of the game's
+frames at 960x540, 8 to 11 at 1280x720, and about one for each picture shown. A
+game that keeps the GPU busy already gets fewer frames of its own done, and a
+lower resolution helps twice there. With the DXVK HUD on, the screen's top right
+corner shows the game's own rate and the one shown, `35/60 FPS`. The settings
+menu changes it while the game runs: an OpenGL game at once, with either OpenGL
+driver, a Vulkan or Direct3D game if it was on when the game started.
+`[FRAMEGEN]` lines in the game's log say what it did. An OpenGL game whose frames
 cannot go this way (those lines say why) gets the simpler one that OpenGL games
 had before, which holds it to 30 and shows it at 60.
 

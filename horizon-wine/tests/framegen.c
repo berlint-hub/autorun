@@ -1,9 +1,10 @@
 /* Host test: frame generation (source/framegen.c), all of it, below a Vulkan
  * program on Mesa's lavapipe. The screen is one in memory: a swapchain of three
- * images whose newest is shown at each of its refreshes, a timer's. The
- * program draws a scene that moves sideways. What each refresh showed is read
- * back, and where the scene was in it is measured: a screen that shows every
- * moment in its turn moves by the same step each time.
+ * images whose newest is shown at each of its refreshes, a timer's; or, as the
+ * console's looks to be, taken up at one and shown from the next. The program
+ * draws a scene that moves sideways. What each refresh showed is read back, and
+ * where the scene was in it is measured: a screen that shows every moment in
+ * its turn moves by the same step each time.
  *
  *   framegen [-v] [test...]    -v: what frame generation logs, and each step
  *
@@ -103,10 +104,22 @@ static struct screen
         VkDeviceMemory memory, buffer_memory;
         void *mapped;
         VkCommandBuffer cmd;
-        VkFence fence;
+        VkFence fence, given;   /* the copy's; and what AcquireNextImageKHR was given for it, */
         int state, used;
+        int kept;               /* not signalled yet: it is given back, and still on the screen */
+        unsigned int back;      /* the refresh it left the screen at, */
+        unsigned int turn;      /* and when it was given back, counted */
+        double done;            /* its picture is, not before that */
     } images[3];
     int queued, shown;
+    /* Taken up at a refresh, a picture is on the screen from the next one on;
+     * from the one after that when it was not done; never two at once. */
+    int two_steps;
+    int taken[3];               /* the pictures taken up, and at which refresh they are due */
+    unsigned int due[3], taken_count, turns, last_due;
+    int latest;                 /* the image presented last */
+    int late;                   /* the GPU is done with the next picture this long after it is due: */
+#define LATE (0.7 * PERIOD)     /* so slow that beginning one earlier is no help */
     double vsync;
     unsigned int refreshes, presents, dropped, empty;
     unsigned int fail_after;    /* presents until it answers this; 0 never */
@@ -244,18 +257,85 @@ static VkResult VKAPI_CALL hook_GetSwapchainImagesKHR( VkDevice of, VkSwapchainK
     return VK_SUCCESS;
 }
 
+/* The fence is one of AcquireNextImageKHR's, which the driver never sees: the
+ * image it says is free, 3 for others. Under screen.lock. */
+static unsigned int given_for( VkFence fence )
+{
+    unsigned int i;
+
+    for (i = 0; i < 3 && (!fence || screen.images[i].given != fence); i++) {}
+    return i;
+}
+
+static VkResult VKAPI_CALL hook_GetFenceStatus( VkDevice of, VkFence fence )
+{
+    unsigned int i;
+    int kept;
+
+    pthread_mutex_lock( &screen.lock );
+    kept = (i = given_for( fence )) < 3 && screen.images[i].kept;
+    pthread_mutex_unlock( &screen.lock );
+    return i == 3 ? real.GetFenceStatus( of, fence ) : kept ? VK_NOT_READY : VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL hook_WaitForFences( VkDevice of, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout )
+{
+    double until = wine_nx_framegen_now() + timeout / 1000000.0, left;
+    unsigned int f, i;
+    VkResult res;
+
+    for (f = 0; f < count; f++)
+    {
+        pthread_mutex_lock( &screen.lock );
+        for (i = given_for( fences[f] ); i < 3 && screen.images[i].kept; )
+        {
+            if ((left = until - wine_nx_framegen_now()) <= 0.0) break;
+            wait_for( &screen.changed, &screen.lock, left );
+        }
+        res = i < 3 && screen.images[i].kept ? VK_TIMEOUT : VK_SUCCESS;
+        /* The picture in it, whose fence comes with this one. */
+        left = i < 3 && count == 2 && (int)i == screen.latest ? screen.images[i].done - wine_nx_framegen_now() : 0.0;
+        pthread_mutex_unlock( &screen.lock );
+        if (left > 0.0) sleep_for( left );
+        if (i == 3) res = real.WaitForFences( of, 1, &fences[f], all, timeout );
+        if (res) return res;
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL hook_ResetFences( VkDevice of, uint32_t count, const VkFence *fences )
+{
+    unsigned int f, i;
+    VkResult res;
+
+    for (f = 0; f < count; f++)
+    {
+        pthread_mutex_lock( &screen.lock );
+        if ((i = given_for( fences[f] )) < 3)
+        {
+            if (screen.images[i].kept) expect( 0, "the fence of an image the screen still has is reset" );
+            screen.images[i].given = VK_NULL_HANDLE;
+        }
+        pthread_mutex_unlock( &screen.lock );
+        if (i == 3 && (res = real.ResetFences( of, 1, &fences[f] ))) return res;
+    }
+    return VK_SUCCESS;
+}
+
 static VkResult VKAPI_CALL hook_AcquireNextImageKHR( VkDevice of, VkSwapchainKHR swapchain, uint64_t timeout,
                                                      VkSemaphore semaphore, VkFence fence, uint32_t *image )
 {
     double until = wine_nx_framegen_now() + timeout / 1000000.0, left;
     VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    unsigned int i;
+    unsigned int i, k;
 
     (void)of; (void)swapchain;
     pthread_mutex_lock( &screen.lock );
+    if (given_for( fence ) < 3) expect( 0, "a fence for an image that is another's still" );
     for (;;)
     {
-        for (i = 0; i < 3 && screen.images[i].state != SCREEN_FREE; i++) {}
+        for (i = 3, k = 0; k < 3; k++)
+            if (screen.images[k].state == SCREEN_FREE && (i == 3 || screen.images[k].turn < screen.images[i].turn)) i = k;
         if (i < 3) break;
         if ((left = until - wine_nx_framegen_now()) <= 0.0)
         {
@@ -265,6 +345,7 @@ static VkResult VKAPI_CALL hook_AcquireNextImageKHR( VkDevice of, VkSwapchainKHR
         wait_for( &screen.changed, &screen.lock, left );
     }
     screen.images[i].state = SCREEN_ACQUIRED;
+    screen.images[i].given = fence;
     pthread_mutex_unlock( &screen.lock );
     if (screen.images[i].used)
     {
@@ -275,7 +356,15 @@ static VkResult VKAPI_CALL hook_AcquireNextImageKHR( VkDevice of, VkSwapchainKHR
     info.signalSemaphoreCount = semaphore != VK_NULL_HANDLE;
     info.pSignalSemaphores = &semaphore;
     *image = i;
-    return hook_QueueSubmit( queue, 1, &info, fence );
+    return hook_QueueSubmit( queue, 1, &info, VK_NULL_HANDLE );
+}
+
+/* Under screen.lock: the program may have the image again. */
+static void give_back( int i )
+{
+    screen.images[i].state = SCREEN_FREE;
+    screen.images[i].turn = ++screen.turns;
+    pthread_cond_broadcast( &screen.changed );
 }
 
 static VkResult VKAPI_CALL hook_QueuePresentKHR( VkQueue to, const VkPresentInfoKHR *present )
@@ -311,16 +400,82 @@ static VkResult VKAPI_CALL hook_QueuePresentKHR( VkQueue to, const VkPresentInfo
     pthread_mutex_lock( &screen.lock );
     screen.images[i].used = 1;
     screen.images[i].state = SCREEN_QUEUED;
+    screen.images[i].done = 0.0;
+    if (screen.late && wine_nx_framegen_now() < screen.vsync + PERIOD - 2.0)
+    {
+        screen.images[i].done = screen.vsync + PERIOD + LATE;
+        screen.late = 0;
+    }
     if (screen.queued >= 0)
     {
         /* Never shown: the newest is. */
-        screen.images[screen.queued].state = SCREEN_FREE;
+        give_back( screen.queued );
         screen.dropped++;
-        pthread_cond_broadcast( &screen.changed );
     }
-    screen.queued = i;
+    screen.queued = screen.latest = i;
     pthread_mutex_unlock( &screen.lock );
     return VK_SUCCESS;
+}
+
+/* Under screen.lock: a picture is done, at the refresh at which it was there to
+ * be drawn in from only now on too, when it is not. */
+static int picture_done( int i, double now )
+{
+    return now >= screen.images[i].done && screen.images[i].back < screen.refreshes &&
+           !real.GetFenceStatus( device, screen.images[i].fence );
+}
+
+/* A refresh of the screen's, under screen.lock: whether it shows a new picture. */
+static int refresh_at_once( void )
+{
+    if (screen.queued < 0) return 0;
+    if (real.GetFenceStatus( device, screen.images[screen.queued].fence ))
+    {
+        screen.empty++;
+        return 0;
+    }
+    if (screen.shown >= 0) give_back( screen.shown );
+    screen.shown = screen.queued;
+    screen.images[screen.shown].state = SCREEN_SHOWN;
+    screen.queued = -1;
+    return 1;
+}
+
+static int refresh_in_two_steps( double now )
+{
+    const int i = screen.taken[0];
+    int fresh = 0, before;
+
+    if (screen.taken_count && screen.refreshes >= screen.due[0] && picture_done( i, now ))
+    {
+        if (screen.shown >= 0)
+        {
+            screen.images[screen.shown].kept = 0;
+            screen.images[screen.shown].back = screen.refreshes;
+        }
+        screen.shown = i;
+        memmove( screen.taken, screen.taken + 1, 2 * sizeof(screen.taken[0]) );
+        memmove( screen.due, screen.due + 1, 2 * sizeof(screen.due[0]) );
+        screen.taken_count--;
+        fresh = 1;
+    }
+    if (screen.queued >= 0)
+    {
+        before = screen.taken_count ? screen.taken[screen.taken_count - 1] : screen.shown;
+        screen.taken[screen.taken_count] = screen.queued;
+        screen.due[screen.taken_count] = screen.refreshes + (picture_done( screen.queued, now ) ? 1 : 2);
+        if (screen.due[screen.taken_count] <= screen.last_due) screen.due[screen.taken_count] = screen.last_due + 1;
+        screen.last_due = screen.due[screen.taken_count++];
+        screen.images[screen.queued].state = SCREEN_SHOWN;
+        screen.queued = -1;
+        /* The one before it may be drawn in, once this one is on the screen. */
+        if (before >= 0)
+        {
+            screen.images[before].kept = 1;
+            give_back( before );
+        }
+    }
+    return fresh;
 }
 
 static void *screen_thread( void *arg )
@@ -334,18 +489,9 @@ static void *screen_thread( void *arg )
     {
         sleep_for( next - wine_nx_framegen_now() );
         pthread_mutex_lock( &screen.lock );
-        fresh = 0;
-        if (screen.queued >= 0 && !real.GetFenceStatus( device, screen.images[screen.queued].fence ))
-        {
-            if (screen.shown >= 0) screen.images[screen.shown].state = SCREEN_FREE;
-            screen.shown = screen.queued;
-            screen.images[screen.shown].state = SCREEN_SHOWN;
-            screen.queued = -1;
-            fresh = 1;
-        }
-        else if (screen.queued >= 0) screen.empty++;
-        screen.vsync = next;
         screen.refreshes++;
+        fresh = screen.two_steps ? refresh_in_two_steps( next ) : refresh_at_once();
+        screen.vsync = next;
         if (screen.recording && screen.shown >= 0 && screen.shot_count < SHOTS)
         {
             shot = &screen.shots[screen.shot_count++];
@@ -379,7 +525,7 @@ static void screen_open( uint32_t width, uint32_t height )
     memset( &screen, 0, sizeof(screen) );
     screen.width = width;
     screen.height = height;
-    screen.queued = screen.shown = -1;
+    screen.queued = screen.shown = screen.latest = -1;
     pthread_mutex_init( &screen.lock, NULL );
     pthread_cond_init( &screen.changed, NULL );
     pool = pool_make();
@@ -442,6 +588,9 @@ static PFN_vkVoidFunction VKAPI_CALL hook_device_proc( VkDevice of, const char *
     if (!strcmp( name, "vkGetSwapchainImagesKHR" )) return (PFN_vkVoidFunction)hook_GetSwapchainImagesKHR;
     if (!strcmp( name, "vkAcquireNextImageKHR" )) return (PFN_vkVoidFunction)hook_AcquireNextImageKHR;
     if (!strcmp( name, "vkQueuePresentKHR" )) return (PFN_vkVoidFunction)hook_QueuePresentKHR;
+    if (!strcmp( name, "vkGetFenceStatus" )) return (PFN_vkVoidFunction)hook_GetFenceStatus;
+    if (!strcmp( name, "vkWaitForFences" )) return (PFN_vkVoidFunction)hook_WaitForFences;
+    if (!strcmp( name, "vkResetFences" )) return (PFN_vkVoidFunction)hook_ResetFences;
     return test.GetDeviceProcAddr( of, name );
 }
 
@@ -713,7 +862,7 @@ static VkResult program_run( struct program *p, struct wine_nx_framegen *fg, str
     {
         if ((res = program_frame( p, fg, 0, how->shift ))) return res;
         if (verbose > 1) printf( "        frame at %7.2f: %6.2f ms a frame, %2u in a row %u refreshes each, %5.1f ms behind, lead %.1f\n",
-                                 how->shift, fg->pace.interval, fg->pace.even, fg->pace.steps, framegen_pace_behind( &fg->pace ), fg->lead );
+                                 how->shift, fg->pace.interval, fg->pace.even, fg->pace.steps, framegen_pace_behind( &fg->pace ), fg->ahead.lead );
         swing = (i % 3 == 1) ? how->uneven : (i % 3 == 2) ? -how->uneven : 0.0;
         /* The scene is where it is at the frame's moment. */
         how->shift += how->speed;
@@ -994,6 +1143,152 @@ static void test_cut( void )
     expect( cuts == 4, "%u cuts seen of 4", cuts );
     expect( seen[0] > 10 && seen[1] > 10, "both scenes shown, %u and %u times", seen[0], seen[1] );
     expect( worst < 14.0, "a picture is one or the other, %.1f of 255 off at most", worst );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+static struct stats stats_of( struct wine_nx_framegen *fg )
+{
+    struct stats stats;
+
+    pthread_mutex_lock( &fg->lock );
+    stats = fg->stats;
+    pthread_mutex_unlock( &fg->lock );
+    return stats;
+}
+
+struct goes_on { struct program *p; struct wine_nx_framegen *fg; struct run *how; VkResult res; };
+
+static void *program_goes_on( void *arg )
+{
+    struct goes_on *program = arg;
+
+    program->res = program_run( program->p, program->fg, program->how, 100 );
+    return NULL;
+}
+
+/* The next picture is late; again: from when on a refresh may go without one. */
+static void late_picture( struct wine_nx_framegen *fg, double again )
+{
+    pthread_mutex_lock( &fg->lock );
+    fg->ahead.again = again;
+    pthread_mutex_unlock( &fg->lock );
+    pthread_mutex_lock( &screen.lock );
+    screen.late = 1;
+    pthread_mutex_unlock( &screen.lock );
+}
+
+/* A screen that shows a late picture a refresh later, and all that follow it,
+ * until one goes without: so does it, and soon. */
+static void test_late( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps;
+    struct stats stats;
+    struct run how = { .speed = 8.0, .turns = 1 };
+    struct goes_on program = { &p, NULL, &how, VK_SUCCESS };
+    pthread_t thread;
+    unsigned int late = 0, busy = 0, let_go = 0, pictures = 0, i;
+
+    screen_open( WIDTH, HEIGHT );
+    screen.two_steps = 1;
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    show_report();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 20 ) );
+    record_shots( 0 );
+    stats = stats_of( fg );
+    show_report();
+    steps = measure( 60.0, how.shift, 4.0 );
+    expect( steps.count > 30 && fabs( steps.mean - 4.0 ) < 0.3 && steps.off < 15.0,
+            "the scene moves %.2f a refresh, %.0f%% of them off half of the 8 a frame", steps.mean, steps.off );
+    expect( stats.busy < 8, "the screen still had the image for %u of %u", stats.busy, stats.made + stats.own );
+    CHECK( program_run( &p, fg, &how, 10 ) );
+    show_report();
+    for (i = 0; i < 3; i++)
+    {
+        late_picture( fg, 0.0 );
+        CHECK( program_run( &p, fg, &how, 20 ) );
+        stats = stats_of( fg );
+        late += stats.late;
+        busy += stats.busy;
+        let_go += stats.let_go;
+        pictures += stats.made + stats.own;
+        show_report();
+    }
+    expect( late && busy >= 3 && let_go >= 2, "%u late, the image still on the screen for %u, %u refreshes without a picture",
+            late, busy, let_go );
+    expect( busy < pictures / 3, "and most of the %u pictures are in time", pictures );
+    late_picture( fg, 1e12 );
+    CHECK( program_run( &p, fg, &how, 20 ) );
+    stats = stats_of( fg );
+    show_report();
+    expect( stats.busy > 20 && !stats.let_go, "otherwise none is, %u of %u", stats.busy, stats.made + stats.own );
+    /* The swapchain goes while a refresh is without one: its image is kept. */
+    program.fg = fg;
+    pthread_create( &thread, NULL, program_goes_on, &program );
+    sleep_for( 8 * PERIOD );
+    let_go = stats_of( fg ).let_go;
+    late_picture( fg, 0.0 );
+    for (i = 0; i < 1000 && stats_of( fg ).let_go == let_go; i++) sleep_for( 1.0 );
+    wine_nx_framegen_halt( fg );
+    pthread_join( thread, NULL );
+    expect( fg->has_image && program.res == VK_ERROR_OUT_OF_DATE_KHR, "an image is kept for the next refresh when it ends (%d)",
+            program.res );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* A load: gaps of a third of a second and more, and frames all at once. The
+ * program is as fast again after it, and the picture as near. */
+static void test_load( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct stats stats;
+    struct run how = { .speed = 8.0, .turns = 1 };
+    double usual, begun;
+    unsigned int i;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    show_report();
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    stats = stats_of( fg );
+    show_report();
+    usual = stats.behind / stats.refreshes;
+    for (i = 0; i < 12; i++)
+    {
+        CHECK( program_run( &p, fg, &how, i % 4 == 3 ? 3 : 1 ) );
+        sleep_for( i % 3 == 2 ? 420.0 : 200.0 );
+    }
+    CHECK( program_run( &p, fg, &how, 10 ) );
+    show_report();
+    begun = wine_nx_framegen_now();
+    CHECK( program_run( &p, fg, &how, 16 ) );
+    begun = wine_nx_framegen_now() - begun;
+    stats = stats_of( fg );
+    show_report();
+    expect( begun < 1.25 * 16 * 2 * PERIOD, "after a load a frame takes %.0f ms, two refreshes are %.0f", begun / 16, 2 * PERIOD );
+    expect( stats.behind / stats.refreshes < usual + PERIOD, "and the picture is %.0f ms behind, %.0f before it",
+            stats.behind / stats.refreshes, usual );
     wine_nx_framegen_destroy( fg );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
@@ -1437,7 +1732,8 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
         { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
-        { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "fsr", test_scaled_fsr },
+        { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "late", test_late }, { "load", test_load },
+        { "fsr", test_scaled_fsr },
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain },
 #endif
