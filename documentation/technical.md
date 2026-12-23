@@ -445,11 +445,13 @@ place: a weapon's or a character's edge would run otherwise.
 Text, digits and gauges need more than their mark. The scene that passes behind
 them comes from the frame in which they do not cover it, by a mask a little
 wider than the marks (the second level of the search has it anyway), and the
-search leaves out their edges. A line that has just changed has no mark yet: near
-other overlay, what changes much at a place whose brightness has swung from one
-end to the other lately is shown as the later frame has it, at once, and so is
-what fits nothing in the other frame either way. The shaders are in
-`tools/framegen`, compiled into `framegen_spv.h` by
+search leaves out their edges. What changes there changes at once, halfway: a
+mix of two digits is neither, and where a line of text goes the earlier frame's
+place is kept as it is until then, words and all. A line that has just changed
+has no mark yet: near other overlay, what changes much at a place whose
+brightness has swung from one end to the other lately is a letter, and it is
+shown so too, as is what fits nothing in the other frame either way. The shaders
+are in `tools/framegen`, compiled into `framegen_spv.h` by
 `tools/make_framegen_shaders.py`.
 
 They are written for the console's GPU. A texture's value is there hundreds of

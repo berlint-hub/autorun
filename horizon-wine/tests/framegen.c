@@ -870,6 +870,7 @@ struct run
     int turns;                  /* Direct3D's: it is held at wine_nx_framegen_turn */
     double tic, began;          /* the world goes in tics of so many ms since then, speed is a tic's */
     int forget;                 /* and frame generation is kept from finding them */
+    int words;                  /* the text over the scene is another after so many frames */
 };
 
 /* frames of the program; what it did wrong. */
@@ -882,6 +883,7 @@ static VkResult program_run( struct program *p, struct wine_nx_framegen *fg, str
     for (i = 0; i < frames; i++)
     {
         if (how->tic) how->shift = how->speed * floor( (wine_nx_framegen_now() - how->began) / how->tic );
+        if (how->words) hud = (int)(how->shift / how->speed + 0.5) / how->words;
         if ((res = program_frame( p, fg, 0, how->shift ))) return res;
         if (how->forget)
         {
@@ -1280,32 +1282,28 @@ static void hud_apart( const unsigned char *pixels, int words, double shift, dou
     *beside = sqrt( sum[0] / count[0] );
 }
 
-/* Lines of text that keep their place while the scene goes by behind them, one
- * of them another every eighth frame. A picture has the one or the other, whole
- * and at its place; nothing is left of the one before, and the scene round
- * them does not bend. */
-static void test_hud( void )
+/* Pictures of the scene with lines of text over it, one of them another every
+ * eighth frame. Each has the one or the other, whole and at its place: until
+ * halfway that of the frame before, the next one's from then on. Nothing is
+ * left of the other, and the scene round them does not bend. */
+static void hud_pictures( const char *name, unsigned int mode, struct run how )
 {
-    const double speed = 6.0;
     struct wine_nx_framegen_device *dev;
     struct wine_nx_framegen_info info;
     struct wine_nx_framegen *fg;
     struct program p;
-    double at, before = 60.0, letters[2], beside[2], worst[2] = { 0.0, 0.0 }, mean[2] = { 0.0, 0.0 };
-    unsigned int i, k, count = 0, changed = 0;
-    int words;
+    double at, before = 60.0, part, letters[2], beside[2], worst[2] = { 0.0, 0.0 }, mean[2] = { 0.0, 0.0 };
+    unsigned int i, k, count = 0, changed = 0, early = 0;
+    int words, next;
 
     screen_open( WIDTH, HEIGHT );
     program_open( &p );
     dev = fg_device();
     info = fg_info();
-    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
-    for (i = 0; i < 80; i++)
-    {
-        if (i == 18) record_shots( 1 );
-        hud = i / 8;
-        CHECK( program_frame( &p, fg, 0, i * speed ) );
-    }
+    fg = fg_open( dev, &info, mode );
+    CHECK( program_run( &p, fg, &how, 18 ) );
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 62 ) );
     hud = -1;
     record_shots( 0 );
     show_report();
@@ -1317,27 +1315,39 @@ static void test_hud( void )
         before = at = scene_where( pixels, screen.width, 0, count ? before - 8.0 : 60.0, count ? before + 40.0 : 200.0,
                                    NULL );
         /* those of the frame it is of, or of the later of the two it is between */
-        words = (int)(at / speed + 0.1) / 8;
+        part = at / how.speed + 0.1;
+        words = (int)part / how.words;
+        next = ((int)part + 1) / how.words;
+        part -= (int)part + 0.1;
         for (k = 0; k < 2; k++) hud_apart( pixels, words + k, at, &letters[k], &beside[k] );
         k = letters[1] + beside[1] < letters[0] + beside[0];
         if (k) changed++;
-        if (verbose > 1) printf( "        shot %3u: at %7.2f, words %d: the letters %5.1f off, the rest %5.1f\n", i, at,
-                                 words + k, letters[k], beside[k] );
+        if ((k && next == words) || (next > words && fabs( part - 0.5 ) > 0.05 && k != (part > 0.5))) early++;
+        if (verbose > 1) printf( "        shot %3u: at %7.2f, %5.2f of the way, words %d: the letters %5.1f off, the rest %5.1f\n",
+                                 i, at, part, words + k, letters[k], beside[k] );
         if (letters[k] > worst[0]) worst[0] = letters[k];
         if (beside[k] > worst[1]) worst[1] = beside[k];
         mean[0] += letters[k];
         mean[1] += beside[k];
         count++;
     }
-    expect( count > 60 && changed > 2, "%u pictures looked at, %u with the words of the frame to come", count, changed );
-    expect( worst[0] < 30.0 && mean[0] / count < 4.0, "the letters are there, %.1f of 255 off at most, %.1f as a mean",
-            worst[0], mean[0] / count );
-    expect( worst[1] < 8.0 && mean[1] / count < 3.0, "and beside them the scene, %.1f off at most, %.1f as a mean",
-            worst[1], mean[1] / count );
+    expect( count > 60 && changed > 2, "%s: %u pictures looked at, %u with the words of the frame to come", name, count, changed );
+    expect( !early, "%s: %u have them before halfway, or not after it", name, early );
+    expect( worst[0] < 30.0 && mean[0] / count < 4.0, "%s: the letters are there, %.1f of 255 off at most, %.1f as a mean",
+            name, worst[0], mean[0] / count );
+    expect( worst[1] < 8.0 && mean[1] / count < 3.0, "%s: and beside them the scene, %.1f off at most, %.1f as a mean",
+            name, worst[1], mean[1] / count );
     wine_nx_framegen_destroy( fg );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
     screen_close();
+}
+
+static void test_hud( void )
+{
+    hud_pictures( "locked", WINE_NX_FRAMEGEN_LOCKED, (struct run){ .speed = 6.0, .words = 8 } );
+    hud_pictures( "adaptive", WINE_NX_FRAMEGEN_ADAPTIVE,
+                  (struct run){ .speed = 6.0, .frame = 1.6 * PERIOD, .turns = 1, .words = 8 } );
 }
 
 struct goes_on { struct program *p; struct wine_nx_framegen *fg; struct run *how; VkResult res; };

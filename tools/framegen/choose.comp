@@ -9,11 +9,11 @@ layout(binding = 4) uniform sampler2D open_a;       /* the search's second level
 layout(binding = 5) uniform sampler2D open_b;
 layout(binding = 6) uniform sampler2D overlay;      /* the later frame's */
 layout(binding = 7) uniform sampler2D crowd;
-layout(binding = 8, rgba16f) uniform writeonly image2D motion;  /* it, how much overlay is near, and whether there is any here or where it leads */
+layout(binding = 8, rgba16f) uniform writeonly image2D motion;  /* it, how much overlay is near, and whether either frame has any here or where it leads */
 layout(binding = 9, rgba8) uniform writeonly image2D shares;    /* the later frame's part of it, weigh()'s x, how far it has gone, weigh()'s y and the doubt */
 PARAMS { vec2 size; vec2 frame; vec2 field; vec2 light; vec2 open; vec2 open_from; float t; };
 #include "shares.glsl"
-float near, lost, least = 1e9; vec3 best; vec4 share;
+float near, lost, swings, least = 1e9; vec3 best; vec4 share;
 vec4 A(vec2 p) { return textureLod(field_a, p * field, 0.0); }
 vec4 B(vec2 p) { return textureLod(field_b, p * field, 0.0) * vec4(-1.0, -1.0, 1.0, 1.0); }
 float way(float c) { return (1.0 - c) * t / (1.0 - c * t); }
@@ -26,7 +26,8 @@ void consider(vec2 p, vec4 m)
     vec2 w = inside * exp(-vec2(dot(da, da), dot(db, db)) / (tol * tol));
     vec2 clear = left_open(vec2(textureLod(open_a, p0 * open + open_from, 0.0).a, textureLod(open_b, p1 * open + open_from, 0.0).a));
     vec4 l0 = textureLod(earlier, p0 * light, 0.0), l1 = textureLod(later, p1 * light, 0.0);
-    float doubt = (0.05 + 0.3 * near) * smoothstep(0.3, 0.9, min(mix(1.0, a.b, inside.x), mix(1.0, b.b, inside.y))) + lost;
+    float doubt = (0.05 + 0.3 * near) * smoothstep(0.3, 0.9, min(mix(1.0, a.b, inside.x), mix(1.0, b.b, inside.y))) + lost
+                + swings * smoothstep(2.0, 6.0, length(v));
     vec2 k = weigh(w * clear); float s = k.x * dot(abs(l0.rgb * l1.a - l1.rgb * l0.a), vec3(1.0 / 3.0)) + k.y + doubt;
     if (s >= least) return;
     /* mix.comp looks at the overlay by itself, pixel by pixel */
@@ -41,10 +42,12 @@ void main()
     near = smoothstep(0.05, 0.12, textureLod(crowd, uv, 0.0).r);
     /* what the frames know of this place, and with that of the places it comes from and goes to */
     vec4 a = A(p), b = B(p), on = textureLod(overlay, uv, 0.0);
-    /* What is here itself goes nowhere if it fits nothing in the other frame, either way; nor does a digit that changes. */
-    lost = 0.2 * smoothstep(0.5, 0.75, min(a.b, b.b)) + 0.1 * near * on.b;
+    /* What is here itself goes nowhere if it fits nothing in the other frame, either way; nor does a digit that changes,
+     * but an icon among the overlay may well slide by a pixel or two. */
+    lost = 0.2 * smoothstep(0.5, 0.75, min(a.b, b.b)); swings = 0.1 * near * on.b;
     a = A(p - way(a.a) * a.xy); b = B(p + (1.0 - way(b.a)) * b.xy);
     if (length(a.xy - b.xy) < 0.5) consider(p, 0.5 * (a + b));
     else { consider(p, a); consider(p, b); }
-    imageStore(motion, at, vec4(best.xy, near, max(best.z, on.r))); imageStore(shares, at, share);
+    float had = 1.0 - left_open(textureLod(open_a, p * open + open_from, 0.0).aa).x;
+    imageStore(motion, at, vec4(best.xy, near, max(best.z, max(on.r, had)))); imageStore(shares, at, share);
 }
