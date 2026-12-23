@@ -17,7 +17,7 @@ Autorun's launcher gives a program an `OpenAL` setting (General, under
 | Choice | What the runtime does |
 |---|---|
 | `Automatic` | nothing; the program gets its own `OpenAL32.dll`, or Wine's |
-| `OpenAL Soft (HRTF, headphones)` | uses OpenAL Soft in place of the program's own `OpenAL32.dll`: its directory goes on the DLL search path (first in `DllPath`, and in `PATH` and `WINE_NX_GRAPHICS_PATH`) and `WINE_NX_OPENAL` names the file; writes `hrtf = true` and `hrtf-mode = ambi1` (about a fifth of the default mode's work with 24 sounds) to its `alsoft.ini` and names that file in `ALSOFT_CONF` |
+| `OpenAL Soft (HRTF, headphones)` | uses OpenAL Soft in place of the program's own `OpenAL32.dll`: its directory goes on the DLL search path (first in `DllPath`, and in `PATH` and `WINE_NX_GRAPHICS_PATH`) and `WINE_NX_OPENAL` names the file; writes `hrtf = true` and `hrtf-mode = ambi1` (about a third of the full mode's work with 24 sounds, three quarters with one) to its `alsoft.ini` and names that file in `ALSOFT_CONF` |
 | `OpenAL Soft (full HRTF, more CPU)` | the same, with `hrtf-mode = full`: a filter for every sound |
 | `OpenAL Soft (no HRTF)` | the same, with `hrtf = false` |
 
@@ -66,17 +66,39 @@ and the game keeps its own OpenAL, with no HRTF.
 
 | | 32-bit | 64-bit |
 |---|---|---|
-| File | `drive_c/openal-soft/OpenAL32.dll`, version 3 | `drive_c/openal-soft64/OpenAL32.dll`, version 2 |
+| File | `drive_c/openal-soft/OpenAL32.dll`, version 4 | `drive_c/openal-soft64/OpenAL32.dll`, version 3 |
 | Recipe | `tools/build-openal.py --arch i386`, `EXTRA` key `openal-soft-i386` | `tools/build-openal.py --arch x86_64`, `EXTRA` key `openal-soft-amd64` |
 | Validator | `tools/openal_payload.py`: PE32, i386 | the same: PE32+, AMD64 |
 | Source | OpenAL Soft 1.25.2, `kcat/openal-soft@b2c48f77` | the same |
 | Options | WinMM only, Release, the default HRTF data set built in | the same |
 | Change | devices called `Generic Software` or `Generic Hardware`, Creative's names, are the default one: a game may have kept such a name in its settings | the same |
+| Mixer | `tools/openal-soft-mixers.patch`, see below | the same |
 
 `alsoft.ini` is not shipped with either. The runtime writes it beside the DLL it
 belongs to and names it in the program's `ALSOFT_CONF`. Each build keeps its
 own file, and a card that never turns the setting on keeps whatever it has
 there.
+
+## The mixer
+
+OpenAL Soft mixes on a thread of its own. As x86 code through FEX, with full
+HRTF, that thread took 33 % of a core in Prey, 33 to 39 % in Doom 3 and 60 to
+67 % in DiRT (`[PROF]` of `autorun-512`), half and more of it in a single loop.
+`tools/openal-soft-mixers.patch` in the DLL repository, on top of the source
+above, changes the loops that take the most time to what a Cortex-A57 makes the
+most of once FEX has translated them:
+
+| Loop | Before | Now | The sound |
+|---|---|---|---|
+| HRTF: a response applied to the input, for each sound and at the end | one input sample at a time; 44 cycles for eight vectors of it | four at once; 20 cycles, or 10 with fused multiply-add, which FEX offers | the same bit for bit; with fused multiply-add rounded once, not twice |
+| Two filters in a row: every sound's and the reverb's | 67 cycles a sample, waiting for the sample before | 16 a sample: both filters work in the same vectors, the second eight samples behind | differs by its rounding, about 100 dB below the sound |
+| Reverb: taps, and the delay lines of its tail | read twice and faded, or interpolated for a modulation, always | read once where nothing changes, and in a row without modulation | the same bit for bit |
+| Buffers of the effects | cleared one sample at a time | a line at a time | the same bit for bit |
+
+The cycles are `llvm-mca`'s for a Cortex-A57 and the code FEX makes of each
+loop, not a measurement on the console. On a PC 512 samples of 24 sounds take
+203 µs with full HRTF and 69 µs with the simple one; before it was 587 and
+156 µs.
 
 ## How they are built
 
