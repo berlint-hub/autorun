@@ -256,6 +256,7 @@ struct stats
     unsigned int frames, refreshes, made, own, held, cuts, late, skipped, checks, works, pictures, pictures_made;
     unsigned int busy, let_go, hurried;     /* had to wait for the screen's image; refreshes without; the clock moved on */
     unsigned int switched;                  /* from making frames to the program's own, or back */
+    float unlike, alike;                    /* how unlike the frames before the cuts were, added up, and the others at most */
     unsigned int seen, told;                /* frames the search was done for; it could say how far things went; and */
     unsigned int by[FRAMEGEN_WORLD_CLOCKS + 1];     /* what told a frame's moment: a clock (framegen_world.h), or tics */
     unsigned int gaps[FG_SPREAD], begun[FG_SPREAD]; /* from frame to frame as they were handed over, and begun, */
@@ -1245,9 +1246,9 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
 {
     const float width = fg->info.extent.width, height = fg->info.extent.height;
     const unsigned int now = fg->seen & 1;
-    struct { float size[2], frame[2], cells[2], field[2], coarse[2], scale, above, history, way, turn, pace; } patch;
+    struct { float texel[2], pixel[2], frame[2], cells[2], field[2], coarse[2], scale, above, history, way, turn, pace; } patch;
     struct { float cells[2], scale; } slope;
-    struct { float size[2], cells[2], scale, round; } spread;
+    struct { float texel[2], pixel[2], cells[2], scale, round; } spread;
     struct { float size[2], cells[2], field[2], scale, history, way; } dense;
     struct { float cells[2], field[2], scale, history; } judge;
     /* Known once things went as far as in one patch of sixteen by a pixel. */
@@ -1273,8 +1274,11 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
 
         level[0] = level_view( fg, before, !now, l );
         level[1] = level_view( fg, slot, now, l );
-        patch.size[0] = spread.size[0] = size[0];
-        patch.size[1] = spread.size[1] = size[1];
+        /* what one of the level's, and one of the frame's, is of its width and height */
+        patch.texel[0] = spread.texel[0] = 1.0f / size[0];
+        patch.texel[1] = spread.texel[1] = 1.0f / size[1];
+        patch.pixel[0] = spread.pixel[0] = 1.0f / (size[0] * scale);
+        patch.pixel[1] = spread.pixel[1] = 1.0f / (size[1] * scale);
         patch.cells[0] = slope.cells[0] = spread.cells[0] = cells[0];
         patch.cells[1] = slope.cells[1] = spread.cells[1] = cells[1];
         patch.scale = slope.scale = spread.scale = scale;
@@ -1742,14 +1746,16 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
 /* ------------------------------------------------------------------------- */
 /* The pacing thread */
 
-/* Whether a frame shows another scene than the one before: the parts of it
- * that fit nothing there, and of neighbours that go different ways. In racing
- * games at 30 frames a second the two come to 0.22 at most, at 15 to 0.44;
- * from one track to another to 0.90 and more. */
-static int is_cut( const struct counts *counts, unsigned int cells )
+/* How unlike the one before a frame is: the parts of it that fit nothing there,
+ * and of neighbours that go different ways. In racing games at 30 frames a
+ * second the two come to 0.22 at most, at 15 to 0.44; from one track to another
+ * to 0.90 and more. */
+#define FG_CUT      0.5f        /* and from here on it shows another scene */
+
+static float unlike( const struct counts *counts, unsigned int cells )
 {
-    return counts->known * 20 > cells && counts->pairs &&
-           (float)counts->bad / counts->known + (float)counts->rough / counts->pairs > 0.5f;
+    if (counts->known * 20 <= cells || !counts->pairs) return 0.0f;
+    return (float)counts->bad / counts->known + (float)counts->rough / counts->pairs;
 }
 
 /* Whether each refresh shows the game's world as evenly as can be, frames of the
@@ -1798,6 +1804,7 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
     struct counts counts;
     struct slot *slot;
     VkResult res;
+    float apart;
     int told;
 
     for (i = 0; i < fg->frame_count; i++)
@@ -1817,9 +1824,12 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
         if (frame->motion)
         {
             memcpy( &counts, fg->counts_mapped + frame->slot * FG_COUNTS, offsetof(struct counts, ratios) );
-            frame->cut = is_cut( &counts, all );
+            apart = unlike( &counts, all );
+            frame->cut = apart > FG_CUT;
             told = !frame->cut && counts.told && counts.apart < FG_APART;
             fg->stats.cuts += frame->cut;
+            if (frame->cut) fg->stats.unlike += apart;
+            else if (apart > fg->stats.alike) fg->stats.alike = apart;
             fg->stats.seen++;
             fg->stats.told += told;
         }
@@ -2557,6 +2567,9 @@ int wine_nx_framegen_report( char *line, size_t size )
          stats.made / seconds, stats.own / seconds, stats.held, stats.cuts, stats.late, stats.skipped,
          stats.refreshes ? stats.behind / stats.refreshes : 0.0, ahead.lead, period, at_once ? stats.latency / at_once : 0.0,
          stats.longest );
+    if (stats.cuts)
+        add( line, size, &used, "; the cuts were %.2f unlike the frame before, the other frames %.2f at most",
+             stats.unlike / stats.cuts, stats.alike );
     if (stats.frames > 1 && stats.made + stats.own > 1)
         add( line, size, &used, "; its frames came %u, %u and %u ms apart, begun %u, %u and %u, and a picture showed its world "
              "%u, %u and %u ms on from the one before (a 20th at most, half, a 20th at least)",

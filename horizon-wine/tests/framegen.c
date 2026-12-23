@@ -1169,7 +1169,8 @@ static void *driver_run( void *arg )
 /* Frames of the program itself, whose world goes on by as much as passes
  * between two of its beginnings, the first few of them without a turn after;
  * the driver's thread hands every other one over 24 ms later than it could.
- * Returns how far the world came. */
+ * Their turns do not come round with the screen's: else the same one would be
+ * late every time. Returns how far the world came. */
 static double driver_frames( struct driver *d, double speed, unsigned int frames, unsigned int without )
 {
     static double shift = 60.0, before;
@@ -1181,7 +1182,7 @@ static double driver_frames( struct driver *d, double speed, unsigned int frames
         now = wine_nx_framegen_now();
         if (before) shift += speed * (now - before > 100.0 ? 100.0 : now - before);
         before = now;
-        sleep_for( 52.0 + 8.0 * (i % 3) );
+        sleep_for( 52.0 + 9.5 * (i % 3) );
         pthread_mutex_lock( &d->lock );
         while (d->in - d->out == 8) pthread_cond_wait( &d->moved, &d->lock );
         d->frames[d->in % 8].shift = shift;
@@ -1224,7 +1225,8 @@ static void test_driver( void )
         d.forget = !i;
         pthread_mutex_unlock( &d.lock );
         if (i == 2) wine_nx_framegen_turn();
-        from = driver_frames( &d, speed, i ? 24 : 12, i == 3 ? 2 : 0 ) - 40.0;
+        /* It takes some forty frames to tell that the beginnings have moved on. */
+        from = driver_frames( &d, speed, i > 1 ? 60 : i ? 24 : 12, i == 3 ? 2 : 0 ) - 40.0;
         show_report();
         record_shots( 1 );
         to = driver_frames( &d, speed, 30, 0 );

@@ -8,11 +8,8 @@ void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, ivec2(size)))) return;
-    vec2 uv = (vec2(at) + 0.5) / size; float sum = 0.0, all_ = 0.0;
-    for (int y = -2; y <= 2; y++) for (int x = -4; x <= 4; x++)
-    {
-        float w = exp(-0.3 * float(y * y));
-        sum += w * textureLod(overlay, uv + vec2(x, y) * vec2(12.0, 4.0) / frame, 0.0).g; all_ += w;
-    }
+    vec2 uv = (vec2(at) + 0.5) / size; float its[45], sum = 0.0, all_ = 0.0;
+    UNROLL for (int i = 0; i < 45; i++) its[i] = textureLod(overlay, uv + vec2(i % 9 - 4, i / 9 - 2) * vec2(12.0, 4.0) / frame, 0.0).g;
+    UNROLL for (int i = 0; i < 45; i++) { float y = float(i / 9 - 2), w = exp(-0.3 * y * y); sum += w * its[i]; all_ += w; }
     imageStore(result, at, vec4(sum / all_));
 }

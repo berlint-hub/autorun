@@ -454,17 +454,24 @@ shown so too, as is what fits nothing in the other frame either way. The shaders
 are in `tools/framegen`, compiled into `framegen_spv.h` by
 `tools/make_framegen_shaders.py`.
 
-They are written for the console's GPU. A texture's value is there hundreds of
-clocks after it is asked for, and with the registers a patch needs only sixteen
-groups of 32 share a core to fill that time. So each of them asks for everything
-it can before it uses any of it, an order that mesa-switch's compiler keeps
-where it is the faster one; a patch is looked at in seven spots, of three values
-each that come with one read; the finest level's patches pass on what they found
-to each other in place, every other one in turn as on a chessboard; and no pass
-is longer than a small part of a millisecond, since the GPU goes over to a
-picture that is due only between two of them. By a model of that core a frame of
-1280x720 takes about 1.3 ms and a picture 0.7, where the first version took 8 to
-11 and about one on the console; the log says what each part really takes.
+They are written for the console's GPU. There a texture's value comes about a
+thousand clocks after it is asked for, and a group of 32 that waits for it is
+time lost unless others fill it: with the registers a patch takes, only sixteen
+groups share a core. So what counts is how many times in a row a group has to
+wait. Every pass asks for whatever it can before it uses any of it. Where there
+are many motions to try, eight to ten reads are on their way at any time and
+the next goes out as each of them is used (`patch.glsl`); more would cost more
+groups than they save. mesa-switch's compiler does its part: it keeps an order
+that waits less, with more registers where that pays, and it lets all reads that
+are under way share the six barriers a group has to wait by. A patch is looked
+at in seven spots, of three values each that come with one read; the finest
+level's patches pass on what they found to each other in place, every other one
+in turn as on a chessboard; and no pass is longer than a small part of a
+millisecond, since the GPU goes over to a picture that is due only between two of
+them. On the console the first version took 8 to 11 ms for a frame of 1280x720
+and that of build 512 2.4, or 1.4 at 960x540, and half a millisecond for a
+picture. By a model of the core, which gives 2.2 for build 512's, a frame takes
+1.15 now; the log says what each part really takes.
 
 A thread of the runtime's wakes a few milliseconds ahead of each refresh, as
 low latency times them, with as much lead as the last pictures needed. It

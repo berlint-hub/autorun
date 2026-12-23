@@ -11,7 +11,8 @@ layout(binding = 2) uniform sampler2D motions;
 layout(binding = 3) uniform sampler2D grows;
 layout(binding = 8, rgba16f) uniform writeonly image2D result;
 layout(binding = 9, rgba16f) uniform writeonly image2D result_grow;
-PARAMS { vec2 size; vec2 cells; float scale; float round_; };
+PARAMS { vec2 one; vec2 to_uv; vec2 cells; float scale; float round_; };
+#define AHEAD 8
 #include "patch.glsl"
 #ifdef CHESS
 const float ALONE = 0.05;   /* what counts against a motion for each neighbour that has another, */
@@ -19,6 +20,18 @@ const float ALONE = 0.05;   /* what counts against a motion for each neighbour t
 const float ALONE = 0.025;
 #endif
 const float APART = 3.0;    /* by so many texels or more, as far as it is sure of it */
+motion its_own[5]; vec4 sure; float alone[5];       /* the patch's own motion and its neighbours' */
+motion candidate(int i) { return its_own[i]; }
+float cost(int i) { return alone[i]; }
+void meanwhile()
+{
+    vec4 x = vec4(its_own[1].v.x, its_own[2].v.x, its_own[3].v.x, its_own[4].v.x), y = vec4(its_own[1].v.y, its_own[2].v.y, its_own[3].v.y, its_own[4].v.y);
+    UNROLL for (int i = 0; i < 5; i++)
+    {
+        vec2 v = its_own[i].v; vec4 d = abs(x - v.x) + abs(y - v.y);
+        alone[i] = mix(ALONE * dot(sure, min(d / (APART * scale), 1.0)), 0.0, dot(v, v) < 1.0);
+    }
+}
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -30,28 +43,21 @@ void main()
     const ivec2 a = ivec2(2, 0), b = ivec2(0, 2);
 #endif
     if (any(greaterThanEqual(at, ivec2(cells)))) return;
-    ivec2 o[5] = ivec2[](ivec2(0), a, -a, b, -b); vec4 grow[5], sure; vec2 to[5]; float alone[5], least = 1e9;
-    for (int i = 0; i < 5; i++)
+    ivec2 o[5] = ivec2[](ivec2(0), a, -a, b, -b); vec4 near[5]; bool none[5];
+    UNROLL for (int i = 0; i < 5; i++)
     {
         /* its own once more for one that is not there, and that one is sure of nothing */
-        ivec2 q = at + o[i]; bool none = any(notEqual(q, clamp(q, ivec2(0), ivec2(cells) - 1))); if (none) { q = at; o[i] = ivec2(0); }
-        vec4 f = texelFetch(motions, q, 0); grow[i] = texelFetch(grows, q, 0); to[i] = carry(f.xy, grow[i], vec2(o[i]) * -4.0 * scale);
-        if (i > 0) sure[i - 1] = mix(clamp(1.0 - f.z / UNKNOWN, 0.0, 1.0), 0.0, none);
+        ivec2 q = at + o[i]; none[i] = any(notEqual(q, clamp(q, ivec2(0), ivec2(cells) - 1))); if (none[i]) { q = at; o[i] = ivec2(0); }
+        near[i] = texelFetch(motions, q, 0); its_own[i].grow = texelFetch(grows, q, 0);
     }
-    for (int i = 0; i < 5; i++)
+    ask(at);
+    UNROLL for (int i = 0; i < 5; i++)
     {
-        /* worked out while the reads of the patch itself are on their way */
-        vec4 d = abs(vec4(to[1].x, to[2].x, to[3].x, to[4].x) - to[i].x) + abs(vec4(to[1].y, to[2].y, to[3].y, to[4].y) - to[i].y);
-        alone[i] = mix(ALONE * dot(sure, min(d / (APART * scale), 1.0)), 0.0, dot(to[i], to[i]) < 1.0);
+        its_own[i].v = near[i].xy; its_own[i].v = carry(its_own[i], vec2(o[i]) * -4.0 * scale);
+        if (i > 0) sure[i - 1] = mix(clamp(1.0 - near[i].z / UNKNOWN, 0.0, 1.0), 0.0, none[i]);
     }
-    load(at);
-    for (int i = 0; i < 5; i++)
-    {
-        fit f = measure(to[i], grow[i]); float e = f.e + alone[i]; bool c = e < least;
-        least = min(least, e); best = mix(best, to[i], bvec2(c)); best_grow = mix(best_grow, grow[i], bvec4(c));
-        found.e = mix(found.e, f.e, c); found.n = mix(found.n, f.n, c); found.to = mix(found.to, f.to, bvec2(c));
-    }
+    try_(0, 5);
     better();
-    imageStore(result, at, vec4(best, found.e, found.n / float(SPOTS)));
-    imageStore(result_grow, at, best_grow);
+    imageStore(result, at, vec4(best.v, found.e, found.n / float(SPOTS)));
+    imageStore(result_grow, at, best.grow);
 }
