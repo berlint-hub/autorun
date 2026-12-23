@@ -14,8 +14,7 @@
  *   shows is compared with the one before it (tools/framegen). How each part
  *   of it moved, from either to the other, is left in two small fields beside
  *   the picture, with what keeps its place on the screen (the overlay: a
- *   speedometer, a map, text). It costs the GPU one and a half to three
- *   milliseconds a frame on the console, straight after the frame itself.
+ *   speedometer, a map, text), straight after the frame itself.
  * - The pacing thread wakes a few milliseconds ahead of each refresh of the
  *   screen. It takes the moment of the program's world that refresh is to
  *   show, makes the frame for it from the two real ones round it, or takes
@@ -86,10 +85,6 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 #define FG_JOBS       3         /* pictures for the screen on their way at once */
 #define FG_SCREEN     8         /* images a screen's swapchain has at most */
 #define FG_WAITING    2         /* the program's frames that may wait to be shown before it is held back */
-#define FG_LEAD       5.0       /* ms ahead of a refresh its picture is begun, at first */
-#define FG_LEAD_LEAST 2.5
-#define FG_LEAD_MOST  0.75      /* of a refresh */
-#define FG_LEAD_SPARE 1.5       /* ms more than the pictures lately took, as low latency's frames have */
 #define FG_CHECK      5000.0    /* ms between two made frames measured for the log */
 #define FG_REFUSED    3         /* swapchains it went wrong for before a device does without */
 
@@ -215,7 +210,8 @@ struct job
 {
     VkCommandBuffer cmd;
     VkFence fence;
-    VkSemaphore acquired;
+    VkSemaphore acquired;           /* the screen is done with the image it goes into, */
+    VkFence free;                   /* for the processor too */
     struct bound sets[FG_JOB_SETS];
     VkDescriptorSet scale;
     int timed, checked;
@@ -224,8 +220,9 @@ struct job
 struct stats
 {
     double since;
-    unsigned int frames, refreshes, made, own, held, cuts, late, skipped, checks, works, pictures, shown;
-    double behind, work, picture, latency;
+    unsigned int frames, refreshes, made, own, held, cuts, late, skipped, checks, works, pictures;
+    unsigned int busy, let_go, hurried;     /* had to wait for the screen's image; refreshes without; the clock moved on */
+    double behind, work, picture, latency, longest;     /* the last two without the busy ones */
     unsigned long long earlier, later, apart, light;
 };
 
@@ -245,8 +242,10 @@ struct wine_nx_framegen
 
     /* under lock */
     struct framegen_pace pace;
+    struct framegen_ahead ahead;
     struct frame frames[FG_IMAGES];
     unsigned int frame_count;
+    unsigned int waiting;           /* the program's threads that wait for a slot */
     uint64_t numbers, turns;
     unsigned int steps;             /* the refreshes a frame takes, for a program that keeps to whole ones */
     int making;
@@ -254,7 +253,6 @@ struct wine_nx_framegen
     double turn, turn_phase;        /* when the program's next frame may go on */
     double hooked;                  /* when Direct3D's present or OpenGL's swap last asked for it */
     unsigned int second_frames;     /* the program's since fg->second */
-    double lead;
     uint64_t shown;                 /* the number of the frame on the screen, */
     double shown_t;                 /* and how far it is on the way to the next */
     struct stats stats;
@@ -266,9 +264,9 @@ struct wine_nx_framegen
     double last_stamp, last_apart;
 
     /* the pacing thread's alone */
-    double latencies[64];
-    unsigned int latency_count;
     uint64_t job_count;
+    uint32_t image;                 /* the screen's image a refresh left without a picture has kept, */
+    int has_image;                  /* for the next one, with its job's semaphore and fence */
     double checked_at;
     double second;                  /* the frames shown since then, made ones among them */
     unsigned int second_shown, second_made;
@@ -985,6 +983,7 @@ static VkResult make_commands( struct wine_nx_framegen *fg )
     for (i = 0; i < FG_JOBS; i++)
         if ((res = vk->AllocateCommandBuffers( device, &info, &fg->jobs[i].cmd )) ||
             (res = vk->CreateFence( device, &fence, NULL, &fg->jobs[i].fence )) ||
+            (res = vk->CreateFence( device, &fence, NULL, &fg->jobs[i].free )) ||
             (res = vk->CreateSemaphore( device, &semaphore, NULL, &fg->jobs[i].acquired )))
             return res;
     for (i = 0; i < fg->screen_count; i++)
@@ -1405,7 +1404,9 @@ VkResult wine_nx_framegen_acquire( struct wine_nx_framegen *fg, uint64_t timeout
             pthread_mutex_unlock( &fg->lock );
             return timeout ? VK_TIMEOUT : VK_NOT_READY;
         }
+        fg->waiting++;
         wait_for( &fg->freed, &fg->lock, left < 100.0 ? left : 100.0 );
+        fg->waiting--;
     }
     fg->slots[slot].state = SLOT_PROGRAM;
     cmd = fg->slots[slot].shown_before && !fg->from_outside ? fg->slots[slot].restore : NULL;
@@ -1510,7 +1511,12 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     }
     interval = fg->pace.interval;
     period = fg->period;
-    if (fg->pace.frames == 1) fg->seen = 0;     /* after a pause: nothing between the two */
+    if (fg->pace.frames == 1)
+    {
+        /* After a pause: nothing between the two. */
+        fg->seen = 0;
+        framegen_ahead_forget( &fg->ahead );
+    }
     fg->steps = framegen_pace_steps( &fg->pace, fg->period, held_to( fg ) );
     motion = making && fg->seen;
     apart = stamp - fg->last_stamp;
@@ -1632,6 +1638,13 @@ static int choose( struct wine_nx_framegen *fg, double vsync, struct choice *cho
     {
         for (i = 0; i < ready; i++) stamps[i] = fg->frames[i].stamp;
         moment = framegen_pace_refresh( &fg->pace, vsync, fg->period, stamps[ready - 1] );
+        /* The program waits for a slot, and the GPU has nothing of its to do:
+         * only the frames kept for later hold it. */
+        if (fg->waiting && ready == fg->frame_count && ready > 2 && moment < stamps[1])
+        {
+            moment = framegen_pace_hurry( &fg->pace, stamps[1] );
+            fg->stats.hurried++;
+        }
         i = framegen_pace_pick( stamps, ready, moment, fg->steps, &t );
         if (t > 0.0 && (!fg->frames[i + 1].motion || fg->frames[i + 1].cut))
         {
@@ -1803,25 +1816,6 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
     return vk->EndCommandBuffer( job->cmd );
 }
 
-/* How long pictures took lately, from when the thread was to wake until the
- * GPU was done with them: all but the two slowest of the last 64. */
-static double lead_from( const double *latencies, unsigned int count )
-{
-    double most[3] = { 0.0, 0.0, 0.0 };
-    unsigned int i;
-
-    if (count > 64) count = 64;
-    for (i = 0; i < count; i++)
-    {
-        double latency = latencies[i];
-
-        if (latency > most[0]) { most[2] = most[1]; most[1] = most[0]; most[0] = latency; }
-        else if (latency > most[1]) { most[2] = most[1]; most[1] = latency; }
-        else if (latency > most[2]) most[2] = latency;
-    }
-    return (count < 16 ? most[0] : most[2]) + FG_LEAD_SPARE;
-}
-
 /* The refresh at vsync, begun at woke. */
 static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
 {
@@ -1829,22 +1823,24 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     VkDevice device = fg->device->info.device;
     VkPresentInfoKHR present = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     struct job *job = &fg->jobs[fg->job_count % FG_JOBS];
+    const VkFence fences[2] = { job->fence, job->free };
     const char *what = "the screen's next image";
     struct choice choice;
     VkSemaphore done;
     double ended, picture = 0.0;
     struct sums sums;
     uint32_t image;
-    VkResult res;
-    int show;
+    VkResult res = VK_SUCCESS;
+    int show, busy = 0;
 
     if (!take( fg, &fg->lock )) return;
     show = choose( fg, vsync, &choice );
     pthread_mutex_unlock( &fg->lock );
     if (!show) return;
 
-    res = vk->AcquireNextImageKHR( device, fg->info.swapchain, (uint64_t)(0.5 * fg->period * 1000000.0), job->acquired,
-                                   VK_NULL_HANDLE, &image );
+    if (!fg->has_image)
+        res = vk->AcquireNextImageKHR( device, fg->info.swapchain, (uint64_t)(0.5 * fg->period * 1000000.0), job->acquired,
+                                       job->free, &fg->image );
     if (res == VK_TIMEOUT || res == VK_NOT_READY)
     {
         if (!take( fg, &fg->lock )) return;
@@ -1852,6 +1848,16 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
         pthread_mutex_unlock( &fg->lock );
         return;
     }
+    if (res >= VK_SUCCESS && (busy = vk->GetFenceStatus( device, job->free ) == VK_NOT_READY))
+    {
+        /* The screen still has it, and may have until this very refresh. */
+        if (!take( fg, &fg->lock )) return;
+        if ((fg->has_image = framegen_ahead_let_go( &fg->ahead, vsync ))) fg->stats.let_go++;
+        pthread_mutex_unlock( &fg->lock );
+        if (fg->has_image) return;
+    }
+    fg->has_image = 0;
+    image = fg->image;
     if (res >= VK_SUCCESS)
     {
         fg->job_count++;
@@ -1879,10 +1885,10 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
         pthread_mutex_unlock( &fg->device->lock );
         if (res >= VK_SUCCESS)
         {
-            res = vk->WaitForFences( device, 1, &job->fence, VK_TRUE, 1000000000ull );
+            res = vk->WaitForFences( device, 2, fences, VK_TRUE, 1000000000ull );
             what = "a picture's fence";
         }
-        if (!res) res = vk->ResetFences( device, 1, &job->fence );
+        if (!res) res = vk->ResetFences( device, 2, fences );
     }
     ended = wine_nx_framegen_now();
     if (!res && job->timed) picture = stamp_read( fg, 2 * (FG_IMAGES + (uint32_t)(job - fg->jobs)) );
@@ -1896,15 +1902,16 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     }
     fg->shown = choice.number;
     fg->shown_t = choice.t;
-    fg->latencies[fg->latency_count++ % 64] = ended - woke;
-    if (fg->latency_count == 128) fg->latency_count = 64;
-    fg->lead = lead_from( fg->latencies, fg->latency_count );
-    if (fg->lead > FG_LEAD_MOST * fg->period) fg->lead = FG_LEAD_MOST * fg->period;
-    if (fg->lead < FG_LEAD_LEAST) fg->lead = FG_LEAD_LEAST;
+    framegen_ahead_done( &fg->ahead, woke, ended, vsync, fg->period, busy );
     if (choice.t > 0.0) fg->stats.made++;
     else fg->stats.own++;
     fg->stats.late += ended > vsync;
-    fg->stats.latency += ended - woke;
+    if (busy) fg->stats.busy++;
+    else
+    {
+        fg->stats.latency += ended - woke;
+        if (ended - woke > fg->stats.longest) fg->stats.longest = ended - woke;
+    }
     if (picture > 0.0)
     {
         fg->stats.picture += picture;
@@ -1986,7 +1993,7 @@ static void *pacing_thread( void *arg )
         if (!take( fg, &fg->lock )) break;
         fg->vsync = vsync;
         fg->period = period;
-        lead = fg->lead;
+        lead = fg->ahead.lead;
         failed = fg->failed != VK_SUCCESS;
         frames = fg->second_frames;
         if ((over = now - fg->second >= 1000.0)) fg->second_frames = 0;
@@ -2064,7 +2071,7 @@ VkResult wine_nx_framegen_create( struct wine_nx_framegen_device *device, const 
     fg->slot_count = fg->from_outside ? info->picture_count : info->images + 4 > 7 ? info->images + 4 : 7;
     if (fg->slot_count > FG_IMAGES) fg->slot_count = FG_IMAGES;
     fg->period = 1000.0 / 60.0;
-    fg->lead = FG_LEAD;
+    framegen_ahead_restart( &fg->ahead );
     fg->hooked = -1000.0;
     fg->stats.since = fg->second = wine_nx_framegen_now();
     fg->checked_at = fg->second - FG_CHECK;
@@ -2124,6 +2131,9 @@ void wine_nx_framegen_halt( struct wine_nx_framegen *fg )
     pthread_cond_broadcast( &fg->freed );
     pthread_mutex_unlock( &fg->lock );
     stop_thread( fg );
+    /* An image kept for the refresh that does not come any more. */
+    if (fg->has_image)
+        vk->WaitForFences( fg->device->info.device, 1, &fg->jobs[fg->job_count % FG_JOBS].free, VK_TRUE, 100000000ull );
     if (fg->counted && !__atomic_sub_fetch( &active, 1, __ATOMIC_RELAXED )) __atomic_store_n( &shown_rate, 0, __ATOMIC_RELAXED );
     pthread_mutex_lock( &fg->device->lock );
     vk->QueueWaitIdle( fg->device->info.queue );
@@ -2165,6 +2175,7 @@ void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
     for (i = 0; i < FG_JOBS; i++)
     {
         vk->DestroyFence( device, fg->jobs[i].fence, NULL );
+        vk->DestroyFence( device, fg->jobs[i].free, NULL );
         vk->DestroySemaphore( device, fg->jobs[i].acquired, NULL );
     }
     for (i = 0; i < FG_SCREEN; i++) vk->DestroySemaphore( device, fg->screen_done[i], NULL );
@@ -2233,9 +2244,10 @@ int wine_nx_framegen_report( char *line, size_t size )
 {
     static const char *const modes[] = { "off", "locked", "adaptive" };
     struct wine_nx_framegen *fg;
+    struct framegen_ahead ahead;
     struct stats stats;
-    double now = wine_nx_framegen_now(), seconds, lead, period;
-    unsigned int making, pixels;
+    double now = wine_nx_framegen_now(), seconds, period;
+    unsigned int making, pixels, at_once, late, i;
     int used;
 
     pthread_mutex_lock( &live_lock );
@@ -2248,7 +2260,9 @@ int wine_nx_framegen_report( char *line, size_t size )
     stats = fg->stats;
     memset( &fg->stats, 0, sizeof(fg->stats) );
     fg->stats.since = now;
-    lead = fg->lead;
+    ahead = fg->ahead;
+    memset( fg->ahead.late, 0, sizeof(fg->ahead.late) );
+    memset( fg->ahead.slipped, 0, sizeof(fg->ahead.slipped) );
     period = fg->period;
     making = fg->making;
     pixels = (fg->info.extent.width / 8) * (fg->info.extent.height / 8);
@@ -2257,13 +2271,24 @@ int wine_nx_framegen_report( char *line, size_t size )
     seconds = (now - stats.since) / 1000.0;
     if (!stats.frames || seconds < 0.1) return 0;
 
+    at_once = stats.made + stats.own - stats.busy;
+    for (i = late = 0; i < FRAMEGEN_AHEAD_PARTS; i++) late += ahead.late[i];
     used = snprintf( line, size, "[FRAMEGEN] %s, %s: %.1f of the program's frames a second shown as %.1f (%.1f made, %.1f its own), "
                      "%u refreshes held, %u cuts, %u late, %u skipped; %.1f ms behind, begun %.1f ms ahead of a refresh every "
-                     "%.2f ms, done after %.1f", modes[__atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED )],
+                     "%.2f ms, done after %.1f, %.1f at most", modes[__atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED )],
                      making ? "making frames" : "none made now", stats.frames / seconds, (stats.made + stats.own) / seconds,
                      stats.made / seconds, stats.own / seconds, stats.held, stats.cuts, stats.late, stats.skipped,
-                     stats.refreshes ? stats.behind / stats.refreshes : 0.0, lead, period,
-                     stats.made + stats.own ? stats.latency / (stats.made + stats.own) : 0.0 );
+                     stats.refreshes ? stats.behind / stats.refreshes : 0.0, ahead.lead, period,
+                     at_once ? stats.latency / at_once : 0.0, stats.longest );
+    if (used > 0 && (size_t)used < size && stats.busy)
+        used += snprintf( line + used, size - used, "; the screen still had the image for %u, %u refreshes went without a "
+                          "picture for that", stats.busy, stats.let_go );
+    if (used > 0 && (size_t)used < size && late)
+        used += snprintf( line + used, size - used, "; late by quarters of a refresh %u+%u+%u+%u+%u, and it kept its images "
+                          "after %u+%u+%u+%u+%u", ahead.late[0], ahead.late[1], ahead.late[2], ahead.late[3], ahead.late[4],
+                          ahead.slipped[0], ahead.slipped[1], ahead.slipped[2], ahead.slipped[3], ahead.slipped[4] );
+    if (used > 0 && (size_t)used < size && stats.hurried)
+        used += snprintf( line + used, size - used, "; the program waited for a picture and was let go on %u times", stats.hurried );
     if (used > 0 && (size_t)used < size && (stats.works || stats.pictures))
         used += snprintf( line + used, size - used, "; the GPU's %.2f ms a frame and %.2f a picture",
                           stats.works ? stats.work / stats.works : 0.0, stats.pictures ? stats.picture / stats.pictures : 0.0 );

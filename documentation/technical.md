@@ -451,6 +451,19 @@ to every second refresh. The picture is half to one of the game's frames later
 than without. With the DXVK HUD on, a label in the top right corner says the
 game's rate and the one shown.
 
+Two things keep that delay from growing. What a load leaves behind does not
+count: its gaps would become the delay, the frames kept for that long would fill
+the images the game draws in, and the game would go on at a few frames a second
+because of them, for minutes. So the clock begins anew after a gap, jumps when
+it is much too far behind, and goes on to the next frame when the game waits for
+an image while nothing else does. And a picture that is late for its refresh is
+shown at the next, as all that follow it are, each a refresh later: the screen
+has one of its three images more under way then, and gives each back only at the
+refresh the next picture is for. The fence of the image acquired says so, and
+one refresh goes without a picture, which puts the next ones back in time; where
+that does not last for five seconds, it is done less and less often, down to
+twice a minute.
+
 - **Vulkan and Direct3D** (`dlls/win32u/vulkan.c`): win32u's own swapchains and
   devices. The queue is only there when the setting was on as the device was
   made, so a game that started with it off has it from its next start.
@@ -483,8 +496,9 @@ An error from Vulkan ends it for the swapchain, which the game is told is out of
 date and makes again, and after three of them for the device. LSFG-VK, when it is
 on, goes before it for Vulkan and Direct3D. `[FRAMEGEN]` lines say all this, and
 every ten seconds how many frames came and were shown, how many of them were
-made, held or late, how far behind the picture is, what the GPU takes for a frame
-and a picture, and how far a made frame is from the two round it.
+made, held or late, by how much and with what coming of it, how far behind the
+picture is, what the GPU takes for a frame and a picture, and how far a made
+frame is from the two round it.
 `tests/framegen_pace.c` holds the pacing, `tests/framegen.c` the module over
 Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
