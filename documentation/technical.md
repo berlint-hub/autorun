@@ -423,8 +423,8 @@ that runs with real time, as far behind as the last frames were late), makes
 the frame for it out of the two round it, or takes one of them, scales it into
 the screen's image with the same shaders as without frame generation, has the
 keyboard, the menu, the cursor and the magnifier drawn over it and presents it.
-`adaptive` does so from 1.25 refreshes a frame on until the game is back at 1.1
-(48 and 55 frames a second at 60 Hz) and shows its own frames as they come
+`adaptive` does so from 1.15 refreshes a frame on until the game is back at 1.05
+(52 and 57 frames a second at 60 Hz) and shows its own frames as they come
 otherwise; `1` holds the game, at DXVK's present, at OpenGL's swap or its own,
 to every second refresh. The picture is half to one of the game's frames later
 than without. With the DXVK HUD on, a label in the top right corner says the

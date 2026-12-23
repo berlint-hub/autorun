@@ -1,8 +1,8 @@
 /* What each refresh shows while frames are generated (source/framegen_pace.h),
  * for games in memory on a 60 Hz panel: one that makes its frames unevenly and
- * now and then late, one held to 30 a second, slow ones, one that speeds up
- * and slows down, one that stops for a tenth of a second now and then, and one
- * that comes near the screen's rate.
+ * now and then late, one held to 30 a second, slow ones, some not much slower
+ * than the screen, one that speeds up and slows down, one that stops for a
+ * tenth of a second now and then, and one that comes near the screen's rate.
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
  *      -I source tests/framegen_pace.c -o /tmp/framegen_pace -lm
@@ -34,8 +34,9 @@ static double noise(void)
     return (rnd() + rnd() + rnd() + rnd() - 2.0) * 0.86;
 }
 
-enum game { UNEVEN, THIRTY, SLOW, ALTERNATING, FAST, CHANGING, HITCHING, GAMES };
-static const char *names[GAMES] = {"uneven", "30 a second", "slow", "alternating", "45 a second", "changing", "hitching"};
+enum game { UNEVEN, THIRTY, SLOW, ALTERNATING, FAST, FASTER, CHANGING, HITCHING, GAMES };
+static const char *names[GAMES] = {"uneven", "30 a second", "slow", "alternating", "45 a second", "50 a second", "changing",
+                                   "hitching"};
 
 static double frame_time( enum game game, unsigned int i )
 {
@@ -46,6 +47,7 @@ static double frame_time( enum game game, unsigned int i )
     case SLOW: return 45.0 + 5.0 * noise();
     case ALTERNATING: return i % 2 ? 24.0 : 34.0;
     case FAST: return 22.0 + 2.0 * noise();
+    case FASTER: return 20.0 + 2.0 * noise();
     case CHANGING: return 36.0 + 14.0 * sin( i / 60.0 ) + 1.5 * noise();
     default: return 28.0 + 1.5 * noise() + (i % 100 == 99 ? 120.0 : 0.0);
     }
@@ -127,7 +129,7 @@ static void games(void)
 {
     /* the most each may be: unevenness, part held, time behind over showing the newest frame */
     static const double most[GAMES][3] = {{0.13, 0.01, 22.0}, {0.05, 0.002, 15.0}, {0.11, 0.002, 32.0}, {0.13, 0.002, 22.0},
-                                          {0.09, 0.002, 18.0}, {0.08, 0.002, 28.0}, {0.55, 0.05, 25.0}};
+                                          {0.09, 0.002, 18.0}, {0.09, 0.002, 18.0}, {0.08, 0.002, 28.0}, {0.55, 0.05, 25.0}};
     unsigned int i;
 
     for (i = 0; i < GAMES; i++)
@@ -205,10 +207,14 @@ static void making(void)
     assert( framegen_pace_making( &pace, PERIOD ) );
     for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += PERIOD );
     assert( !framegen_pace_making( &pace, PERIOD ) );
+    for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += 20.0 + 1.5 * noise() );
+    assert( framegen_pace_making( &pace, PERIOD ) );
+    for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += PERIOD + 0.3 * noise() );
+    assert( !framegen_pace_making( &pace, PERIOD ) );
     was = 0;
     for (i = 0; i < 2000; i++)
     {
-        framegen_pace_frame( &pace, at += 19.6 + 1.5 * noise() );
+        framegen_pace_frame( &pace, at += 18.4 + 1.5 * noise() );
         if (framegen_pace_making( &pace, PERIOD ) != was) changes++;
         was = pace.making;
     }

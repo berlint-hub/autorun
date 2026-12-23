@@ -317,7 +317,7 @@ other file, and is the same for OpenGL, Vulkan and Direct3D games. It is off
 until you turn it on:
 
 - **Adaptive** makes frames while the game is slower than the screen, below
-  about 48 frames a second. A game at 35 is then shown at 60, each refresh of
+  about 52 frames a second. A game at 35 is then shown at 60, each refresh of
   the screen with a picture of its own moment. A game that keeps up with the
   screen is shown as it is.
 - **2x, locked (30 to 60)** holds the game to 30 frames a second all the time

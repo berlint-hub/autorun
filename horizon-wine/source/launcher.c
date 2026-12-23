@@ -3065,7 +3065,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 #ifdef WINE_NX_MESA_SWITCH
         ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "Frame generation",
                  "Makes frames between the game's own from the motion between them, for OpenGL, Vulkan and Direct3D "
-                 "games alike. Adaptive does so while the game is slower than the screen, below about 48 frames a "
+                 "games alike. Adaptive does so while the game is slower than the screen, below about 52 frames a "
                  "second: a game at 35 is shown at 60, every refresh a picture of its own moment. A game that keeps "
                  "up is shown as it is. Locked holds the game to half the screen's rate (30) all the time, for the "
                  "most even picture. Costs the GPU a few milliseconds a frame and adds up to one of the game's "
