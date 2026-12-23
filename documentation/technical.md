@@ -538,10 +538,13 @@ An error from Vulkan ends it for the swapchain, which the game is told is out of
 date and makes again, and after three of them for the device. LSFG-VK, when it is
 on, goes before it for Vulkan and Direct3D. `[FRAMEGEN]` lines say all this, and
 every ten seconds how many frames came and were shown, how many of them were
-made, held or late, by how much and with what coming of it, whether the world
-goes in tics and how many frames were shown by them, how far behind the
-picture is, what the GPU takes for a frame and a picture and for the parts of
-both, and how far a made frame is from the two round it.
+made, held or late, by how much and with what coming of it, how far apart the
+game's frames came and how far its world went on from each picture shown to the
+next (the least and the most but for a twentieth of them, and the middle; as
+many ms as a refresh takes is even), whether the world goes in tics and how many
+frames were shown by them, how far behind the picture is, what the GPU takes for
+a frame and a picture and for the parts of both, and how far a made frame is
+from the two round it.
 `tests/framegen_pace.c` holds the pacing and the tics, `tests/framegen.c` the module over
 Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink

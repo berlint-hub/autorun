@@ -960,9 +960,19 @@ static struct wine_nx_framegen *fg_open( struct wine_nx_framegen_device *dev, co
     return fg;
 }
 
+static struct stats stats_of( struct wine_nx_framegen *fg )
+{
+    struct stats stats;
+
+    pthread_mutex_lock( &fg->lock );
+    stats = fg->stats;
+    pthread_mutex_unlock( &fg->lock );
+    return stats;
+}
+
 static void show_report( void )
 {
-    char line[1024];
+    char line[2048];
 
     if (wine_nx_framegen_report( line, sizeof(line) ) && verbose) printf( "        %s\n", line );
 }
@@ -1028,6 +1038,7 @@ static void test_adaptive( void )
     struct program p;
     struct steps steps;
     struct run how = { .speed = 9.6, .frame = 1.6 * PERIOD, .uneven = 8.0, .turns = 1 };
+    struct stats stats;
 
     screen_open( WIDTH, HEIGHT );
     program_open( &p );
@@ -1039,6 +1050,7 @@ static void test_adaptive( void )
     record_shots( 1 );
     CHECK( program_run( &p, fg, &how, 40 ) );
     record_shots( 0 );
+    stats = stats_of( fg );
     show_report();
     steps = measure( 60.0, how.shift, 6.0 );
     expect( steps.count > 50, "%u refreshes shown", steps.count );
@@ -1046,6 +1058,9 @@ static void test_adaptive( void )
     expect( steps.off < 15.0, "%.0f%% of the refreshes are off that", steps.off );
     expect( !steps.back, "none goes back" );
     expect( steps.apart < 12.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    expect( abs( (int)spread_part( stats.gaps, 0.5 ) - 64 ) < 20 && abs( (int)spread_part( stats.steps, 0.5 ) - 40 ) < 3,
+            "the log says so: frames %u ms apart, and %u ms of the world's a refresh", spread_part( stats.gaps, 0.5 ),
+            spread_part( stats.steps, 0.5 ) );
     wine_nx_framegen_destroy( fg );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
@@ -1323,16 +1338,6 @@ static void test_hud( void )
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
     screen_close();
-}
-
-static struct stats stats_of( struct wine_nx_framegen *fg )
-{
-    struct stats stats;
-
-    pthread_mutex_lock( &fg->lock );
-    stats = fg->stats;
-    pthread_mutex_unlock( &fg->lock );
-    return stats;
 }
 
 struct goes_on { struct program *p; struct wine_nx_framegen *fg; struct run *how; VkResult res; };
