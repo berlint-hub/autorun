@@ -1,5 +1,5 @@
-/* The motion of each patch of a level: the best of what is known already (one level up, the pair before, none, the other
- * direction), and where nothing fits a guess at a plane coming nearer; bettered by two steps. */
+/* The motion of each patch of a level: the best of what is known already (one level up, the other direction, the pair
+ * before, none), bettered by a step. guess.comp is this too, with guesses where none of them fits. */
 layout(local_size_x = 8, local_size_y = 4) in;
 layout(binding = 0) uniform sampler2D here;
 layout(binding = 1) uniform sampler2D there;
@@ -10,53 +10,49 @@ layout(binding = 5) uniform sampler2D before;       /* the pair before: from its
 layout(binding = 8, rgba16f) uniform writeonly image2D result;
 layout(binding = 9, rgba16f) uniform writeonly image2D result_grow;
 /* above, history: 1 if there is any; way: 1 from the earlier frame, -1 from the later; turn: another for each pair */
-PARAMS { vec2 size; vec2 frame; vec2 cells; vec2 field; vec2 coarse_to_uv; float scale; float above; float history; float way; float probes; float turn; float pace; };
+PARAMS { vec2 size; vec2 frame; vec2 cells; vec2 field; vec2 coarse_to_uv; float scale; float above; float history; float way; float turn; float pace; };
 #include "patch.glsl"
-const float STEEP = 0.9;
-vec4 gentle(vec4 g) { return max(length(g.xy), length(g.zw)) > STEEP ? vec4(0.0) : g; }
+float least = 1e9;
+/* A motion takes the place of the best so far if it fits better; one far from what is expected, or far at all, costs a little. */
+void try_(vec2 v, vec4 grow, vec2 expected)
+{
+    vec2 a = abs(v - expected), b = abs(v); fit f = measure(v, grow);
+    float s = f.e + (0.02 * min(a.x + a.y, 5.0 * scale) + 0.004 * min(b.x + b.y, 5.0 * scale)) / scale; bool c = s < least;
+    least = min(s, least); best = mix(best, v, bvec2(c)); best_grow = mix(best_grow, grow, bvec4(c));
+    found.e = mix(found.e, f.e, c); found.n = mix(found.n, f.n, c); found.to = mix(found.to, f.to, bvec2(c));
+}
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, ivec2(cells)))) return;
+    /* what is not there (above the coarsest level, before the first pair) counts as no motion */
+    vec2 middle = min((vec2(at) * 4.0 + 2.0) * scale, frame), up = middle * coarse_to_uv;
+    vec2 expected = above * textureLod(coarse, up, 0.0).rg; vec4 grow = above * textureLod(coarse_grow, up, 0.0);
+    /* On the earlier frame it is this very place; on the later one, where this place came from. */
+    vec2 known = history * -way * pace * textureLod(before, (way < 0.0 ? middle + expected : middle) * field, 0.0).rg;
+    vec2 other = above * -textureLod(back, (middle + expected) * coarse_to_uv, 0.0).rg;
     load(at);
-    vec2 inside = min(mid, frame), known = vec2(0.0), expected = vec2(0.0), best = vec2(0.0); vec4 grow = vec4(0.0), known_grow = vec4(0.0), best_grow = vec4(0.0);
-    fit found; found.e = UNKNOWN; found.step_ = vec2(0.0); found.n = 0.0; float least = 1e9;
-    if (above > 0.5) { expected = textureLod(coarse, inside * coarse_to_uv, 0.0).rg; grow = textureLod(coarse_grow, inside * coarse_to_uv, 0.0); }
-    if (history > 0.5)
+    expected = mix(known, expected, above);
+    try_(expected, grow, expected); try_(other, grow, expected); try_(known, grow, expected); try_(vec2(0.0), vec4(0.0), expected);
+#ifdef GUESSES
+    if (found.e > 0.7)
     {
-        /* On the earlier frame it is this very place; on the later one, where this place came from. */
-        vec2 q = way < 0.0 ? inside + expected : inside; float d = 4.0 * scale, k = -way * pace;
-        known = k * textureLod(before, q * field, 0.0).rg;
-        known_grow = gentle(k * vec4(textureLod(before, (q + vec2(d, 0.0)) * field, 0.0).rg - textureLod(before, (q - vec2(d, 0.0)) * field, 0.0).rg,
-                                     textureLod(before, (q + vec2(0.0, d)) * field, 0.0).rg - textureLod(before, (q - vec2(0.0, d)) * field, 0.0).rg) / (2.0 * d));
-    }
-    if (above < 0.5) expected = known;
-    /* A floor, a ceiling or a wall coming nearer moves by its distance from the middle times that from the horizon (or
-     * from the upright through the middle): where nothing fits, a few speeds of it, others for each pair. */
-    vec2 r = mid - vec2(0.5, 0.42) * frame;
-    float j = fract(sin(dot(vec2(at) + turn * 7.31, vec2(12.9898, 78.233))) * 43758.5453); bool wall = fract(j * 7.0 + turn * 0.5) > 0.75;
-    float a = wall ? r.x : r.y, sa = a < 0.0 ? -1.0 : 1.0, len = max(length(r), 16.0); a = max(abs(a), 8.0 * scale);
-    for (int i = 0; i < 4 + int(probes); i++)
-    {
-        vec2 v = vec2(0.0); vec4 g = vec4(0.0);
-        if (i == 0) { if (above < 0.5) continue; v = expected; g = grow; }
-        else if (i == 1) { if (history < 0.5) continue; v = known; g = known_grow; }
-        else if (i == 3) { if (above < 0.5) continue; v = -textureLod(back, (inside + expected) * coarse_to_uv, 0.0).rg; g = grow; }
-        else if (i > 3)
+        /* A floor, a ceiling or a wall coming nearer moves by its distance from the middle times that from the horizon (or
+         * from the upright through the middle): a few speeds of it, others for each pair. */
+        const float STEEP = 0.9;
+        vec2 r = mid - vec2(0.5, 0.42) * frame;
+        float j = fract(sin(dot(vec2(at) + turn * 7.31, vec2(12.9898, 78.233))) * 43758.5453); bool wall = fract(j * 7.0 + turn * 0.5) > 0.75;
+        float a = wall ? r.x : r.y, side = a < 0.0 ? -1.0 : 1.0, len = max(length(r), 16.0); a = max(abs(a), 8.0 * scale);
+        for (int i = 0; i < GUESSES; i++)
         {
-            if (i == 4 && found.e <= 0.7) break;
-            float k = way * (float(i - 4) + 0.2 + 0.8 * j) / probes * 0.09375 * frame.x / (a * len);
-            v = k * a * r; g = vec4(k * a, 0.0, 0.0, k * a);
-            if (wall) g.xy += k * sa * r; else g.zw += k * sa * r;
-            g = gentle(g);
+            float k = way * (float(i) + 0.2 + 0.8 * j) / float(GUESSES) * 0.09375 * frame.x / (a * len);
+            vec2 v = k * a * r; vec4 g = vec4(k * a, 0.0, 0.0, k * a);
+            if (wall) g.xy += k * side * r; else g.zw += k * side * r;
+            try_(v, max(length(g.xy), length(g.zw)) > STEEP ? vec4(0.0) : g, expected);
         }
-        fit f = measure(v, g);
-        float s = min(f.e, WORST) + 0.02 * min(length(v - expected) / scale, 5.0) + 0.004 * min(length(v) / scale, 5.0);
-        if (s < least) { least = s; best = v; best_grow = g; found = f; }
     }
-    vec2 start = best;
-    better(best, best_grow, found);
-    if (length(best - start) > 8.0 * scale || found.e > WORST) best = start;
-    imageStore(result, at, vec4(best, found.e, found.n));
+#endif
+    better();
+    imageStore(result, at, vec4(best, found.e, found.n / float(SPOTS)));
     imageStore(result_grow, at, best_grow);
 }

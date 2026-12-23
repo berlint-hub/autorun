@@ -425,16 +425,31 @@ The device gets one queue more than was asked for, which NVK makes a second
 channel of the GPU's: work on it does not wait behind the game's next frame. The
 game's swapchain has images of frame generation's instead of the screen's, seven
 where the game asks for three. What it presents is worked on by its own queue:
-the marks of what keeps its place on the screen (a speedometer, a map), the
-levels of brightness and slope, and on five levels, coarse to fine, the motion
-of patches of eight texels both ways, from the earlier frame to the later and
-back: each begins with what is known (a level up, the pair before, the
-neighbours, the other direction), is bettered by gradient steps, and has how the
-motion grows across the patch and how it speeds up (what comes nearer goes
-further in the later half). A judge counts the patches that fit nothing and the
-neighbours that disagree: with many of both the pair is a change of scene, and
-nothing is made between its frames. The shaders are in `tools/framegen`,
-compiled into `framegen_spv.h` by `tools/make_framegen_shaders.py`.
+the marks of what keeps its place on the screen (a speedometer, a map), and on
+five levels of its brightness, coarse to fine, the motion of patches of eight
+texels both ways, from the earlier frame to the later and back: each begins with
+what is known (a level up, the pair before, the neighbours, the other
+direction), is bettered by gradient steps, and has how the motion grows across
+the patch and how it speeds up (what comes nearer goes further in the later
+half). A judge counts the patches that fit nothing and the neighbours that
+disagree: with many of both the pair is a change of scene, and nothing is made
+between its frames. A picture is made in two passes: which of the motions goes
+through a place at that moment, and which of the two frames shows it, is chosen
+at a quarter of the width and height, and each pixel then reads both frames
+once. The shaders are in `tools/framegen`, compiled into `framegen_spv.h` by
+`tools/make_framegen_shaders.py`.
+
+They are written for the console's GPU. A texture's value is there hundreds of
+clocks after it is asked for, and with the registers a patch needs only sixteen
+groups of 32 share a core to fill that time. So each of them asks for everything
+it can before it uses any of it, an order that mesa-switch's compiler keeps
+where it is the faster one; a patch is looked at in seven spots, of three values
+each that come with one read; the finest level's patches pass on what they found
+to each other in place, every other one in turn as on a chessboard; and no pass
+is longer than a small part of a millisecond, since the GPU goes over to a
+picture that is due only between two of them. By a model of that core a frame of
+1280x720 takes about 1.2 ms and a picture 0.5, where the first version took 8 to
+11 and about one on the console; the log says what each part really takes.
 
 A thread of the runtime's wakes a few milliseconds ahead of each refresh, as
 low latency times them, with as much lead as the last pictures needed. It
@@ -497,8 +512,8 @@ date and makes again, and after three of them for the device. LSFG-VK, when it i
 on, goes before it for Vulkan and Direct3D. `[FRAMEGEN]` lines say all this, and
 every ten seconds how many frames came and were shown, how many of them were
 made, held or late, by how much and with what coming of it, how far behind the
-picture is, what the GPU takes for a frame and a picture, and how far a made
-frame is from the two round it.
+picture is, what the GPU takes for a frame and a picture and for the parts of
+both, and how far a made frame is from the two round it.
 `tests/framegen_pace.c` holds the pacing, `tests/framegen.c` the module over
 Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink

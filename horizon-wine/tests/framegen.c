@@ -970,6 +970,9 @@ static void locked( int turns )
     expect( steps.apart < 12.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
     expect( stats.made > 20 && stats.own > 20, "%u made and %u of its own", stats.made, stats.own );
     expect( shown >= 20 && shown <= 27, "%u shown a second", shown );
+    expect( stats.works > 20 && stats.work[0] > 0.0 && stats.work[1] > 0.0 && stats.work[2] > 0.0 && stats.work[3] > 0.0 &&
+            stats.pictures_made > 20 && stats.picture[0] > 0.0 && stats.picture[1] > 0.0 && stats.picture[3] > 0.0,
+            "the GPU says what each part of %u frames and %u pictures takes", stats.works, stats.pictures );
     wine_nx_framegen_destroy( fg );
     expect( !wine_nx_framegen_turn() && !wine_nx_framegen_active(), "nothing to wait for without it" );
     program_close( &p );
