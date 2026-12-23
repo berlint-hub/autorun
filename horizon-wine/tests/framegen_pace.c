@@ -3,7 +3,8 @@
  * now and then late, one held to 30 a second, slow ones, some not much slower
  * than the screen, one that speeds up and slows down, one that stops for a
  * tenth of a second now and then, and one that comes near the screen's rate.
- * Then games after a load, which wait for the pictures they draw in; and when
+ * Games whose world goes in tics of its own (source/framegen_tics.h), next to
+ * others whose does not. Then games after a load, which wait for the pictures they draw in; and when
  * the pictures are begun, on a screen that shows a late one a refresh later,
  * and all that follow it.
  *
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 
 #include "framegen_pace.h"
+#include "framegen_tics.h"
 
 #define PERIOD (1000.0 / 59.94)
 #define SECONDS 60
@@ -196,35 +198,203 @@ static void stops(void)
     }
 }
 
-/* Made for a game slower than the screen, not for one near its rate; and not
- * on and off for one in between. */
+/* A game for so many seconds, at a rate that swings from low to high frames a
+ * second and back every so many seconds, and stops for a moment now and then:
+ * how often frames begin to be made, or stop. last: at which second. */
+static unsigned int swings( struct framegen_pace *pace, double *at, double seconds, double low, double high, double every,
+                            double hitches, double *last )
+{
+    const double from = *at, end = from + 1000.0 * seconds;
+    unsigned int changes = 0;
+    double rate, ms;
+    int was;
+
+    while (*at < end)
+    {
+        rate = 0.5 * (low + high) + 0.5 * (high - low) * sin( 2.0 * M_PI * (*at - from) / (1000.0 * every) );
+        ms = 1000.0 / rate * (1.0 + 0.03 * noise());
+        if (rnd() < hitches) ms += 30.0 + 40.0 * rnd();
+        framegen_pace_frame( pace, *at += ms < PERIOD ? PERIOD : ms );      /* it is held to the screen's */
+        was = pace->making;
+        if (framegen_pace_making( pace, PERIOD ) == was) continue;
+        changes++;
+        *last = (*at - from) / 1000.0;
+    }
+    return changes;
+}
+
+/* Made for a game slower than the screen, soon after it is; not for one that
+ * keeps up with it, but for some seconds; and not on and off for one that is
+ * slower and faster in turn. */
 static void making(void)
 {
     struct framegen_pace pace;
-    double at = 0.0;
-    unsigned int i, changes = 0;
-    int was;
+    double at = 0.0, last = 0.0;
+    unsigned int i, changes;
 
+    seed = 3;
     framegen_pace_restart( &pace );
-    for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += 28.0 );
-    assert( framegen_pace_making( &pace, PERIOD ) );
-    for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += PERIOD );
-    assert( !framegen_pace_making( &pace, PERIOD ) );
-    for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += 20.0 + 1.5 * noise() );
-    assert( framegen_pace_making( &pace, PERIOD ) );
-    for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += PERIOD + 0.3 * noise() );
-    assert( !framegen_pace_making( &pace, PERIOD ) );
-    was = 0;
-    for (i = 0; i < 2000; i++)
+    assert( swings( &pace, &at, 10.0, 35.0, 35.0, 1.0, 0.0, &last ) == 1 && pace.making && last < 0.6 );
+    assert( swings( &pace, &at, 30.0, 60.0, 60.0, 1.0, 0.0, &last ) == 1 && !pace.making && last > 8.0 && last < 9.5 );
+    assert( swings( &pace, &at, 300.0, 58.0, 58.0, 1.0, 0.003, &last ) == 0 );
+    assert( swings( &pace, &at, 300.0, 60.0, 60.0, 1.0, 0.005, &last ) == 0 );
+    assert( swings( &pace, &at, 10.0, 50.0, 50.0, 1.0, 0.0, &last ) == 1 && pace.making && last < 1.0 );
+    assert( swings( &pace, &at, 10.0, 55.0, 55.0, 1.0, 0.0, &last ) == 0 && pace.making );
+    /* up and down, */
+    assert( swings( &pace, &at, 300.0, 41.0, 59.0, 4.0, 0.003, &last ) == 0 && pace.making );
+    assert( swings( &pace, &at, 300.0, 51.0, 61.0, 3.0, 0.003, &last ) == 0 && pace.making );
+    /* and a second of slow frames in each twenty: that it may last is learnt */
+    for (i = changes = 0; i < 40; i++)
     {
-        framegen_pace_frame( &pace, at += 18.4 + 1.5 * noise() );
-        if (framegen_pace_making( &pace, PERIOD ) != was) changes++;
-        was = pace.making;
+        changes += swings( &pace, &at, 1.0, 45.0, 45.0, 1.0, 0.0, &last );
+        changes += swings( &pace, &at, 19.0, 60.0, 60.0, 1.0, 0.0, &last );
+        if (i == 19) assert( changes < 12 && pace.making );
+        if (i == 19) changes = 0;
     }
-    assert( changes <= 1 );
+    assert( !changes );
     /* 90 Hz: 60 frames a second are slower than that screen. */
-    for (i = 0; i < 200; i++) framegen_pace_frame( &pace, at += PERIOD );
-    assert( framegen_pace_making( &pace, 1000.0 / 90.0 ) );
+    framegen_pace_restart( &pace );
+    for (i = 0; i < 60; i++) framegen_pace_frame( &pace, at += PERIOD ), framegen_pace_making( &pace, 1000.0 / 90.0 );
+    assert( pace.making );
+}
+
+/* A game seen through its player's eyes, a frame each so many ms, whose world
+ * goes in tics or not. What the search says of a frame is how much further
+ * things went than in the one before, and a little more: they come nearer. */
+#define WORLD_FRAMES 6000
+struct walk
+{
+    double uneven[2];   /* as a run's, but by how fast things move: by the frames' own moments, and by the world's */
+    double found;       /* part of the frames for which tics are, */
+    double wrong;       /* and part of these given another step than the world made */
+    double other;       /* or another kind of tics */
+};
+
+static double turned[WORLD_FRAMES * 45];    /* where the player looks, each ms */
+
+static void look_round(void)
+{
+    double speed = 0.0, from, to = 0.0;
+    unsigned int i = 1, k, ramp, hold;
+
+    while (i < sizeof(turned) / sizeof(turned[0]))
+    {
+        from = speed;
+        to = rnd() < 0.35 ? 0.0 : (rnd() < 0.5 ? -1.0 : 1.0) * (0.05 + 1.2 * rnd() * rnd());
+        ramp = 60 + (unsigned int)(200.0 * rnd());
+        hold = 200 + (unsigned int)(1200.0 * rnd());
+        for (k = 0; k < ramp + hold && i < sizeof(turned) / sizeof(turned[0]); k++, i++)
+        {
+            speed = k < ramp ? from + (to - from) * (k + 1) / ramp : to;
+            turned[i] = turned[i - 1] + speed;
+        }
+    }
+}
+
+static double looks( double at )
+{
+    unsigned int i = (unsigned int)at;
+
+    assert( i + 1 < sizeof(turned) / sizeof(turned[0]) );
+    return turned[i] + (at - i) * (turned[i + 1] - turned[i]);
+}
+
+static struct walk walk( double each, double tic, double lean )
+{
+    static double world[WORLD_FRAMES], handed[WORLD_FRAMES], evened[WORLD_FRAMES], moment[2][WORLD_FRAMES];
+    struct framegen_world tics;
+    struct framegen_pace pace[2];
+    struct walk ret = {.found = 0.0};
+    double now = 0.0, steps, went, before, further, vsync, clock, t, showed, last[2] = {0.0}, speed, weight = 0.0;
+    unsigned int i, k, first, known = 0, found = 0, right = 0;
+    int told;
+
+    framegen_world_restart( &tics );
+    for (k = 0; k < 2; k++) framegen_pace_restart( &pace[k] );
+    for (i = 0; i < WORLD_FRAMES; i++)
+    {
+        /* The last tic there was, but not that of the frame before: it waits for another then. */
+        if (tic)
+        {
+            steps = floor( now / tic );
+            if (i && steps * tic < world[i - 1] + 0.5 * tic) now = (steps = floor( world[i - 1] / tic + 1.5 )) * tic;
+            world[i] = steps * tic;
+        }
+        else world[i] = now;
+        /* A frame that does two tics takes longer. */
+        now += (each - 3.0) * (1.0 + 0.05 * noise()) + (tic && i ? 3.0 * (world[i] - world[i - 1]) / each : 3.0);
+        handed[i] = now + 2.0 + 1.5 * rnd();
+        if (i && handed[i] < handed[i - 1] + 2.0) handed[i] = handed[i - 1] + 2.0;
+        evened[i] = framegen_pace_frame( &pace[0], handed[i] );
+        went = i ? looks( world[i] ) - looks( world[i - 1] ) : 0.0;
+        before = i > 1 ? looks( world[i - 1] ) - looks( world[i - 2] ) : 0.0;
+        told = fabs( before ) > 1.5 && went * before > 0.0 && fabs( went ) > 0.4 * fabs( before );
+        further = told ? log2( went / before ) + lean + 0.06 * noise() : 0.0;
+        moment[0][i] = evened[i];
+        moment[1][i] = framegen_world_frame( &tics, handed[i], evened[i], told, further, 1 );
+        assert( !i || moment[1][i] > moment[1][i - 1] );
+        if (i < 100 || !tics.kind) continue;
+        found++;
+        right += tic && fabs( tics.tics[tics.kind - 1].best * framegen_tics_long( tics.kind - 1 ) - world[i] + world[i - 1] ) < 3.0;
+        ret.other += fabs( framegen_tics_long( tics.kind - 1 ) - tic ) > 0.01;
+    }
+    ret.found = (double)found / (WORLD_FRAMES - 100);
+    ret.wrong = found ? 1.0 - (double)right / found : 0.0;
+    ret.other /= found ? found : 1;
+    for (vsync = 1000.0; vsync < handed[WORLD_FRAMES - 1]; vsync += PERIOD)
+    {
+        while (known + 1 < WORLD_FRAMES && handed[known + 1] + 5.0 <= vsync - LEAD) known++;
+        for (k = 0; k < 2; k++)
+        {
+            clock = framegen_pace_refresh( &pace[k], vsync, PERIOD, moment[k][known] );
+            first = known - 5;
+            i = first + framegen_pace_pick( moment[k] + first, 6, clock, 0, &t );
+            showed = world[i] + (t ? t * (world[i + 1] - world[i]) : 0.0);
+            speed = fabs( looks( showed + 1.0 ) - looks( showed ) );
+            if (vsync > 4000.0) ret.uneven[k] += speed * pow( (showed - last[k]) / PERIOD - 1.0, 2.0 );
+            if (vsync > 4000.0 && !k) weight += speed;
+            last[k] = showed;
+        }
+    }
+    for (k = 0; k < 2; k++) ret.uneven[k] = sqrt( ret.uneven[k] / weight );
+    return ret;
+}
+
+/* A world in tics is found out about and shown evenly at any pace of the game's
+ * but one that is just as many of them each time; any other is left alone. */
+static void worlds(void)
+{
+    static const double paces[] = {18.5, 20.5, 22.5, 25.5, 29.0, 38.0};
+    static const double tics[] = {16.0, 1000.0 / 60.0, 20.0, 14.0, 1000.0 / 30.0, 0.0};     /* 0: none */
+    unsigned int i, k;
+
+    seed = 5;
+    look_round();
+    for (k = 0; k < sizeof(tics) / sizeof(tics[0]); k++)
+    {
+        const int known = tics[k] > 15.0 && tics[k] < 21.0;
+        double uneven[2] = {0.0}, found = 1.0, wrong = 0.0, never = 0.0;
+
+        for (i = 0; i < sizeof(paces) / sizeof(paces[0]); i++)
+        {
+            struct walk w = walk( paces[i], tics[k], i % 2 ? 0.2 : 0.0 );
+
+            if (getenv( "VERBOSE" ))
+                printf( "  tics of %5.2f, a frame each %.1f: uneven by %.3f, %.3f; found for %.0f%%, wrong %.1f%%, other %.1f%%\n", tics[k],
+                        paces[i], w.uneven[0], w.uneven[1], 100.0 * w.found, 100.0 * w.wrong, 100.0 * w.other );
+            if (known && paces[i] < tics[k] + 1.0) continue;    /* one in each frame but a few */
+            uneven[0] += w.uneven[0];
+            uneven[1] += w.uneven[1];
+            if (w.found < found) found = w.found;
+            if (w.found > never) never = w.found;
+            if (w.wrong > wrong) wrong = w.wrong;
+            if (known) assert( !w.other );
+        }
+        printf( "a world in tics of %4.1f ms: steps uneven by %.0f%%, by the frames' own moments %.0f%%, found for %.0f%% of the "
+                "frames or more\n", tics[k], 100.0 * uneven[1] / i, 100.0 * uneven[0] / i, 100.0 * found );
+        if (known) assert( found > 0.85 && wrong < 0.06 && uneven[1] < 0.6 * uneven[0] );
+        else assert( never < 0.02 && uneven[1] < 1.02 * uneven[0] );
+    }
 }
 
 /* The interval is found again within a few frames of its change, and steps of
@@ -535,6 +705,7 @@ int main(void)
     games();
     stops();
     making();
+    worlds();
     settles();
     loads();
     screens();

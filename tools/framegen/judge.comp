@@ -1,15 +1,18 @@
 /* What the pair is worth, for the processor: how many patches could be told and how many of those fit nothing; how many
  * have a neighbour, to the right or below, that could be told too, and in how many of these pairs the two move quite
- * differently. A cut to another scene has many of both: what fits by chance fits each patch elsewhere. */
+ * differently. A cut to another scene has many of both: what fits by chance fits each patch elsewhere.
+ * And how much further things go than in the pair before, for pace.comp: each patch that goes the same way as then says by
+ * how many times, and counts for as many as it goes pixels. */
 layout(local_size_x = 8, local_size_y = 4) in;
 layout(binding = 0) uniform sampler2D found;
-layout(std430, binding = 10) buffer verdict { uint known; uint bad; uint pairs; uint rough; };
-PARAMS { vec2 cells; };
+layout(binding = 1) uniform sampler2D before;       /* the pair before: from its later frame back */
+#include "counts.glsl"
+PARAMS { vec2 cells; vec2 field; float scale; float history; };
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, ivec2(cells)))) return;
-    vec4 f = texelFetch(found, at, 0);
+    vec4 f = texelFetch(found, at, 0), b = textureLod(before, (vec2(at) * 4.0 + 2.0) * scale * field, 0.0);
     if (f.a < 0.2) return;
     atomicAdd(known, 1u);
     if (f.b > 0.75) atomicAdd(bad, 1u);
@@ -21,4 +24,7 @@ void main()
         atomicAdd(pairs, 1u);
         if (distance(f.rg, g.rg) > 4.0 + 0.25 * max(length(f.rg), length(g.rg))) atomicAdd(rough, 1u);
     }
+    float ff = dot(f.rg, f.rg), bb = dot(b.rg, b.rg), fb = -dot(f.rg, b.rg);
+    if (history < 0.5 || max(f.b, b.b) > 0.35 || bb < 2.25 || ff < 0.16 * bb || fb <= 0.0 || fb * fb < 0.64 * ff * bb) return;
+    atomicAdd(ratios[int(clamp(16.0 * log2(fb / bb) + 32.0, 0.0, 63.0))], uint(min(sqrt(bb), 15.0)));
 }

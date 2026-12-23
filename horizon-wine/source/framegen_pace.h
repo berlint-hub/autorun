@@ -43,10 +43,15 @@
  * - A game held to a whole number of refreshes a frame (Locked 2x, or its own
  *   limit) gets steps of just that: its real frames themselves, and the ones
  *   halfway (framegen_pace_steps).
- * - Making frames is for a game slower than the screen. One that comes near
+ * - Making frames is for a game slower than the screen. One that keeps to
  *   the screen's rate is shown as it is (framegen_pace_making), which costs
- *   neither the GPU nor the time behind. 50 frames a second are not near 60:
- *   one refresh in six shows the same picture again, which the eye sees.
+ *   neither the GPU nor the time behind. 55 frames a second are not 60: one
+ *   refresh in twelve shows the same picture again, which the eye sees. Going
+ *   from the one to the other is seen too, a picture that stands or a jump by
+ *   as much as the clock is behind: a game that is now a little faster, now a
+ *   little slower would do that every other second. So frames are made as soon
+ *   as it is slower for a moment, and are until it has kept up for some
+ *   seconds; for longer each time when it was too early.
  * - A picture is begun as long before its refresh as the slowest of the last
  *   few seconds took, and a little more (framegen_ahead_done): longer at once,
  *   shorter after that time and little by little. The GPU does the program's
@@ -87,8 +92,13 @@
 #define FRAMEGEN_PACE_ADRIFT    8.0     /* or so many without one, */
 #define FRAMEGEN_PACE_LEFT      0.5     /* to this many */
 #define FRAMEGEN_PACE_NEAR      1.2     /* a real frame this near the moment is shown itself */
-#define FRAMEGEN_PACE_ON        1.15    /* frames are made from this many refreshes a frame on, */
-#define FRAMEGEN_PACE_OFF       1.05    /* until this few */
+#define FRAMEGEN_PACE_ON        1.07    /* frames are made from this many refreshes a frame on, */
+#define FRAMEGEN_PACE_SLOW      400.0   /* for so long, */
+#define FRAMEGEN_PACE_OFF       1.02    /* until this few */
+#define FRAMEGEN_PACE_CALM      8000.0  /* for so long; a slower frame in between takes off */
+#define FRAMEGEN_PACE_CALMLESS  4.0     /* so many times as much as it lasts, and as many as above, all; */
+#define FRAMEGEN_PACE_CALMEST   64000.0 /* twice as long, and up to this, when it was slower again */
+#define FRAMEGEN_PACE_SOON      4.0     /* before so many times as long was over */
 #define FRAMEGEN_PACE_EVEN      0.012   /* a whole number of refreshes a frame, give or take this part, */
 #define FRAMEGEN_PACE_SETTLED   24      /* for this many frames, */
 #define FRAMEGEN_PACE_HELD      0.02    /* or this part at once, when it is the number the game is held to, */
@@ -131,7 +141,11 @@ struct framegen_pace
     int held;               /* refreshes in a row the picture has been held */
     double age[FRAMEGEN_PACE_FRAMES];
     unsigned int ages;
+    /* whether frames are made */
     int making;
+    double looked;          /* when the latest frame that says so was handed over */
+    double slow, calm;      /* ms: slower than the screen, in a row; as fast, by and large */
+    double wait, ended;     /* how much of that it takes, and when it was enough */
 };
 
 /* When the pictures for the screen are begun, and how they come out. */
@@ -419,12 +433,29 @@ static inline void framegen_ahead_done( struct framegen_ahead *a, double woke, d
 }
 
 /* Whether frames are made for a program this fast, on a screen that refreshes
- * every period. */
+ * every period. Asked at each frame. */
 static inline int framegen_pace_making( struct framegen_pace *p, double period )
 {
-    if (p->interval > FRAMEGEN_PACE_ON * period) p->making = 1;
-    else if (p->interval && p->interval < FRAMEGEN_PACE_OFF * period) p->making = 0;
-    return p->making;
+    const double since = p->at - p->looked;
+
+    p->looked = p->at;
+    if (!p->interval || since <= 0.0) return p->making;     /* the first one, or that again */
+    p->slow = p->interval > FRAMEGEN_PACE_ON * period ? p->slow + since : 0.0;
+    if (!p->making)
+    {
+        if (p->slow < FRAMEGEN_PACE_SLOW) return 0;
+        if (p->wait && p->at - p->ended < FRAMEGEN_PACE_SOON * p->wait) p->wait *= 2.0;
+        else p->wait = FRAMEGEN_PACE_CALM;
+        if (p->wait > FRAMEGEN_PACE_CALMEST) p->wait = FRAMEGEN_PACE_CALMEST;
+        p->calm = 0.0;
+        return p->making = 1;
+    }
+    p->calm += p->interval < FRAMEGEN_PACE_OFF * period ? since : -FRAMEGEN_PACE_CALMLESS * since;
+    if (p->calm < 0.0 || p->slow >= FRAMEGEN_PACE_SLOW) p->calm = 0.0;
+    if (p->calm < p->wait) return 1;
+    p->ended = p->at;
+    p->slow = 0.0;
+    return p->making = 0;
 }
 
 #endif
