@@ -1,0 +1,244 @@
+Experimental: one x87 operation on two floats is one in single precision.
+MIT, as the files it changes.
+
+With x87 reduced precision a float is widened to a double when it is loaded, the
+maths is in doubles, and FSTP DWORD rounds the result back: two or three
+conversions of five cycles each on the Cortex-A57 around one addition. For an
+addition, subtraction, multiplication, division or square root of floats the
+float that comes out is the same one the single precision instruction gives: a
+double has more than twice a float's digits and two (53 >= 2 * 24 + 2), so
+rounding twice cannot differ from rounding once, in any rounding mode, for tiny
+results too. A pass after the one that forwards stored floats (0005) uses the
+single precision instruction then, and compares two floats as floats.
+
+A chain of operations stays in doubles, since its result in singles is another
+one. This is not the x87 single precision option of the FEX options, which does
+all maths in singles and which Prey and Doom 3 do not survive.
+
+Checked by horizon-wine/tests/fex_x87_compare.cpp: each operation on every pair
+of fourteen floats, tiny, huge, infinite and NaN among them, against the
+double's result rounded, and chains.
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index 57f0953..45b4a90 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -69,6 +69,7 @@ set(SRCS
+   Interface/IR/Passes/RegisterAllocationPass.cpp
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
+   Interface/IR/Passes/X87StoreLoadForwarding.cpp
++  Interface/IR/Passes/X87ExactSingle.cpp
+   Utils/LongJump.cpp
+   Utils/Telemetry.cpp
+   Utils/Threads.cpp
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+index a98c634..d5488bb 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -75,6 +75,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
+   if (!DisablePasses()) {
+     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
+     InsertPass(CreateX87StoreLoadForwarding());
++    InsertPass(CreateX87ExactSingle());
+     InsertPass(CreateDeadFlagCalculationEliminination());
+   }
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
+index c488736..0e69249 100644
+--- a/FEXCore/Source/Interface/IR/Passes.h
++++ b/FEXCore/Source/Interface/IR/Passes.h
+@@ -15,6 +15,7 @@ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination();
+ fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
+ fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
+ fextl::unique_ptr<Pass> CreateX87StoreLoadForwarding();
++fextl::unique_ptr<Pass> CreateX87ExactSingle();
+ 
+ namespace Validation {
+   fextl::unique_ptr<Pass> CreateIRValidation();
+diff --git a/FEXCore/Source/Interface/IR/Passes/X87ExactSingle.cpp b/FEXCore/Source/Interface/IR/Passes/X87ExactSingle.cpp
+new file mode 100644
+index 0000000..6051bcb
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/X87ExactSingle.cpp
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: MIT
++#include "Interface/IR/IR.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++#include "Interface/IR/Passes.h"
++#include "FEXCore/IR/IR.h"
++#include "FEXCore/Utils/Profiler.h"
++
++#include <bit>
++
++// Carafe: x87 maths on two floats is worked out in single precision where the
++// result is the same, bit for bit.
++//
++// With x87 reduced precision a float is widened to a double when it is loaded,
++// the maths is in doubles, and FSTP DWORD rounds the result back. For one
++// addition, subtraction, multiplication, division or square root of floats
++// that is the same float the single precision instruction gives: a double has
++// more than twice a float's digits and two (53 >= 2 * 24 + 2), so rounding the
++// double's rounding cannot differ from rounding once, in any rounding mode,
++// for tiny results and with flushing to zero too (what is flushed is tiny
++// before rounding in both). Two or three conversions, five cycles each on the
++// Switch's Cortex-A57, and part of a longer division go.
++//
++// A chain of several operations stays in doubles: its result is another one in
++// singles. Code that stores each result and loads it back to round it, as
++// Prey's does, is no chain: X87StoreLoadForwarding makes the reload the
++// conversion's result, and then each step is one operation on two floats.
++//
++// Comparing two floats as floats is the same comparison.
++
++namespace FEXCore::IR {
++namespace {
++  class X87ExactSingle final : public Pass {
++  public:
++    void Run(IREmitter* IREmit) override;
++  };
++
++  bool IsScalarDouble(const IROp_Header* IROp) {
++    return IROp->Size == OpSize::i64Bit && IROp->ElementSize == OpSize::i64Bit;
++  }
++
++  // Whether a double is a float exactly: one that was widened, its negation or
++  // magnitude when nothing else needs it as a double, or a constant.
++  bool IsFloat(const IRListView& IR, OrderedNodeWrapper Value) {
++    const auto* IROp = IR.GetOp<IROp_Header>(Value);
++    switch (IROp->Op) {
++    case OP_FLOAT_FTOF: return IROp->ElementSize == OpSize::i64Bit && IROp->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i32Bit;
++
++    case OP_VFNEG:
++    case OP_VFABS: return IsScalarDouble(IROp) && IR.GetNode(Value)->GetUses() == 1 && IsFloat(IR, IROp->Args[0]);
++
++    case OP_VCASTFROMGPR: {
++      const auto* Source = IR.GetOp<IROp_Header>(IROp->Args[0]);
++      if (!IsScalarDouble(IROp) || Source->Op != OP_CONSTANT) {
++        return false;
++      }
++      const auto Double = std::bit_cast<double>(static_cast<uint64_t>(Source->C<IROp_Constant>()->Constant));
++      // Small enough for the conversion to be defined, and no NaN.
++      if (!(Double >= -16777216.0 && Double <= 16777216.0)) {
++        return false;
++      }
++      return std::bit_cast<uint64_t>(static_cast<double>(static_cast<float>(Double))) == std::bit_cast<uint64_t>(Double);
++    }
++
++    default: return false;
++    }
++  }
++
++  // That float, in single precision. What has to be made for it goes at the
++  // write cursor.
++  Ref Float(IREmitter* IREmit, const IRListView& IR, OrderedNodeWrapper Value) {
++    const auto* IROp = IR.GetOp<IROp_Header>(Value);
++    switch (IROp->Op) {
++    case OP_FLOAT_FTOF: return IR.GetNode(IROp->Args[0]);
++    case OP_VFNEG: return IREmit->_VFNeg(OpSize::i32Bit, OpSize::i32Bit, Float(IREmit, IR, IROp->Args[0]));
++    case OP_VFABS: return IREmit->_VFAbs(OpSize::i32Bit, OpSize::i32Bit, Float(IREmit, IR, IROp->Args[0]));
++
++    default: {
++      const auto Constant = static_cast<uint64_t>(IR.GetOp<IROp_Constant>(IROp->Args[0])->Constant);
++      if (Constant == 0) {
++        // Zero is zero at either size.
++        return IR.GetNode(Value);
++      }
++      const auto Bits = std::bit_cast<uint32_t>(static_cast<float>(std::bit_cast<double>(Constant)));
++      return IREmit->_VCastFromGPR(OpSize::i32Bit, OpSize::i32Bit, IREmit->_Constant(Bits));
++    }
++    }
++  }
++
++  // The float a double rounds to, worked out in single precision, or nullptr
++  // when that takes doubles: a float itself, or one operation on floats whose
++  // result nothing else needs as a double.
++  Ref Rounded(IREmitter* IREmit, const IRListView& IR, OrderedNodeWrapper Value) {
++    if (IsFloat(IR, Value)) {
++      return Float(IREmit, IR, Value);
++    }
++
++    const auto* IROp = IR.GetOp<IROp_Header>(Value);
++    switch (IROp->Op) {
++    case OP_VFADD:
++    case OP_VFSUB:
++    case OP_VFMUL:
++    case OP_VFDIV:
++      if (!IsFloat(IR, IROp->Args[0]) || !IsFloat(IR, IROp->Args[1])) {
++        return nullptr;
++      }
++      break;
++    case OP_VFSQRT:
++      if (!IsFloat(IR, IROp->Args[0])) {
++        return nullptr;
++      }
++      break;
++    default: return nullptr;
++    }
++    if (!IsScalarDouble(IROp) || IR.GetNode(Value)->GetUses() != 1) {
++      return nullptr;
++    }
++
++    Ref Source1 = Float(IREmit, IR, IROp->Args[0]);
++    if (IROp->Op == OP_VFSQRT) {
++      return IREmit->_VFSqrt(OpSize::i32Bit, OpSize::i32Bit, Source1);
++    }
++    Ref Source2 = Float(IREmit, IR, IROp->Args[1]);
++    switch (IROp->Op) {
++    case OP_VFADD: return IREmit->_VFAdd(OpSize::i32Bit, OpSize::i32Bit, Source1, Source2);
++    case OP_VFSUB: return IREmit->_VFSub(OpSize::i32Bit, OpSize::i32Bit, Source1, Source2);
++    case OP_VFMUL: return IREmit->_VFMul(OpSize::i32Bit, OpSize::i32Bit, Source1, Source2);
++    default: return IREmit->_VFDiv(OpSize::i32Bit, OpSize::i32Bit, Source1, Source2);
++    }
++  }
++
++  void X87ExactSingle::Run(IREmitter* IREmit) {
++    FEXCORE_PROFILE_SCOPED("PassManager::X87ExactSingle");
++
++    auto CurrentIR = IREmit->ViewIR();
++    if (!CurrentIR.GetHeader()->HasX87) {
++      return;
++    }
++
++    for (auto [Block, _] : CurrentIR.GetBlocks()) {
++      // In order, so that each step of code that rounds every result finds the
++      // one before in single precision already.
++      for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
++        switch (IROp->Op) {
++        case OP_FLOAT_FTOF: {
++          if (IROp->ElementSize != OpSize::i32Bit || IROp->C<IROp_Float_FToF>()->SrcElementSize != OpSize::i64Bit) {
++            break;
++          }
++          IREmit->SetWriteCursor(CodeNode);
++          if (Ref Value = Rounded(IREmit, CurrentIR, IROp->Args[0])) {
++            IREmit->ReplaceUsesWithAfter(CodeNode, Value, CurrentIR.at(CodeNode));
++            IREmit->Remove(CodeNode);
++          }
++          break;
++        }
++
++        case OP_FCMP: {
++          auto Op = IROp->CW<IROp_FCmp>();
++          if (Op->ElementSize != OpSize::i64Bit || !IsFloat(CurrentIR, Op->Scalar1) || !IsFloat(CurrentIR, Op->Scalar2)) {
++            break;
++          }
++          IREmit->SetWriteCursorBefore(CodeNode);
++          Ref Source1 = Float(IREmit, CurrentIR, Op->Scalar1);
++          Ref Source2 = Float(IREmit, CurrentIR, Op->Scalar2);
++          IREmit->ReplaceNodeArgument(CodeNode, 0, Source1);
++          IREmit->ReplaceNodeArgument(CodeNode, 1, Source2);
++          Op->ElementSize = OpSize::i32Bit;
++          break;
++        }
++
++        default: break;
++        }
++      }
++    }
++  }
++} // namespace
++
++fextl::unique_ptr<Pass> CreateX87ExactSingle() {
++  return fextl::make_unique<X87ExactSingle>();
++}
++} // namespace FEXCore::IR

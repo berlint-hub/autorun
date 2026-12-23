@@ -771,7 +771,8 @@ fault had left Wine's dispatcher going round at 100% with nothing on the
 screen.
 
 `check-fex-core.sh` runs FEX's own checks of the patch (the lookup caches, the
-code buffers, self-modifying code, the faults of POP, the CPU features) on
+code buffers, self-modifying code, the faults of POP, x87 floats stored and
+reloaded, x87 compares and the maths on floats, the CPU features) on
 FEX-2612.1, with `WINE_NX_FEX_SERIES=carafe` or `experimental` on the build a
 card downloads. On an ARM64 Linux host they run natively; elsewhere they are
 built with clang for `aarch64-linux-gnu` (the libraries of
