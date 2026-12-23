@@ -639,6 +639,24 @@ static void scenes_make( void )
                 }
 }
 
+/* What a game writes over its scene: two lines of letters, 5 x 7 dots of two
+ * pixels each. The first line is always the same; the second is another with
+ * other words, no two of them alike. */
+#define HUD_X       40u
+#define HUD_Y       112u
+#define HUD_WIDTH   (18u * 12)
+#define HUD_HEIGHT  34u
+
+static int hud = -1;            /* the words over the scene; -1: none */
+
+static int hud_lit( int words, unsigned int x, unsigned int y )
+{
+    if (x < HUD_X || y < HUD_Y || x >= HUD_X + HUD_WIDTH || y >= HUD_Y + HUD_HEIGHT) return 0;
+    x = (x - HUD_X) / 2;
+    y = (y - HUD_Y) / 2;
+    return x % 6 < 5 && y % 9 < 7 && noise( 900 + (y > 8 ? 1 + words : 0), x, y ) > 0.5f;
+}
+
 /* The scene shift pixels on, BGRA. */
 static void scene_draw( unsigned int scene, double shift, unsigned char *pixels )
 {
@@ -654,6 +672,7 @@ static void scene_draw( unsigned int scene, double shift, unsigned char *pixels 
             for (c = 0; c < 3; c++)
                 pixels[4 * (y * WIDTH + x) + 2 - c] = (unsigned char)(255.0f * (a[c] + (b[c] - a[c]) * part) + 0.5f);
             pixels[4 * (y * WIDTH + x) + 3] = 255;
+            if (hud >= 0 && hud_lit( hud, x, y )) memset( &pixels[4 * (y * WIDTH + x)], 255, 4 );
         }
 }
 
@@ -1211,6 +1230,95 @@ static void test_cut( void )
     expect( cuts == 4, "%u cuts seen of 4", cuts );
     expect( seen[0] > 10 && seen[1] > 10, "both scenes shown, %u and %u times", seen[0], seen[1] );
     expect( worst < 14.0, "a picture is one or the other, %.1f of 255 off at most", worst );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* How far, in 255ths, a picture is from these words over the scene at shift:
+ * the letters, and what is round them, which has nothing of other words. */
+static void hud_apart( const unsigned char *pixels, int words, double shift, double *letters, double *beside )
+{
+    const int whole = (int)floor( shift );
+    const float part = (float)(shift - whole);
+    double sum[2] = { 0.0, 0.0 }, off;
+    unsigned int x, y, c, count[2] = { 0, 0 };
+
+    for (y = HUD_Y - 8; y < HUD_Y + HUD_HEIGHT + 8; y++)
+        for (x = HUD_X - 8; x < HUD_X + HUD_WIDTH + 8; x++)
+        {
+            const float *a = scenes[0][y][(x + whole) % SCENE_WIDTH], *b = scenes[0][y][(x + whole + 1) % SCENE_WIDTH];
+            const int lit = hud_lit( words, x, y );
+
+            /* A letter's edge may be a little of both. */
+            if (!lit && (hud_lit( words, x - 1, y ) || hud_lit( words, x + 1, y ) || hud_lit( words, x, y - 1 ) ||
+                         hud_lit( words, x, y + 1 ))) continue;
+            for (c = 0; c < 3; c++)
+            {
+                off = pixels[4 * (y * WIDTH + x) + 2 - c] - (lit ? 255.0 : 255.0 * (a[c] + (b[c] - a[c]) * part));
+                sum[lit] += off * off;
+                count[lit]++;
+            }
+        }
+    *letters = sqrt( sum[1] / count[1] );
+    *beside = sqrt( sum[0] / count[0] );
+}
+
+/* Lines of text that keep their place while the scene goes by behind them, one
+ * of them another every eighth frame. A picture has the one or the other, whole
+ * and at its place; nothing is left of the one before, and the scene round
+ * them does not bend. */
+static void test_hud( void )
+{
+    const double speed = 6.0;
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    double at, before = 60.0, letters[2], beside[2], worst[2] = { 0.0, 0.0 }, mean[2] = { 0.0, 0.0 };
+    unsigned int i, k, count = 0, changed = 0;
+    int words;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    for (i = 0; i < 80; i++)
+    {
+        if (i == 18) record_shots( 1 );
+        hud = i / 8;
+        CHECK( program_frame( &p, fg, 0, i * speed ) );
+    }
+    hud = -1;
+    record_shots( 0 );
+    show_report();
+    for (i = 0; i < screen.shot_count; i++)
+    {
+        const unsigned char *pixels = screen.shots[i].pixels;
+
+        if (!screen.shots[i].fresh) continue;
+        before = at = scene_where( pixels, screen.width, 0, count ? before - 8.0 : 60.0, count ? before + 40.0 : 200.0,
+                                   NULL );
+        /* those of the frame it is of, or of the later of the two it is between */
+        words = (int)(at / speed + 0.1) / 8;
+        for (k = 0; k < 2; k++) hud_apart( pixels, words + k, at, &letters[k], &beside[k] );
+        k = letters[1] + beside[1] < letters[0] + beside[0];
+        if (k) changed++;
+        if (verbose > 1) printf( "        shot %3u: at %7.2f, words %d: the letters %5.1f off, the rest %5.1f\n", i, at,
+                                 words + k, letters[k], beside[k] );
+        if (letters[k] > worst[0]) worst[0] = letters[k];
+        if (beside[k] > worst[1]) worst[1] = beside[k];
+        mean[0] += letters[k];
+        mean[1] += beside[k];
+        count++;
+    }
+    expect( count > 60 && changed > 2, "%u pictures looked at, %u with the words of the frame to come", count, changed );
+    expect( worst[0] < 30.0 && mean[0] / count < 4.0, "the letters are there, %.1f of 255 off at most, %.1f as a mean",
+            worst[0], mean[0] / count );
+    expect( worst[1] < 8.0 && mean[1] / count < 3.0, "and beside them the scene, %.1f off at most, %.1f as a mean",
+            worst[1], mean[1] / count );
     wine_nx_framegen_destroy( fg );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
@@ -1800,8 +1908,8 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
         { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
-        { "tics", test_tics }, { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "late", test_late }, { "load", test_load },
-        { "fsr", test_scaled_fsr },
+        { "tics", test_tics }, { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
+        { "late", test_late }, { "load", test_load }, { "fsr", test_scaled_fsr },
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain },
 #endif

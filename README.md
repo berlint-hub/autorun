@@ -328,9 +328,9 @@ until you turn it on:
   can always do 30.
 
 The picture is up to one of the game's frames later while frames are made, and
-the GPU works more: at 1280x720 about 1.2 milliseconds for each of the game's
-frames and half of one for each picture, by a model of the console's GPU, and
-about half of that at 960x540. A game that keeps the GPU busy already gets a few
+the GPU works more: at 1280x720 about 1.3 milliseconds for each of the game's
+frames and 0.7 for each picture, by a model of the console's GPU, and about half
+of that at 960x540. A game that keeps the GPU busy already gets a few
 frames less of its own done. With the DXVK HUD on, the screen's top right corner
 shows the game's own rate and the one shown, `35/60 FPS`. The settings menu
 changes it while the game runs: an OpenGL game at once, with either OpenGL

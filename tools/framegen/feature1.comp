@@ -1,5 +1,6 @@
 /* The finest level of the search. A texel has the brightness in three places, its own, the next to the right and the next
- * below: a read of it gives a patch the slope too. Each is times how much of the three is not overlay (a), so that a
+ * below: a read of it gives a patch the slope too. Each is times how much of the three is not overlay (a), nor right
+ * beside some, where its edge and its shadow are: they keep their place too, and would hold a patch there. So a
  * read between texels mixes only what counts; and nothing is what lies beyond the edges, where the sampler's border is. */
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D marks;
@@ -11,6 +12,9 @@ void main()
     ivec2 at = ivec2(gl_GlobalInvocationID.xy), last = ivec2(size) - 1;
     if (any(greaterThan(at, last))) return;
     ivec2 right = min(at + ivec2(1, 0), last), below = min(at + ivec2(0, 1), last);
-    float a = 1.0 - (texelFetch(overlay, at, 0).g + texelFetch(overlay, right, 0).g + texelFetch(overlay, below, 0).g) / 3.0;
+    vec2 px = 1.0 / size, p = (vec2(at) + 1.0) * px;    /* where the four texels meet of which three are ours */
+    float on = textureLod(overlay, p, 0.0).g, beside = textureLod(overlay, p + vec2(1.5, 0.5) * px, 0.0).g + textureLod(overlay, p + vec2(-0.5, 1.5) * px, 0.0).g +
+                                                       textureLod(overlay, p + vec2(-1.5, -0.5) * px, 0.0).g + textureLod(overlay, p + vec2(0.5, -1.5) * px, 0.0).g;
+    float a = clamp(1.0 - 0.8 * on - 0.2 * beside, 0.0, 1.0);
     imageStore(result, at, vec4(a * vec3(texelFetch(marks, at, 0).b, texelFetch(marks, right, 0).b, texelFetch(marks, below, 0).b), a));
 }

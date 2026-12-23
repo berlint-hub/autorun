@@ -1,7 +1,7 @@
 /* What keeps its place on the screen while the picture moves. The state: the running mean of the fine detail (r) and of
  * its square (g), that of the brightness (b) and of its square distance from it (a). The marks: detail that has kept its
- * place and is in this frame too (r), brightness that has not changed at all (g); and the brightness itself (b), which
- * the search goes on with. */
+ * place and is in this frame too (r), brightness that has not changed at all (g), or that swings from one end to the
+ * other (a), as it does where digits change; and the brightness itself (b), which the search goes on with. */
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D picture;
 layout(binding = 8, rgba16f) uniform image2D state;
@@ -22,5 +22,5 @@ void main()
     float same = (1.0 - smoothstep(0.006, 0.012, sqrt(max(s.a, 0.0)))) * (1.0 - smoothstep(0.012, 0.024, abs(l - s.b)));
     /* one read is the mean of the 2x2 pixels a texel stands for, more of them take four */
     float whole = scale < 2.01 ? l : 0.25 * (luma(uv - o) + luma(uv + o) + luma(uv + vec2(o.x, -o.y)) + luma(uv + vec2(-o.x, o.y)));
-    imageStore(marks, at, vec4(kept, same, whole, 1.0));
+    imageStore(marks, at, vec4(kept, same, whole, smoothstep(0.015, 0.035, s.a)));
 }

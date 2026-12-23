@@ -108,7 +108,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
     FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
 };
 
-#define FG_SAMPLED    6         /* bindings 0 to 5 of a pass's set are pictures it reads, */
+#define FG_SAMPLED    8         /* bindings 0 to 7 of a pass's set are pictures it reads, */
 #define FG_STORED     2         /* 8 and 9 ones it writes, */
 #define FG_BUFFER     10        /* and this what it counts */
 #define FG_PUSH       80        /* bytes of parameters, at most */
@@ -198,7 +198,7 @@ struct sums { uint32_t earlier, later, apart, light; };         /* check.comp */
 struct slot
 {
     struct arena arena;
-    struct image picture, level, field[2], overlay, crowd;     /* level: the finest of the search */
+    struct image picture, level[2], field[2], overlay, crowd;  /* level: the finest two of the search */
     VkImageView linear;             /* the picture read as light, for the scaler */
     VkCommandBuffer work, restore;
     VkFence fence;                  /* the work's, and so the picture's */
@@ -319,7 +319,7 @@ struct wine_nx_framegen
     float field[2];                 /* and in the whole of a field, which has one for four of those: 1 over it */
     uint32_t size[FG_LEVELS + 1][2], cells[FG_LEVELS + 1][2];
     struct arena arena;
-    struct image state, marks[2], feature[2][FG_LEVELS + 1];    /* but the finest level: the slots have it */
+    struct image state, marks[2], feature[2][FG_LEVELS + 1];    /* but the finest two levels: the slots have them */
     struct image patch[FG_LEVELS + 1][2][2], grow[FG_LEVELS + 1][2][2];
     struct image motion, shares;    /* what choose.comp leaves to mix.comp */
     struct image made, between;     /* a frame made, before it is scaled; between the two scalers */
@@ -735,7 +735,8 @@ static VkResult make_images( struct wine_nx_framegen *fg )
                                info->usage | VK_IMAGE_USAGE_SAMPLED_BIT,
                                info->flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0 );
         if (res ||
-            (res = own_make( fg, &slot->arena, &slot->level, byte, w, h )) ||
+            (res = own_make( fg, &slot->arena, &slot->level[0], byte, w, h )) ||
+            (res = own_make( fg, &slot->arena, &slot->level[1], byte, across, down )) ||
             (res = own_make( fg, &slot->arena, &slot->field[0], half, across, down )) ||
             (res = own_make( fg, &slot->arena, &slot->field[1], half, across, down )) ||
             (res = own_make( fg, &slot->arena, &slot->overlay, byte, w, h )) ||
@@ -751,13 +752,13 @@ static VkResult make_images( struct wine_nx_framegen *fg )
     if ((res = own_make( fg, &fg->arena, &fg->state, half, w, h )) ||
         (res = own_make( fg, &fg->arena, &fg->marks[0], byte, w, h )) ||
         (res = own_make( fg, &fg->arena, &fg->marks[1], byte, w, h )) ||
-        (res = own_make( fg, &fg->arena, &fg->motion, VK_FORMAT_R16G16_SFLOAT, across, down )) ||
+        (res = own_make( fg, &fg->arena, &fg->motion, half, across, down )) ||
         (res = own_make( fg, &fg->arena, &fg->shares, byte, across, down )))
         return res;
     for (l = 1; l <= FG_LEVELS; l++)
         for (k = 0; k < 2; k++)
         {
-            if (l > 1 && (res = own_make( fg, &fg->arena, &fg->feature[k][l], byte, fg->size[l][0], fg->size[l][1] )))
+            if (l > 2 && (res = own_make( fg, &fg->arena, &fg->feature[k][l], byte, fg->size[l][0], fg->size[l][1] )))
                 return res;
             for (d = 0; d < 2; d++)
                 if ((res = own_make( fg, &fg->arena, &fg->patch[l][d][k], half, fg->cells[l][0], fg->cells[l][1] )) ||
@@ -1138,6 +1139,12 @@ static void run( struct wine_nx_framegen *fg, VkCommandBuffer cmd, struct bound 
 
 #define PUSH(p) .push = &(p), .push_size = sizeof(p)
 
+/* A level of the search, of the picture in slot, which was looked at now or the time before. */
+static VkImageView level_view( struct wine_nx_framegen *fg, struct slot *slot, unsigned int now, unsigned int l )
+{
+    return l <= 2 ? slot->level[l - 1].view : fg->feature[now][l].view;
+}
+
 /* What the frame in slot shows, for the ones to come: what keeps its place on
  * the screen, and the levels the search goes through. */
 static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *slot, struct bound *set )
@@ -1166,7 +1173,7 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
                           .width = (width + 7) / 8, .height = (height + 7) / 8, PUSH(crowd) };
     run( fg, slot->work, set++, &pass );
     pass = (struct pass){ .which = PASS_FEATURE1, .sampled = { fg->marks[now].view, slot->overlay.view },
-                          .stored = { slot->level.view }, .width = one[0], .height = one[1], PUSH(finest) };
+                          .stored = { slot->level[0].view }, .width = one[0], .height = one[1], PUSH(finest) };
     run( fg, slot->work, set++, &pass );
     pass_barrier( fg, slot->work );
     for (l = 2; l <= FG_LEVELS; l++)
@@ -1176,9 +1183,8 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
         level.from[0] = fg->size[l - 1][0];
         level.from[1] = fg->size[l - 1][1];
         pass = (struct pass){ .which = PASS_FEATURE, .border = 1,
-                              .sampled = { l == 2 ? slot->level.view : fg->feature[now][l - 1].view },
-                              .stored = { fg->feature[now][l].view }, .width = fg->size[l][0], .height = fg->size[l][1],
-                              PUSH(level) };
+                              .sampled = { level_view( fg, slot, now, l - 1 ) }, .stored = { level_view( fg, slot, now, l ) },
+                              .width = fg->size[l][0], .height = fg->size[l][1], PUSH(level) };
         run( fg, slot->work, set++, &pass );
         pass_barrier( fg, slot->work );
     }
@@ -1244,8 +1250,8 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
         const uint32_t *size = fg->size[l], *cells = fg->cells[l];
         const int top = l == FG_LEVELS, finest = l == 1;
 
-        level[0] = finest ? before->level.view : fg->feature[!now][l].view;
-        level[1] = finest ? slot->level.view : fg->feature[now][l].view;
+        level[0] = level_view( fg, before, !now, l );
+        level[1] = level_view( fg, slot, now, l );
         patch.size[0] = spread.size[0] = size[0];
         patch.size[1] = spread.size[1] = size[1];
         patch.cells[0] = slope.cells[0] = spread.cells[0] = cells[0];
@@ -1831,10 +1837,19 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
     const uint32_t across = (fg->size[1][0] + 1) / 2, down = (fg->size[1][1] + 1) / 2;
     const uint32_t query = FG_STAMPS * (FG_IMAGES + (uint32_t)(job - fg->jobs));
     struct slot *earlier = &fg->slots[choice->earlier], *later = &fg->slots[choice->later];
-    struct { float size[2], frame[2], field[2], light[2], t; } choose =
+    /* From pixels to the search's second level. A texel of it looks at the next to its right and below too (feature.comp):
+     * what it says is so of a place a third of one further on. */
+    const float open[2] = { 1.0f / (fg->size[2][0] * 2 * fg->scale_down), 1.0f / (fg->size[2][1] * 2 * fg->scale_down) };
+    const float back[2] = { -1.0f / (3 * fg->size[2][0]), -1.0f / (3 * fg->size[2][1]) };
+    struct { float size[2], frame[2], field[2], light[2], open[2], open_from[2], t; } choose =
         { { across, down }, { width, height }, { fg->field[0], fg->field[1] },
-          { 1.0f / (fg->size[1][0] * fg->scale_down), 1.0f / (fg->size[1][1] * fg->scale_down) }, (float)choice->t };
-    struct { float frame[2], t; } mix = { { width, height }, (float)choice->t };
+          { 1.0f / (fg->size[1][0] * fg->scale_down), 1.0f / (fg->size[1][1] * fg->scale_down) },
+          { open[0], open[1] }, { back[0], back[1] }, (float)choice->t };
+    /* Here a place is a pixel's number, half a pixel before its middle. */
+    struct { float px[2], cell[2], cells[2], open[2], open_from[2]; int32_t frame[2]; float t, late; } mix =
+        { { 1.0f / width, 1.0f / height }, { (float)across / width, (float)down / height }, { across, down },
+          { open[0], open[1] }, { back[0] + 0.5f * open[0], back[1] + 0.5f * open[1] }, { width, height },
+          (float)choice->t, (float)choice->t - 0.5f };
     struct { float size[2]; } copy = { { width, height } }, check = { { width / 8, height / 8 } };
     VkImageView plain = earlier->picture.view, light = earlier->linear;
     const int label = fg->label_across != 0;
@@ -1861,15 +1876,16 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
     if (choice->t > 0.0)
     {
         pass = (struct pass){ .which = PASS_CHOOSE, .stored = { fg->motion.view, fg->shares.view }, .border = 3,
-                              .sampled = { earlier->level.view, later->level.view, later->field[0].view,
-                                           later->field[1].view, later->overlay.view, later->crowd.view },
+                              .sampled = { earlier->level[0].view, later->level[0].view, later->field[0].view,
+                                           later->field[1].view, earlier->level[1].view, later->level[1].view,
+                                           later->overlay.view, later->crowd.view },
                               .width = across, .height = down, PUSH(choose) };
         run( fg, job->cmd, &job->sets[0], &pass );
         pass_barrier( fg, job->cmd );
         stamp( fg, job->cmd, query + 1 );
         pass = (struct pass){ .which = PASS_MIX, .stored = { direct ? fg->screen_view[image] : fg->made.view },
                               .sampled = { earlier->picture.view, later->picture.view, fg->motion.view, fg->shares.view,
-                                           later->overlay.view, later->crowd.view },
+                                           earlier->level[1].view, later->level[1].view, later->overlay.view },
                               .width = width, .height = height, PUSH(mix) };
         run( fg, job->cmd, &job->sets[1], &pass );
         if (!direct) pass_barrier( fg, job->cmd );
