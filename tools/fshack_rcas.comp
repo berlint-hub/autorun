@@ -1,7 +1,8 @@
 /* FSR 1.0 upscaling, second pass: RCAS (tools/fsr1/ffx_fsr1.h) sharpens what
  * EASU wrote to the intermediate image into the swapchain image. Reads stay
- * inside the rectangle the picture is in, so the black bars around it do not
- * darken its edges. */
+ * inside the rectangle the picture is in, as the black bars beside it would
+ * leave its edges as they are, and inside the image where the rectangle
+ * reaches past it (a picture whose edges are cropped). */
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
@@ -32,8 +33,8 @@ void main()
     ivec2 id = ivec2( gl_GlobalInvocationID.xy );
     vec4 c = vec4( 0.0, 0.0, 0.0, 1.0 );
 
-    rect_min = ivec2( constants.origin );
-    rect_max = rect_min + ivec2( constants.extents ) - 1;
+    rect_min = max( ivec2( constants.origin ), ivec2( 0 ) );
+    rect_max = min( ivec2( constants.origin ) + ivec2( constants.extents ), imageSize( midImage ) ) - 1;
     if (all( greaterThanEqual( id, rect_min ) ) && all( lessThanEqual( id, rect_max ) ))
         FsrRcasF( c.r, c.g, c.b, AU2( id ), AU4( floatBitsToUint( constants.sharpness ), 0u, 0u, 0u ) );
     imageStore( outImage, id, c );

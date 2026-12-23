@@ -2777,11 +2777,12 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                               buffer, sizeof(buffer) ) );
 
         ADD_ROW( ROW_PICTURE, SECTION_GRAPHICS, "Picture of another mode",
-                 "A game that asks for a resolution of its own is shown on the console's 1280x720 screen. "
-                 "Whole keeps all of it, with black bars round it; edges cropped fills the screen and loses "
-                 "the borders; stretched fills it and distorts; own size draws it in the middle, one pixel to "
-                 "one pixel. Global follows the setting in Settings (X on the library). A finger lands on what "
-                 "it sees in every one of them." );
+                 "A game that asks for a resolution of its own, 640x480 say, is shown on the console's 1280x720 "
+                 "screen. Whole keeps all of it, with black bars round it; edges cropped fills the screen and "
+                 "loses the borders; stretched fills it and distorts, so a 4:3 picture comes out a third wider; "
+                 "own size draws it in the middle, one pixel to one pixel. OpenGL, Vulkan and Direct3D games "
+                 "alike; Upscaling below says how it is enlarged. Global follows the setting in Settings (X on "
+                 "the library). A finger lands on what it sees in every one of them." );
         row->adjustable = 1;
         snprintf( row->value, sizeof(row->value), "%s",
                   picture_text( p->settings.picture_mode, l->options->picture_mode, buffer, sizeof(buffer) ) );
@@ -2791,7 +2792,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                  "is then copied to the screen. Off lets the game draw to the screen's surface directly, as "
                  "upstream Autorun does: turn it off for an OpenGL or old Direct3D game that freezes soon "
                  "after it starts (Vampire: The Masquerade - Redemption). With it off, a picture of another "
-                 "resolution is always stretched over the screen."
+                 "resolution drawn through OpenGL is always stretched over the screen."
                  " Global follows the setting in Settings (X on the library)." );
         row->adjustable = 1;
         snprintf( row->value, sizeof(row->value), "%s",
@@ -3000,23 +3001,24 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
             ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_GRAPHICS, "Render resolution",
                      "Draws a game's picture at most this large, whatever resolution its own menu is set to, and "
-                     "FSR 1.0 enlarges it over the screen: fewer pixels for the GPU to draw. The game keeps its own "
-                     "resolution in its menu. For an OpenGL game the picture is drawn smaller and enlarged at its "
-                     "swap; for a Direct3D game on DXVK or VKD3D its swapchain is the smaller one and enlarged into "
-                     "the screen's. Effects that copy the picture (heat haze, glass, distortion) may come out "
-                     "shifted in some games, and a game whose own copy of the picture expects the full size may "
-                     "show it smaller. A Direct3D game on Wine's own Direct3D (wined3d) would only be shown "
-                     "blurrier, so leave it at the program's own there." );
+                     "it is enlarged again as Upscaling says, best with FSR 1.0: fewer pixels for the GPU to "
+                     "draw. The game keeps its own resolution in its menu. For an OpenGL game the picture is drawn "
+                     "smaller and enlarged at its swap; for a Direct3D game on DXVK or VKD3D its swapchain is the "
+                     "smaller one and enlarged into the screen's. Effects that copy the picture (heat haze, glass, "
+                     "distortion) may come out shifted in some games, and a game whose own copy of the picture "
+                     "expects the full size may show it smaller. A Direct3D game on Wine's own Direct3D (wined3d) "
+                     "would only be shown blurrier, so leave it at the program's own there." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s",
                       launcher_render_resolution_labels[p->settings.render_resolution] );
             row->choices = LAUNCHER_RENDER_RESOLUTION_COUNT;
 
             ADD_ROW( ROW_UPSCALING, SECTION_GRAPHICS, "Upscaling",
-                     "How a game drawing fewer pixels than the screen is enlarged. FSR 1.0 is AMD's edge-aware "
-                     "upscaler with sharpening, also for an OpenGL game set to a lower resolution of its own, "
-                     "and it sharpens one at the screen's. Integer enlarges a Vulkan or DXVK game by whole steps "
-                     "with square pixels for pixel art, leaving wider black bars." );
+                     "How a game drawing fewer pixels than the screen is enlarged, over the part of the screen that "
+                     "Picture of another mode gives it: all of the screen with Stretched, 4:3 or not. FSR 1.0 is "
+                     "AMD's edge-aware upscaler with sharpening, for OpenGL, Vulkan and Direct3D games, and it "
+                     "sharpens an OpenGL one at the screen's own resolution. Integer enlarges a Vulkan or DXVK game "
+                     "by whole steps with square pixels for pixel art, always whole and with wider black bars." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s", launcher_upscaling_labels[p->settings.upscaling] );
             row->choices = LAUNCHER_UPSCALING_COUNT;
@@ -4267,7 +4269,9 @@ static void settings_menu( struct launcher *l )
                                  "1280x720 screen. Whole keeps all of it, with black bars round it; edges "
                                  "cropped fills the screen and loses the borders; stretched fills it and "
                                  "distorts; own size draws it in the middle, one pixel to one pixel, as a "
-                                 "window stands on a desk. A finger lands on what it sees in every one.";
+                                 "window stands on a desk. OpenGL, Vulkan and Direct3D games alike; "
+                                 "Upscaling, in a game's own options, says how it is enlarged. A finger "
+                                 "lands on what it sees in every one.";
         snprintf( rows[SET_MODE_EMULATION].label, sizeof(rows[0].label), "Display mode emulation" );
         snprintf( rows[SET_MODE_EMULATION].value, sizeof(rows[0].value), "%s", on_off[!!l->options->mode_emulation] );
         rows[SET_MODE_EMULATION].kind = UI_ROW_SWITCH;

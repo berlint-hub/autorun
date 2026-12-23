@@ -8,18 +8,19 @@
  * thread, after the frame's commands.
  *
  * The program's picture is the back buffer's bottom-left corner: all of it,
- * or for EASU a smaller one, where a program in a display mode below the
- * screen's draws on a surface kept at the screen's size. It is copied into a
- * texture of its size, and each pass draws a triangle over its target: FXAA
- * at the picture's size, EASU from it over the whole surface, RCAS over the
- * whole surface, the last of them into the back buffer and each before it
- * into a texture. CMAA2 instead changes the copy in place with compute
- * shaders (OpenGL 4.3), which is then copied back or read by EASU or RCAS; a
- * context without them gets FXAA. Everything the passes set is put back as
- * the program left it: what is bound, enabled and masked, the viewport and
- * the clip origin, and for CMAA2 the storage buffers and image units it
- * uses. No GL error is raised for the program to find, and none of its
- * errors is taken from it.
+ * or for EASU one of another size: in the back buffer's corner, where a
+ * program in a display mode below the screen's draws on a surface kept at the
+ * screen's size, or in a framebuffer of its own. It is copied into a texture
+ * of its size, and each pass draws a triangle over its target: FXAA at the
+ * picture's size, EASU from it over its place on the surface (the whole of
+ * it, or a part with black beside it), RCAS over that place, the last of them
+ * into the back buffer and each before it into a texture. CMAA2 instead
+ * changes the copy in place with compute shaders (OpenGL 4.3), which is then
+ * copied back or read by EASU or RCAS; a context without them gets FXAA.
+ * Everything the passes set is put back as the program left it: what is
+ * bound, enabled and masked, the viewport and the clip origin, and for CMAA2
+ * the storage buffers and image units it uses. No GL error is raised for the
+ * program to find, and none of its errors is taken from it.
  *
  * Self-contained, without GL headers, so that tests/gl_postfx.c runs it over
  * Mesa on the host. FXAA follows Timothy Lottes' FXAA 3.11 quality algorithm
@@ -135,7 +136,8 @@ struct gl_postfx
     unsigned int scene_fb, mid_fb, up_fb;
     unsigned int array;
     unsigned int fxaa, easu, rcas;  /* programs */
-    int fxaa_rcp, easu_scale, easu_offset, rcas_sharpness;  /* their uniforms */
+    int fxaa_rcp, easu_scale, easu_offset, easu_origin, easu_size;  /* their uniforms */
+    int rcas_sharpness, rcas_origin, rcas_size;
     int cmaa2_failed;               /* CMAA2 could not be built here: FXAA instead */
     int cmaa2_width, cmaa2_height;  /* of its picture */
     unsigned int cmaa2_color, cmaa2_srgb, cmaa2_fb;  /* the picture, a view of it read as sRGB, and its framebuffer */
@@ -324,17 +326,18 @@ static const char gl_postfx_fxaa[] =
     "    color = vec4(textureLod(frame, pos, 0.0).rgb, 1.0);\n"
     "}\n";
 
-/* FSR 1's EASU: each pixel of the surface from the 12 texels around where it
- * falls in the picture, a Lanczos-like kernel stretched along the edge the
- * picture's luma has there, the result held within the nearest four. scale
- * is the picture's size over the surface's, offset half of it less half a
- * texel (FsrEasuCon's con0). The texels are read one by one, clamped to the
+/* FSR 1's EASU: each pixel of the picture's place on the surface, size from
+ * origin, from the 12 texels around where it falls in the picture, a
+ * Lanczos-like kernel stretched along the edge the picture's luma has there,
+ * the result held within the nearest four; black beside the place. scale is
+ * the picture's size over its place's, offset half of it less half a texel
+ * (FsrEasuCon's con0). The texels are read one by one, clamped to the
  * picture, where FSR gathers them; the reciprocals FSR approximates are
  * exact. */
 static const char gl_postfx_easu[] =
     "#version 130\n"
     "uniform sampler2D frame;\n"
-    "uniform vec2 scale, offset;\n"
+    "uniform vec2 scale, offset, origin, size;\n"
     "out vec4 color;\n"
     "ivec2 last;\n"
     "vec3 at(ivec2 p) { return texelFetch(frame, clamp(p, ivec2(0), last), 0).rgb; }\n"
@@ -365,8 +368,14 @@ static const char gl_postfx_easu[] =
     "}\n"
     "void main()\n"
     "{\n"
+    "    vec2 p = floor(gl_FragCoord.xy) - origin;\n"
+    "    if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, size)))\n"
+    "    {\n"
+    "        color = vec4(0.0, 0.0, 0.0, 1.0);\n"
+    "        return;\n"
+    "    }\n"
     "    last = textureSize(frame, 0) - 1;\n"
-    "    vec2 pp = floor(gl_FragCoord.xy) * scale + offset, fp = floor(pp);\n"
+    "    vec2 pp = p * scale + offset, fp = floor(pp);\n"
     "    ivec2 q = ivec2(fp);\n"
     "    pp -= fp;\n"
     "    vec3 b = at(q + ivec2(0, -1)), c = at(q + ivec2(1, -1));\n"
@@ -411,18 +420,29 @@ static const char gl_postfx_easu[] =
 
 /* FSR 1's RCAS: the four neighbours' range limits how far the centre may be
  * pushed from them, so it sharpens without ringing. sharpness is FSR's con.x,
- * 2 to the minus the stops below the strongest. Reads clamp to the frame. */
+ * 2 to the minus the stops below the strongest. The picture is size of the
+ * frame from origin, and reads clamp to it: next to the black beside it RCAS
+ * would leave its edges as they are. */
 static const char gl_postfx_rcas[] =
     "#version 130\n"
     "uniform sampler2D frame;\n"
     "uniform float sharpness;\n"
+    "uniform vec2 origin, size;\n"
     "out vec4 color;\n"
-    "vec3 at(ivec2 p, ivec2 last) { return texelFetch(frame, clamp(p, ivec2(0), last), 0).rgb; }\n"
+    "ivec2 first, last;\n"
+    "vec3 at(ivec2 p) { return texelFetch(frame, clamp(p, first, last), 0).rgb; }\n"
     "void main()\n"
     "{\n"
-    "    ivec2 p = ivec2(gl_FragCoord.xy), last = textureSize(frame, 0) - 1;\n"
-    "    vec3 b = at(p + ivec2(0, 1), last), d = at(p + ivec2(-1, 0), last), e = at(p, last);\n"
-    "    vec3 f = at(p + ivec2(1, 0), last), h = at(p + ivec2(0, -1), last);\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    first = ivec2(origin);\n"
+    "    last = first + ivec2(size) - 1;\n"
+    "    if (any(lessThan(p, first)) || any(greaterThan(p, last)))\n"
+    "    {\n"
+    "        color = vec4(0.0, 0.0, 0.0, 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    vec3 b = at(p + ivec2(0, 1)), d = at(p + ivec2(-1, 0)), e = at(p);\n"
+    "    vec3 f = at(p + ivec2(1, 0)), h = at(p + ivec2(0, -1));\n"
     "    vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
     "    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1.0 / 65536.0));\n"
     "    vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 65536.0));\n"
@@ -925,7 +945,11 @@ static int gl_postfx_prepare( const struct gl_postfx_funcs *f, struct gl_postfx 
     fx->fxaa_step_count_loc = f->GetUniformLocation( fx->fxaa, "step_count" );
     fx->easu_scale = f->GetUniformLocation( fx->easu, "scale" );
     fx->easu_offset = f->GetUniformLocation( fx->easu, "offset" );
+    fx->easu_origin = f->GetUniformLocation( fx->easu, "origin" );
+    fx->easu_size = f->GetUniformLocation( fx->easu, "size" );
     fx->rcas_sharpness = f->GetUniformLocation( fx->rcas, "sharpness" );
+    fx->rcas_origin = f->GetUniformLocation( fx->rcas, "origin" );
+    fx->rcas_size = f->GetUniformLocation( fx->rcas, "size" );
     f->UseProgram( fx->fxaa );
     f->Uniform1i( f->GetUniformLocation( fx->fxaa, "frame" ), 0 );
     f->UseProgram( fx->easu );
@@ -1267,30 +1291,68 @@ static void gl_postfx_pass_sized( const struct gl_postfx_funcs *f, unsigned int 
     gl_postfx_pass( f, program, texture, framebuffer );
 }
 
-/* The passes over the back buffer of a surface of width x height, the
- * program's context current, its picture the bottom-left picture_width x
- * picture_height of it (the whole of it, or for EASU less): aa one of enum
- * gl_postfx_aa, upscale nonzero for EASU where the picture is smaller than
- * the surface, rcas_strength FSR's (gl_postfx_rcas_strength), 0 for none. 1
- * when the frame was processed, fx->aa its anti-aliasing, error then saying
- * the first time why CMAA2 gave way to FXAA; 0 when there was nothing to do
- * or the passes could not be built in this context, which error then says
- * the first time. */
-static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
-                                   int picture_width, int picture_height, int aa, int upscale,
-                                   float rcas_strength, char *error, size_t error_size )
+/* A picture of another size than the surface's, which EASU shows: the
+ * bottom-left width x height of framebuffer (0 the surface's back buffer,
+ * which has to hold all of it; another one is read from its first colour
+ * attachment), over place_width x place_height of the surface from x, y, in
+ * the surface's pixels from its bottom left. The place may reach past the
+ * surface, which then shows its part of it; 0 x 0 is the whole surface. */
+struct gl_postfx_picture
 {
+    unsigned int framebuffer;
+    int width, height;
+    int x, y, place_width, place_height;
+};
+
+/* The passes over the back buffer of a surface of width x height, the
+ * program's context current: aa one of enum gl_postfx_aa, upscale nonzero for
+ * EASU to enlarge shown (NULL or empty: the back buffer holds the frame at
+ * the surface's size, as it does without EASU) with black beside its place,
+ * rcas_strength FSR's (gl_postfx_rcas_strength), 0 for none. 1 when the
+ * frame was processed, fx->aa its anti-aliasing, error then saying the first
+ * time why CMAA2 gave way to FXAA; 0 when there was nothing to do or the
+ * passes could not be built in this context, which error then says the first
+ * time. */
+static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
+                                   const struct gl_postfx_picture *shown, int aa, int upscale, float rcas_strength,
+                                   char *error, size_t error_size )
+{
+    int picture_width = width, picture_height = height;            /* of the picture */
+    int x = 0, y = 0, place_width = width, place_height = height;  /* and its place */
+    unsigned int framebuffer = 0;
     struct gl_postfx_saved saved;
     struct gl_postfx_compute_saved compute;
     int fxaa = aa == GL_POSTFX_AA_FXAA, cmaa2 = aa == GL_POSTFX_AA_CMAA2, rcas = rcas_strength > 0, easu;
+    int read_buffer = 0;
     unsigned int picture;
 
     if (error_size) error[0] = 0;
-    if (picture_width <= 0 || picture_height <= 0 || picture_width > width || picture_height > height)
-        picture_width = width, picture_height = height;
-    /* EASU only enlarges: a picture of the surface's size keeps it. */
-    easu = upscale && (picture_width < width || picture_height < height);
-    if (!easu) picture_width = width, picture_height = height;
+    easu = upscale && shown && shown->width > 0 && shown->height > 0 &&
+           (shown->framebuffer || (shown->width <= width && shown->height <= height));
+    if (easu)
+    {
+        if (shown->place_width > 0 && shown->place_height > 0)
+        {
+            x = shown->x;
+            y = shown->y;
+            place_width = shown->place_width;
+            place_height = shown->place_height;
+        }
+        /* EASU enlarges: a picture in the back buffer that is as large as its
+         * place both ways is left as it is. */
+        if (shown->framebuffer || shown->width < place_width || shown->height < place_height)
+        {
+            framebuffer = shown->framebuffer;
+            picture_width = shown->width;
+            picture_height = shown->height;
+        }
+        else
+        {
+            easu = x = y = 0;
+            place_width = width;
+            place_height = height;
+        }
+    }
     if ((!fxaa && !cmaa2 && !rcas && !easu) || fx->failed || width <= 0 || height <= 0) return 0;
     if (!gl_postfx_takes_calls( f->GetIntegerv )) return 0;  /* this frame only */
     gl_postfx_save( f, &saved );
@@ -1347,12 +1409,15 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
     f->Disable( GLPFX_COLOR_LOGIC_OP );
     f->ColorMask( 1, 1, 1, 1 );
 
-    /* The picture, as it is in the back buffer. */
-    f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
-    f->ReadBuffer( GLPFX_BACK );
+    /* The picture, as it is in the back buffer or its framebuffer, whose read
+     * buffer is the program's to set. */
+    f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
+    if (framebuffer) f->GetIntegerv( GLPFX_READ_BUFFER, &read_buffer );
+    f->ReadBuffer( framebuffer ? GLPFX_COLOR_ATTACHMENT0 : GLPFX_BACK );
     f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, cmaa2 ? fx->cmaa2_fb : fx->scene_fb );
     f->BlitFramebuffer( 0, 0, picture_width, picture_height, 0, 0, picture_width, picture_height,
                         GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
+    if (framebuffer) f->ReadBuffer( read_buffer );
     picture = cmaa2 ? fx->cmaa2_color : fx->scene;
 
     if (cmaa2)
@@ -1385,18 +1450,27 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
     }
     if (easu)
     {
-        float scale_x = (float)picture_width / width, scale_y = (float)picture_height / height;
+        float scale_x = (float)picture_width / place_width, scale_y = (float)picture_height / place_height;
 
         f->UseProgram( fx->easu );
         f->Uniform2f( fx->easu_scale, scale_x, scale_y );
         f->Uniform2f( fx->easu_offset, 0.5f * scale_x - 0.5f, 0.5f * scale_y - 0.5f );
+        f->Uniform2f( fx->easu_origin, x, y );
+        f->Uniform2f( fx->easu_size, place_width, place_height );
         gl_postfx_pass_sized( f, fx->easu, picture, rcas ? fx->up_fb : 0, width, height );
         picture = fx->up;
     }
     if (rcas)
     {
+        /* The part of the place that is on the surface. */
+        int left = x > 0 ? x : 0, bottom = y > 0 ? y : 0;
+        int right = x + place_width < width ? x + place_width : width;
+        int top = y + place_height < height ? y + place_height : height;
+
         f->UseProgram( fx->rcas );
         f->Uniform1f( fx->rcas_sharpness, rcas_strength );
+        f->Uniform2f( fx->rcas_origin, left, bottom );
+        f->Uniform2f( fx->rcas_size, right - left, top - bottom );
         gl_postfx_pass_sized( f, fx->rcas, picture, 0, width, height );
     }
     gl_postfx_restore( f, &saved );
@@ -1407,7 +1481,7 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
 static inline int gl_postfx_apply( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
                                    int aa, float rcas_strength, char *error, size_t error_size )
 {
-    return gl_postfx_apply_scaled( f, fx, width, height, width, height, aa, 0, rcas_strength, error, error_size );
+    return gl_postfx_apply_scaled( f, fx, width, height, NULL, aa, 0, rcas_strength, error, error_size );
 }
 
 #endif

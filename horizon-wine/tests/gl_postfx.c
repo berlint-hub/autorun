@@ -1,6 +1,7 @@
 /* The post-processing passes of an OpenGL program's frame (source/gl_postfx.h),
  * run over Mesa on the host: a compatibility context, as old games make, in
- * a pbuffer of the surfaceless platform.
+ * a pbuffer of the surfaceless platform, and for the pictures EASU puts in
+ * their place a core one that shares its objects too, as win32u's own does.
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_postfx.c -lEGL -lm -o /tmp/gl_postfx
  *
@@ -13,9 +14,12 @@
 #include <EGL/eglext.h>
 
 #include "gl_postfx.h"
+#include "picture_place.h"
+#include "fsr_reference.h"
 
 #define W 96
 #define H 64
+#define PICTURE_MAX 128
 
 static struct gl_postfx_funcs f;
 static void (*glClearColor_)( float, float, float, float );
@@ -35,6 +39,8 @@ static void *get( const char *name )
 }
 
 static unsigned char pixels[H][W][4];
+static EGLDisplay display;
+static EGLSurface surface;
 
 static void read_back( void )
 {
@@ -92,6 +98,8 @@ static void test_fxaa( struct gl_postfx *fx )
     assert( pixels[2][2][0] == 255 && pixels[H - 2][W - 2][0] == 0 );
 }
 
+/* A picture of half the surface's size, in its corner. */
+static const struct gl_postfx_picture half = { .width = W / 2, .height = H / 2 };
 static void draw_corner_picture( void );
 
 static int black_or_white( void )
@@ -151,7 +159,7 @@ static void test_cmaa2( struct gl_postfx *fx )
 
     /* Before EASU and RCAS, at the picture's size. */
     draw_corner_picture();
-    assert( gl_postfx_apply_scaled( &f, fx, W, H, W / 2, H / 2, GL_POSTFX_AA_CMAA2, 1, gl_postfx_rcas_strength( 0.8f ),
+    assert( gl_postfx_apply_scaled( &f, fx, W, H, &half, GL_POSTFX_AA_CMAA2, 1, gl_postfx_rcas_strength( 0.8f ),
                                     error, sizeof(error) ) );
     no_error();
     assert( fx->aa == GL_POSTFX_AA_CMAA2 && fx->cmaa2_width == W / 2 && fx->cmaa2_height == H / 2 );
@@ -244,7 +252,7 @@ static void test_easu( struct gl_postfx *fx )
 
     draw_corner_picture();
     f.Viewport( 0, 0, W / 2, H / 2 );  /* the game's own */
-    assert( gl_postfx_apply_scaled( &f, fx, W, H, W / 2, H / 2, GL_POSTFX_AA_OFF, 1, 0, error, sizeof(error) ) );
+    assert( gl_postfx_apply_scaled( &f, fx, W, H, &half, GL_POSTFX_AA_OFF, 1, 0, error, sizeof(error) ) );
     if (error[0]) fprintf( stderr, "%s\n", error );
     no_error();
     f.GetIntegerv( GLPFX_VIEWPORT, viewport );
@@ -273,16 +281,189 @@ static void test_easu( struct gl_postfx *fx )
     /* With FXAA before it and RCAS after, into a texture of the surface's
      * size between them. */
     draw_corner_picture();
-    assert( gl_postfx_apply_scaled( &f, fx, W, H, W / 2, H / 2, GL_POSTFX_AA_FXAA, 1, gl_postfx_rcas_strength( 0.8f ),
+    assert( gl_postfx_apply_scaled( &f, fx, W, H, &half, GL_POSTFX_AA_FXAA, 1, gl_postfx_rcas_strength( 0.8f ),
                                     error, sizeof(error) ) );
     no_error();
     assert( fx->width == W / 2 && fx->height == H / 2 && fx->mid_width == W / 2 && fx->up_width == W && fx->up_height == H );
     read_back();
     assert( pixels[H - 1][W - 1][0] == pixels[H - 1][W - 1][2] && pixels[H - 1][W - 1][1] == pixels[H - 1][W - 1][0] );
-    /* A picture of the surface's size is not enlarged: with nothing else to
-     * do, nothing is drawn. */
-    assert( !gl_postfx_apply_scaled( &f, fx, W, H, W, H, GL_POSTFX_AA_OFF, 1, 0, error, sizeof(error) ) );
-    assert( !gl_postfx_apply_scaled( &f, fx, W, H, W / 2, H / 2, GL_POSTFX_AA_OFF, 0, 0, error, sizeof(error) ) );
+    /* A picture of the surface's size is not enlarged, nor is one the surface
+     * cannot hold: with nothing else to do, nothing is drawn. */
+    {
+        const struct gl_postfx_picture all = { .width = W, .height = H }, higher = { .width = W / 2, .height = H + 8 };
+
+        assert( !gl_postfx_apply_scaled( &f, fx, W, H, &all, GL_POSTFX_AA_OFF, 1, 0, error, sizeof(error) ) );
+        assert( !gl_postfx_apply_scaled( &f, fx, W, H, &higher, GL_POSTFX_AA_OFF, 1, 0, error, sizeof(error) ) );
+    }
+    assert( !gl_postfx_apply_scaled( &f, fx, W, H, &half, GL_POSTFX_AA_OFF, 0, 0, error, sizeof(error) ) );
+}
+
+/* Pictures of other sizes and shapes than the surface's, over the place the
+ * "Picture of another mode" setting gives them (source/picture_place.h): with
+ * black beside it, past the surface's edges, and by another ratio each way.
+ * From the surface's corner, and from a framebuffer with more in it than the
+ * picture, as display mode emulation has them: also one the surface could not
+ * hold. Every pixel of the surface is what FSR's own arithmetic makes of the
+ * picture there, and black where there is none. The program draws it in a
+ * context of its own, and win32u shows it in another. */
+static void test_place( struct gl_postfx *fx, const char *context, EGLContext drawn, EGLContext shown_in )
+{
+    static const struct { int width, height, mode; const char *what; } cases[] =
+    {
+        { 32, 32, PICTURE_WHOLE, "whole" },
+        { 32, 32, PICTURE_EDGES, "edges cropped" },
+        { 32, 32, PICTURE_STRETCHED, "stretched" },
+        { 48, 20, PICTURE_WHOLE, "a wide one, whole" },
+        { 40, 30, PICTURE_STRETCHED, "stretched" },
+        { 80, 72, PICTURE_STRETCHED, "higher than the surface, stretched" },
+        { 80, 72, PICTURE_EDGES, "higher than the surface, edges cropped" },
+    };
+    void (*delete_textures)( int, const unsigned int * ) = get( "glDeleteTextures" );
+    void (*delete_framebuffers)( int, const unsigned int * ) = get( "glDeleteFramebuffers" );
+    static unsigned char made[PICTURE_MAX * PICTURE_MAX * 4], green[PICTURE_MAX * PICTURE_MAX * 4];
+    static unsigned char smoothed[PICTURE_MAX * PICTURE_MAX * 4], enlarged[H][W][4];
+    static double colours[2][PICTURE_MAX * PICTURE_MAX][3];
+    struct cpu_picture picture = { .at = colours[0] }, shown = { .at = colours[1] };
+    double worst[2] = {0};
+    char error[512];
+    int runs = 0;
+
+    for (unsigned int i = 0; i < sizeof(green); i++) green[i] = i % 4 == 1 || i % 4 == 3 ? 255 : 0;
+    for (unsigned int c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+        for (int way = 0; way < 12; way++)
+        {
+            /* 0 the surface's corner, 1 a framebuffer, 2 one kept as sRGB. */
+            const int from = way % 3, rcas = way / 3 % 2, aa = way / 6;
+            const int w = cases[c].width, h = cases[c].height, stride = w + 9, rows = h + 5;
+            const float strength = rcas ? gl_postfx_rcas_strength( 0.4f ) : 0;
+            const struct picture_scale scale = picture_scale( cases[c].mode, 0, w, h, W, H );
+            struct gl_postfx_picture shows = { .width = w, .height = h };
+            unsigned int textures[2], framebuffer;
+            int left, right, bottom, top, value, moved = 0;
+
+            if (!from && h > H) continue;  /* the surface cannot hold it */
+            shows.place_width = (w * scale.num_x + scale.den_x / 2) / scale.den_x;
+            shows.place_height = (h * scale.num_y + scale.den_y / 2) / scale.den_y;
+            shows.x = (int)floor( (W - shows.place_width) / 2.0 );
+            shows.y = (int)floor( (H - shows.place_height) / 2.0 );
+            assert( picture_is_for_easu( w, h, shows.place_width, shows.place_height ) );
+
+            /* Edges of every direction, a slope and some noise, another in each
+             * colour. What is beside the picture, white and pink, is not to be
+             * seen, nor the other colour attachment's green. */
+            srand( 7 );
+            for (int y = 0; y < rows; y++)
+                for (int x = 0; x < stride; x++)
+                {
+                    const unsigned char beside[4] = { 255, x & 1 ? 255 : 0, 255, 255 };
+                    const unsigned char inside[4] = { (hypot( x - w * 0.6, y - h * 0.4 ) < h * 0.3 ? 220 : 40) + rand() % 12,
+                                                      (x + 2 * y > w ? 180 : 60) + rand() % 12,
+                                                      20 + 200 * x / stride + rand() % 12, 255 };
+
+                    memcpy( made + (y * stride + x) * 4, x < w && y < h ? inside : beside, 4 );
+                }
+            assert( eglMakeCurrent( display, surface, surface, drawn ) );
+            f.GenTextures( 2, textures );
+            f.GenFramebuffers( 1, &framebuffer );
+            f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
+            for (int i = 0; i < 2; i++)
+            {
+                f.BindTexture( GLPFX_TEXTURE_2D, textures[i] );
+                f.TexImage2D( GLPFX_TEXTURE_2D, 0, from == 2 ? GLPFX_SRGB8_ALPHA8 : GLPFX_RGBA8, stride, rows, 0, GLPFX_RGBA,
+                              GLPFX_UNSIGNED_BYTE, i ? green : made );
+                f.TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_MIN_FILTER, GLPFX_NEAREST );
+                f.FramebufferTexture2D( GLPFX_READ_FRAMEBUFFER, GLPFX_COLOR_ATTACHMENT0 + i, GLPFX_TEXTURE_2D, textures[i], 0 );
+            }
+            f.BindTexture( GLPFX_TEXTURE_2D, 0 );
+            f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
+            no_error();
+            assert( eglMakeCurrent( display, surface, surface, shown_in ) );
+            f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
+            glClearColor_( 1, 0, 1, 1 );
+            glClear_( GLPFX_COLOR_BUFFER_BIT );
+            f.ReadBuffer( GLPFX_COLOR_ATTACHMENT0 );
+            if (from) shows.framebuffer = framebuffer;
+            else f.BlitFramebuffer( 0, 0, w, h, 0, 0, w, h, GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
+            f.ReadBuffer( GLPFX_COLOR_ATTACHMENT0 + 1 );  /* the program's own choice: neither read nor changed */
+            f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
+            no_error();
+
+            assert( gl_postfx_apply_scaled( &f, fx, W, H, &shows, aa ? GL_POSTFX_AA_CMAA2 : GL_POSTFX_AA_OFF, 1, strength,
+                                            error, sizeof(error) ) );
+            if (error[0]) fprintf( stderr, "%s\n", error );
+            no_error();
+            f.GetIntegerv( GLPFX_READ_FRAMEBUFFER_BINDING, &value ); assert( !value );
+            f.GetIntegerv( GLPFX_DRAW_FRAMEBUFFER_BINDING, &value ); assert( !value );
+            read_back();
+            runs++;
+
+            /* The picture EASU had: the program's, or what the anti-aliasing
+             * at its own size made of its edges. And what it made of that,
+             * which RCAS goes over. */
+            if (aa)
+            {
+                f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, fx->aa == GL_POSTFX_AA_CMAA2 ? fx->cmaa2_fb : fx->mid_fb );
+                glReadPixels_( 0, 0, w, h, GLPFX_RGBA, GLPFX_UNSIGNED_BYTE, smoothed );
+            }
+            f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, rcas ? fx->up_fb : 0 );
+            glReadPixels_( 0, 0, W, H, GLPFX_RGBA, GLPFX_UNSIGNED_BYTE, enlarged );
+            f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
+            f.GetIntegerv( GLPFX_READ_BUFFER, &value ); assert( value == GLPFX_COLOR_ATTACHMENT0 + 1 );
+            f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
+            delete_framebuffers( 1, &framebuffer );
+            delete_textures( 2, textures );
+            no_error();
+            picture.width = w;
+            picture.height = h;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    const unsigned char *own = made + (y * stride + x) * 4, *had = aa ? smoothed + (y * w + x) * 4 : own;
+
+                    moved += abs( had[0] - own[0] ) > 8 || abs( had[1] - own[1] ) > 8;
+                    for (int k = 0; k < 3; k++) picture.at[y * w + x][k] = had[k] / 255.0;
+                }
+            assert( aa ? moved > 10 && moved < w * h / 2 : !moved );
+
+            /* Of the surface RCAS reads only what the place has of it. */
+            left = shows.x > 0 ? shows.x : 0;
+            bottom = shows.y > 0 ? shows.y : 0;
+            right = shows.x + shows.place_width < W ? shows.x + shows.place_width : W;
+            top = shows.y + shows.place_height < H ? shows.y + shows.place_height : H;
+            shown.width = right - left;
+            shown.height = top - bottom;
+            for (int y = bottom; y < top; y++)
+                for (int x = left; x < right; x++)
+                    for (int k = 0; k < 3; k++) shown.at[(y - bottom) * shown.width + x - left][k] = enlarged[y][x][k] / 255.0;
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                {
+                    const int inside = x >= left && x < right && y >= bottom && y < top;
+                    double off[2] = {0}, want[3];
+
+                    if (inside)
+                        off[0] = off_easu( &picture, x - shows.x, y - shows.y, shows.place_width, shows.place_height,
+                                           enlarged[y][x] );
+                    else for (int k = 0; k < 3; k++) off[0] = fmax( off[0], fmax( enlarged[y][x][k], pixels[y][x][k] ) );
+                    if (inside && rcas)
+                    {
+                        cpu_rcas( &shown, x - left, y - bottom, strength, want );
+                        for (int k = 0; k < 3; k++) off[1] = fmax( off[1], fabs( pixels[y][x][k] - want[k] * 255 ) );
+                    }
+                    for (int pass = 0; pass < 2; pass++)
+                    {
+                        if (off[pass] > worst[pass]) worst[pass] = off[pass];
+                        if (off[pass] <= 1) continue;
+                        fprintf( stderr, "%s, %dx%d over %dx%d from %d,%d, %s%s%s: pixel %d,%d is %.1f off after %s\n",
+                                 cases[c].what, w, h, shows.place_width, shows.place_height, shows.x, shows.y,
+                                 from ? from == 2 ? "from an sRGB framebuffer" : "from a framebuffer" : "from the corner",
+                                 aa ? ", anti-aliased" : "", rcas ? ", RCAS" : "", x, y, off[pass], pass ? "RCAS" : "EASU" );
+                        assert( 0 );
+                    }
+                }
+        }
+    printf( "places (%s): %d pictures as FSR's arithmetic has them, EASU within %.2f of 255, RCAS within %.2f\n",
+            context, runs, worst[0], worst[1] );
 }
 
 /* What a game leaves set at its swap comes back as it was. */
@@ -488,15 +669,15 @@ int main( void )
                                              EGL_NONE };
     static const EGLint surface_attribs[] = { EGL_WIDTH, W, EGL_HEIGHT, H, EGL_NONE };
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_display = (void *)eglGetProcAddress( "eglGetPlatformDisplayEXT" );
-    EGLDisplay display = get_display ? get_display( EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL )
-                                     : EGL_NO_DISPLAY;
-    struct gl_postfx fx = {0};
+    static const EGLint core_attribs[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 3,
+                                           EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE };
+    struct gl_postfx fx = {0}, core_fx = {0};
     EGLConfig config;
     EGLint count = 0;
-    EGLSurface surface;
-    EGLContext context;
+    EGLContext context, core;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
+    display = get_display ? get_display( EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL ) : EGL_NO_DISPLAY;
     if (display == EGL_NO_DISPLAY || !eglInitialize( display, NULL, NULL ) || !eglBindAPI( EGL_OPENGL_API ) ||
         !eglChooseConfig( display, config_attribs, &config, 1, &count ) || !count)
     {
@@ -527,12 +708,19 @@ int main( void )
     test_cmaa2_fallback();
     test_rcas( &fx );
     test_easu( &fx );
+    test_place( &fx, "in the program's context", context, context );
     test_state( &fx );
     test_compute_state( &fx );
     test_names_and_sizes( &fx );
     test_inside_begin( &fx );
     glFinish_();
-    printf( "gl_postfx: FXAA, CMAA2, EASU, RCAS, the program's state and errors, names it deleted, a new size "
-            "and a frame inside glBegin passed\n" );
+    /* win32u's own context, in which display mode emulation swaps, is a core
+     * one that shares the program's objects: in Mesa its framebuffers, too. */
+    core = eglCreateContext( display, config, context, core_attribs );
+    assert( core != EGL_NO_CONTEXT );
+    test_place( &core_fx, "in win32u's own", context, core );
+    glFinish_();
+    printf( "gl_postfx: FXAA, CMAA2, EASU over every place, RCAS, the program's state and errors, names it deleted, "
+            "a new size and a frame inside glBegin passed\n" );
     return 0;
 }

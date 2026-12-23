@@ -35,7 +35,7 @@ assert 'nx_postfx_fxaa_preset = fxaa_preset > 0 ? fxaa_preset : 12;' in configur
 draw = winnx[winnx.index('static void nx_osk_draw_gl( const struct nx_osk_target *target )\n{'):]
 draw = draw[:draw.index('\n}\n')]
 # Under the lock, in the program's context, before any overlay is drawn.
-at = draw.index('if (postfx_on) nx_postfx_draw( osk, width, height, target->picture, target->render_scaled );')
+at = draw.index('if (postfx_on) nx_postfx_draw( osk, target );')
 assert draw.index('pthread_mutex_lock( &nx_osk_gl_lock );') < at < draw.index('    if (overlay_visible)\n')
 assert at < draw.index('nx_fps_gl_draw( osk, height );')
 
@@ -45,17 +45,32 @@ assert at < draw.index('nx_fps_gl_draw( osk, height );')
 # screen's size, the surface is the picture as before.
 fit = winnx[winnx.index('static void nx_screen_fit( struct opengl_drawable *base )\n{'):]
 fit = fit[:fit.index('\n}\n')]
-assert fit.index('nx_easu_picture = picture;') < fit.index('if (emulate_modeset) return;')
+assert fit.index('memset( &nx_easu_picture, 0, sizeof(nx_easu_picture) );') < fit.index('if (emulate_modeset) return;')
 assert 'if (nx_postfx_upscale && want.cx <= screen.cx && want.cy <= screen.cy &&' in fit
 assert fit.index('picture = want;') < fit.index('want = screen;') < fit.index('resize( egl->display, base->surface, want.cx, want.cy )')
-assert fit.count('nx_easu_picture.cx = nx_easu_picture.cy = 0;') == 2  # no resize, or a refused one
+assert fit.count('memset( &nx_easu_picture, 0, sizeof(nx_easu_picture) );') == 3  # a new frame, no resize, or a refused one
 setup = winnx[winnx.index('static void nx_osk_draw( struct opengl_drawable *base )\n{'):]
 setup = setup[:setup.index('\n}\n')]
 assert setup.index('target.picture = nx_easu_picture;') < setup.index('horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );')
-assert '(nx_postfx_upscale && target->picture.cx)' in draw
+assert '(nx_postfx_upscale && target->picture.width)' in draw
 postfx_draw = winnx[winnx.index('static void nx_postfx_draw('):]
 postfx_draw = postfx_draw[:postfx_draw.index('\n}\n')]
-assert 'gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture.cx, picture.cy,' in postfx_draw
+assert 'gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture, nx_postfx_aa, easu,' in postfx_draw
+# With display mode emulation on, EASU takes the picture from the framebuffer
+# the program drew in, over its place on the screen, instead of win32u's
+# bilinear draw: straight from there, or with a gamma ramp from the surface's
+# corner, where the draw that applies the ramp puts it at its own size.
+opengl = (root / 'dlls/win32u/opengl.c').read_text()
+blit = opengl[opengl.index('static void blit_framebuffer_surface( struct opengl_drawable *drawable )\n{'):]
+blit = blit[:blit.index('\n}\n')]
+assert blit.index('origin.y = screen_height - screen_rect.bottom;') < \
+    blit.index('if (wine_nx_gl_easu_takes( target, screen, plain ? drawable->read_fbo : 0, src, origin, dst ))') < \
+    blit.index('if (plain) return;') < blit.index('dst = src;') < blit.index('funcs->p_glClear( GL_COLOR_BUFFER_BIT );') < \
+    blit.index('if (drawable->srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );')
+# A picture EASU could not enlarge is not left to it again.
+fails = winnx[winnx.index('static void nx_easu_fails( BOOL render_scaled, const char *why )\n{'):]
+assert '__atomic_exchange_n( &nx_easu_failed, TRUE, __ATOMIC_RELAXED )' in fails[:fails.index('\n}\n')]
+assert postfx_draw.count('if (easu) nx_easu_fails( target->render_scaled,') == 2
 # The tuning reaches the passes: CMAA2's threshold, colour edges and extra
 # sharpening, FXAA's preset.
 assert 'osk->postfx.aa_edge_threshold = nx_postfx_threshold;' in postfx_draw

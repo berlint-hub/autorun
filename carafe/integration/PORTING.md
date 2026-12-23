@@ -973,7 +973,7 @@ fork has it in its own form, which the last column names.
 | 0013 | audio source rate frames | 30 | 96 % | in the fork; each output frame is interpolated between two source frames instead of taking the nearest (`nx_release_render_buffer`) |
 | 0014 | winnx opengl clear after loading screen | 29 | 82 % | in the fork, with atomic loads and stores |
 | 0015 | win32u screen size of a window | 15 | 100 % | in the fork |
-| 0016 | opengl present at window position | 31 | 100 % | in the fork |
+| 0016 | opengl present at window position | 31 | 96 % | in the fork |
 | 0017 | winnx screen follows game window | 72 | 98 % | in the fork; stage 8's `0180` checks the move and repaints at once |
 | 0018 | horizon mouse hit test in program coordinates | 39 | 94 % | in the fork; it falls back to the first active monitor instead of the first |
 | 0019 | horizon thread budget and server requests | 91 | 96 % | taken (stage 2); its `[BUDGET]` line is now the one of `0023`, with `pool=` |

@@ -20,8 +20,9 @@
  *   texture coordinates of a whole picture see it in a corner instead: the
  *   setting's risk, said in the launcher.
  * - When the frame is shown the corner is enlarged over the whole picture:
- *   by FSR's EASU at the swap of the screen's surface (winnx_opengl.c), or
- *   by the bilinear draw that shows an emulated display mode's framebuffer
+ *   by FSR's EASU at the swap of the screen's surface (winnx_opengl.c), or,
+ *   with display mode emulation on and the upscaling not on FSR, by the
+ *   bilinear draw that shows an emulated display mode's framebuffer
  *   (win32u's opengl.c).
  * - Only a window's drawable is scaled, of 320x200 or more; pbuffers and the
  *   framebuffers a program makes itself never are. The scale keeps the

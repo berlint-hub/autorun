@@ -3,7 +3,8 @@
  * tests/check-fshack-fsr.sh. The images, views, descriptors, barriers and
  * push constants are set up the way vulkan.c sets them for a scaled swapchain:
  * an sRGB game image read through a UNORM view, EASU into an RGBA8 image the
- * size of the screen, RCAS from there into a BGRA8 screen buffer.
+ * size of the screen, RCAS from there into a BGRA8 screen buffer, over the
+ * place "Picture of another mode" gives it (source/picture_place.h).
  *
  *   fshack_fsr [OUT_DIR]   also writes the inputs and results as PNGs
  */
@@ -17,6 +18,8 @@
 #include <vulkan/vulkan.h>
 
 #include "../../dlls/win32u/fshack_fsr_spv.h"
+#include "../source/picture_place.h"
+#include "fsr_reference.h"
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_) { fprintf( stderr, "%s: %d\n", #x, r_ ); exit( 1 ); } } while (0)
 
@@ -143,9 +146,10 @@ static void barrier( VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkI
     vkCmdPipelineBarrier( cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b );
 }
 
-/* src is BGRA, sRGB-encoded, w x h; out gets the screen's BGRA, W x H. */
-static void upscale( const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, uint32_t W, uint32_t H, float sharpness,
-                     struct constants *c )
+/* src is BGRA, sRGB-encoded, w x h, shown by one of enum picture_mode; out
+ * gets the screen's BGRA, W x H, and between, where wanted, EASU's RGBA. */
+static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8_t *between, uint8_t *out, uint32_t W,
+                     uint32_t H, float sharpness, struct constants *c )
 {
     VkImage game, mid, screen;
     VkImageView gamma_view, mid_view, screen_view;
@@ -172,16 +176,17 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, u
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkBufferImageCopy copy = {0};
-    VkBuffer upload, download;
-    void *up, *down;
-    float scale, width, height;
+    VkBuffer upload, download, download_mid;
+    struct picture_scale scale;
+    void *up, *down, *down_mid;
+    double width, height;
     int i;
 
     /* The game's image: sRGB with a UNORM view, as vulkan.c makes it for FSR. */
     game = make_image( VK_FORMAT_B8G8R8A8_SRGB, w, h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT );
     gamma_view = make_view( game, VK_FORMAT_B8G8R8A8_UNORM );
-    mid = make_image( VK_FORMAT_R8G8B8A8_UNORM, W, H, VK_IMAGE_USAGE_STORAGE_BIT, 0 );
+    mid = make_image( VK_FORMAT_R8G8B8A8_UNORM, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0 );
     mid_view = make_view( mid, VK_FORMAT_R8G8B8A8_UNORM );
     screen = make_image( VK_FORMAT_B8G8R8A8_UNORM, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0 );
     screen_view = make_view( screen, VK_FORMAT_B8G8R8A8_UNORM );
@@ -234,13 +239,15 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, u
     easu = make_pipeline( layout, easu_comp_spv, sizeof(easu_comp_spv) );
     rcas = make_pipeline( layout, rcas_comp_spv, sizeof(rcas_comp_spv) );
 
-    /* vulkan.c's rectangle for FSR on the Switch: aspect kept, whole pixels. */
-    scale = fminf( (float)W / w, (float)H / h );
-    width = fminf( floorf( w * scale + 0.5f ), W );
-    height = fminf( floorf( h * scale + 0.5f ), H );
+    /* vulkan.c's rectangle for FSR on the Switch, of whole pixels
+     * (nx_place_picture). */
+    scale = picture_scale( mode, 0, w, h, W, H );
+    width = floor( (double)w * scale.num_x / scale.den_x + 0.5 );
+    height = floor( (double)h * scale.num_y / scale.den_y + 0.5 );
+    assert( picture_is_for_easu( w, h, width, height ) );
     memset( c, 0, sizeof(*c) );
-    c->offset[0] = floorf( (W - width) / 2 );
-    c->offset[1] = floorf( (H - height) / 2 );
+    c->offset[0] = floor( (W - width) / 2 );
+    c->offset[1] = floor( (H - height) / 2 );
     c->extents[0] = width;
     c->extents[1] = height;
     c->src_extents[0] = w;
@@ -249,6 +256,7 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, u
 
     upload = make_buffer( (VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &up );
     download = make_buffer( (VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &down );
+    download_mid = make_buffer( (VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &down_mid );
     memcpy( up, src, (size_t)w * h * 4 );
 
     cmd_pool_info.queueFamilyIndex = family;
@@ -287,12 +295,16 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, u
     copy.imageExtent.width = W;
     copy.imageExtent.height = H;
     vkCmdCopyImageToBuffer( cmd, screen, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, download, 1, &copy );
+    barrier( cmd, mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT );
+    vkCmdCopyImageToBuffer( cmd, mid, VK_IMAGE_LAYOUT_GENERAL, download_mid, 1, &copy );
     CHECK( vkEndCommandBuffer( cmd ) );
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
     CHECK( vkQueueSubmit( queue, 1, &submit, VK_NULL_HANDLE ) );
     CHECK( vkQueueWaitIdle( queue ) );
     memcpy( out, down, (size_t)W * H * 4 );
+    if (between) memcpy( between, down_mid, (size_t)W * H * 4 );
     CHECK( vkDeviceWaitIdle( dev ) );
 }
 
@@ -367,6 +379,100 @@ static int steepest( const uint8_t *image, uint32_t W, uint32_t y, uint32_t from
     return step;
 }
 
+/* Every place the setting gives a picture of a quarter of a usual mode's size
+ * on a quarter of the handheld's screen: each pixel of the screen is what
+ * FSR's own arithmetic makes of the picture there, and black where there is
+ * none. EASU has its odd pixel: where neighbours of other colours are equally
+ * bright, its shader takes the rounding of their brightness for an edge. */
+static void test_places(void)
+{
+    static const struct { int width, height, mode; const char *what; } cases[] =
+    {
+        { 160, 120, PICTURE_WHOLE, "640x480, whole" },
+        { 160, 120, PICTURE_EDGES, "640x480, edges cropped" },
+        { 160, 120, PICTURE_STRETCHED, "640x480, stretched" },
+        { 200, 150, PICTURE_STRETCHED, "800x600, stretched" },
+        { 256, 192, PICTURE_STRETCHED, "1024x768, stretched" },
+        { 256, 192, PICTURE_EDGES, "1024x768, edges cropped" },
+        { 180, 120, PICTURE_STRETCHED, "720x480, stretched" },
+        { 240, 80, PICTURE_WHOLE, "960x320, whole" },
+        { 240, 135, PICTURE_WHOLE, "960x540, whole" },
+    };
+    enum { W = 320, H = 180 };
+    static uint8_t src[W * H * 2 * 4], between[W * H * 4], out[W * H * 4];
+    static double colours[2][W * H * 2][3];
+    struct cpu_picture picture = { .at = colours[0] }, shown = { .at = colours[1] };
+    unsigned int n, i, k, inside = 0, odd = 0;
+    double worst[2] = {0};
+
+    cpu_quick = 1;
+    for (n = 0; n < 2 * sizeof(cases) / sizeof(cases[0]); n++)
+    {
+        const int w = cases[n / 2].width, h = cases[n / 2].height;
+        const float sharpness = n % 2 ? 0.4f : 0;
+        int x, y, left, top, right, bottom, place_x, place_y;
+        struct constants c;
+
+        assert( w * h <= W * H * 2 );
+        /* Edges of every direction, a slope and some noise, another in each colour. */
+        srand( 7 );
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+            {
+                uint8_t *p = pixel( src, w, x, y );
+                p[2] = (hypot( x - w * 0.6, y - h * 0.4 ) < h * 0.3 ? 220 : 40) + rand() % 12;
+                p[1] = (x + 2 * y > w ? 180 : 60) + rand() % 12;
+                p[0] = 20 + 200 * x / w + rand() % 12;
+                p[3] = 255;
+            }
+        upscale( src, w, h, cases[n / 2].mode, between, out, W, H, sharpness, &c );
+
+        picture.width = w;
+        picture.height = h;
+        for (i = 0; i < (unsigned int)(w * h); i++)
+            for (k = 0; k < 3; k++) picture.at[i][k] = src[i * 4 + 2 - k] / 255.0;
+        /* Of the screen RCAS reads only what the place has of it. */
+        place_x = c.offset[0];
+        place_y = c.offset[1];
+        left = place_x > 0 ? place_x : 0;
+        top = place_y > 0 ? place_y : 0;
+        right = fmin( place_x + c.extents[0], W );
+        bottom = fmin( place_y + c.extents[1], H );
+        shown.width = right - left;
+        shown.height = bottom - top;
+        for (y = top; y < bottom; y++)
+            for (x = left; x < right; x++)
+                for (k = 0; k < 3; k++)
+                    shown.at[(y - top) * shown.width + x - left][k] = pixel( between, W, x, y )[k] / 255.0;
+        for (y = 0; y < H; y++)
+            for (x = 0; x < W; x++)
+            {
+                const uint8_t *easu = pixel( between, W, x, y ), *rcas = pixel( out, W, x, y );
+                double off[2] = {0}, want[3];
+
+                if (x < left || x >= right || y < top || y >= bottom)
+                {
+                    assert( !easu[0] && !easu[1] && !easu[2] && !rcas[0] && !rcas[1] && !rcas[2] );
+                    continue;
+                }
+                off[0] = off_easu( &picture, x - place_x, y - place_y, c.extents[0], c.extents[1], easu );
+                cpu_rcas( &shown, x - left, y - top, c.sharpness, want );
+                for (k = 0; k < 3; k++) off[1] = fmax( off[1], fabs( rcas[2 - k] - want[k] * 255 ) );
+                inside++;
+                if (off[0] > 1) odd++;
+                else worst[0] = fmax( worst[0], off[0] );
+                worst[1] = fmax( worst[1], off[1] );
+                if (off[0] <= 20 && off[1] <= 1) continue;
+                fprintf( stderr, "%s%s: pixel %d,%d is %.1f off after EASU, %.1f after RCAS\n", cases[n / 2].what,
+                         sharpness ? ", sharpened" : "", x, y, off[0], off[1] );
+                assert( 0 );
+            }
+    }
+    printf( "places: %u pictures as FSR's arithmetic has them, EASU within %.2f of 255 but for %u pixels of %u, RCAS within %.2f\n",
+            n, worst[0], odd, inside, worst[1] );
+    assert( odd * 2000ull < inside );
+}
+
 int main( int argc, char **argv )
 {
     const char *dir = argc > 1 ? argv[1] : NULL;
@@ -408,7 +514,7 @@ int main( int argc, char **argv )
     /* One colour everywhere: the picture keeps it, to the last bit, and the
      * bars beside a 4:3 picture are black. */
     for (x = 0; x < w * h; x++) memcpy( src + x * 4, (uint8_t[]){ 0x30, 0x80, 0xc0, 0xff }, 4 );
-    upscale( src, w, h, out, W, H, 0.4f, &c );
+    upscale( src, w, h, PICTURE_WHOLE, NULL, out, W, H, 0.4f, &c );
     assert( c.offset[0] == 160 && c.offset[1] == 0 && c.extents[0] == 960 && c.extents[1] == 720 );
     for (y = 0; y < H; y++)
         for (x = 0; x < W; x++)
@@ -429,14 +535,14 @@ int main( int argc, char **argv )
             memcpy( src + ((size_t)y * w + x) * 4, (uint8_t[]){ v, v, v, 0xff }, 4 );
         }
     save( dir, "edges-source.png", src, w, h );
-    upscale( src, w, h, out, W, H, 0.0f, &c );
+    upscale( src, w, h, PICTURE_WHOLE, NULL, out, W, H, 0.0f, &c );
     save( dir, "edges-fsr-0.png", out, W, H );
     for (x = 161; x < 1119; x++)
         assert( pixel( out, W, x, 600 )[1] + 1 >= pixel( out, W, x - 1, 600 )[1] );
     for (x = 160; x < 1120; x++)
         assert( pixel( out, W, x, 600 )[1] >= 0x20 - 1 && pixel( out, W, x, 600 )[1] <= 0xe0 + 1 );
     fsr_edge = steepest( out, W, 600, 560, 720 );
-    upscale( src, w, h, out, W, H, 1.0f, &c );
+    upscale( src, w, h, PICTURE_WHOLE, NULL, out, W, H, 1.0f, &c );
     save( dir, "edges-fsr-100.png", out, W, H );
     sharp_edge = steepest( out, W, 600, 560, 720 );
     bilinear( src, w, h, ref, W, H, &c );
@@ -451,11 +557,35 @@ int main( int argc, char **argv )
     w = 400; h = 100;
     src = malloc( (size_t)w * h * 4 );
     for (x = 0; x < w * h; x++) memcpy( src + x * 4, (uint8_t[]){ 0x80, 0x80, 0x80, 0xff }, 4 );
-    upscale( src, w, h, out, W, H, 0.4f, &c );
+    upscale( src, w, h, PICTURE_WHOLE, NULL, out, W, H, 0.4f, &c );
     assert( c.offset[0] == 0 && c.extents[0] == 1280 && c.extents[1] == 320 && c.offset[1] == 200 );
     assert( !pixel( out, W, 640, 199 )[1] && abs( pixel( out, W, 640, 200 )[1] - 0x80 ) <= 1 &&
             abs( pixel( out, W, 640, 519 )[1] - 0x80 ) <= 1 && !pixel( out, W, 640, 520 )[1] );
     printf( "letterbox: bars above and below, edges of the picture not darkened\n" );
+
+    /* 4:3 over all of the screen: no bar anywhere, and an edge as steep as
+     * EASU has it between bars. */
+    free( src );
+    w = 640; h = 480;
+    src = malloc( (size_t)w * h * 4 );
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+        {
+            uint8_t v = x >= w / 2 ? 0xe0 : 0x20;
+            memcpy( src + ((size_t)y * w + x) * 4, (uint8_t[]){ v, v, v, 0xff }, 4 );
+        }
+    upscale( src, w, h, PICTURE_STRETCHED, NULL, out, W, H, 0.0f, &c );
+    save( dir, "stretched-fsr-0.png", out, W, H );
+    assert( !c.offset[0] && !c.offset[1] && c.extents[0] == 1280 && c.extents[1] == 720 );
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++)
+            assert( pixel( out, W, x, y )[1] >= 0x20 - 1 && pixel( out, W, x, y )[1] <= 0xe0 + 1 );
+    bilinear( src, w, h, ref, W, H, &c );
+    fsr_edge = steepest( out, W, 600, 560, 720 );
+    bilinear_edge = steepest( ref, W, 600, 560, 720 );
+    printf( "640x480 over all of 1280x720: steepest step bilinear %d, FSR %d\n", bilinear_edge, fsr_edge );
+    assert( fsr_edge > bilinear_edge );
+    test_places();
 
     free( src ); free( out ); free( ref );
     vkDestroyDevice( dev, NULL );

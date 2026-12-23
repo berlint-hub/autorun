@@ -201,6 +201,7 @@ static VkResult nx_gl_framegen_create( struct nx_gl_device *gl, struct nx_frameg
         return res;
     }
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+    nx_place_picture( swapchain );
     if ((res = nx_framegen_start( framegen, swapchain, create_info, create_info->presentMode == VK_PRESENT_MODE_FIFO_KHR,
                                   pictures, count )))
     {

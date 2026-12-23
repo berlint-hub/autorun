@@ -91,8 +91,9 @@ runtime; the full package now ships the Mesa 26 one.
   Vulkan for programs set to use it; frames of another size than the screen's
   (800x600 or 640x480 in full screen) are placed and scaled according to
   `wine_nx_picture_mode` / **Picture of another mode** (`whole`, `edges`,
-  `stretched`, `own-size`), with pointer coordinates, `GetCursorPos`, and
-  `NtUserClipCursor` mapped consistently between desktop and screen space. A
+  `stretched`, `own-size`), whichever way they are drawn, with pointer
+  coordinates, `GetCursorPos`, and `NtUserClipCursor` mapped consistently
+  between desktop and screen space (`horizon-wine/source/picture_place.h`). A
   game's **DXVK HUD** setting (**FPS counter** for the Wine renderer) also
   shows the frame rate over a game drawn through OpenGL, which DXVK's HUD
   never sees: `dlls/win32u/winnx_opengl.c` counts the screen's swaps and draws
@@ -278,7 +279,7 @@ the first time a newer build starts.
 | `mode-emulation` | true | win32u emulates a display mode a program asks for: its OpenGL draws into a framebuffer object that an internal context blits to the window. `false` is upstream Autorun's way, the program's OpenGL drawing to the window's surface itself; `mode-emulation=0` in a program's settings file does it for one program |
 | `yield-backoff` | true | Once a thread has been yielding (`Sleep(0)`, `SwitchToThread`) for 2 ms without a break, each further yield sleeps 100 µs instead of keeping its core busy; shorter waits are never slowed. `false` makes every one a plain yield; `yield-backoff=0` in a program's settings file does it for one program |
 | `fpslocker` | true | A game's frame rate goes to FPSLocker's overlay through SaltyNX's shared memory, FPSLocker's target limits the game's frames, and with its display sync on the panel's refresh rate follows the target. `false` leaves SaltyNX alone; `fpslocker=0` in a program's settings file does it for one program |
-| `picture-mode` | `"whole"` | Display scaling for non-native resolutions (`"whole"`, `"edges"`, `"stretched"`, `"own-size"`) |
+| `picture-mode` | `"whole"` | Display scaling for non-native resolutions (`"whole"`, `"edges"`, `"stretched"`, `"own-size"`), of OpenGL, Vulkan and Direct3D programs |
 | `reopen-the-launcher-on-exit` | false | Start the launcher again when a program ends (`reload-launcher.txt`) |
 | `core-balancing` | true | Move busy threads between cores (`no-balance.txt`, inverted) |
 | `display-devices` | true | Report display devices (`no-display-devices.txt`, inverted) |
@@ -368,15 +369,35 @@ threshold from Intel's four quality presets: High 0.07 as before, Ultra 0.05,
 Medium 0.10, Low 0.15; its colour edge path instead of luma; and its extra
 sharpening, Intel's `CMAA2_EXTRA_SHARPNESS`), and its Upscaling
 setting on FSR 1.0 runs FSR's RCAS at the FSR Sharpness, counted as the
-Vulkan presentation counts it. With FSR 1.0, a game in a display mode below the screen's (display
-mode emulation off) keeps a surface of the screen's size instead of one of
-its mode's (`nx_screen_fit`): it draws into the surface's bottom-left corner
-at its own size, and FSR's EASU enlarges that over the whole surface at the
-swap, before RCAS, where the console's scaler would have stretched it
-bilinearly; the picture and the mapping of a finger's points are the same.
+Vulkan presentation counts it. With FSR 1.0, FSR's EASU also enlarges the
+picture of a game in another display mode than the screen's, before RCAS:
+
+- With display mode emulation on, the game draws into a framebuffer object of
+  win32u's, which win32u's own context otherwise draws bilinearly over the
+  part of the screen **Picture of another mode** gives it
+  (`blit_framebuffer_surface`). EASU takes the picture straight from that
+  framebuffer when the surface is swapped (`wine_nx_gl_easu_takes`), over the
+  same part and with black beside it, so that the mode may also be higher than
+  the screen: 1024x768 stretched over 1280x720 is enlarged one way and a
+  little smaller the other. Down to four fifths of its size there EASU still
+  keeps more of a picture than the bilinear draw does; what is shown smaller
+  than that, and what is not enlarged at all, stays the bilinear draw's
+  (`picture_is_for_easu`). With a gamma ramp of the game's, that draw puts the
+  picture into the surface's corner at its own size, and EASU goes on from
+  there.
+- With it off, the game keeps a surface of the screen's size instead of one of
+  its mode's (`nx_screen_fit`): it draws into the surface's bottom-left corner
+  at its own size, and EASU enlarges that over the whole surface, where the
+  console's scaler would have stretched it bilinearly. A mode wider or higher
+  than the screen is the console's scaler's.
+
+The mapping of a finger's points is the same with FSR and without. Where EASU
+cannot be had, `[NXGL] FSR upscaling off` says why, once, and the picture is
+enlarged as before.
+
 The game's picture is copied into a texture of its size, and each pass draws
-a triangle over its target in the game's own context: FXAA at the picture's
-size, EASU and RCAS over the whole surface; everything the passes bind,
+a triangle over its target in the context that swaps: FXAA at the picture's
+size, EASU and RCAS over the picture's place; everything the passes bind,
 enable or mask is put back, and no GL error is raised or taken. CMAA2 is a
 GLSL port of Intel's Conservative Morphological Anti-Aliasing 2.3: four
 compute passes change the picture's copy in place, finding
@@ -505,14 +526,17 @@ scene cut halfway, for turns, a still display and crosshair, moving things
 and a change of scene.
 
 A game's Render resolution setting forces it to draw fewer pixels whatever its
-own menu says, and FSR 1.0 enlarges them over the screen
-(`horizon-wine/source/gl_render_scale.h`). Two ways reach it:
+own menu says, and they are enlarged over the screen again, by FSR 1.0 with
+the Upscaling setting on it (`horizon-wine/source/gl_render_scale.h`). Two
+ways reach it:
 
 - An OpenGL game (`dlls/opengl32/unix_wgl.c`, `dlls/win32u/winnx_opengl.c`):
   win32u gives the window's drawable the smaller size it is drawn at
   (`opengl_drawable.render_size`), opengl32 scales the game's viewport and
   scissor box into the framebuffer's corner, and EASU enlarges that corner at
-  the swap. Copies the game makes out of the framebuffer are scaled with it.
+  the swap: with display mode emulation off always, with it on when Upscaling
+  is on FSR 1.0, and win32u's bilinear draw otherwise. Copies the game makes
+  out of the framebuffer are scaled with it.
   A copy of the **whole** picture, as a fullscreen effect's pass into a texture
   it then draws over the screen, is taken from the whole smaller picture
   instead (`gl_render_scale_grab_full`): the texture holds all of it at the
@@ -530,6 +554,22 @@ own menu says, and FSR 1.0 enlarges them over the screen
   existed for a game whose own mode is below the screen's; the render
   resolution makes a game asking for the screen's own size take it too.
   `[NXVK] render resolution WxH` in the log says what was forced.
+
+The fullscreen hack shows a Vulkan or Direct3D game's picture where **Picture
+of another mode** has it (`nx_place_picture` in `dlls/win32u/vulkan.c`), and
+frame generation scales the frames it makes to the same place. `[NXVK] a
+picture of 640x480 is shown over 1280x720 of the 1280x720 screen, from 0,0:
+stretched, FSR 1.0` says so. The Upscaling setting on Integer shows the whole
+picture enlarged by the largest whole number that fits, whatever that setting
+says but `own-size`. There, and with display mode emulation off, where an
+OpenGL picture would be stretched, the picture is not where win32u's mapping
+between a program's coordinates and the screen's would have it, so the
+swapchain tells the mapping (`nx_vulkan_shows` in `dlls/win32u/sysparams.c`):
+a finger, the pointer's clipping and the server's idea of the monitor follow
+it, and go back when the swapchain is gone. `tests/check_picture_place.py`
+runs both ends for every usual mode, and `tests/fshack_fsr.c` and
+`tests/gl_postfx.c` hold the two sets of FSR's shaders to its arithmetic on
+the CPU (`tests/fsr_reference.h`), wherever the picture goes.
 
 `tests/check_gl_render_scale.py` runs the arithmetic on a computer and holds
 the wiring of both ways.
@@ -793,7 +833,8 @@ changes, and fails if the pinned text moves.
   the screen (`nx_screen_fit`, through mesa-switch's
   `EGL_MESA_horizon_surface_resize`); pointer coordinates are mapped as
   `stretched` whatever **Picture of another mode** says, except `own-size`,
-  which leaves the picture at its own size. The log says
+  which leaves the picture at its own size. A Vulkan or Direct3D program's
+  picture goes by that setting all the same. The log says
   `[NXGL] the screen's surface is WxH`.
 - A game of the Quake 2 years can crash as it starts drawing: it copies the
   OpenGL extension list into a buffer sized for the drivers of its day, and

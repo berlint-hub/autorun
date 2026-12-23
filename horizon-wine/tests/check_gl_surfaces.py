@@ -28,6 +28,7 @@ fixture = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 #define __SWITCH__ 1
 typedef int32_t LONG;
@@ -201,7 +202,8 @@ static unsigned int nx_screen_clears;
 static void (*p_glBindFramebuffer)(int, int);
 static void nx_screen_clear(void) {}
 /* The surface at the size of a program's display mode: check_screen_fit.py's. */
-static SIZE nx_screen_size, nx_screen_refused, nx_easu_picture;
+static SIZE nx_screen_size, nx_screen_refused;
+static struct { int width, height; } nx_easu_picture;
 static void nx_screen_fit(struct opengl_drawable *base) { (void)base; }
 struct nx_gl_drawable;
 static void nx_screen_first_frame(struct nx_gl_drawable *gl, int format) { (void)gl; (void)format; }

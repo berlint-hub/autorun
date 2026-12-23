@@ -232,7 +232,8 @@ jobs:
 
       - name: Post-processing of an OpenGL frame
         # FXAA and FSR's EASU and RCAS at a program's swap (source/gl_postfx.h),
-        # run over Mesa's llvmpipe in a compatibility context, as old games make.
+        # run over Mesa's llvmpipe in a compatibility context, as old games make,
+        # and from it in a core one that shares its objects, as win32u's does.
         run: |
           sudo apt-get install -y --no-install-recommends libegl-dev libgl1-mesa-dri libegl-mesa0
           cd horizon-wine
@@ -277,6 +278,18 @@ jobs:
             test "$try" != 3
           done
 
+      - name: Vulkan's FSR 1.0
+        # EASU and RCAS as dlls/win32u/vulkan.c has them (fshack_fsr_spv.h), on
+        # the same lavapipe: a picture of another mode wherever the setting
+        # puts it, held to FSR's own arithmetic on the CPU.
+        run: |
+          sudo apt-get install -y --no-install-recommends libpng-dev
+          cd horizon-wine
+          cc -std=gnu11 -Wall -Wextra -Wno-missing-field-initializers -Werror -O1 -g -fsanitize=address,undefined \
+            tests/fshack_fsr.c -o "$RUNNER_TEMP/fshack_fsr" -lvulkan -lpng -lm
+          ASAN_OPTIONS=detect_leaks=0 VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)" \
+            "$RUNNER_TEMP/fshack_fsr"
+
       - name: Reports, thread waits and the orchestrator
         # Carafe's diagnostics (PORTING.md, stages 2 and 3): what the [WAITS],
         # [FEX], [FRAMES] and [LATENCY] lines say, what a thread creation at the limit counts, the
@@ -320,8 +333,8 @@ jobs:
                        check_shader_affinity check_futex_exit check_orchestrator_setting check_server_pool \
                        check_horizon_suspend check_core_affinity check_yield_backoff check_fps_counter \
                        check_fpslocker check_wine_mono check_gl_postfx check_gl_framegen check_screen_fit \
-                       check_own_size_windows check_text_edit check_texture_filtering check_low_latency \
-                       check_refresh_auto check_heap_reservation; do
+                       check_picture_place check_own_size_windows check_text_edit check_texture_filtering \
+                       check_low_latency check_refresh_auto check_heap_reservation; do
             python3 tests/$check.py > "$RUNNER_TEMP/$check.log" 2>&1 || {
               echo "::error::horizon-wine/tests/$check.py failed: $(grep -m 4 -E 'error|Assertion|Error|never true|data race|failed' "$RUNNER_TEMP/$check.log" | tr '\n' ' ' | cut -c1-900)"
               exit 1
