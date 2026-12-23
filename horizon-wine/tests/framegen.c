@@ -1077,7 +1077,7 @@ static void scaled( int plain )
 #ifdef HAVE_BLIT
         info.scale_code[0] = blit_comp_spv;
         info.scale_size[0] = sizeof(blit_comp_spv);
-        info.scale_linear = info.scale_border = 1;
+        info.scale_linear = info.scale_border[0] = info.scale_border[1] = 1;
 #endif
     }
     else

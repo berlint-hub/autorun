@@ -200,6 +200,19 @@ void wine_nx_loupe_drawable_add( int delta ) { loupes += delta; }
 /* The DXVK HUD setting. */
 int wine_nx_fps_counter;
 
+/* "Picture of another mode" and "Render resolution". */
+int wine_nx_picture_mode, wine_nx_render_width, wine_nx_render_height;
+
+/* What win32u's mapping of the pointer was told of the screen (sysparams.c). */
+static struct { enum nx_vulkan_picture picture; UINT width, height; } told;
+
+void nx_vulkan_shows( enum nx_vulkan_picture picture, UINT width, UINT height )
+{
+    told.picture = picture;
+    told.width = width;
+    told.height = height;
+}
+
 /* LSFG-VK, which is not built here (it needs a file of the user's own): what
  * is given to it when it is on. */
 struct wine_nx_lsfg { unsigned int presents; };
@@ -1512,6 +1525,151 @@ static void test_picture( void )
     }
     nx_upscaling_mode = 0;
     free( without );
+}
+
+/* Where a finger finds the program's window on the screen: what sysparams.c
+ * makes of the setting and of what it was told. */
+static void window_place( double place[4] )
+{
+    const struct picture_scale scale = picture_scale( wine_nx_picture_mode, 0, window_width, window_height,
+                                                      SCREEN_WIDTH, SCREEN_HEIGHT );
+
+    place[2] = (double)window_width * scale.num_x / scale.den_x;
+    place[3] = (double)window_height * scale.num_y / scale.den_y;
+    if (told.picture == NX_VULKAN_WHOLE_STEPS && wine_nx_picture_mode != PICTURE_OWN_SIZE)
+    {
+        place[2] = told.width;
+        place[3] = told.height;
+    }
+    place[0] = (SCREEN_WIDTH - place[2]) / 2.0;
+    place[1] = (SCREEN_HEIGHT - place[3]) / 2.0;
+}
+
+/* How far a shot is from picture shown at place with black around it, on
+ * average; edge is that where the screen ends with the picture or before it,
+ * lit counts what is not black outside, dark what is inside. */
+static double apart_from_place( const unsigned char *shot, const unsigned char *picture, const VkExtent2D *extent,
+                                const double place[4], double *edge, unsigned int *lit, unsigned int *dark )
+{
+    const int bars_x = place[0] >= 0.5, bars_y = place[1] >= 0.5;
+    unsigned int x, y, c, inside = 0, edges = 0;
+    double sum = 0.0, before;
+
+    *lit = *dark = 0;
+    *edge = 0.0;
+    for (y = 0; y < SCREEN_HEIGHT; y++)
+        for (x = 0; x < SCREEN_WIDTH; x++, shot += 4)
+        {
+            const double u = (x + 0.5 - place[0]) / place[2] * extent->width, v = (y + 0.5 - place[1]) / place[3] * extent->height;
+            const double out_x = bars_x ? max( place[0] - (x + 0.5), x + 0.5 - (place[0] + place[2]) ) : -2.0;
+            const double out_y = bars_y ? max( place[1] - (y + 0.5), y + 0.5 - (place[1] + place[3]) ) : -2.0;
+            const double out = max( out_x, out_y );
+            const double s = min( max( u - 0.5, 0.0 ), extent->width - 1.0 ), t = min( max( v - 0.5, 0.0 ), extent->height - 1.0 );
+            const unsigned int left = s, top = t, right = min( left + 1, extent->width - 1 ),
+                               bottom = min( top + 1, extent->height - 1 );
+
+            if (out > 1.0) *lit += shot[0] || shot[1] || shot[2];
+            if (out > -1.0) continue;
+            *dark += shot[0] < 12 && shot[1] < 12 && shot[2] < 12;
+            inside++;
+            before = sum;
+            for (c = 0; c < 3; c++)
+            {
+                const unsigned char *above = picture + 4 * top * extent->width + c, *below = picture + 4 * bottom * extent->width + c;
+
+                sum += fabs( shot[c] - ((above[4 * left] * (1.0 - (s - left)) + above[4 * right] * (s - left)) * (1.0 - (t - top)) +
+                                        (below[4 * left] * (1.0 - (s - left)) + below[4 * right] * (s - left)) * (t - top)) );
+            }
+            if ((!bars_x && (!x || x == SCREEN_WIDTH - 1)) || (!bars_y && (!y || y == SCREEN_HEIGHT - 1)))
+            {
+                edges++;
+                *edge += sum - before;
+            }
+        }
+    if (edges) *edge /= 3.0 * edges;
+    return inside ? sum / (3.0 * inside) : 255.0;
+}
+
+/* A picture of another shape is where the setting has it, with frame
+ * generation and without; and a finger finds it there. */
+static void test_place( void )
+{
+    static const struct
+    {
+        uint32_t width, height;         /* the window */
+        int render_width, render_height;        /* what it is drawn at, where that is another size */
+        int picture, upscaling;
+        int left, top, shown_width, shown_height;
+        const char *how, *what;
+    } cases[] =
+    {
+        { 320, 240, 0, 0, PICTURE_WHOLE, 0, 80, 0, 480, 360, "whole, bilinear", "4:3" },
+        { 320, 240, 0, 0, PICTURE_WHOLE, 1, 80, 0, 480, 360, "whole, FSR 1.0", "4:3, FSR" },
+        { 320, 240, 0, 0, PICTURE_STRETCHED, 0, 0, 0, 640, 360, "stretched, bilinear", "4:3 stretched" },
+        { 320, 240, 0, 0, PICTURE_STRETCHED, 1, 0, 0, 640, 360, "stretched, FSR 1.0", "4:3 stretched, FSR" },
+        { 320, 240, 0, 0, PICTURE_EDGES, 0, 0, -60, 640, 480, "edges cropped, bilinear", "4:3 cropped" },
+        { 320, 240, 0, 0, PICTURE_EDGES, 1, 0, -60, 640, 480, "edges cropped, FSR 1.0", "4:3 cropped, FSR" },
+        { 320, 240, 0, 0, PICTURE_OWN_SIZE, 0, 160, 60, 320, 240, "its own size, bilinear", "4:3, its own size" },
+        { 300, 170, 0, 0, PICTURE_STRETCHED, 2, 20, 10, 600, 340, "whole, whole steps", "whole pixels" },
+        { 512, 384, 0, 0, PICTURE_STRETCHED, 1, 0, 0, 640, 360, "stretched, FSR 1.0", "wider and a little less high" },
+        { 480, 480, 0, 0, PICTURE_STRETCHED, 1, 0, 0, 640, 360, "stretched, bilinear", "wider and much less high" },
+        { 800, 400, 0, 0, PICTURE_EDGES, 1, -40, 0, 720, 360, "edges cropped, bilinear", "larger than the screen" },
+        { 640, 480, 320, 240, PICTURE_OWN_SIZE, 1, 0, -60, 640, 480, "its own size, FSR 1.0", "drawn smaller, its own size" },
+        { 640, 480, 320, 240, PICTURE_WHOLE, 2, 160, 60, 320, 240, "whole, whole steps", "drawn smaller, whole pixels" },
+    };
+    static const signed char moves[][4] = { { -2 }, { 2 }, { 0, -2 }, { 0, 2 }, { 0, 0, -3 }, { 0, 0, 3 }, { 0, 0, 0, -3 }, { 0, 0, 0, 3 } };
+    unsigned char *picture = malloc( 4 * 800 * 480 );
+    unsigned int c, i, k, with, lit, dark, better, ignored;
+    double place[4], moved[4], off, off_moved, near_off, edge, none;
+    const unsigned char *shot;
+    struct program p;
+    char line[64];
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+        for (with = 0; with < 2; with++)
+        {
+            wine_nx_picture_mode = cases[c].picture;
+            wine_nx_render_width = cases[c].render_width;
+            wine_nx_render_height = cases[c].render_height;
+            nx_upscaling_mode = cases[c].upscaling;
+            wine_nx_framegen_configure( with ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+            program_open( &p, cases[c].render_width ? cases[c].render_width : cases[c].width,
+                          cases[c].render_height ? cases[c].render_height : cases[c].height, VK_FORMAT_B8G8R8A8_UNORM );
+            window_width = cases[c].width;
+            window_height = cases[c].height;
+            p.shift = 100.0;
+            program_swapchain( &p, 0 );
+            snprintf( line, sizeof(line), "over %dx%d of the %ux%u screen, from %d,%d: ", cases[c].shown_width,
+                      cases[c].shown_height, SCREEN_WIDTH, SCREEN_HEIGHT, cases[c].left, cases[c].top );
+            expect( logged( line ) && logged( cases[c].how ), "%s: %s%s", cases[c].what, line, cases[c].how );
+            for (i = 0; i < (with ? 8 : 4); i++) program_frame( &p, 0.0 );
+            record_shots( 1 );
+            for (i = 0; i < 4 || shots() < 5; i++) program_frame( &p, 0.0 );
+            record_shots( 0 );
+            shot = screen.shots[screen.shot_count - 1].pixels;
+            scene_draw( &p.extent, p.shift, picture );
+
+            window_place( place );
+            for (i = 0; i < 4; i++)
+                if (fabs( place[i] - (&cases[c].left)[i] ) > 0.5) break;
+            expect( i == 4, "%s: a finger finds it over %.1fx%.1f, from %.1f,%.1f", cases[c].what, place[2], place[3], place[0], place[1] );
+            off = apart_from_place( shot, picture, &p.extent, place, &edge, &lit, &dark );
+            near_off = 255.0;
+            for (k = better = 0; k < ARRAY_SIZE(moves); k++)
+            {
+                for (i = 0; i < 4; i++) moved[i] = place[i] + moves[k][i];
+                off_moved = apart_from_place( shot, picture, &p.extent, moved, &none, &ignored, &ignored );
+                better += off_moved < off * 1.15;
+                near_off = min( near_off, off_moved );
+            }
+            expect( off < 4.0 && !better && edge < 4.0 && !lit && !dark, "%s%s: it is shown there: %.2f of 255 off, %.2f and more a "
+                    "little beside, %.2f at the screen's edges; %u lit in the bars, %u dark in it", cases[c].what,
+                    with ? ", frame generation" : "", off, near_off, edge, lit, dark );
+            program_close( &p, 0 );
+            expect( told.picture == NX_VULKAN_NONE, "%s: and gone with its swapchain", cases[c].what );
+        }
+    wine_nx_picture_mode = nx_upscaling_mode = wine_nx_render_width = wine_nx_render_height = 0;
+    free( picture );
 }
 
 /* What goes over the frames: the keyboard, a see-through one, the magnifier. */
@@ -2886,7 +3044,8 @@ int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*test)( void ); int alone; } tests[] =
     {
-        { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "over", test_over },
+        { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
+        { "over", test_over },
         { "counter", test_counter }, { "displaced", test_displaced }, { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },
         { "end", test_end, 1 }, { "zink-end", test_zink_end, 1 }, { "nvc0-end", test_nvc0_end, 1 },

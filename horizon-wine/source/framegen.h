@@ -82,7 +82,7 @@ struct wine_nx_framegen_info
     float scale_push[8];        /* their push constants */
     int scale_linear;           /* the picture is read as sRGB, as light */
     int scale_nearest;          /* and its nearest pixel, */
-    int scale_border;           /* with black round it */
+    int scale_border[2];        /* with black at its sides; above and below */
     /* The screen: when it last refreshed and how far apart its refreshes are,
      * in milliseconds of wine_nx_framegen_now; 0 when that cannot be had. */
     int (*clock)( void *context, double *vsync, double *period );

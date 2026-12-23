@@ -92,6 +92,10 @@ extern void wine_nx_loupe_drawable_add( int delta );
 #ifdef WINE_NX_MESA_SWITCH
 #include "../../horizon-wine/source/framegen.h"
 #endif
+#ifdef __SWITCH__
+#include "../../horizon-wine/source/picture_place.h"
+extern int wine_nx_picture_mode __attribute__((weak));  /* runtime.c: one of enum picture_mode */
+#endif
 
 /* The Upscaling setting a scaled swapchain is made with: 0 bilinear, 1 FSR 1.0
  * (EASU then RCAS, tools/fshack_*.comp), 2 whole-pixel steps with nearest
@@ -340,6 +344,17 @@ static const char *debugstr_vkextent2d( const VkExtent2D *ext )
     return wine_dbg_sprintf( "(%d,%d)", (int)ext->width, (int)ext->height );
 }
 
+#ifdef __SWITCH__
+/* Where the screen shows a swapchain's picture of another size than its own,
+ * and how the blit draws it there (nx_place_picture). */
+struct nx_picture
+{
+    float left, top, width, height;     /* in the screen's pixels, past its edges where the picture is cropped */
+    BOOL whole_steps;                   /* enlarged by a whole number, from the nearest pixel */
+    BOOL bars[2];                       /* black at its sides; above and below */
+};
+#endif
+
 struct swapchain
 {
     struct vulkan_swapchain obj;
@@ -355,6 +370,7 @@ struct swapchain
     uint64_t nx_acquired;
     BOOL nx_loupe_usable;
     struct nx_loupe_overlay *nx_loupe;
+    struct nx_picture nx_picture;
 #endif
 #ifdef WINE_NX_MESA_SWITCH
     uint64_t nx_last_present;
@@ -2813,41 +2829,87 @@ struct fs_hack_constants
 
 #include "fshack_fsr_spv.h"
 
-static void get_fs_hack_constants( const VkExtent2D *extents, const VkExtent2D *host_extents, BOOL fsr,
-                                   struct fs_hack_constants *constants )
-{
 #ifdef __SWITCH__
-    /* Keep the aspect ratio: the image is centred, and the sampler's black
-     * border fills the bars. texcoord = (id + 0.5 - offset) / extents.
-     * Integer scaling takes the largest whole multiple that fits, and FSR
-     * a rectangle of whole pixels, both on whole-pixel bars. */
-    float scale = min( (float)host_extents->width / extents->width, (float)host_extents->height / extents->height );
-    float width, height;
+/* Places the picture of a swapchain on the screen, and picks what enlarges it. */
+static void nx_place_picture( struct swapchain *swapchain )
+{
+    static const char *const names[] = { "whole", "edges cropped", "stretched", "its own size" };
+    const VkExtent2D *extents = &swapchain->extents, *screen = &swapchain->nx_extent;
+    const BOOL scaled = extents->width != screen->width || extents->height != screen->height;
+    struct nx_picture *picture = &swapchain->nx_picture;
+    double width = extents->width, height = extents->height;
+    int mode = (&wine_nx_picture_mode) ? wine_nx_picture_mode : PICTURE_WHOLE;
+    BOOL whole_steps = nx_upscaling_mode != 1 && fs_hack_is_integer();
+    struct picture_scale scale;
+    RECT window;
 
-    if (!fsr && fs_hack_is_integer() && scale >= 1.0f) scale = floorf( scale );
-    width = extents->width * scale;
-    height = extents->height * scale;
-    if (fsr || fs_hack_is_integer())
+    if (mode < PICTURE_WHOLE || mode > PICTURE_OWN_SIZE) mode = PICTURE_WHOLE;
+    if (!swapchain->surface)
     {
-        width = min( floorf( width + 0.5f ), host_extents->width );
-        height = min( floorf( height + 0.5f ), host_extents->height );
-        constants->offset[0] = floorf( (host_extents->width - width) / 2 );
-        constants->offset[1] = floorf( (host_extents->height - height) / 2 );
+        /* OpenGL's frames (winnx_gl_present.h) have another size than the
+         * screen's with display mode emulation off only: stretched over it, as
+         * the console does without frame generation (winnx_opengl.c,
+         * nx_screen_fit). */
+        mode = PICTURE_STRETCHED;
+        whole_steps = FALSE;
+    }
+    else if ((!whole_steps || mode == PICTURE_OWN_SIZE) &&
+             get_surface_rect( swapchain->surface->hwnd, &window, NtUserGetDpiForWindow( swapchain->surface->hwnd ) ) &&
+             extents_equals( extents, &window ))
+    {
+        /* The place is the window's. Under a render resolution its picture is
+         * drawn smaller, and in the window's shape but for the rounding to
+         * whole pixels. */
+        width = window.right;
+        height = window.bottom;
+    }
+    scale = picture_scale( mode, whole_steps, width, height, screen->width, screen->height );
+    width = width * scale.num_x / scale.den_x;
+    height = height * scale.num_y / scale.den_y;
+    swapchain->fsr = scaled && nx_upscaling_mode == 1 &&
+                     picture_is_for_easu( extents->width, extents->height, width, height );
+    /* FSR draws whole pixels, and a pixel's edges stay where they are enlarged
+     * by a whole number, or not at all. */
+    if (swapchain->fsr || whole_steps || mode == PICTURE_OWN_SIZE)
+    {
+        width = floor( width + 0.5 );
+        height = floor( height + 0.5 );
+        picture->left = floor( (screen->width - width) / 2 );
+        picture->top = floor( (screen->height - height) / 2 );
     }
     else
     {
-        constants->offset[0] = (host_extents->width - width) / 2;
-        constants->offset[1] = (host_extents->height - height) / 2;
+        picture->left = (screen->width - width) / 2;
+        picture->top = (screen->height - height) / 2;
     }
-    if (!fsr)
-    {
-        constants->offset[0] -= 0.5f;
-        constants->offset[1] -= 0.5f;
-    }
-    constants->extents[0] = width;
-    constants->extents[1] = height;
+    picture->width = width;
+    picture->height = height;
+    picture->whole_steps = whole_steps;
+    picture->bars[0] = picture->left >= 0.5f;
+    picture->bars[1] = picture->top >= 0.5f;
+    if (scaled)
+        nx_vk_trace( "[NXVK] a picture of %ux%u is shown over %gx%g of the %ux%u screen, from %g,%g: %s, %s", extents->width,
+                     extents->height, picture->width, picture->height, screen->width, screen->height, picture->left,
+                     picture->top, whole_steps && mode != PICTURE_OWN_SIZE ? names[PICTURE_WHOLE] : names[mode],
+                     swapchain->fsr ? "FSR 1.0" : whole_steps ? "whole steps" : "bilinear" );
+}
+#endif
+
+static void get_fs_hack_constants( const struct swapchain *swapchain, const VkExtent2D *host_extents,
+                                   struct fs_hack_constants *constants )
+{
+    const VkExtent2D *extents = &swapchain->extents;
+#ifdef __SWITCH__
+    /* The image where nx_place_picture has it; the sampler's black border
+     * fills the bars. texcoord = (id + 0.5 - offset) / extents. */
+    const float centre = swapchain->fsr ? 0 : 0.5f;
+
+    constants->offset[0] = swapchain->nx_picture.left - centre;
+    constants->offset[1] = swapchain->nx_picture.top - centre;
+    constants->extents[0] = swapchain->nx_picture.width;
+    constants->extents[1] = swapchain->nx_picture.height;
 #else
-    if (fsr)
+    if (swapchain->fsr)
     {
         constants->offset[0] = constants->offset[1] = 0;
     }
@@ -2979,6 +3041,12 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
      * the image's edge must see the edge, not black. */
     samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW =
         swapchain->fsr ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+#ifdef __SWITCH__
+    samplerInfo.magFilter = samplerInfo.minFilter = swapchain->nx_picture.whole_steps ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    /* Nor does an edge of the picture darken where the screen ends with it. */
+    if (!swapchain->nx_picture.bars[0]) samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (!swapchain->nx_picture.bars[1]) samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+#endif
     samplerInfo.anisotropyEnable = VK_FALSE;
     samplerInfo.maxAnisotropy = 1;
     samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
@@ -3398,9 +3466,24 @@ static BOOL swapchain_fshack_changed( struct swapchain *swapchain, struct surfac
 extern void wine_nx_vk_swapchain_made(void) __attribute__((weak));
 extern void wine_nx_vk_swapchain_gone(void) __attribute__((weak));
 
+static LONG nx_screen_swapchains;       /* the program's with the screen, one at most but for a moment */
+
+static void nx_swapchain_made(void)
+{
+    InterlockedIncrement( &nx_screen_swapchains );
+    if (wine_nx_vk_swapchain_made) wine_nx_vk_swapchain_made();
+}
+
 static void nx_swapchain_gone(void)
 {
     if (wine_nx_vk_swapchain_gone) wine_nx_vk_swapchain_gone();
+    if (!InterlockedDecrement( &nx_screen_swapchains )) nx_vulkan_shows( NX_VULKAN_NONE, 0, 0 );
+}
+
+/* The pointer goes where the picture is. */
+static void nx_swapchain_shows( const struct nx_picture *picture )
+{
+    nx_vulkan_shows( picture->whole_steps ? NX_VULKAN_WHOLE_STEPS : NX_VULKAN_BY_SETTING, picture->width, picture->height );
 }
 
 static BOOL nx_swapchain_displaced( const struct swapchain *swapchain )
@@ -3484,14 +3567,13 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
                                    const VkSwapchainCreateInfoKHR *create_info, BOOL vsync, const VkImage *pictures,
                                    uint32_t picture_count )
 {
-    const VkExtent2D *extents = &create_info->imageExtent, *screen = &swapchain->nx_extent;
-    const BOOL fsr = nx_upscaling_mode == 1 && screen->width >= extents->width && screen->height >= extents->height;
+    const BOOL fsr = swapchain->fsr;
     struct wine_nx_framegen_info info = {0};
     struct fs_hack_constants constants;
     VkResult res;
 
     C_ASSERT( sizeof(constants) == sizeof(info.scale_push) );
-    get_fs_hack_constants( extents, screen, fsr, &constants );
+    get_fs_hack_constants( swapchain, &swapchain->nx_extent, &constants );
     memcpy( info.scale_push, &constants, sizeof(constants) );
     /* As init_blit_images and create_descriptor_set have it for the blit: it
      * reads light from a view in sRGB, the FSR passes what is stored. */
@@ -3500,11 +3582,12 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
     info.scale_code[1] = fsr ? rcas_comp_spv : NULL;
     info.scale_size[1] = fsr ? sizeof(rcas_comp_spv) : 0;
     info.scale_linear = !fsr;
-    info.scale_nearest = !fsr && fs_hack_is_integer();
-    info.scale_border = !fsr;
+    info.scale_nearest = swapchain->nx_picture.whole_steps;
+    info.scale_border[0] = !fsr && swapchain->nx_picture.bars[0];
+    info.scale_border[1] = !fsr && swapchain->nx_picture.bars[1];
     info.swapchain = swapchain->obj.host.swapchain;
-    info.screen = *screen;
-    info.extent = *extents;
+    info.screen = swapchain->nx_extent;
+    info.extent = swapchain->extents;
     info.format = create_info->imageFormat;
     info.usage = create_info->imageUsage;
     if (create_info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
@@ -3742,7 +3825,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 #if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
     {
         extern void wine_nx_vk_take_window(void) __attribute__((weak));
-        if (wine_nx_vk_swapchain_made) wine_nx_vk_swapchain_made();
+        nx_swapchain_made();
         if (wine_nx_vk_take_window) wine_nx_vk_take_window();
     }
 #endif
@@ -3757,13 +3840,18 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     swapchain->surface = surface;
     swapchain->extents = create_info->imageExtent;
     instance->p_insert_object( instance, &swapchain->obj.obj );
+#ifdef __SWITCH__
+    nx_place_picture( swapchain );
+#endif
 
     if (swapchain->fshack_dpi)
     {
+#ifndef __SWITCH__
         /* EASU is made for enlarging; a game drawing more than the screen
          * holds is scaled down by the blit as before. */
         swapchain->fsr = nx_upscaling_mode == 1 && swapchain->host_extents.width >= swapchain->extents.width &&
                          swapchain->host_extents.height >= swapchain->extents.height;
+#endif
         if ((res = init_fs_hack_images( device, swapchain, create_info )))
         {
             ERR( "creating fs hack images failed: %d\n", res );
@@ -3814,6 +3902,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 #ifdef __SWITCH__
     /* Counted once nothing can fail any more; win32u_vkDestroySwapchainKHR takes it back. */
     if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( 1 );
+#ifdef WINE_NX_MESA_SWITCH
+    nx_swapchain_shows( &swapchain->nx_picture );
+#endif
 #endif
     *ret = swapchain->obj.client.swapchain;
     return VK_SUCCESS;
@@ -4107,7 +4198,7 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
     device->p_vkCmdBindDescriptorSets( hack->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        swapchain->pipeline_layout, 0, 1, &hack->descriptor_set, 0, NULL );
 
-    get_fs_hack_constants( &swapchain->extents, &swapchain->host_extents, swapchain->fsr, &constants );
+    get_fs_hack_constants( swapchain, &swapchain->host_extents, &constants );
     device->p_vkCmdPushConstants( hack->cmd, swapchain->pipeline_layout,
                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants );
 

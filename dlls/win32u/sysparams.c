@@ -177,7 +177,8 @@ UINT64 thunk_lock_callback = 0;
 #ifdef __SWITCH__
 /* horizon-wine/source/runtime.c, cleared by switch/wine/no-display-devices.txt */
 extern int wine_nx_display_devices __attribute__((weak));
-/* horizon-wine/source/runtime.c: 0=whole, 1=edges, 2=stretched, 3=own-size */
+/* horizon-wine/source/runtime.c: one of enum picture_mode */
+#include "../../horizon-wine/source/picture_place.h"
 extern int wine_nx_picture_mode __attribute__((weak));
 /* horizon-wine/source/runtime.c: 0 when mode-emulation is off for the program */
 extern int wine_nx_emulate_modeset __attribute__((weak));
@@ -2374,46 +2375,43 @@ static BOOL is_monitor_primary( struct monitor *monitor )
     return !!(source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
 }
 
+#ifdef __SWITCH__
+/* What the program's Vulkan shows (nx_vulkan_shows); display_lock must be held */
+static struct
+{
+    enum nx_vulkan_picture picture;
+    UINT width, height;
+} nx_vulkan;
+#endif
+
 /* display_lock must be held */
 static void source_virt_to_raw_ratios( struct source *source, UINT *num_x, UINT *den_x, UINT *num_y, UINT *den_y )
 {
     UINT phys_w = source->physical.dmPelsWidth, phys_h = source->physical.dmPelsHeight;
     UINT cur_w = source->current.dmPelsWidth, cur_h = source->current.dmPelsHeight;
 #ifdef __SWITCH__
-    int mode = (&wine_nx_picture_mode) ? wine_nx_picture_mode : 0;
+    int mode = (&wine_nx_picture_mode) ? wine_nx_picture_mode : PICTURE_WHOLE;
+    struct picture_scale scale;
 
-    /* With display mode emulation off the screen's surface takes the mode's
-     * size and the console stretches it over the screen
-     * (winnx_opengl.c, nx_screen_fit): a finger's points follow. */
-    if (!emulate_modeset && mode != 3) mode = 2;
-    if (mode == 3)
+    if (nx_vulkan.picture == NX_VULKAN_WHOLE_STEPS && mode != PICTURE_OWN_SIZE)
     {
-        *num_x = *den_x = *num_y = *den_y = 1;
-        return;
-    }
-    if (mode == 2)
-    {
-        *num_x = phys_w;
+        *num_x = nx_vulkan.width;
         *den_x = cur_w;
-        *num_y = phys_h;
+        *num_y = nx_vulkan.height;
         *den_y = cur_h;
         return;
     }
-    if (mode == 1)
-    {
-        if ((UINT64)phys_w * cur_h >= (UINT64)phys_h * cur_w)
-        {
-            *num_x = *num_y = phys_w;
-            *den_x = *den_y = cur_w;
-        }
-        else
-        {
-            *num_x = *num_y = phys_h;
-            *den_x = *den_y = cur_h;
-        }
-        return;
-    }
-#endif
+    /* With display mode emulation off the screen's OpenGL surface takes the
+     * mode's size and the console stretches it over the screen
+     * (winnx_opengl.c, nx_screen_fit): a finger's points follow. Vulkan's
+     * pictures go by the setting all the same (vulkan.c, nx_place_picture). */
+    if (!emulate_modeset && nx_vulkan.picture == NX_VULKAN_NONE && mode != PICTURE_OWN_SIZE) mode = PICTURE_STRETCHED;
+    scale = picture_scale( mode, 0, cur_w, cur_h, phys_w, phys_h );
+    *num_x = scale.num_x;
+    *den_x = scale.den_x;
+    *num_y = scale.num_y;
+    *den_y = scale.den_y;
+#else
     *num_x = *den_x = *num_y = *den_y = 1;
     if ((UINT64)phys_w * cur_h <= (UINT64)phys_h * cur_w)
     {
@@ -2425,6 +2423,7 @@ static void source_virt_to_raw_ratios( struct source *source, UINT *num_x, UINT 
         *num_x = *num_y = phys_h;
         *den_x = *den_y = cur_h;
     }
+#endif
 }
 
 /* display_lock must be held */
@@ -4678,6 +4677,37 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
 }
 
 #ifdef __SWITCH__
+/* The program's Vulkan shows a picture, or none any more (vulkan.c). Mostly it
+ * is where the windows and OpenGL's are; where it is not, the server learns the
+ * new place, and what holds the pointer moves along. */
+void nx_vulkan_shows( enum nx_vulkan_picture picture, UINT width, UINT height )
+{
+    const int mode = (&wine_nx_picture_mode) ? wine_nx_picture_mode : PICTURE_WHOLE;
+    BOOL moves = FALSE, held;
+    RECT clip;
+
+    if (picture != NX_VULKAN_WHOLE_STEPS) width = height = 0;
+    pthread_mutex_lock( &display_lock );
+    if (nx_vulkan.picture != picture || nx_vulkan.width != width || nx_vulkan.height != height)
+    {
+        moves = mode != PICTURE_OWN_SIZE &&
+                (nx_vulkan.picture == NX_VULKAN_WHOLE_STEPS || picture == NX_VULKAN_WHOLE_STEPS ||
+                 (!emulate_modeset && mode != PICTURE_STRETCHED));
+        if (!moves) nx_vulkan.picture = picture;
+    }
+    pthread_mutex_unlock( &display_lock );
+    if (!moves) return;
+
+    held = NtUserGetClipCursor( &clip );
+    if (!lock_display_devices( FALSE )) return;
+    nx_vulkan.picture = picture;
+    nx_vulkan.width = width;
+    nx_vulkan.height = height;
+    set_winstation_monitors( TRUE );
+    unlock_display_devices();
+    if (held) NtUserClipCursor( &clip );
+}
+
 LONG wine_nx_fit_screen( UINT width, UINT height )
 {
     DEVMODEW mode = {.dmSize = sizeof(DEVMODEW)};
