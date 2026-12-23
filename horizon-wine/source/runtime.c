@@ -843,8 +843,10 @@ int wine_nx_display_devices = 1;
 
 /* How a program that asked for a display mode of its own fills the console's
  * screen. Read by win32u's mapping (source_virt_to_raw_ratios in
- * dlls/win32u/sysparams.c), which is at once what the screen shows and where a
- * finger's points land: 0 the whole picture with black bars round it, 1 the
+ * dlls/win32u/sysparams.c), which is at once what the screen shows of an
+ * OpenGL program and where a finger's points land, and by nx_place_picture in
+ * dlls/win32u/vulkan.c for a Vulkan or Direct3D one's picture
+ * (picture_place.h): 0 the whole picture with black bars round it, 1 the
  * picture filling the screen with its edges cropped, 2 stretched to it, 3 at
  * its own size in the middle. The launcher's "Picture of another mode" setting
  * owns it; picture-mode: "whole", "edges", "stretched" or "own-size" in
