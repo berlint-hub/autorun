@@ -86,12 +86,14 @@ setup = winnx[winnx.index('static void nx_osk_draw( struct opengl_drawable *base
 setup = setup[:setup.index('\n}\n')]
 assert 'extern void horizon_egl_next_swap_hook( void (*hook)(void *), void *data ) __attribute__((weak));' in winnx
 assert re.search(r'if \(horizon_egl_next_swap_hook\)\s*\{[^}]*horizon_egl_next_swap_hook\( nx_osk_draw_hook, slot \);\s*'
-                 r'nx_framegen_frame = framegen;\s*return;\s*\}\s*nx_osk_draw_gl\( &target \);', setup)
+                 r'if \(framegen\) nx_framegen_frame = framegen;\s*return;\s*\}\s*nx_osk_draw_gl\( &target \);', setup)
 assert 'p_glGet' not in setup and 'p_glIsEnabled' not in setup
 assert 'static void nx_osk_draw_hook( void *data )\n{\n    nx_osk_draw_gl( data );\n}' in winnx
 draw = winnx[winnx.index('static void nx_osk_draw_gl( const struct nx_osk_target *target )\n{'):]
 draw = draw[:draw.index('\n}\n')]
-assert 'BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;' in draw
+# Not over a frame Vulkan's frame generation is to show: that draws it over
+# each picture of its own (winnx_gl_present.h, tests/vulkan_framegen.c).
+assert 'BOOL fps_on = !paced && &wine_nx_fps_counter && wine_nx_fps_counter;' in draw
 assert draw.count('if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;') == 2
 assert ('if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && '
         '!framegen)\n        return;') in setup

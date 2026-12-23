@@ -394,12 +394,85 @@ over the frame at its swap` says which passes run, from what size to what.
 `tests/gl_postfx.c` runs the passes over Mesa's llvmpipe on the host.
 
 A game's Frame generation setting (`gl-framegen`, also in Carafe's menu while
-it runs) has a way for OpenGL and one for Vulkan and Direct3D.
+it runs) makes frames between the game's own and shows them apart from the
+game's present, so any rate below the screen's can be filled in
+(`horizon-wine/source/framegen.c`). It is the same for Vulkan, for Direct3D over
+DXVK and VKD3D-Proton, and for OpenGL; only where win32u takes the game's frames
+differs, below.
 
-For OpenGL it makes a frame between each two of the game's and
-shows it a refresh ahead of the later one (`horizon-wine/source/gl_framegen.h`,
-called from the same swap hook, after the post-processing and under the
-overlays). Each frame is copied into one of two textures, a pyramid of its
+The device gets one queue more than was asked for, which NVK makes a second
+channel of the GPU's: work on it does not wait behind the game's next frame. The
+game's swapchain has images of frame generation's instead of the screen's, seven
+where the game asks for three. What it presents is worked on by its own queue:
+the marks of what keeps its place on the screen (a speedometer, a map), the
+levels of brightness and slope, and on five levels, coarse to fine, the motion
+of patches of eight texels both ways, from the earlier frame to the later and
+back: each begins with what is known (a level up, the pair before, the
+neighbours, the other direction), is bettered by gradient steps, and has how the
+motion grows across the patch and how it speeds up (what comes nearer goes
+further in the later half). A judge counts the patches that fit nothing and the
+neighbours that disagree: with many of both the pair is a change of scene, and
+nothing is made between its frames. The shaders are in `tools/framegen`,
+compiled into `framegen_spv.h` by `tools/make_framegen_shaders.py`.
+
+A thread of the runtime's wakes a few milliseconds ahead of each refresh, as
+low latency times them, with as much lead as the last pictures needed. It
+chooses the moment of the game's world that refresh is to show
+(`framegen_pace.h`: the frames' times evened by a phase-locked loop, and a clock
+that runs with real time, as far behind as the last frames were late), makes
+the frame for it out of the two round it, or takes one of them, scales it into
+the screen's image with the same shaders as without frame generation, has the
+keyboard, the menu, the cursor and the magnifier drawn over it and presents it.
+`adaptive` does so from 1.15 refreshes a frame on until the game is back at 1.05
+(52 and 57 frames a second at 60 Hz) and shows its own frames as they come
+otherwise; `1` holds the game, at DXVK's present, at OpenGL's swap or its own,
+to every second refresh. The picture is half to one of the game's frames later
+than without. With the DXVK HUD on, a label in the top right corner says the
+game's rate and the one shown.
+
+- **Vulkan and Direct3D** (`dlls/win32u/vulkan.c`): win32u's own swapchains and
+  devices. The queue is only there when the setting was on as the device was
+  made, so a game that started with it off has it from its next start.
+- **OpenGL through Zink** (`dlls/win32u/winnx_gl_present.h`): Zink has a
+  swapchain like any other Vulkan program, but makes it past win32u.
+  mesa-switch's `horizon_zink_set_vulkan` gives it its Vulkan functions from
+  here, and those of devices and swapchains are win32u's. Its device always
+  gets the queue, so the setting can be switched while the game runs: a present
+  answers then that the swapchain does not fit any more, and Zink makes
+  another. The compositor's desktop shares the device; its swapchains go to the
+  screen as they are.
+- **OpenGL through nvc0** (the same file): the game draws in the window's three
+  buffers, which are no swapchain. mesa-switch's EGL asks after each frame
+  whether somebody else wants to show the next (`horizon_egl_set_presenter`);
+  when frame generation does, the surface goes over to seven buffers, depth and
+  stencil kept, and goes back the same way. They are images of an NVK device's as
+  well: the two drivers lay them out alike in the same memory, which is compared
+  (`nvk_switch_get_scanout_layout`) before the first is read, and nvc0's fences
+  become the semaphores the work on a frame waits for. The device is made for the
+  first game that needs it.
+
+An OpenGL frame's anti-aliasing, sharpening and enlarging are still done in the
+swap's hook, before frame generation gets it; the overlays go over every picture
+shown instead of into the game's.
+
+What it cannot do goes without it: a device with no queue that both draws and
+computes, a swapchain of another kind of format or smaller than 320x200, a game
+that waits for its presents (present wait) or presents two swapchains at once.
+An error from Vulkan ends it for the swapchain, which the game is told is out of
+date and makes again, and after three of them for the device. LSFG-VK, when it is
+on, goes before it for Vulkan and Direct3D. `[FRAMEGEN]` lines say all this, and
+every ten seconds how many frames came and were shown, how many of them were
+made, held or late, how far behind the picture is, what the GPU takes for a frame
+and a picture, and how far a made frame is from the two round it.
+`tests/framegen_pace.c` holds the pacing, `tests/framegen.c` the module over
+Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
+with it, with Khronos' validation, between a program that calls it as DXVK, Zink
+or nvc0's EGL does and a driver made to look like the console's.
+
+An OpenGL game whose frames cannot go that way gets OpenGL's own, older frame
+generation, which makes a frame between each two of the game's and shows it a
+refresh ahead of the later one (`horizon-wine/source/gl_framegen.h`, called from
+the same swap hook, after the post-processing and under the overlays). Each frame is copied into one of two textures, a pyramid of its
 colour made from a quarter of its size to a thirty-second, and the motion
 looked for on the moment halfway, coarse to fine: bilateral block matching,
 the earlier frame at p - v/2 against the later at p + v/2, full searches at
@@ -412,8 +485,8 @@ or none, whichever ends match, and the plain mean of the two frames where
 none does; a change of scene gives the plain mean throughout. The hook draws
 the overlays over the frame made, presents it with mesa-switch's
 `horizon_egl_present_from_hook` (a present from inside the swap), blits the game's frame back into
-the new back buffer and draws the overlays again. The setting has two modes.
-`1` (2x, locked) makes a frame for every game frame: the swap interval is then
+the new back buffer and draws the overlays again. There, `1` (2x, locked)
+makes a frame for every game frame: the swap interval is then
 1 whatever VSync says, each game frame takes two refreshes (a game runs at
 most at half the screen's rate; FPSLocker's 30 is kept without waiting, a
 lower target by waiting), and the frame rate label reads `30/60 FPS`. Low
@@ -430,53 +503,6 @@ screen's rate with a frame made between each two. A rate between the two
 cannot be filled in, since the frame is made and shown inside the game's swap. `tests/gl_framegen.c` runs the passes over llvmpipe against the
 scene cut halfway, for turns, a still display and crosshair, moving things
 and a change of scene.
-
-For Vulkan, and so for Direct3D over DXVK and VKD3D-Proton, the frames are made
-and shown apart from the game's present (`horizon-wine/source/framegen.c`,
-called from win32u's swapchains in `dlls/win32u/vulkan.c`), so any rate below
-the screen's can be filled in. (OpenGL through Zink presents past win32u, and
-keeps OpenGL's way.) A device made while the setting is on gets one queue more
-than the game asked for, which NVK makes a second channel of the GPU's: work on
-it does not wait behind the game's next frame. The game's swapchain has images
-of frame generation's instead of the screen's, seven where the game asks for
-three. What it presents is worked on by its own queue: the marks of what keeps
-its place on the screen (a speedometer, a map), the levels of brightness and
-slope, and on five levels, coarse to fine, the motion of patches of eight
-texels both ways, from the earlier frame to the later and back: each begins
-with what is known (a level up, the pair before, the neighbours, the other
-direction), is bettered by gradient steps, and has how the motion grows across
-the patch and how it speeds up (what comes nearer goes further in the later
-half). A judge counts the patches that fit nothing and the neighbours that
-disagree: with many of both the pair is a change of scene, and nothing is made
-between its frames. The shaders are in `tools/framegen`, compiled into
-`framegen_spv.h` by `tools/make_framegen_shaders.py`.
-
-A thread of the runtime's wakes a few milliseconds ahead of each refresh, as
-low latency times them, with as much lead as the last pictures needed. It
-chooses the moment of the game's world that refresh is to show
-(`framegen_pace.h`: the frames' times evened by a phase-locked loop, and a clock
-that runs with real time, as far behind as the last frames were late), makes
-the frame for it out of the two round it, or takes one of them, scales it into
-the screen's image with the same shaders as without frame generation, has the
-keyboard, the menu and the magnifier drawn over it and presents it. `adaptive`
-does so from 1.25 refreshes a frame on until the game is back at 1.1 (48 and 55
-frames a second at 60 Hz) and shows its own frames as they come otherwise; `1`
-holds the game, at DXVK's present or its own, to every second refresh. The
-picture is half to one of the game's frames later than without. With the DXVK
-HUD on, a label in the top right corner says the game's rate and the one shown.
-
-What it cannot do goes without it: a device with no queue that both draws and
-computes, a swapchain of another kind of format or smaller than 320x200, a game
-that waits for its presents (present wait) or presents two swapchains at once.
-An error from Vulkan ends it for the swapchain, which the game is told is out of
-date and makes again, and after three of them for the device. LSFG-VK, when it is
-on, goes before it. `[FRAMEGEN]` lines say all this, and every ten seconds how
-many frames came and were shown, how many of them were made, held or late, how
-far behind the picture is, what the GPU takes for a frame and a picture, and how
-far a made frame is from the two round it. `tests/framegen_pace.c` holds the pacing, `tests/framegen.c` the module over
-Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
-with it, with Khronos' validation, between a program that calls it as DXVK does
-and a driver made to look like the console's.
 
 A game's Render resolution setting forces it to draw fewer pixels whatever its
 own menu says, and FSR 1.0 enlarges them over the screen

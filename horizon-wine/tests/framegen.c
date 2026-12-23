@@ -1,5 +1,5 @@
-/* Host test: frame generation for a Vulkan program (source/framegen.c), all of
- * it, on Mesa's lavapipe. The screen is one in memory: a swapchain of three
+/* Host test: frame generation (source/framegen.c), all of it, below a Vulkan
+ * program on Mesa's lavapipe. The screen is one in memory: a swapchain of three
  * images whose newest is shown at each of its refreshes, a timer's. The
  * program draws a scene that moves sideways. What each refresh showed is read
  * back, and where the scene was in it is measured: a screen that shows every
@@ -289,8 +289,8 @@ static VkResult VKAPI_CALL hook_QueuePresentKHR( VkQueue to, const VkPresentInfo
 
     if (present->swapchainCount != 1 || i > 2 || screen.images[i].state != SCREEN_ACQUIRED)
         expect( 0, "an image presented that was not acquired" );
-    screen.presents++;
     pthread_mutex_lock( &screen.lock );
+    screen.presents++;
     refused = screen.fail_after && !--screen.fail_after ? screen.fail_with : VK_SUCCESS;
     pthread_mutex_unlock( &screen.lock );
     if (refused) return refused;
@@ -1156,7 +1156,7 @@ static void *wait_for_image( void *arg )
     return NULL;
 }
 
-/* The calls one by one, a swapchain in another's place, and the end. */
+/* The calls one by one, a swapchain in another's place, and what Vulkan refuses. */
 static void test_calls( void )
 {
     struct wine_nx_framegen_device *dev;
@@ -1215,7 +1215,10 @@ static void test_calls( void )
     CHECK( real.WaitForFences( device, 1, &fence, VK_TRUE, 1000000000ull ) );
     wine_nx_framegen_destroy( fg );
     CHECK( program_run( &p, next, &how, 12 ) );
-    expect( screen.presents > 10, "%u pictures from the one after it", screen.presents );
+    pthread_mutex_lock( &screen.lock );
+    count = screen.presents;
+    pthread_mutex_unlock( &screen.lock );
+    expect( count > 10, "%u pictures from the one after it", count );
 
     /* The screen refuses: the program is told, and its fence still signalled. */
     pthread_mutex_lock( &screen.lock );
@@ -1252,26 +1255,81 @@ static void test_calls( void )
     expect( res == VK_ERROR_FEATURE_NOT_PRESENT && !fg, "not again then: %d", res );
     wine_nx_framegen_device_destroy( dev );
 
-    /* The end: the threads end though one that is gone holds the lock. */
+    /* A device goes with its swapchain still there. */
     program_open( &p );
     dev = fg_device();
     info = fg_info();
     fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
     CHECK( program_run( &p, fg, &how, 6 ) );
-    pthread_mutex_lock( &fg->lock );
-    begun = wine_nx_framegen_now();
-    wine_nx_framegen_stop();
-    begun = wine_nx_framegen_now() - begun;
-    expect( fg->ended && !fg->started && begun < 1000.0, "its thread ends in %.0f ms", begun );
-    pthread_mutex_unlock( &fg->lock );
     program_close( &p );
-    /* and the device goes with its swapchain still there */
+    expect( wine_nx_framegen_active(), "one has the screen" );
     wine_nx_framegen_device_destroy( dev );
-    expect( !live, "none left" );
+    expect( !live && !wine_nx_framegen_active(), "none left" );
     pthread_mutex_lock( &queue_lock );
     CHECK( test.DeviceWaitIdle( device ) );
     pthread_mutex_unlock( &queue_lock );
     for (i = 0; i <= FG_IMAGES; i++) real.DestroySemaphore( device, semaphores[i], NULL );
+    real.DestroyFence( device, fence, NULL );
+    screen_close();
+}
+
+/* The program's end, for good, so the last of the tests: the threads end though
+ * one that is gone holds the locks, and what is called after that, by a thread
+ * of Mesa's or by who takes OpenGL down, waits for none of them. */
+static void test_end( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg, *other;
+    struct program p;
+    struct run how = { .speed = 8.0 };
+    uint32_t image, drawn;
+    VkSemaphore semaphore;
+    double begun, took;
+    VkFence fence;
+    VkResult res;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    fence = fence_make();
+    semaphore = semaphore_make();
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 6 ) );
+    CHECK( wine_nx_framegen_acquire( fg, UINT64_MAX, VK_NULL_HANDLE, fence, &drawn ) );
+    CHECK( real.WaitForFences( device, 1, &fence, VK_TRUE, 1000000000ull ) );
+    CHECK( real.ResetFences( device, 1, &fence ) );
+    expect( wine_nx_framegen_active() && !wine_nx_framegen_stopped(), "it has the screen" );
+    pthread_mutex_lock( &live_lock );
+    pthread_mutex_lock( &fg->lock );
+    begun = wine_nx_framegen_now();
+    wine_nx_framegen_stop();
+    took = wine_nx_framegen_now() - begun;
+    expect( fg->ended && !fg->started && took < 1000.0, "its thread ends in %.0f ms", took );
+    expect( !wine_nx_framegen_active() && wine_nx_framegen_stopped(), "and it is over" );
+
+    begun = wine_nx_framegen_now();
+    res = wine_nx_framegen_acquire( fg, UINT64_MAX, semaphore, VK_NULL_HANDLE, &image );
+    expect( res == VK_ERROR_OUT_OF_DATE_KHR, "no image any more: %d", res );
+    res = wine_nx_framegen_present( fg, queue, drawn, 0, NULL, fence );
+    expect( res == VK_ERROR_OUT_OF_DATE_KHR, "nor a present: %d", res );
+    res = real.WaitForFences( device, 1, &fence, VK_TRUE, 1000000000ull );
+    expect( !res, "whose fence is reached all the same: %d", res );
+    res = wine_nx_framegen_create( dev, &info, &other );
+    expect( res == VK_ERROR_FEATURE_NOT_PRESENT && !other, "nor another swapchain: %d", res );
+    expect( !wine_nx_framegen_turn(), "nor a turn" );
+    wine_nx_framegen_set_vsync( fg, 0 );
+    wine_nx_framegen_release( fg, 1, &drawn );
+    wine_nx_framegen_halt( fg );
+    wine_nx_framegen_destroy( fg );
+    wine_nx_framegen_device_destroy( dev );
+    took = wine_nx_framegen_now() - begun;
+    expect( live == fg && took < 500.0, "what there was stays, and nothing waits: %.0f ms", took );
+    pthread_mutex_unlock( &fg->lock );
+    pthread_mutex_unlock( &live_lock );
+    program_close( &p );
+    real.DestroySemaphore( device, semaphore, NULL );
     real.DestroyFence( device, fence, NULL );
     screen_close();
 }
@@ -1283,6 +1341,9 @@ static VkBool32 VKAPI_CALL complain( VkDebugUtilsMessageSeverityFlagBitsEXT seve
 {
     (void)types; (void)arg;
     if (!(severity & (VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)))
+        return VK_FALSE;
+    /* what the end leaves on a device that goes */
+    if (wine_nx_framegen_stopped() && data->pMessageIdName && strstr( data->pMessageIdName, "VUID-vkDestroyDevice-device-" ))
         return VK_FALSE;
     if (complaints++ < 12) printf( "  WRONG %s: %s\n", testing, data->pMessage );
     fflush( stdout );
@@ -1380,6 +1441,7 @@ int main( int argc, char **argv )
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain },
 #endif
+        { "end", test_end },
     };
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;
     unsigned int i;

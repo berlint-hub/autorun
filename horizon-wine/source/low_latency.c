@@ -9,8 +9,8 @@
  * - The program's thread after each swap of an OpenGL frame to the screen with
  *   a swap interval of 1 (win32u's winnx_opengl.c), which waits there while
  *   the GPU has two frames to do and then for its turn
- *   (wine_nx_low_latency_frame). With OpenGL frame generation the swap goes
- *   to the screen as two frames, the one made ahead first, which the swap's
+ *   (wine_nx_low_latency_frame). With OpenGL's own frame generation the swap
+ *   goes to the screen as two frames, the one made ahead first, which the swap's
  *   hook says (wine_nx_low_latency_made): that one is the frame's for the
  *   turns, the program's own after it only counted, and the turns are two
  *   refreshes apart (low_latency_stride).
@@ -28,11 +28,12 @@
  * (carafe_diag.c): how many were queued behind another, which is what low
  * latency takes away.
  *
- * Frame generation for Vulkan and Direct3D (framegen.c) has the screen to
- * itself while it is on: it puts a picture into each refresh, from a thread
- * of its own, and says when the program's next frame is to begin. Low latency
- * stands aside then, and only lends it the screen's refreshes
- * (wine_nx_low_latency_refresh) and Direct3D's present to wait at.
+ * Frame generation (framegen.c) has the screen to itself while it is on: it
+ * puts a picture into each refresh, from a thread of its own, and says when
+ * the program's next frame is to begin. Low latency stands aside then, and
+ * only lends it the screen's refreshes (wine_nx_low_latency_refresh) and
+ * Direct3D's present or OpenGL's swap to wait at. OpenGL's own frame
+ * generation, above, is for when an OpenGL program's frames cannot go there.
  */
 #include <stdio.h>
 #include <string.h>
@@ -403,6 +404,13 @@ void wine_nx_low_latency_frame( int interval, int frames )
         /* Direct3D takes the turns at its present: this is wined3d's command
          * stream swapping the frame it handed over. */
         mutexUnlock( &ll_lock );
+        return;
+    }
+    if (wine_nx_framegen_active && wine_nx_framegen_active())
+    {
+        /* As at Direct3D's present below. */
+        ll_pace( handed, 0, 0, 1 );
+        wine_nx_framegen_turn();
         return;
     }
     ll_pace( handed, on, 0, frames );

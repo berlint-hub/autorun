@@ -313,26 +313,26 @@ build chosen in the menu reads it. None of this has been seen on a console yet.
 **Frame generation** in a game's **Frame Generation** options makes frames
 between the game's own, from the motion between them, so that a slower game
 moves as smoothly as the screen can show it. It is Autorun's own, needs no
-other file, and works for OpenGL, Vulkan and Direct3D games. It is off until
-you turn it on:
+other file, and is the same for OpenGL, Vulkan and Direct3D games. It is off
+until you turn it on:
 
 - **Adaptive** makes frames while the game is slower than the screen, below
-  about 48 frames a second. A Vulkan or Direct3D game (DXVK, VKD3D-Proton) at
-  35 is then shown at 60, each refresh of the screen with a picture of its own
-  moment; an OpenGL game is held to 30 and shown at 60. A game that keeps up
-  with the screen is shown as it is.
+  about 52 frames a second. A game at 35 is then shown at 60, each refresh of
+  the screen with a picture of its own moment. A game that keeps up with the
+  screen is shown as it is.
 - **2x, locked (30 to 60)** holds the game to 30 frames a second all the time
   and makes one between each two. It is the most even picture, for a game that
   can always do 30.
 
 The picture is up to one of the game's frames later while frames are made, and
 the GPU works a few milliseconds more for each. With the DXVK HUD on, the
-screen's top right corner shows a Vulkan or Direct3D game's own rate and the
-one shown, `35/60 FPS`; an OpenGL game's counter says the same in the top left.
-The settings menu changes it while the game runs, for a Vulkan or Direct3D game
-if it was on when the game started. `[FRAMEGEN]` lines in the game's log say
-what it did. For Vulkan and Direct3D it has only run on a computer so far, not
-yet on a console.
+screen's top right corner shows the game's own rate and the one shown,
+`35/60 FPS`. The settings menu changes it while the game runs: an OpenGL game at
+once, with either OpenGL driver, a Vulkan or Direct3D game if it was on when the
+game started. `[FRAMEGEN]` lines in the game's log say what it did. It has only
+run on a computer so far, not yet on a console. An OpenGL game whose frames
+cannot go this way (those lines say why) gets the simpler one that OpenGL games
+had before, which holds it to 30 and shows it at 60.
 
 LSFG-VK doubles the frame rate of Vulkan games (DXVK and VKD3D-Proton count) by
 drawing a frame between each two the game draws. It needs Lossless Scaling's
@@ -442,8 +442,8 @@ controls how non-native display modes fill the screen (**Whole**, **Edges
 cropped**, **Stretched**, or **Own size**). **Touch magnifier**, off unless
 turned on, shows the screen around a finger held still, enlarged, with a
 crosshair where the release clicks, for controls smaller than a fingertip; it
-draws on a Vulkan swapchain (DXVK, VKD3D), so a game drawn through OpenGL
-keeps the plain touch.
+draws on a Vulkan swapchain (DXVK, VKD3D), so a game drawn through OpenGL has
+it with frame generation on, and keeps the plain touch otherwise.
 
 **Shortcuts** in the same Controls menu make two buttons together type keys,
 in either input mode: **−** or **+** with another button, eight of them a

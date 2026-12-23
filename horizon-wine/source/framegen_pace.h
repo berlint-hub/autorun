@@ -36,7 +36,8 @@
  *   halfway (framegen_pace_steps).
  * - Making frames is for a game slower than the screen. One that comes near
  *   the screen's rate is shown as it is (framegen_pace_making), which costs
- *   neither the GPU nor the time behind.
+ *   neither the GPU nor the time behind. 50 frames a second are not near 60:
+ *   one refresh in six shows the same picture again, which the eye sees.
  *
  * All times are in milliseconds.
  */
@@ -61,8 +62,8 @@
 #define FRAMEGEN_PACE_HITCH     2.0     /* refreshes behind after a hold: jump, */
 #define FRAMEGEN_PACE_LEFT      0.5     /* to this many */
 #define FRAMEGEN_PACE_NEAR      1.2     /* a real frame this near the moment is shown itself */
-#define FRAMEGEN_PACE_ON        1.25    /* frames are made from this many refreshes a frame on, */
-#define FRAMEGEN_PACE_OFF       1.1     /* until this few */
+#define FRAMEGEN_PACE_ON        1.15    /* frames are made from this many refreshes a frame on, */
+#define FRAMEGEN_PACE_OFF       1.05    /* until this few */
 #define FRAMEGEN_PACE_EVEN      0.012   /* a whole number of refreshes a frame, give or take this part, */
 #define FRAMEGEN_PACE_SETTLED   24      /* for this many frames, */
 #define FRAMEGEN_PACE_HELD      0.02    /* or this part at once, when it is the number the game is held to, */

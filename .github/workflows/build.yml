@@ -239,17 +239,18 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_postfx.c -lEGL -lm -o "$RUNNER_TEMP/gl_postfx"
           "$RUNNER_TEMP/gl_postfx"
 
-      - name: Frame generation for an OpenGL program
+      - name: OpenGL's own frame generation
         # A frame made between two of a program's from the motion between them
-        # (source/gl_framegen.h): turns, a still display and crosshair, moving
-        # things and a change of scene, held against the frame halfway, over
-        # llvmpipe as the post-processing above.
+        # (source/gl_framegen.h), for when its frames cannot go the way below:
+        # turns, a still display and crosshair, moving things and a change of
+        # scene, held against the frame halfway, over llvmpipe as the
+        # post-processing above.
         run: |
           cd horizon-wine
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"
           "$RUNNER_TEMP/gl_framegen"
 
-      - name: Frame generation for a Vulkan program
+      - name: Frame generation
         # All of source/framegen.c on Mesa's lavapipe, with Khronos' validation:
         # a program that draws a moving scene, and a screen in memory whose
         # every refresh is read back and measured. It runs in real time, so a
@@ -267,9 +268,10 @@ jobs:
             test "$try" != 3
           done
           # And win32u's whole vulkan.c with it (tests/vulkan_framegen.c), below
-          # a program that calls it as winevulkan and DXVK do: the screen shows
-          # what it shows without frame generation, whatever goes over the
-          # frames, takes the screen away or cannot be had.
+          # a program that calls it as winevulkan and DXVK do, and as Mesa's two
+          # OpenGL drivers do: the screen shows what it shows without frame
+          # generation, whatever goes over the frames, takes the screen away or
+          # cannot be had.
           for try in 1 2 3; do
             python3 tests/check_vulkan_framegen.py -v && break
             test "$try" != 3

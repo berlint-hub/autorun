@@ -66,8 +66,8 @@ extern void wine_nx_audio_profile_choose(const char* value) __attribute__((weak)
 extern int wine_nx_low_latency __attribute__((weak));
 /* Automatic refresh rate (saltynx.c): read ten times a second. */
 extern int wine_nx_auto_refresh __attribute__((weak));
-/* Frame generation, for OpenGL (winnx_opengl.c), Vulkan and Direct3D
- * (framegen.c): read at each frame. */
+/* Frame generation (framegen.c) for every program, and OpenGL's own for when
+ * its frames cannot go there (winnx_opengl.c): read at each frame. */
 extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_framegen_configure(int mode) __attribute__((weak));
 extern int wine_nx_framegen_active(void) __attribute__((weak));

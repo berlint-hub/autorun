@@ -1,9 +1,10 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
  *
- * Frame generation for a Vulkan or Direct3D program (framegen.c). The program
- * is given pictures of its own to draw in instead of the screen's, and a
- * thread here shows each of the screen's refreshes the moment that is its:
- * one of the program's frames, or one made between two of them.
+ * Frame generation (framegen.c), for a Vulkan or Direct3D program and for an
+ * OpenGL one. The program is given pictures of its own to draw in instead of
+ * the screen's, and a thread here shows each of the screen's refreshes the
+ * moment that is its: one of the program's frames, or one made between two of
+ * them.
  *
  * The Vulkan header comes before this one, win32u's own or Khronos': the types
  * are the same.
@@ -64,6 +65,13 @@ struct wine_nx_framegen_info
     VkImageUsageFlags usage;
     VkImageCreateFlags flags;
     uint32_t images;            /* as many as it asked for */
+    /* Or pictures that are there already, so many of them, and what the three
+     * before this one say is not looked at: another driver's, for OpenGL (dlls/
+     * win32u/winnx_gl_present.h), who knows nothing of layouts. They stay in
+     * the general one, nothing here writes to them, and they are not
+     * destroyed with the rest. */
+    const VkImage *pictures;
+    uint32_t picture_count;
     int vsync;                  /* it is held to the screen's rate even when no frames are made */
     /* How a picture of another size gets into the screen's image (win32u's
      * scalers): one compute shader, or two with an image of the screen's size
@@ -105,9 +113,12 @@ VkResult wine_nx_framegen_acquire( struct wine_nx_framegen *fg, uint64_t timeout
 VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, uint32_t image, uint32_t wait_count,
                                    const VkSemaphore *waits, VkFence fence );
 void wine_nx_framegen_release( struct wine_nx_framegen *fg, uint32_t count, const uint32_t *images );
+/* vsync of the info it was made with is another now. */
+void wine_nx_framegen_set_vsync( struct wine_nx_framegen *fg, int vsync );
 
-/* At Direct3D's present on the program's thread: waits until its next frame's
- * turn, when frames are generated for it. Returns 0 when they are not. */
+/* At Direct3D's present or OpenGL's swap on the program's thread: waits until
+ * its next frame's turn, when frames are generated for it. Returns 0 when they
+ * are not. */
 int wine_nx_framegen_turn( void );
 /* Whether a swapchain goes through here now. */
 int wine_nx_framegen_active( void );
@@ -115,8 +126,13 @@ int wine_nx_framegen_active( void );
 unsigned int wine_nx_framegen_shown( void );
 /* The [FRAMEGEN] line since the last, into line; 0 without anything to say. */
 int wine_nx_framegen_report( char *line, size_t size );
-/* At the program's end, its threads gone: the threads here end. */
+/* At the program's end, its threads gone: the threads here end, and nothing
+ * more is done. What is asked for from then on, by a thread of Mesa's that
+ * still draws or by who takes OpenGL down, waits for nothing a thread of the
+ * program's may have left locked: the calls above answer that the swapchain is
+ * out of date, no other is made, and what there is stays as it is. */
 void wine_nx_framegen_stop( void );
+int wine_nx_framegen_stopped( void );
 
 #ifdef __cplusplus
 }

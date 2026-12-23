@@ -6328,16 +6328,17 @@ static int return_to_launcher( void )
     /* FPSLocker's bridge, a thread of the runtime's too; it puts the panel
      * back to 60 Hz if display sync moved it (saltynx.c). */
     wine_nx_saltynx_stop();
-    wine_nx_compositor_stop();
-    wine_nx_profile_stop();
     {
         /* Frame generation's threads (framegen.c), which show the frames of a
          * swapchain the program left behind; before low latency's, which they
-         * have the screen's refreshes from. */
+         * have the screen's refreshes from, and before the compositor, which
+         * shares Mesa's display with an OpenGL program and takes it down. */
         extern void wine_nx_framegen_stop( void ) __attribute__((weak));
 
         if (&wine_nx_framegen_stop) wine_nx_framegen_stop();
     }
+    wine_nx_compositor_stop();
+    wine_nx_profile_stop();
     {
         /* low_latency.c's two threads and carafe_diag.c's GPU sampler and
          * benchmarks: never closed, their stacks stayed lent to the kernel,

@@ -2,7 +2,9 @@
 """win32u's Vulkan (dlls/win32u/vulkan.c) with frame generation
 (source/framegen.c) behind it, all of both: built for this machine with the
 console's switches and run by tests/vulkan_framegen.c, which makes Mesa's
-lavapipe look like the console's driver and is the program as well.
+lavapipe look like the console's driver and is the program as well: a Vulkan
+one, and Mesa's OpenGL with either of its drivers, Zink and nvc0 (dlls/win32u/
+winnx_gl_present.h).
 
 Usage: check_vulkan_framegen.py [-v] [test...]   what vulkan_framegen.c takes
 WINE_NX_HOST_CC picks the compiler and FRAMEGEN_CFLAGS adds to its flags, for

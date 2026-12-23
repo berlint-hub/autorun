@@ -1,11 +1,14 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
  *
- * Frame generation for a Vulkan or Direct3D program: frames of the moments
- * between two of its own, made on the GPU from the motion between them, and
- * the screen's refreshes shared out among them (framegen_pace.h).
+ * Frame generation: frames of the moments between two of a program's own, made
+ * on the GPU from the motion between them, and the screen's refreshes shared
+ * out among them (framegen_pace.h).
  *
- * The program's swapchain has pictures made here, not the screen's. What it
- * draws goes this way:
+ * A Vulkan program's swapchain, Direct3D's among them (dlls/win32u/vulkan.c),
+ * has pictures made here, not the screen's. An OpenGL program's frames come
+ * the same way: Zink has a swapchain like any other Vulkan program, and nvc0
+ * hands its own pictures over (dlls/win32u/winnx_gl_present.h). What the
+ * program draws goes this way:
  *
  * - vkQueuePresentKHR, on the program's thread and queue: what the picture
  *   shows is compared with the one before it (tools/framegen). How each part
@@ -20,9 +23,9 @@
  *   and the menus drawn over, and presents it. That is on a queue of its own,
  *   a second one of the same family: the GPU takes turns between the two, so
  *   the program's next frame does not hold the picture back.
- * - vkAcquireNextImageKHR: a picture the pacing thread is done with. The
- *   semaphore and the fence are signalled on the second queue, after all that
- *   read the picture there.
+ * - vkAcquireNextImageKHR: a picture the pacing thread is done with, and the
+ *   GPU too: nothing reads it any more. The semaphore and the fence are
+ *   signalled on the second queue.
  *
  * What fits no motion (another scene: the cut's judge counts them) is not
  * mixed: the nearer real frame is shown. A program that comes near the
@@ -54,10 +57,32 @@
 #include "framegen_pace.h"
 #include "framegen_spv.h"
 #include "../../dlls/win32u/winnx_fps.h"
+#include "../../dlls/win32u/winnx_egl_presenter.h"
+
+#ifdef __SWITCH__
+/* What win32u is handed for OpenGL's frames: libnx's types, which it cannot
+ * compare its own with (winnx_gl_present.h). */
+#define FG_SAME(ours, field, theirs, member) \
+    _Static_assert( offsetof(ours, field) == offsetof(theirs, member), "winnx_egl_presenter.h: " #member )
+_Static_assert( sizeof(struct nx_gpu_fences) == sizeof(NvMultiFence) && sizeof(struct nx_gpu_plane) == sizeof(NvSurface) &&
+                sizeof(struct nx_gpu_buffer) == sizeof(NvGraphicBuffer), "winnx_egl_presenter.h: sizes" );
+FG_SAME( struct nx_gpu_fences, fences, NvMultiFence, fences );
+FG_SAME( struct nx_gpu_plane, pitch, NvSurface, pitch );
+FG_SAME( struct nx_gpu_plane, offset, NvSurface, offset );
+FG_SAME( struct nx_gpu_plane, kind, NvSurface, kind );
+FG_SAME( struct nx_gpu_plane, block_height_log2, NvSurface, block_height_log2 );
+FG_SAME( struct nx_gpu_buffer, nvmap_id, NvGraphicBuffer, nvmap_id );
+FG_SAME( struct nx_gpu_buffer, format, NvGraphicBuffer, format );
+FG_SAME( struct nx_gpu_buffer, total_size, NvGraphicBuffer, total_size );
+FG_SAME( struct nx_gpu_buffer, planes, NvGraphicBuffer, planes );
+_Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORMAT_RGBX_8888 == PIXEL_FORMAT_RGBX_8888,
+                "winnx_egl_presenter.h: formats" );
+#endif
 
 #define FG_IMAGES     WINE_NX_FRAMEGEN_IMAGES
 #define FG_LEVELS     5         /* of the search for motion, each half the size of the one before */
 #define FG_FINEST     640.0f    /* the finest is at most this wide, and at most half the picture */
+#define FG_LEAST      5         /* pictures from outside there have to be */
 #define FG_JOBS       3         /* pictures for the screen on their way at once */
 #define FG_SCREEN     8         /* images a screen's swapchain has at most */
 #define FG_WAITING    2         /* the program's frames that may wait to be shown before it is held back */
@@ -215,7 +240,8 @@ struct wine_nx_framegen
     pthread_t thread;
     int started, ended, stop;       /* the pacing thread; atomic */
     VkResult failed;                /* what Vulkan refused; the program's calls answer out of date */
-    int halted;
+    int halted;                     /* the screen is another's */
+    int counted;                    /* in active */
 
     /* under lock */
     struct framegen_pace pace;
@@ -226,7 +252,7 @@ struct wine_nx_framegen
     int making;
     double vsync, period;           /* the screen's */
     double turn, turn_phase;        /* when the program's next frame may go on */
-    double hooked;                  /* when Direct3D's present last asked for it */
+    double hooked;                  /* when Direct3D's present or OpenGL's swap last asked for it */
     unsigned int second_frames;     /* the program's since fg->second */
     double lead;
     uint64_t shown;                 /* the number of the frame on the screen, */
@@ -254,6 +280,7 @@ struct wine_nx_framegen
     VkImageView screen_view[FG_SCREEN];
     VkSemaphore screen_done[FG_SCREEN];
 
+    int from_outside;               /* the pictures are not made here (info.pictures) */
     int same_size;                  /* no scaler: the picture is the screen's size */
     VkSampler scale_sampler;
     VkDescriptorSetLayout scale_set_layout;
@@ -290,7 +317,9 @@ int wine_nx_framegen;
 /* The swapchains there are. Taken before any one's lock, never after. */
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct wine_nx_framegen *live;
+static int active;              /* those of them that have the screen; atomic, as the rest is */
 static unsigned int shown_rate;
+static int stopped;             /* wine_nx_framegen_stop */
 
 extern void wine_nx_runtime_trace( const char *line ) __attribute__((weak));
 #ifdef __SWITCH__
@@ -479,7 +508,7 @@ void wine_nx_framegen_device_destroy( struct wine_nx_framegen_device *device )
     struct wine_nx_framegen *fg;
     unsigned int i;
 
-    if (!device) return;
+    if (!device || wine_nx_framegen_stopped()) return;
     vk = &device->vk;
     /* A program that destroys its device before its swapchains: they are not
      * its device's any more, and the pacing thread has to go. */
@@ -490,6 +519,7 @@ void wine_nx_framegen_device_destroy( struct wine_nx_framegen_device *device )
         pthread_mutex_unlock( &live_lock );
         if (!fg) break;
         wine_nx_framegen_destroy( fg );
+        if (wine_nx_framegen_stopped()) return;
     }
     for (i = 0; i < PASSES; i++) vk->DestroyPipeline( device->info.device, device->pipelines[i], NULL );
     vk->DestroyPipelineLayout( device->info.device, device->layout, NULL );
@@ -658,9 +688,15 @@ static VkResult make_images( struct wine_nx_framegen *fg )
     {
         struct slot *slot = &fg->slots[i];
 
-        if ((res = image_make( fg, &slot->arena, &slot->picture, info->format, plain_format( info->format ), width, height,
+        if (fg->from_outside)
+        {
+            slot->picture.image = info->pictures[i];
+            res = view_make( fg, slot->picture.image, plain_format( info->format ), 0, &slot->picture.view );
+        }
+        else res = image_make( fg, &slot->arena, &slot->picture, info->format, plain_format( info->format ), width, height,
                                info->usage | VK_IMAGE_USAGE_SAMPLED_BIT,
-                               info->flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0 )) ||
+                               info->flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0 );
+        if (res ||
             (res = own_make( fg, &slot->arena, &slot->field[0], half, w, h )) ||
             (res = own_make( fg, &slot->arena, &slot->field[1], half, w, h )) ||
             (res = own_make( fg, &slot->arena, &slot->overlay, byte, w, h )) ||
@@ -902,7 +938,8 @@ static VkResult submit( struct wine_nx_framegen *fg, VkCommandBuffer cmd, VkSema
 
 /* The command buffers, fences and semaphores; frame generation's own pictures
  * into their layout, empty; and the program's back into the one it left them
- * in, for when it gets them again. */
+ * in, for when it gets them again. Pictures from outside go into the general
+ * layout here, before anything is in them, and stay there. */
 static VkResult make_commands( struct wine_nx_framegen *fg )
 {
     const struct funcs *vk = &fg->device->vk;
@@ -960,6 +997,12 @@ static VkResult make_commands( struct wine_nx_framegen *fg )
 
     cmd = fg->jobs[0].cmd;
     if ((res = begin( fg, cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ))) return res;
+    for (i = 0; fg->from_outside && i < fg->slot_count; i++)
+    {
+        barrier = image_barrier( fg->slots[i].picture.image, VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_IMAGE_LAYOUT_GENERAL, 0 );
+        vk->CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                0, NULL, 0, NULL, 1, &barrier );
+    }
     for (i = 0; i <= fg->slot_count; i++)
     {
         struct arena *arena = i < fg->slot_count ? &fg->slots[i].arena : &fg->arena;
@@ -1230,8 +1273,11 @@ static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int
     VkResult res;
 
     if ((res = begin( fg, slot->work, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ))) return res;
-    /* The semaphores the program presents with are waited for by every stage. */
-    barrier = image_barrier( slot->picture.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_IMAGE_LAYOUT_GENERAL,
+    /* The semaphores the program presents with are waited for by every stage.
+     * What another driver wrote into a picture from outside is there with its
+     * semaphore as well, but this one's caches do not know of it. */
+    barrier = image_barrier( slot->picture.image, fg->from_outside ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                             fg->from_outside ? VK_ACCESS_MEMORY_WRITE_BIT : 0, VK_IMAGE_LAYOUT_GENERAL,
                              VK_ACCESS_SHADER_READ_BIT );
     vk->CmdPipelineBarrier( slot->work, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                             0, NULL, 0, NULL, 1, &barrier );
@@ -1343,10 +1389,11 @@ VkResult wine_nx_framegen_acquire( struct wine_nx_framegen *fg, uint64_t timeout
     VkCommandBuffer cmd;
     VkResult res;
 
+    if (wine_nx_framegen_stopped()) return VK_ERROR_OUT_OF_DATE_KHR;
     pthread_mutex_lock( &fg->lock );
     for (;;)
     {
-        if (fg->failed || fg->halted)
+        if (fg->failed || fg->halted || wine_nx_framegen_stopped())
         {
             pthread_mutex_unlock( &fg->lock );
             return VK_ERROR_OUT_OF_DATE_KHR;
@@ -1360,27 +1407,34 @@ VkResult wine_nx_framegen_acquire( struct wine_nx_framegen *fg, uint64_t timeout
         wait_for( &fg->freed, &fg->lock, left < 100.0 ? left : 100.0 );
     }
     fg->slots[slot].state = SLOT_PROGRAM;
-    cmd = fg->slots[slot].shown_before ? fg->slots[slot].restore : NULL;
+    cmd = fg->slots[slot].shown_before && !fg->from_outside ? fg->slots[slot].restore : NULL;
     fg->slots[slot].shown_before = 0;           /* once: the program may give it back as it is */
     pthread_mutex_unlock( &fg->lock );
+    *image = slot;
+    /* What read the picture is done with it, or the slot were not free. */
+    if (!cmd && !semaphore && !fence) return VK_SUCCESS;
 
-    /* After everything that read it on that queue. */
     pthread_mutex_lock( &fg->device->lock );
     res = submit( fg, cmd, VK_NULL_HANDLE, semaphore, fence );
     pthread_mutex_unlock( &fg->device->lock );
-    if (res)
-    {
-        fail( fg, "vkQueueSubmit for an image", res );
-        return VK_ERROR_OUT_OF_DATE_KHR;
-    }
-    *image = slot;
-    return VK_SUCCESS;
+    if (!res) return VK_SUCCESS;
+    fail( fg, "vkQueueSubmit for an image", res );
+    return VK_ERROR_OUT_OF_DATE_KHR;
+}
+
+void wine_nx_framegen_set_vsync( struct wine_nx_framegen *fg, int vsync )
+{
+    if (wine_nx_framegen_stopped()) return;
+    pthread_mutex_lock( &fg->lock );
+    fg->info.vsync = vsync;
+    pthread_mutex_unlock( &fg->lock );
 }
 
 void wine_nx_framegen_release( struct wine_nx_framegen *fg, uint32_t count, const uint32_t *images )
 {
     uint32_t i;
 
+    if (wine_nx_framegen_stopped()) return;
     pthread_mutex_lock( &fg->lock );
     for (i = 0; i < count; i++)
     {
@@ -1426,6 +1480,11 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     struct frame *frame;
     VkResult res;
 
+    if (wine_nx_framegen_stopped())
+    {
+        submit_waiting( fg, queue, wait_count, waits, NULL, fence );
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
     pthread_mutex_lock( &fg->lock );
     if (fg->failed || fg->halted || image >= fg->slot_count || fg->slots[image].state != SLOT_PROGRAM ||
         fg->frame_count == FG_IMAGES)
@@ -1991,7 +2050,8 @@ VkResult wine_nx_framegen_create( struct wine_nx_framegen_device *device, const 
     VkResult res;
 
     *ret = NULL;
-    if (device->refused >= FG_REFUSED || !plain_format( info->format ) || info->extent.width < 64 || info->extent.height < 64)
+    if (device->refused >= FG_REFUSED || !plain_format( info->format ) || info->extent.width < 64 || info->extent.height < 64 ||
+        (info->pictures && (info->picture_count < FG_LEAST || info->picture_count > FG_IMAGES)) || wine_nx_framegen_stopped())
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!(fg = calloc( 1, sizeof(*fg) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     fg->device = device;
@@ -1999,7 +2059,8 @@ VkResult wine_nx_framegen_create( struct wine_nx_framegen_device *device, const 
     fg->same_size = info->extent.width == info->screen.width && info->extent.height == info->screen.height;
     /* Two round the moment shown, one or two after them that wait or are not
      * done yet, and those the program draws in. */
-    fg->slot_count = info->images + 4 > 7 ? info->images + 4 : 7;
+    fg->from_outside = info->pictures != NULL;
+    fg->slot_count = fg->from_outside ? info->picture_count : info->images + 4 > 7 ? info->images + 4 : 7;
     if (fg->slot_count > FG_IMAGES) fg->slot_count = FG_IMAGES;
     fg->period = 1000.0 / 60.0;
     fg->lead = FG_LEAD;
@@ -2031,7 +2092,11 @@ VkResult wine_nx_framegen_create( struct wine_nx_framegen_device *device, const 
     pthread_mutex_lock( &live_lock );
     fg->next = live;
     live = fg;
+    fg->counted = 1;
+    __atomic_add_fetch( &active, 1, __ATOMIC_RELAXED );
     pthread_mutex_unlock( &live_lock );
+    fg->info.pictures = NULL;       /* the caller's */
+    if (wine_nx_framegen_stopped()) stop_thread( fg );      /* which may have missed it */
     trace( "[FRAMEGEN] %s: the program draws %ux%u into %u images of its own, shown on a screen of %ux%u%s; motion is "
            "looked for at %ux%u", wine_nx_framegen == WINE_NX_FRAMEGEN_LOCKED ? "locked to half the screen's rate" :
            wine_nx_framegen ? "adaptive" : "off for now", info->extent.width, info->extent.height, fg->slot_count,
@@ -2046,7 +2111,7 @@ void wine_nx_framegen_halt( struct wine_nx_framegen *fg )
     const struct funcs *vk;
     unsigned int i;
 
-    if (!fg) return;
+    if (!fg || wine_nx_framegen_stopped()) return;
     vk = &fg->device->vk;
     pthread_mutex_lock( &fg->lock );
     if (fg->halted)
@@ -2058,6 +2123,7 @@ void wine_nx_framegen_halt( struct wine_nx_framegen *fg )
     pthread_cond_broadcast( &fg->freed );
     pthread_mutex_unlock( &fg->lock );
     stop_thread( fg );
+    if (fg->counted && !__atomic_sub_fetch( &active, 1, __ATOMIC_RELAXED )) __atomic_store_n( &shown_rate, 0, __ATOMIC_RELAXED );
     pthread_mutex_lock( &fg->device->lock );
     vk->QueueWaitIdle( fg->device->info.queue );
     pthread_mutex_unlock( &fg->device->lock );
@@ -2075,13 +2141,12 @@ void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
     VkDevice device;
     unsigned int i;
 
-    if (!fg) return;
+    if (!fg || wine_nx_framegen_stopped()) return;
     vk = &fg->device->vk;
     device = fg->device->info.device;
     pthread_mutex_lock( &live_lock );
     for (link = &live; *link && *link != fg; link = &(*link)->next) {}
     if (*link) *link = fg->next;
-    if (!live) __atomic_store_n( &shown_rate, 0, __ATOMIC_RELAXED );
     pthread_mutex_unlock( &live_lock );
     wine_nx_framegen_halt( fg );
     /* The work on the program's own queue. */
@@ -2112,6 +2177,7 @@ void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
     {
         vk->DestroyFence( device, fg->slots[i].fence, NULL );
         vk->DestroyImageView( device, fg->slots[i].linear, NULL );
+        if (fg->from_outside) vk->DestroyImageView( device, fg->slots[i].picture.view, NULL );
         arena_free( fg, &fg->slots[i].arena );
     }
     pthread_cond_destroy( &fg->freed );
@@ -2130,7 +2196,7 @@ void wine_nx_framegen_configure( int mode )
 
 int wine_nx_framegen_active( void )
 {
-    return __atomic_load_n( &live, __ATOMIC_RELAXED ) != NULL;
+    return __atomic_load_n( &active, __ATOMIC_RELAXED ) && !wine_nx_framegen_stopped();
 }
 
 unsigned int wine_nx_framegen_shown( void )
@@ -2143,7 +2209,7 @@ int wine_nx_framegen_turn( void )
     struct wine_nx_framegen *fg;
     double now, turn = 0.0;
 
-    if (!__atomic_load_n( &live, __ATOMIC_RELAXED )) return 0;
+    if (!wine_nx_framegen_active()) return 0;
     pthread_mutex_lock( &live_lock );
     /* The one the program presents to, if it has more: the newest. */
     if ((fg = live))
@@ -2216,8 +2282,19 @@ void wine_nx_framegen_stop( void )
     struct wine_nx_framegen *fg;
     int i;
 
+    __atomic_store_n( &stopped, 1, __ATOMIC_SEQ_CST );
     /* The program's threads are gone, and may have left with it held. */
     for (i = 0; i < 200 && pthread_mutex_trylock( &live_lock ); i++) sleep_for( 1.0 );
-    for (fg = live; fg; fg = fg->next) stop_thread( fg );
+    for (fg = live; fg; fg = fg->next)
+    {
+        stop_thread( fg );
+        /* Mesa's thread, if it waits for a picture. */
+        pthread_cond_broadcast( &fg->freed );
+    }
     if (i < 200) pthread_mutex_unlock( &live_lock );
+}
+
+int wine_nx_framegen_stopped( void )
+{
+    return __atomic_load_n( &stopped, __ATOMIC_ACQUIRE );
 }

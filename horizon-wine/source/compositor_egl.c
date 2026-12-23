@@ -11,6 +11,8 @@
 
 /* runtime.c, which also leaves the text console before starting the compositor. */
 extern void wine_nx_runtime_trace( const char *msg );
+/* win32u's winnx_gl_present.h, with a mesa-switch's Vulkan */
+extern void wine_nx_gl_present_init( void ) __attribute__((weak));
 
 static EGLDisplay egl_display;
 static EGLConfig egl_config;
@@ -36,6 +38,9 @@ static const struct compositor_gl_funcs *egl_init( char *error, int size )
     };
     EGLint count;
 
+    /* A program's OpenGL shares this display and its driver's screen: what
+     * takes its frames for frame generation has to be there first. */
+    if (wine_nx_gl_present_init) wine_nx_gl_present_init();
     if (!(egl_display = eglGetDisplay( EGL_DEFAULT_DISPLAY )) || !eglInitialize( egl_display, NULL, NULL ))
     {
         snprintf( error, size, "eglInitialize failed, error 0x%x", eglGetError() );

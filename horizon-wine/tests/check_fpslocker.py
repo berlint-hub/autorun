@@ -294,7 +294,9 @@ static int mock_clock_gettime( clockid_t clock, struct timespec *time )
 #define clock_gettime mock_clock_gettime
 static uint64_t nx_frame_interval;
 ''' + line(gl, 'static EGLint nx_swap_interval_set') + line(gl, 'static uint64_t nx_fps_lock_due;') + \
-    line(gl, 'enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE };') + line(gl, 'static int nx_framegen_frame;') + line(gl, 'static int nx_swap_interval_multiples') + \
+    line(gl, 'enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE, NX_FRAME_PACED };') + \
+    line(gl, 'static int nx_framegen_frame;') + line(gl, 'static int nx_swap_interval_multiples') + \
+    body(gl, 'static unsigned long long nx_refresh_period( void )') + '\n}\n' + \
     body(gl, 'static BOOL nx_swap_interval_kept( void )') + '\n}\n' + \
     line(gl, 'extern int wine_nx_vsync __attribute__((weak));') + \
     body(gl, 'static EGLint nx_vsync_interval( EGLint game )') + '\n}\n' + \
@@ -448,6 +450,60 @@ int main(void)
         assert( nx_fps_lock_frame( &base ) == 0 );
         now_ns += 10000000;
         assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 2 && slept_ns == 23333300 );
+        /* Vulkan's frame generation shows the frame: it has a picture for
+         * every refresh, and of the interval it knows only whether there is
+         * one, so there is never one above 1. Without a target nothing waits
+         * here: the program's thread has its turns there. */
+        nx_framegen_frame = NX_FRAME_PACED;
+        lock( 0, 60 );
+        wine_nx_vsync = -1;
+        base.interval = 1;
+        assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == calls + 1 && last_interval == 1 );
+        /* A target of the panel's own rate goes by the turns, any other waits. */
+        lock( 60, 60 );
+        now_ns += 1000000;
+        assert( nx_fps_lock_frame( &base ) == 1 && !nx_fps_lock_due && sleeps == waited + 2 );
+        lock( 30, 60 );
+        now_ns += 1000000000ull;
+        assert( nx_fps_lock_frame( &base ) == 0 );
+        now_ns += 10000000;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 3 && slept_ns == 23333300 );
+        /* The program's every second refresh is half the panel's rate, and a
+         * lower target of FPSLocker's stays below it. */
+        lock( 0, 60 );
+        base.interval = 2;
+        now_ns += 1000000000ull;
+        assert( nx_fps_lock_frame( &base ) == 0 );
+        now_ns += 10000000;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 4 && slept_ns == 23333300 );
+        lock( 40, 60 );
+        now_ns += 10000000;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 5 && slept_ns == 23333300 );
+        lock( 20, 60 );
+        now_ns += 1000000000ull;
+        assert( nx_fps_lock_frame( &base ) == 0 );
+        now_ns += 10000000;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 6 && slept_ns == 40000000 );
+        assert( interval_calls == calls + 1 && last_interval == 1 );
+        /* No interval: the frames as they come, a target of the panel's rate
+         * kept by waiting; the VSync setting over it all. */
+        base.interval = 0;
+        lock( 0, 60 );
+        assert( nx_fps_lock_frame( &base ) == 0 && interval_calls == calls + 2 && last_interval == 0 );
+        lock( 60, 60 );
+        now_ns += 1000000000ull;
+        assert( nx_fps_lock_frame( &base ) == 0 );
+        now_ns += 10000000;
+        assert( nx_fps_lock_frame( &base ) == 0 && sleeps == waited + 7 && slept_ns == 6666600 );
+        lock( 0, 60 );
+        wine_nx_vsync = 1;
+        assert( nx_fps_lock_frame( &base ) == 1 && interval_calls == calls + 3 && last_interval == 1 );
+        wine_nx_vsync = 0;
+        base.interval = 1;
+        assert( nx_fps_lock_frame( &base ) == 0 && interval_calls == calls + 4 && last_interval == 0 );
+        nx_swap_interval_set = 1;
+        interval_calls = calls + 1;
+        base.interval = 0;
         /* Off again: the program's interval and VSync are back. */
         nx_framegen_frame = NX_FRAME_PLAIN;
         lock( 0, 60 );

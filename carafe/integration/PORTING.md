@@ -966,7 +966,7 @@ fork has it in its own form, which the last column names.
 | 0006 | virtual 32bit address space | 23 | 43 % | in the fork's own form, for a game's 32-bit forwarder (`forwarder.c`): `relocate_user_shared_data` tries below 2 GB first, and the heap page at 0x7ffe0000 is taken out of the runtime's heap and made inaccessible (`horizon_hide_user_shared_data_address`), so the PE side's direct reads of it fault into horizon.c's redirect whether or not its DLLs read `wine_nx_user_shared_data`; `thread_data_limit_low` as the patch's |
 | 0007 | low window 32bit guest range | 10 | 100 % | in the fork |
 | 0008 | runtime screen until first frame | 29 | 96 % | in the fork; the notice before the program starts has one more condition (`wine_nx_watch_window_pictures`) |
-| 0009 | winnx vulkan reserve screen | 2 | 100 % | in the fork |
+| 0009 | winnx vulkan reserve screen | 2 | 50 % | in the fork; the surface is made by `wine_nx_vk_create_surface`, which frame generation makes one with for OpenGL's frames, too |
 | 0010 | vulkan take screen at swapchain | 3 | 33 % | in the fork, with the call made weak |
 | 0011 | winnx opengl first frame | 22 | 50 % | in the fork's own form: the frame is drawn with the program's current context instead of one made and destroyed for it, so that no context that drew is destroyed while a program runs, every context of the screen sharing its one nvc0 pushbuffer (it was suspected of Vampire's freeze on "corrupt or oversized bufctx list", which was display mode emulation's); skipped when the thread has no context |
 | 0012 | winnx flush mouse motion | 4 | 75 % | in the fork; the flush is made only after a move or a button was sent, and an empty flush sends nothing, so the server sees the same |
@@ -1055,7 +1055,7 @@ fork has it in its own form, which the last column names.
 | 0104 | runtime the log is written out before the game closes | 6 | 100 % | in the fork |
 | 0105 | runtime the runtimes own dxvk is the system direct3d | 10 | 0 % | not taken: Carafe's DXVK is a release source here, in its own folder in front of system32 |
 | 0106 | runtime the screen follows what a window shows last | 35 | 100 % | in the fork |
-| 0107 | vulkan a swapchain gives the screen to gdi drawing | 152 | 86 % | in the fork, with the calls made weak and `nx_acquired` atomic; a refused present waits on every semaphore and passes the driver's fence, not the program's handle; an acquire that waits holds the screen 2 ms at a time, so a displacement does not deadlock a program that presents on another thread (DXVK-Sarek) |
+| 0107 | vulkan a swapchain gives the screen to gdi drawing | 152 | 85 % | in the fork, with the calls made weak and `nx_acquired` atomic; a refused present waits on every semaphore and passes the driver's fence, not the program's handle; an acquire that waits holds the screen 2 ms at a time, so a displacement does not deadlock a program that presents on another thread (DXVK-Sarek) |
 | 0108 | winnx a picture the program draws in a window is reported | 25 | 64 % | in the fork, with the calls made weak and the pixel test kept inside the picture |
 | 0111 | winnx a fullscreen window in a scaled mode is placed between the bars | 11 | 100 % | in the fork |
 | 0112 | win32u a window surface knows when the program drew into it | 15 | 86 % | in the fork: the hunk is in `dibdrv/dc.c`, the call weak |

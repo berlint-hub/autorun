@@ -2505,9 +2505,9 @@ static void fex_options_menu( struct launcher *l, struct program *p )
 
 /* Returns 1 when the program is to be started. */
 /* The sections of Game Settings, in the order they stand in the list. */
-/* Frame generation's section: with mesa-switch Autorun's own, for OpenGL
- * (gl_framegen.h, winnx_opengl.c), Vulkan and Direct3D (framegen.c, vulkan.c),
- * and LSFG-VK's rows. */
+/* Frame generation's section: with mesa-switch Autorun's own (framegen.c),
+ * for OpenGL (winnx_gl_present.h), Vulkan and Direct3D (vulkan.c), and
+ * LSFG-VK's rows. */
 #if defined(WINE_NX_LSFG) || defined(WINE_NX_MESA_SWITCH)
 #define LAUNCHER_FRAME_GENERATION
 #endif
@@ -3065,13 +3065,13 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 #ifdef WINE_NX_MESA_SWITCH
         ADD_ROW( ROW_GL_FRAMEGEN, SECTION_FRAME_GENERATION, "Frame generation",
                  "Makes frames between the game's own from the motion between them, for OpenGL, Vulkan and Direct3D "
-                 "games. Adaptive does so while the game is slower than the screen, below about 48 frames a second: "
-                 "a Vulkan or Direct3D game at 35 is shown at 60, every refresh a picture of its own moment, and an "
-                 "OpenGL game is held to 30 and shown at 60. A game that keeps up is shown as it is. Locked holds "
-                 "the game to half the screen's rate (30) all the time, for the most even picture. Costs the GPU a "
-                 "few milliseconds a frame and adds up to one of the game's frames of latency. Autorun's own: needs "
-                 "no Lossless.dll, and LSFG-VK goes before it for Vulkan and Direct3D when both are on. Carafe's "
-                 "menu changes it as the game runs, for Vulkan and Direct3D if the game was started with it on." );
+                 "games alike. Adaptive does so while the game is slower than the screen, below about 52 frames a "
+                 "second: a game at 35 is shown at 60, every refresh a picture of its own moment. A game that keeps "
+                 "up is shown as it is. Locked holds the game to half the screen's rate (30) all the time, for the "
+                 "most even picture. Costs the GPU a few milliseconds a frame and adds up to one of the game's "
+                 "frames of latency. Autorun's own: needs no Lossless.dll, and LSFG-VK goes before it for Vulkan and "
+                 "Direct3D when both are on. Carafe's menu changes it as the game runs: OpenGL at once, Vulkan and "
+                 "Direct3D if the game was started with it on." );
         row->kind = UI_ROW_DROPDOWN;
         snprintf( row->value, sizeof(row->value), "%s", launcher_gl_framegen_labels[p->settings.gl_framegen] );
         row->choices = LAUNCHER_GL_FRAMEGEN_COUNT;

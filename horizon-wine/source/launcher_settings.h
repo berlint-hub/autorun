@@ -298,10 +298,10 @@ struct launcher_settings
     int lsfg_enabled;
     int lsfg_performance;
     int lsfg_flow;
-    /* Frame generation: for an OpenGL program (gl_framegen.h, winnx_opengl.c),
-     * whose key it was first, and for a Vulkan or Direct3D one (framegen.c,
-     * vulkan.c): frames made between its own; 1 for every frame, the program
-     * held to half the screen's rate, 2 while it is slower than the screen. */
+    /* Frame generation (framegen.c), for a Vulkan or Direct3D program
+     * (vulkan.c) and an OpenGL one (winnx_gl_present.h), whose key it was
+     * first: frames made between its own; 1 for every frame, the program held
+     * to half the screen's rate, 2 while it is slower than the screen. */
     int gl_framegen;
     int upscaling;
     int upscaling_sharpness;

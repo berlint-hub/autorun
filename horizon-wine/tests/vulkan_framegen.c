@@ -6,9 +6,14 @@
  * a time. It holds win32u to Vulkan's rules, a queue used by one thread at a
  * time among them, with Khronos' validation for the rest where that is
  * installed. Above them is a program that calls what winevulkan's thunks do,
- * in DXVK's order.
+ * in DXVK's order; and an OpenGL one, Mesa's two drivers as mesa-switch has
+ * them (winnx_gl_present.h): what Zink does with a swapchain, and what nvc0
+ * does with a surface's buffers.
  *
  *   vulkan_framegen [-v] [test...]    -v: what is logged, and what is right
+ *
+ * Frame generation is stopped once, for good, so a test of the end is run by a
+ * process of its own.
  *
  * How the frames made look and when they are shown is tests/framegen.c's. */
 #include "../../dlls/win32u/vulkan.c"
@@ -16,6 +21,8 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define SCREEN_WIDTH  640u
 #define SCREEN_HEIGHT 360u
@@ -96,6 +103,7 @@ const char * __cdecl __wine_dbg_strdup( const char *text )
     return strcpy( texts[next++ % 8], text );
 }
 
+static VkExtent2D surface_extent = { SCREEN_WIDTH, SCREEN_HEIGHT };        /* the console's window, as Vulkan has it */
 static struct client_surface client_surfaces[2];
 static UINT window_width = SCREEN_WIDTH, window_height = SCREEN_HEIGHT;     /* the program's, as Windows has it */
 static unsigned int window_presents;        /* pictures the runtime was told of, for its loading screen */
@@ -155,7 +163,7 @@ int wine_nx_osk_frame( int width, int height, struct wine_nx_osk_frame *frame )
 
     if (!generation) return 0;
     frame->x = clear ? 0 : 64;
-    frame->y = clear ? 0 : 200;
+    frame->y = clear ? 0 : height - 160;
     frame->width = clear ? width : 200;
     frame->height = clear ? height : 100;
     frame->generation = generation;
@@ -278,6 +286,8 @@ static struct
     /* what goes wrong */
     int no_more_queues, no_clock;
     int fail_images;                    /* images until one cannot be made; 0 never */
+    int fail_submits;                   /* the same for submits */
+    int leaving;                        /* the device is to go with what is on it */
     VkResult fail_create;               /* what the next swapchain answers */
     /* what was done */
     unsigned int swapchains, made, presents, released, refused_creates;
@@ -320,7 +330,9 @@ static void queue_leave( struct driver_queue *queue )
 static VkResult drv_vkQueueSubmit( VkQueue handle, uint32_t count, const VkSubmitInfo *infos, VkFence fence )
 {
     struct driver_queue *queue = queue_enter( handle, "a submit" );
-    VkResult res = host.vkQueueSubmit( driver.queue, count, infos, fence );
+    const int fails = __atomic_load_n( &driver.fail_submits, __ATOMIC_RELAXED ) &&
+                      !__atomic_sub_fetch( &driver.fail_submits, 1, __ATOMIC_RELAXED );
+    VkResult res = fails ? VK_ERROR_OUT_OF_DEVICE_MEMORY : host.vkQueueSubmit( driver.queue, count, infos, fence );
 
     queue_leave( queue );
     return res;
@@ -461,8 +473,12 @@ static VkBufferImageCopy whole_copy( VkExtent2D extent )
 static VkResult drv_vkCreateImage( VkDevice device, const VkImageCreateInfo *info, const VkAllocationCallbacks *allocator,
                                    VkImage *ret )
 {
+    VkImageCreateInfo mine = *info;
+
     if (driver.fail_images && !--driver.fail_images) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    return host.vkCreateImage( device, info, allocator, ret );
+    /* nvc0's, which this is to draw in as well */
+    if (mine.usage == VK_IMAGE_USAGE_SAMPLED_BIT) mine.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return host.vkCreateImage( device, &mine, allocator, ret );
 }
 
 static VkResult drv_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( VkPhysicalDevice physical, VkSurfaceKHR surface,
@@ -470,8 +486,7 @@ static VkResult drv_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( VkPhysicalDevice 
 {
     memset( caps, 0, sizeof(*caps) );
     caps->minImageCount = caps->maxImageCount = 3;
-    caps->currentExtent.width = SCREEN_WIDTH;
-    caps->currentExtent.height = SCREEN_HEIGHT;
+    caps->currentExtent = surface_extent;
     caps->minImageExtent.width = caps->minImageExtent.height = 1;
     caps->maxImageExtent.width = caps->maxImageExtent.height = 4096;
     caps->maxImageArrayLayers = 1;
@@ -507,7 +522,8 @@ static VkResult drv_vkCreateSwapchainKHR( VkDevice device, const VkSwapchainCrea
 
     expect( info->minImageCount <= 3 && info->imageExtent.width <= SCREEN_WIDTH && info->imageExtent.height <= SCREEN_HEIGHT &&
             (info->imageFormat == VK_FORMAT_B8G8R8A8_UNORM || info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM) &&
-            info->imageArrayLayers == 1 && info->imageSharingMode == VK_SHARING_MODE_EXCLUSIVE,
+            info->imageArrayLayers == 1 && info->imageSharingMode == VK_SHARING_MODE_EXCLUSIVE &&
+            info->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
             "a swapchain of %u images, %ux%u, format %d, usage %#x, flags %#x, mode %d", info->minImageCount,
             info->imageExtent.width, info->imageExtent.height, info->imageFormat, info->imageUsage, info->flags,
             info->presentMode );
@@ -838,6 +854,8 @@ static VkBool32 complain( VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDeb
 {
     if (!(severity & (VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)))
         return VK_FALSE;
+    /* what is still on a device that goes */
+    if (driver.leaving && data->pMessageIdName && strstr( data->pMessageIdName, "VUID-vkDestroyDevice-device-" )) return VK_FALSE;
     if (__atomic_fetch_add( &complaints, 1, __ATOMIC_RELAXED ) < 12) printf( "  WRONG %s: %s\n", testing, data->pMessage );
     fflush( stdout );
     return VK_FALSE;
@@ -861,7 +879,10 @@ static VkResult drv_vkCreateInstance( const VkInstanceCreateInfo *info, const Vk
     driver.validated = 0;
     if (!getenv( "FRAMEGEN_NO_VALIDATION" ) && list && list( &count, layers ) >= 0)
         for (i = 0; i < count; i++) driver.validated |= !strcmp( layers[i].layerName, layer );
-    for (i = 0; i < info->enabledExtensionCount; i++) extensions[i] = info->ppEnabledExtensionNames[i];
+    for (i = mine.enabledExtensionCount = 0; i < info->enabledExtensionCount; i++)
+        /* the console's own, for its window */
+        if (strcmp( info->ppEnabledExtensionNames[i], "VK_NN_vi_surface" ))
+            extensions[mine.enabledExtensionCount++] = info->ppEnabledExtensionNames[i];
     if (driver.validated)
     {
         extensions[mine.enabledExtensionCount++] = "VK_EXT_debug_utils";
@@ -1297,13 +1318,13 @@ static unsigned int shots_fresh( void )
 }
 
 /* How far two pictures are apart: the most and the mean, of 255. */
-static double apart( const unsigned char *a, const unsigned char *b, unsigned int *most )
+static double apart_in( const unsigned char *a, const unsigned char *b, unsigned int pixels, unsigned int *most )
 {
     double sum = 0.0;
     unsigned int i;
 
     *most = 0;
-    for (i = 0; i < 4 * SCREEN_WIDTH * SCREEN_HEIGHT; i++)
+    for (i = 0; i < 4 * pixels; i++)
     {
         const unsigned int off = abs( a[i] - b[i] );
 
@@ -1311,7 +1332,12 @@ static double apart( const unsigned char *a, const unsigned char *b, unsigned in
         if (off > *most) *most = off;
         sum += off;
     }
-    return sum / (3.0 * SCREEN_WIDTH * SCREEN_HEIGHT);
+    return sum / (3.0 * pixels);
+}
+
+static double apart( const unsigned char *a, const unsigned char *b, unsigned int *most )
+{
+    return apart_in( a, b, SCREEN_WIDTH * SCREEN_HEIGHT, most );
 }
 
 /* What the frame rate counter's label in a picture says: the program's frames
@@ -1814,6 +1840,8 @@ static void test_refused( void )
         info.imageExtent = p.extent;
         info.imageArrayLayers = 1;
         info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
         info.oldSwapchain = p.swapchain;
         driver.fail_create = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1908,13 +1936,893 @@ static void test_blind( void )
     driver.no_clock = 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* An OpenGL program with Zink: what that does with a swapchain, in its order
+ * (src/gallium/drivers/zink/zink_kopper.c in mesa-switch) */
+
+static PFN_vkGetInstanceProcAddr zink_instance_proc;
+static PFN_vkGetDeviceProcAddr zink_device_proc;
+
+void horizon_zink_set_vulkan( PFN_vkGetInstanceProcAddr instance_proc, PFN_vkGetDeviceProcAddr device_proc )
+{
+    zink_instance_proc = instance_proc;
+    zink_device_proc = device_proc;
+}
+
+#define ZINK_FUNCS(F) F(vkAcquireNextImageKHR) F(vkCmdCopyBufferToImage) F(vkCreateSemaphore) F(vkCreateSwapchainKHR) \
+    F(vkDestroyDevice) F(vkDestroySemaphore) F(vkDestroySwapchainKHR) F(vkGetDeviceQueue) F(vkGetSwapchainImagesKHR) \
+    F(vkQueuePresentKHR) F(vkQueueSubmit) F(vkQueueWaitIdle)
+
+/* What a frame of either driver's is drawn with: the scene, from memory. */
+struct gl_turn
+{
+    VkCommandBuffer cmd;
+    VkFence done;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    void *mapped;
+    int used;
+};
+
+struct zink
+{
+#define F(name) PFN_##name name;
+    ZINK_FUNCS(F)
+#undef F
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+    PFN_vkDestroyInstance vkDestroyInstance;
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    VkQueue queue;
+    VkCommandPool pool;
+    VkFormat format;
+    VkPresentModeKHR mode;
+    VkSwapchainCreateInfoKHR info;      /* what the swapchain there is was asked for */
+    VkSwapchainKHR swapchain, old[4];
+    unsigned int old_count, old_frames;
+    VkImage images[32];
+    int drawn[32];
+    uint32_t image_count, image;
+    int another;                        /* the next image is of a new swapchain */
+    int from_nothing;                   /* it does not wait for an image, but asks again and again */
+    struct gl_turn turns[TURNS];
+    VkSemaphore acquired[TURNS], presented[TURNS];
+    unsigned int turn, made;
+    double shift;
+};
+
+static struct swapchain *zink_swapchain( struct zink *z ) { return swapchain_from_handle( z->swapchain ); }
+static struct host_swapchain *zink_host_swapchain( struct zink *z )
+{
+    return (struct host_swapchain *)(uintptr_t)zink_swapchain( z )->obj.host.swapchain;
+}
+
+static void gl_turn_make( struct gl_turn *turn, VkCommandPool pool )
+{
+    VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+
+    turn->cmd = cmd_make( pool );
+    CHECK( host.vkCreateFence( driver.device, &info, NULL, &turn->done ) );
+    turn->mapped = staging_make( 4 * SCREEN_WIDTH * SCREEN_HEIGHT, &turn->buffer, &turn->memory );
+}
+
+static void gl_turn_wait( struct gl_turn *turn )
+{
+    if (!turn->used) return;
+    if (host.vkWaitForFences( driver.device, 1, &turn->done, VK_TRUE, 10000000000ull ))
+    {
+        expect( 0, "a frame is drawn" );
+        exit( 1 );
+    }
+    CHECK( host.vkResetFences( driver.device, 1, &turn->done ) );
+    turn->used = 0;
+}
+
+static void gl_turn_destroy( struct gl_turn *turn )
+{
+    gl_turn_wait( turn );
+    host.vkDestroyFence( driver.device, turn->done, NULL );
+    host.vkDestroyBuffer( driver.device, turn->buffer, NULL );
+    host.vkFreeMemory( driver.device, turn->memory, NULL );
+}
+
+static void zink_open( struct zink *z, int stores )
+{
+    static const float priority = 1.0f;
+    static const char *const extensions[] = { "VK_KHR_swapchain", "VK_KHR_swapchain_mutable_format" };
+    PFN_vkCreateInstance create = (PFN_vkCreateInstance)zink_instance_proc( NULL, "vkCreateInstance" );
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
+    VkInstanceCreateInfo instance_info = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    VkPhysicalDeviceVulkan13Features features13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &features13 };
+    VkDeviceQueueCreateInfo queue_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+    VkDeviceCreateInfo device_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features };
+    VkSemaphoreCreateInfo semaphore_info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    static const char *const instance_extensions[] = { "VK_KHR_surface" };
+    uint32_t i, one = 1;
+
+    traced[0] = 0;
+    memset( z, 0, sizeof(*z) );
+    z->format = VK_FORMAT_B8G8R8A8_UNORM;
+    z->mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    instance_info.enabledExtensionCount = 1;
+    instance_info.ppEnabledExtensionNames = instance_extensions;
+    CHECK( create( &instance_info, NULL, &z->instance ) );
+#define F(name) PFN_##name name = (PFN_##name)zink_instance_proc( z->instance, #name )
+    F(vkEnumeratePhysicalDevices);
+    F(vkCreateDevice);
+#undef F
+#define F(name) z->name = (PFN_##name)zink_instance_proc( z->instance, #name );
+    F(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) F(vkDestroyInstance)
+#undef F
+    vkEnumeratePhysicalDevices( z->instance, &one, &z->physical );
+    features.features.shaderStorageImageWriteWithoutFormat = stores;
+    features13.synchronization2 = VK_TRUE;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &priority;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queue_info;
+    device_info.enabledExtensionCount = ARRAY_SIZE(extensions);
+    device_info.ppEnabledExtensionNames = extensions;
+    CHECK( vkCreateDevice( z->physical, &device_info, NULL, &z->device ) );
+#define F(name) z->name = (PFN_##name)zink_device_proc( z->device, #name );
+    ZINK_FUNCS(F)
+#undef F
+    z->vkGetDeviceQueue( z->device, 0, 0, &z->queue );
+    z->pool = pool_make();
+    for (i = 0; i < TURNS; i++)
+    {
+        gl_turn_make( &z->turns[i], z->pool );
+        CHECK( z->vkCreateSemaphore( z->device, &semaphore_info, NULL, &z->acquired[i] ) );
+        CHECK( z->vkCreateSemaphore( z->device, &semaphore_info, NULL, &z->presented[i] ) );
+    }
+}
+
+/* Old swapchains go once the GPU is done with what was drawn in them, some
+ * frames later, or with the surface. */
+static void zink_prune( struct zink *z, int wait )
+{
+    unsigned int i;
+
+    if (!z->old_count || (!wait && ++z->old_frames < 4)) return;
+    for (i = 0; i < TURNS; i++) gl_turn_wait( &z->turns[i] );
+    for (i = 0; i < z->old_count; i++) z->vkDestroySwapchainKHR( z->device, z->old[i], NULL );
+    z->old_count = 0;
+}
+
+static void zink_swapchain_make( struct zink *z )
+{
+    static const VkFormat views[2] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+    static const VkImageFormatListCreateInfo formats =
+        { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = views };
+    VkSurfaceCapabilitiesKHR caps;
+    VkResult res;
+
+    memset( &z->info, 0, sizeof(z->info) );
+    z->info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    z->info.pNext = &formats;
+    z->info.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    z->info.surface = (VkSurfaceKHR)(uintptr_t)&screen.windows[0];
+    CHECK( z->vkGetPhysicalDeviceSurfaceCapabilitiesKHR( z->physical, z->info.surface, &caps ) );
+    z->info.minImageCount = caps.minImageCount;
+    z->info.imageFormat = z->format;
+    z->info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    z->info.imageExtent = caps.currentExtent;
+    z->info.imageArrayLayers = 1;
+    z->info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    z->info.preTransform = caps.currentTransform;
+    z->info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    z->info.presentMode = z->mode;
+    z->info.clipped = VK_TRUE;
+    z->info.oldSwapchain = z->swapchain;
+    if (z->swapchain)
+    {
+        z->old[z->old_count++] = z->swapchain;
+        z->old_frames = 0;
+    }
+    if ((res = z->vkCreateSwapchainKHR( z->device, &z->info, NULL, &z->swapchain )) == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)
+    {
+        z->vkQueueWaitIdle( z->queue );
+        z->info.oldSwapchain = VK_NULL_HANDLE;
+        res = z->vkCreateSwapchainKHR( z->device, &z->info, NULL, &z->swapchain );
+    }
+    CHECK( res );
+    CHECK( z->vkGetSwapchainImagesKHR( z->device, z->swapchain, &z->image_count, NULL ) );
+    if (z->image_count > ARRAY_SIZE(z->images)) expect( 0, "%u images, which Zink has no room for", z->image_count );
+    CHECK( z->vkGetSwapchainImagesKHR( z->device, z->swapchain, &z->image_count, z->images ) );
+    memset( z->drawn, 0, sizeof(z->drawn) );
+    z->another = 0;
+    z->made++;
+}
+
+/* eglDestroySurface */
+static void zink_surface_gone( struct zink *z )
+{
+    unsigned int i;
+
+    for (i = 0; i < TURNS; i++) gl_turn_wait( &z->turns[i] );
+    if (z->swapchain) z->vkDestroySwapchainKHR( z->device, z->swapchain, NULL );
+    zink_prune( z, 1 );
+    z->swapchain = VK_NULL_HANDLE;
+}
+
+/* The scene into an image, by the GPU: the caller submits it. */
+static void gl_draw( struct gl_turn *turn, VkImage image, VkImageLayout from, VkImageLayout to, double shift )
+{
+    VkBufferImageCopy copy = whole_copy( surface_extent );
+
+    scene_draw( &surface_extent, shift, turn->mapped );
+    cmd_begin( turn->cmd );
+    layout_change( turn->cmd, image, from, from == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_MEMORY_WRITE_BIT : 0,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT );
+    ((PFN_vkCmdCopyBufferToImage)host.vkGetDeviceProcAddr( driver.device, "vkCmdCopyBufferToImage" ))
+        ( turn->cmd, turn->buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy );
+    layout_change( turn->cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, to, 0 );
+    CHECK( host.vkEndCommandBuffer( turn->cmd ) );
+}
+
+static VkResult zink_frame( struct zink *z, double speed )
+{
+    const unsigned int t = z->turn++ % TURNS;
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkPresentInfoKHR present = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    VkResult res, result = VK_NOT_READY;
+    uint64_t timeout = z->from_nothing ? 0 : UINT64_MAX;
+
+    gl_turn_wait( &z->turns[t] );
+    for (;;)
+    {
+        if (z->another || !z->swapchain) zink_swapchain_make( z );
+        res = z->vkAcquireNextImageKHR( z->device, z->swapchain, timeout, z->acquired[t], VK_NULL_HANDLE, &z->image );
+        if (!res || res == VK_SUBOPTIMAL_KHR) break;
+        if (res == VK_ERROR_OUT_OF_DATE_KHR) z->another = 1;
+        else if (res == VK_NOT_READY || res == VK_TIMEOUT)
+        {
+            if (timeout > 1000000)
+            {
+                expect( 0, "an image before Zink gives up" );
+                exit( 1 );
+            }
+            timeout += 4000;
+        }
+        else CHECK( res );
+    }
+    gl_draw( &z->turns[t], z->images[z->image], z->drawn[z->image] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
+             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, z->shift );
+    z->drawn[z->image] = z->turns[t].used = 1;
+    submit.waitSemaphoreCount = submit.commandBufferCount = submit.signalSemaphoreCount = 1;
+    submit.pWaitSemaphores = &z->acquired[t];
+    submit.pWaitDstStageMask = &stage;
+    submit.pCommandBuffers = &z->turns[t].cmd;
+    submit.pSignalSemaphores = &z->presented[t];
+    CHECK( z->vkQueueSubmit( z->queue, 1, &submit, z->turns[t].done ) );
+    zink_prune( z, 0 );
+    present.waitSemaphoreCount = present.swapchainCount = 1;
+    present.pWaitSemaphores = &z->presented[t];
+    present.pSwapchains = &z->swapchain;
+    present.pImageIndices = &z->image;
+    present.pResults = &result;
+    res = z->vkQueuePresentKHR( z->queue, &present );
+    if (result != res) expect( 0, "a present answers %d and says %d of its swapchain", res, result );
+    if (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR) z->another = 1;
+    else CHECK( res );
+    z->shift += speed;
+    /* the program's thread after its swap (low_latency.c) */
+    if (wine_nx_framegen_active()) wine_nx_framegen_turn();
+    return res;
+}
+
+static void zink_close( struct zink *z )
+{
+    unsigned int i;
+
+    zink_surface_gone( z );
+    CHECK( z->vkQueueWaitIdle( z->queue ) );
+    for (i = 0; i < TURNS; i++)
+    {
+        gl_turn_destroy( &z->turns[i] );
+        z->vkDestroySemaphore( z->device, z->acquired[i], NULL );
+        z->vkDestroySemaphore( z->device, z->presented[i], NULL );
+    }
+    host.vkDestroyCommandPool( z->device, z->pool, NULL );
+    z->vkDestroyDevice( z->device, NULL );
+    z->vkDestroyInstance( z->instance, NULL );
+    expect( !driver.swapchains && (wine_nx_framegen_stopped() || (!loupes && !wine_nx_framegen_active() &&
+            list_empty( &nx_gl_devices ) && list_empty( &nx_framegen_devices ))),
+            "nothing left: %d to magnify, %u swapchains", loupes, driver.swapchains );
+}
+
+/* The last of the screen's pictures is the scene, all of it and nothing but it. */
+static void expect_scene( double shift, int red_first, const char *what )
+{
+    const unsigned int pixels = surface_extent.width * surface_extent.height;
+    unsigned char *scene = malloc( 4 * pixels ), swap;
+    unsigned int i, most;
+    double mean;
+
+    scene_draw( &surface_extent, shift, scene );
+    for (i = 0; red_first && i < pixels; i++)
+        swap = scene[4 * i], scene[4 * i] = scene[4 * i + 2], scene[4 * i + 2] = swap;
+    mean = apart_in( screen.shots[screen.shot_count - 1].pixels, scene, pixels, &most );
+    expect( most <= 1, "%s: %u of 255 off at most, %.3f on average", what, most, mean );
+    free( scene );
+}
+
+/* Zink's device, for the desktop the compositor draws and for a program: the
+ * setting, as Carafe's menu switches it, is the program's next swapchain. */
+static void test_zink( void )
+{
+    unsigned int i, made, presents, fresh, white;
+    const struct swapchain *before;
+    VkSwapchainKHR left;
+    struct zink z;
+    double begun;
+
+    wine_nx_gl_present_init();
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    surface_extent.width = WIDTH;
+    surface_extent.height = HEIGHT;
+    zink_open( &z, VK_TRUE );
+    expect( driver.queue_count == 2 && nx_framegen_find( z.device ), "its device has a queue more" );
+    driver.presents = 0;
+    for (i = 0; i < 6; i++) zink_frame( &z, 6.0 );
+    expect( z.made == 1 && z.image_count == 3 && driver.presents == 6 && !wine_nx_framegen_active() &&
+            !wine_nx_gl_present_state(), "the desktop's frames go to the screen, whatever the setting" );
+    zink_surface_gone( &z );
+
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    wine_nx_gl_present_screen( 1 );
+    driver.presents = 0;
+    for (i = 0; i < 6; i++) zink_frame( &z, 6.0 );
+    expect( z.made == 2 && z.image_count == 3 && driver.presents == 6 && !wine_nx_gl_present_state(),
+            "and a program's without it" );
+    record_shots( 1 );
+    while (shots() < 3) zink_frame( &z, 0.0 );
+    record_shots( 0 );
+    expect_scene( z.shift, 0, "as it drew them" );
+
+    /* on: the next frame says so, and the one after it is frame generation's */
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    expect( wine_nx_gl_present_state() == 1, "switched on, it is about to begin" );
+    before = zink_swapchain( &z );
+    expect( zink_frame( &z, 6.0 ) == VK_SUBOPTIMAL_KHR && z.another && !wine_nx_framegen_active(), "which a present answers" );
+    expect( zink_frame( &z, 6.0 ) == VK_SUCCESS && z.made == 3 && zink_swapchain( &z ) != before &&
+            wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(), "the next swapchain is its" );
+    expect( z.image_count == 7 && zink_host_swapchain( &z )->extent.width == WIDTH &&
+            zink_host_swapchain( &z )->format == VK_FORMAT_B8G8R8A8_UNORM &&
+            zink_host_swapchain( &z )->mode == VK_PRESENT_MODE_IMMEDIATE_KHR,
+            "with %u images of its own, and the driver's of the surface's size", z.image_count );
+    for (i = 0; i < 16; i++) zink_frame( &z, 6.0 );
+    show_report();
+    presents = driver.presents;
+    record_shots( 1 );
+    begun = wine_nx_framegen_now();
+    for (i = 0; i < 24; i++) zink_frame( &z, 6.0 );
+    begun = wine_nx_framegen_now() - begun;
+    record_shots( 0 );
+    presents = driver.presents - presents;
+    fresh = shots_fresh();
+    show_report();
+    expect( begun > 24 * 2 * PERIOD * 0.85 && begun < 24 * 2 * PERIOD * 1.25, "24 frames in %.0f ms, two refreshes each", begun );
+    expect( fresh * 10 > screen.shot_count * 8, "%u of %u refreshes show another picture", fresh, screen.shot_count );
+    expect( presents >= 40 && presents <= 56 && z.made == 3, "%u presents reach the driver", presents );
+    for (i = 0; i < 5; i++) zink_frame( &z, 0.0 );
+    record_shots( 1 );
+    while (shots() < 3) zink_frame( &z, 0.0 );
+    record_shots( 0 );
+    expect_scene( z.shift, 0, "what is shown" );
+
+    /* the keyboard, which OpenGL does not draw any more */
+    panel = 1;
+    for (i = 0; i < 5; i++) zink_frame( &z, 0.0 );
+    record_shots( 1 );
+    while (shots() < 8) zink_frame( &z, 0.0 );
+    record_shots( 0 );
+    panel = 0;
+    for (i = white = fresh = 0; i < screen.shot_count; i++)
+    {
+        const unsigned char *pixels = screen.shots[i].pixels + 4 * ((HEIGHT - 110) * WIDTH + 160);
+
+        fresh += screen.shots[i].fresh;
+        white += screen.shots[i].fresh && pixels[0] == 255 && pixels[1] == 255 && pixels[2] == 255;
+    }
+    expect( fresh > 3 && white == fresh, "the keyboard is over %u of %u pictures", white, fresh );
+
+    /* its display mode is another: eglResizeSurfaceMESA */
+    surface_extent.width = SCREEN_WIDTH;
+    surface_extent.height = SCREEN_HEIGHT;
+    z.another = 1;
+    for (i = 0; i < 8; i++) zink_frame( &z, 0.0 );
+    record_shots( 1 );
+    while (shots() < 3) zink_frame( &z, 0.0 );
+    record_shots( 0 );
+    expect( z.made == 4 && wine_nx_gl_present_state() == 2 && zink_host_swapchain( &z )->extent.width == SCREEN_WIDTH && loupes == 1,
+            "another size is another swapchain with it" );
+    expect_scene( z.shift, 0, "and all of it shown" );
+    /* another swap interval, and images asked for without waiting */
+    z.mode = VK_PRESENT_MODE_FIFO_KHR;
+    z.another = z.from_nothing = 1;
+    for (i = 0; i < 12; i++) zink_frame( &z, 0.0 );
+    expect( z.made == 5 && wine_nx_gl_present_state() == 2, "and so is another swap interval" );
+    z.from_nothing = 0;
+
+    /* off again, on and off: and nothing is left over */
+    made = z.made;
+    for (i = 0; i < 3; i++)
+    {
+        wine_nx_framegen_configure( i & 1 ? WINE_NX_FRAMEGEN_ADAPTIVE : WINE_NX_FRAMEGEN_OFF );
+        zink_frame( &z, 6.0 );
+        zink_frame( &z, 6.0 );
+        expect( z.made == made + 1 + i && wine_nx_gl_present_state() == (i & 1 ? 2 : 0) &&
+                wine_nx_framegen_active() == (int)(i & 1) && z.image_count == (i & 1 ? 7 : 3), "switched %s", i & 1 ? "on" : "off" );
+        for (white = 0; white < 5; white++) zink_frame( &z, 6.0 );
+    }
+    expect( !driver.refused_creates && !logged( "could not" ), "none of them is refused" );
+    /* the screen is given back with it on */
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
+    expect( wine_nx_framegen_active(), "on for the last" );
+    zink_surface_gone( &z );
+    wine_nx_gl_present_screen( 0 );
+    expect( !wine_nx_framegen_active() && !wine_nx_gl_present_state() && driver.swapchains == 0, "it goes with the surface" );
+    /* and when Zink still has what the surface was drawn in */
+    wine_nx_gl_present_screen( 1 );
+    for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
+    expect( wine_nx_framegen_active(), "another surface" );
+    wine_nx_gl_present_screen( 0 );
+    expect( !wine_nx_framegen_active() && !screen.windows[0].owner && !loupes, "the screen is free without Zink" );
+    left = z.swapchain;
+    z.swapchain = VK_NULL_HANDLE;
+    made = z.made;
+    for (i = 0; i < 4; i++) zink_frame( &z, 6.0 );
+    expect( z.made == made + 1 && !wine_nx_framegen_active() && !driver.refused_creates, "and the desktop is back" );
+    for (i = 0; i < TURNS; i++) gl_turn_wait( &z.turns[i] );
+    z.vkDestroySwapchainKHR( z.device, left, NULL );
+    zink_close( &z );
+}
+
+/* What cannot be: the program's frames go to the screen as ever, and OpenGL's
+ * own way has them (a state of 0). */
+static void test_zink_refused( void )
+{
+    unsigned int i, t, made;
+    struct zink z;
+
+    wine_nx_gl_present_init();
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    surface_extent.width = WIDTH;
+    surface_extent.height = HEIGHT;
+    for (t = 0; t < 2; t++)
+    {
+        driver.no_more_queues = !t;
+        zink_open( &z, !t );
+        driver.no_more_queues = 0;
+        expect( driver.queue_count == 1 && !nx_framegen_find( z.device ) &&
+                logged( t ? "it is not to write the screen's images" : "one more queue answered" ), "a device without what it %s",
+                t ? "needs" : "asks for" );
+        wine_nx_gl_present_screen( 1 );
+        for (i = 0; i < 6; i++) zink_frame( &z, 6.0 );
+        expect( z.made == 1 && !wine_nx_gl_present_state(), "whose swapchain stays" );
+        zink_surface_gone( &z );
+        wine_nx_gl_present_screen( 0 );
+        zink_close( &z );
+    }
+
+    /* the images of one cannot be made, nor of the next, nor the next */
+    zink_open( &z, VK_TRUE );
+    wine_nx_gl_present_screen( 1 );
+    for (t = 1; t < 4; t++)
+    {
+        driver.fail_images = 7 * t;
+        z.another = 1;
+        made = z.made;
+        expect( wine_nx_gl_present_state() == (t == 1), "it is tried%s", t == 1 ? "" : " again" );
+        for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
+        expect( !driver.fail_images && z.made == made + 1 && z.image_count == 3 && !wine_nx_gl_present_state() &&
+                !driver.refused_creates, "without its image %u: the same swapchain without", 7 * t );
+    }
+    z.another = 1;
+    for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
+    expect( z.image_count == 3 && !wine_nx_gl_present_state() && z.made == 4, "and not tried after three" );
+    zink_surface_gone( &z );
+    wine_nx_gl_present_screen( 0 );
+    zink_close( &z );
+
+    /* the screen's swapchain cannot, and the one without it can */
+    zink_open( &z, VK_TRUE );
+    wine_nx_gl_present_screen( 1 );
+    driver.fail_create = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
+    expect( !driver.fail_create && z.made == 1 && z.image_count == 3, "without the screen's: a plain one" );
+    /* the setting off and on is another try */
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    for (i = 0; i < 3; i++) zink_frame( &z, 6.0 );
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
+    expect( wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(), "which the setting is asked for with again" );
+    /* and it goes wrong in the middle: the program draws on */
+    __atomic_store_n( &driver.fail_submits, 9, __ATOMIC_RELAXED );
+    for (i = 0; i < 12; i++) zink_frame( &z, 6.0 );
+    expect( !driver.fail_submits && wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(),
+            "a submit that failed is another swapchain, %u of them now", z.made );
+    zink_surface_gone( &z );
+    wine_nx_gl_present_screen( 0 );
+    zink_close( &z );
+}
+
+/* ------------------------------------------------------------------------- */
+/* And with nvc0: what its EGL does with a surface's buffers
+ * (src/egl/drivers/switch/egl_switch.c in mesa-switch) */
+
+static const struct nx_egl_presenter *egl_presenter;
+static struct { VkImage image; VkDeviceMemory memory; } shared[64];        /* NVK's, by the buffer they are */
+static uint32_t shared_pitch;               /* as NVK has it; 0 for nvc0's */
+static struct gl_turn gl_turns[TURNS];      /* nvc0's frames; the one a fence is of is its value */
+static unsigned int nvc0_waits;
+
+#define NVC0_SYNCPOINT 77
+
+bool horizon_egl_set_presenter( const struct nx_egl_presenter *presenter )
+{
+    egl_presenter = presenter;
+    return presenter->size == sizeof(*presenter);
+}
+
+VkResult wine_nx_vk_create_surface( VkInstance instance, void *window, VkSurfaceKHR *surface )
+{
+    *surface = (VkSurfaceKHR)(uintptr_t)window;
+    return VK_SUCCESS;
+}
+
+VkResult wine_nx_vk_allocate_shared_memory( VkDevice device, const VkMemoryAllocateInfo *info, unsigned int nvmap_id,
+                                            VkDeviceMemory *memory )
+{
+    const VkMemoryDedicatedAllocateInfo *dedicated = find_next_struct( info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO );
+    VkResult res;
+
+    if (nvmap_id >= ARRAY_SIZE(shared) || !dedicated) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    if ((res = host.vkAllocateMemory( device, info, NULL, memory ))) return res;
+    shared[nvmap_id].image = dedicated->image;
+    shared[nvmap_id].memory = *memory;
+    return VK_SUCCESS;
+}
+
+VkResult nvk_switch_get_scanout_layout( VkImage image, VkDeviceMemory memory, struct nvk_switch_scanout_layout *layout )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(shared) && (shared[i].image != image || shared[i].memory != memory); i++) {}
+    if (i == ARRAY_SIZE(shared)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    layout->nvmap_id = i;
+    layout->row_stride_B = shared_pitch ? shared_pitch : (4 * surface_extent.width + 63) & ~63u;
+    layout->block_height_log2 = 4;
+    layout->pte_kind = 0xfe;
+    return VK_SUCCESS;
+}
+
+/* The GPU gets there: what was drawn is submitted only now, so that a frame
+ * looked at without waiting for its fence would be the one before. */
+VkResult nvk_switch_semaphore_import_nvmultifence( VkDevice device, VkSemaphore semaphore, const struct nx_gpu_fences *fences )
+{
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    struct gl_turn *turn;
+    VkResult res;
+
+    if (fences->count != 1 || fences->fences[0].id != NVC0_SYNCPOINT) return VK_ERROR_FEATURE_NOT_PRESENT;
+    turn = &gl_turns[fences->fences[0].value % TURNS];
+    submit.commandBufferCount = submit.signalSemaphoreCount = 1;
+    submit.pCommandBuffers = &turn->cmd;
+    submit.pSignalSemaphores = &semaphore;
+    pthread_mutex_lock( &real_lock );
+    res = host.vkQueueSubmit( driver.queue, 1, &submit, turn->done );
+    pthread_mutex_unlock( &real_lock );
+    turn->used = !res;
+    nvc0_waits++;
+    return res;
+}
+
+struct nvc0
+{
+    uint32_t count, width, height;
+    struct nx_gpu_buffer buffers[8];
+    unsigned int next_buffer, frames, opened, lost, plain;
+    void *presenter;
+    int failed;
+    uint32_t interval;
+    double shift;
+};
+
+/* How many buffers the surface is to have. */
+static uint32_t nvc0_wants( struct nvc0 *gl )
+{
+    const uint32_t count = egl_presenter->wanted( &screen.windows[0], surface_extent.width, surface_extent.height );
+
+    if (count <= 3 || count > 8)
+    {
+        gl->failed = 0;
+        return 3;
+    }
+    return gl->failed ? 3 : count;
+}
+
+/* The surface's buffers, made again when it is to have others. */
+static void nvc0_follow( struct nvc0 *gl )
+{
+    const uint32_t count = nvc0_wants( gl );
+    unsigned int i;
+
+    if (count == gl->count && gl->width == surface_extent.width && gl->height == surface_extent.height) return;
+    if (gl->presenter) egl_presenter->close( gl->presenter );
+    gl->presenter = NULL;
+    gl->count = count;
+    gl->width = surface_extent.width;
+    gl->height = surface_extent.height;
+    for (i = 0; i < count; i++)
+    {
+        struct nx_gpu_buffer *buffer = &gl->buffers[i];
+
+        memset( buffer, 0, sizeof(*buffer) );
+        buffer->nvmap_id = gl->next_buffer++ % ARRAY_SIZE(shared);
+        buffer->format = NX_GPU_FORMAT_RGBA_8888;
+        buffer->stride = gl->width;
+        buffer->total_size = 4 * gl->width * gl->height;
+        buffer->plane_count = 1;
+        buffer->planes[0].width = gl->width;
+        buffer->planes[0].height = gl->height;
+        buffer->planes[0].pitch = (4 * gl->width + 63) & ~63u;
+        buffer->planes[0].kind = 0xfe;
+        buffer->planes[0].block_height_log2 = 4;
+        buffer->planes[0].size = buffer->total_size;
+    }
+    if (count <= 3) return;
+    if (screen.windows[0].owner) expect( 0, "the window is nobody's when it is offered" );
+    if ((gl->presenter = egl_presenter->open( &screen.windows[0], gl->width, gl->height, gl->buffers, count, gl->interval )))
+        gl->opened++;
+    else
+    {
+        if (screen.windows[0].owner) expect( 0, "and when it was not taken" );
+        gl->failed = 1;
+        gl->count = 3;
+    }
+}
+
+static void nvc0_frame( struct nvc0 *gl, double speed )
+{
+    static VkCommandPool pool;
+    static VkDevice pool_device;
+    struct nx_gpu_fences fences = { 0 };
+    const unsigned int t = gl->frames++;
+    struct gl_turn *turn = &gl_turns[t % TURNS];
+    int32_t slot = -1;
+    unsigned int i;
+
+    if (!gl->presenter) gl->plain++;
+    else
+    {
+        if (pool_device != driver.device)
+        {
+            pool = pool_make();
+            pool_device = driver.device;
+            for (i = 0; i < TURNS; i++) gl_turn_make( &gl_turns[i], pool );
+        }
+        gl_turn_wait( turn );
+        if (!egl_presenter->dequeue( gl->presenter, &slot, &fences ) || slot < 0 || slot >= (int)gl->count || fences.count)
+            expect( 0, "a buffer to draw in: %d", slot );
+        gl_draw( turn, shared[gl->buffers[slot].nvmap_id].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, gl->shift );
+        fences.count = 1;
+        fences.fences[0].id = NVC0_SYNCPOINT;
+        fences.fences[0].value = t;
+        gl->lost += !egl_presenter->queue( gl->presenter, slot, &fences );
+    }
+    nvc0_follow( gl );
+    gl->shift += speed;
+    if (wine_nx_framegen_active()) wine_nx_framegen_turn();
+}
+
+/* The device nvc0's pictures are shown with stays until the program ends, and
+ * the next test has one of its own. */
+static void nvc0_forget( void )
+{
+    unsigned int i;
+
+    if (!nx_nvc0_device) return;
+    for (i = 0; i < TURNS; i++) gl_turn_destroy( &gl_turns[i] );
+    driver.leaving = 1;         /* the pool */
+    nx_framegen_device_gone( &nx_nvc0_device->device );
+    list_remove( &nx_nvc0_device->entry );
+    drv_vkDestroyDevice( nx_nvc0_device->device.host.device, NULL );
+    driver.leaving = 0;
+    drv_vkDestroyInstance( nx_nvc0_device->instance.host.instance, NULL );
+    free( nx_nvc0_device );
+    nx_nvc0_device = NULL;
+    nx_nvc0_refused = 0;
+}
+
+static void test_nvc0( void )
+{
+    const struct nx_gpu_fences none = { 0 };
+    unsigned int i, presents, fresh, white, opened;
+    struct nx_gpu_fences fences;
+    struct nvc0 gl = { 0 };
+    int32_t slot;
+    double begun;
+
+    traced[0] = 0;
+    wine_nx_gl_present_init();
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    surface_extent.width = WIDTH;
+    surface_extent.height = HEIGHT;
+    expect( egl_presenter == &nx_nvc0_presenter, "Mesa is told who shows its frames" );
+    nvc0_follow( &gl );
+    for (i = 0; i < 3; i++) nvc0_frame( &gl, 6.0 );
+    expect( gl.count == 3 && gl.plain == 3 && !nx_nvc0_device, "the desktop's are the window's" );
+
+    memset( &gl, 0, sizeof(gl) );
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    wine_nx_gl_present_screen( 1 );
+    nvc0_follow( &gl );
+    for (i = 0; i < 3; i++) nvc0_frame( &gl, 6.0 );
+    expect( gl.count == 3 && gl.plain == 3 && !nx_nvc0_device && !wine_nx_gl_present_state(), "and a program's without it" );
+
+    /* on: after the next frame its buffers are frame generation's */
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    expect( wine_nx_gl_present_state() == 1, "switched on, it is about to begin" );
+    nvc0_frame( &gl, 6.0 );
+    expect( gl.presenter && gl.count == 7 && wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(),
+            "the surface goes over with %u buffers", gl.count );
+    if (!gl.presenter) exit( 1 );
+    expect( driver.queue_count == 2 && screen.windows[0].owner && screen.windows[0].owner->extent.width == WIDTH &&
+            screen.windows[0].owner->format == VK_FORMAT_B8G8R8A8_UNORM, "and the window has a swapchain of its size" );
+    for (i = 0; i < 16; i++) nvc0_frame( &gl, 6.0 );
+    show_report();
+    presents = driver.presents;
+    record_shots( 1 );
+    begun = wine_nx_framegen_now();
+    for (i = 0; i < 24; i++) nvc0_frame( &gl, 6.0 );
+    begun = wine_nx_framegen_now() - begun;
+    record_shots( 0 );
+    presents = driver.presents - presents;
+    fresh = shots_fresh();
+    show_report();
+    expect( begun > 24 * 2 * PERIOD * 0.85 && begun < 24 * 2 * PERIOD * 1.25, "24 frames in %.0f ms, two refreshes each", begun );
+    expect( fresh * 10 > screen.shot_count * 8, "%u of %u refreshes show another picture", fresh, screen.shot_count );
+    expect( presents >= 40 && presents <= 56 && nvc0_waits == gl.frames - gl.plain && !gl.lost,
+            "%u presents reach the driver, for each frame's fence", presents );
+    for (i = 0; i < 5; i++) nvc0_frame( &gl, 0.0 );
+    record_shots( 1 );
+    while (shots() < 3) nvc0_frame( &gl, 0.0 );
+    record_shots( 0 );
+    expect_scene( gl.shift, 1, "what is shown" );
+    panel = 1;
+    for (i = 0; i < 5; i++) nvc0_frame( &gl, 0.0 );
+    record_shots( 1 );
+    while (shots() < 8) nvc0_frame( &gl, 0.0 );
+    record_shots( 0 );
+    panel = 0;
+    for (i = white = fresh = 0; i < screen.shot_count; i++)
+    {
+        const unsigned char *pixels = screen.shots[i].pixels + 4 * ((HEIGHT - 110) * WIDTH + 160);
+
+        fresh += screen.shots[i].fresh;
+        white += screen.shots[i].fresh && pixels[0] == 255 && pixels[1] == 255 && pixels[2] == 255;
+    }
+    expect( fresh > 3 && white == fresh, "the keyboard is over %u of %u pictures", white, fresh );
+
+    /* buffers that are not drawn after all, more than there are, and a frame
+     * without a fence */
+    for (i = 0; i < 20; i++)
+    {
+        egl_presenter->dequeue( gl.presenter, &slot, &fences );
+        egl_presenter->cancel( gl.presenter, slot, NULL );
+    }
+    egl_presenter->dequeue( gl.presenter, &slot, &fences );
+    i = nvc0_waits;
+    expect( egl_presenter->queue( gl.presenter, slot, &none ) && nvc0_waits == i, "a frame there is nothing to wait for" );
+    egl_presenter->interval( gl.presenter, 0 );
+    egl_presenter->interval( gl.presenter, 1 );
+    for (i = 0; i < 6; i++) nvc0_frame( &gl, 6.0 );
+    expect( gl.opened == 1 && !gl.lost, "and the frames go on" );
+
+    /* another size, and off and on */
+    surface_extent.width = SCREEN_WIDTH;
+    surface_extent.height = SCREEN_HEIGHT;
+    nvc0_follow( &gl );
+    for (i = 0; i < 8; i++) nvc0_frame( &gl, 0.0 );
+    record_shots( 1 );
+    while (shots() < 3) nvc0_frame( &gl, 0.0 );
+    record_shots( 0 );
+    expect( gl.opened == 2 && wine_nx_gl_present_state() == 2 && loupes == 1 &&
+            screen.windows[0].owner->extent.width == SCREEN_WIDTH, "another size is another swapchain" );
+    expect_scene( gl.shift, 1, "and all of it shown" );
+    surface_extent.width = WIDTH;
+    surface_extent.height = HEIGHT;
+    nvc0_follow( &gl );
+    for (i = 0; i < 4; i++)
+    {
+        opened = gl.opened;
+        wine_nx_framegen_configure( i & 1 ? WINE_NX_FRAMEGEN_ADAPTIVE : WINE_NX_FRAMEGEN_OFF );
+        nvc0_frame( &gl, 6.0 );
+        expect( gl.opened == opened + (i & 1) && !gl.presenter == !(i & 1) && wine_nx_gl_present_state() == (i & 1 ? 2 : 0) &&
+                !screen.windows[0].owner == !(i & 1), "switched %s", i & 1 ? "on" : "off" );
+        for (white = 0; white < 5; white++) nvc0_frame( &gl, 6.0 );
+    }
+
+    /* what goes wrong: a frame, then the ways of three surfaces */
+    __atomic_store_n( &driver.fail_submits, 5, __ATOMIC_RELAXED );
+    opened = gl.opened;
+    for (i = 0; i < 12; i++) nvc0_frame( &gl, 6.0 );
+    expect( !driver.fail_submits && gl.lost && gl.opened == opened + 1 && wine_nx_gl_present_state() == 2,
+            "%u frame lost, and the surface goes over again", gl.lost );
+    shared_pitch = 4096;
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    nvc0_frame( &gl, 6.0 );
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    opened = gl.opened;
+    for (i = 0; i < 6; i++) nvc0_frame( &gl, 6.0 );
+    expect( gl.opened == opened && !gl.presenter && !wine_nx_gl_present_state() && !screen.windows[0].owner &&
+            logged( "rows of 1536 bytes" ), "not for buffers that NVK would read otherwise" );
+    shared_pitch = 0;
+    for (i = 0; i < 3; i++) nvc0_frame( &gl, 6.0 );
+    expect( gl.opened == opened && !gl.presenter, "which are not offered again" );
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    nvc0_frame( &gl, 6.0 );
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    for (i = 0; i < 6; i++) nvc0_frame( &gl, 6.0 );
+    expect( gl.opened == opened + 1 && wine_nx_gl_present_state() == 2, "until it is switched off and on" );
+    /* eglDestroySurface */
+    if (gl.presenter) egl_presenter->close( gl.presenter );
+    wine_nx_gl_present_screen( 0 );
+    expect( !driver.swapchains && !loupes && !wine_nx_framegen_active() && !wine_nx_gl_present_state(), "nothing left with the surface" );
+
+    /* 16 bits a pixel, or too small, are the window's */
+    memset( &gl, 0, sizeof(gl) );
+    wine_nx_gl_present_screen( 1 );
+    surface_extent.width = 256;
+    surface_extent.height = 144;
+    nvc0_follow( &gl );
+    expect( gl.count == 3 && !wine_nx_gl_present_state(), "not for 256x144" );
+    surface_extent.width = WIDTH;
+    surface_extent.height = HEIGHT;
+    /* three swapchains of the screen's that go wrong, and it is over */
+    for (i = 0; i < 4; i++)
+    {
+        wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+        nvc0_frame( &gl, 6.0 );
+        wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+        driver.fail_images = i < 3 ? 14 : 0;
+        nvc0_frame( &gl, 6.0 );
+        expect( !gl.presenter && !wine_nx_gl_present_state(), "without its image %d", 14 );
+        nvc0_frame( &gl, 6.0 );
+    }
+    expect( nx_nvc0_refused && !gl.opened && !driver.swapchains, "nor for a device it always goes wrong on" );
+    wine_nx_gl_present_screen( 0 );
+    nvc0_forget();
+}
+
+/* ------------------------------------------------------------------------- */
+
+static void expect_stop( void )
+{
+    double begun = wine_nx_framegen_now();
+    unsigned int presents;
+
+    wine_nx_framegen_stop();
+    begun = wine_nx_framegen_now() - begun;
+    presents = driver.presents;
+    sleep_ms( 4 * PERIOD );
+    expect( begun < 1000.0 && driver.presents == presents && wine_nx_framegen_stopped(),
+            "its threads end in %.0f ms and nothing is shown after", begun );
+}
+
 /* The end: a program that leaves its swapchain behind, and the launcher, which
  * wants the threads gone whatever the program left. */
 static void test_end( void )
 {
     struct program p;
     unsigned int i;
-    double begun;
 
     wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
     program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
@@ -1927,24 +2835,61 @@ static void test_end( void )
     program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
     program_swapchain( &p, 0 );
     for (i = 0; i < 6; i++) program_frame( &p, 6.0 );
-    begun = wine_nx_framegen_now();
-    wine_nx_framegen_stop();
-    begun = wine_nx_framegen_now() - begun;
-    i = driver.presents;
-    sleep_ms( 4 * PERIOD );
-    expect( begun < 1000.0 && driver.presents == i, "its threads end in %.0f ms and nothing is shown after", begun );
-    program_close( &p, 0 );
+    expect_stop();
+}
+
+/* The same with an OpenGL program, whose driver goes on: Mesa's thread draws,
+ * and the compositor, who shares its display, takes the driver down. */
+static void test_zink_end( void )
+{
+    struct zink z;
+    unsigned int i;
+
+    wine_nx_gl_present_init();
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    surface_extent.width = WIDTH;
+    surface_extent.height = HEIGHT;
+    zink_open( &z, VK_TRUE );
+    wine_nx_gl_present_screen( 1 );
+    for (i = 0; i < 6; i++) zink_frame( &z, 6.0 );
+    expect( wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(), "its frames are frame generation's" );
+    expect_stop();
+    driver.leaving = 1;
+    driver.presents = 0;
+    for (i = 0; i < 6; i++) zink_frame( &z, 6.0 );
+    expect( z.made == 2 && z.image_count == 3 && driver.presents == 6, "what is still drawn is shown as ever" );
+    zink_close( &z );
+}
+
+static void test_nvc0_end( void )
+{
+    struct nvc0 gl = { 0 };
+    unsigned int i;
+
+    wine_nx_gl_present_init();
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    surface_extent.width = WIDTH;
+    surface_extent.height = HEIGHT;
+    wine_nx_gl_present_screen( 1 );
+    nvc0_follow( &gl );
+    for (i = 0; i < 6; i++) nvc0_frame( &gl, 6.0 );
+    expect( wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(), "its frames are frame generation's" );
+    expect_stop();
+    for (i = 0; i < 6; i++) nvc0_frame( &gl, 6.0 );
+    expect( gl.opened == 1 && gl.lost == 1 && gl.plain == 5 && !driver.swapchains && !screen.windows[0].owner,
+            "the window has the surface back after %u frame", gl.lost );
 }
 
 /* ------------------------------------------------------------------------- */
 
 int main( int argc, char **argv )
 {
-    static const struct { const char *name; void (*test)( void ); } tests[] =
+    static const struct { const char *name; void (*test)( void ); int alone; } tests[] =
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "over", test_over },
         { "counter", test_counter }, { "displaced", test_displaced }, { "device", test_device }, { "refused", test_refused },
-        { "blind", test_blind }, { "end", test_end },
+        { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },
+        { "end", test_end, 1 }, { "zink-end", test_zink_end, 1 }, { "nvc0-end", test_nvc0_end, 1 },
     };
     static struct user_driver_funcs funcs;
     void *library = dlopen( "libvulkan.so.1", RTLD_NOW );
@@ -1955,7 +2900,7 @@ int main( int argc, char **argv )
     setvbuf( stdout, NULL, _IOLBF, 0 );
     for (k = 1; k < argc; k++)
         if (!strcmp( argv[k], "-v" )) verbose++;
-        else chosen = 1;
+        else chosen++;
     if (!library || !(host.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym( library, "vkGetInstanceProcAddr" )))
     {
         printf( "no Vulkan here\n" );
@@ -1980,12 +2925,28 @@ int main( int argc, char **argv )
 
         for (k = 1; k < argc; k++) wanted |= !strcmp( argv[k], tests[i].name );
         if (!wanted) continue;
+        if (tests[i].alone && chosen != 1)
+        {
+            const char *args[] = { argv[0], tests[i].name, verbose ? "-v" : NULL, NULL };
+            int status = -1;
+            pid_t child;
+
+            if (!(child = fork()))
+            {
+                execv( "/proc/self/exe", (char **)args );
+                _exit( 1 );
+            }
+            if (child < 0 || waitpid( child, &status, 0 ) != child || status) failures++;
+            continue;
+        }
         testing = tests[i].name;
         if (verbose) printf( "%s\n", testing );
         driver.refused_creates = 0;
         nx_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        surface_extent.width = SCREEN_WIDTH;
+        surface_extent.height = SCREEN_HEIGHT;
         tests[i].test();
-        printf( "%-10s %s, %.1f s\n", testing, failures + complaints == had ? "ok" : "FAILED",
+        printf( "%-12s %s, %.1f s\n", testing, failures + complaints == had ? "ok" : "FAILED",
                 (wine_nx_framegen_now() - begun) / 1000.0 );
     }
     printf( "win32u's Vulkan with frame generation%s: ", driver.validated ? ", with Khronos' validation" : "" );
