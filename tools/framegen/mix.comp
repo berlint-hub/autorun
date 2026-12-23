@@ -10,6 +10,9 @@ layout(binding = 5) uniform sampler2D crowd;
 layout(binding = 8) uniform writeonly image2D result;
 PARAMS { vec2 frame; float t; };
 const float GAP = 0.1, SHARP = 30.0;
+/* A place in pixels, a little nearer to the pixel it is nearest to: halfway between two a picture loses its finest detail,
+ * and the ones made would look softer than the game's own. */
+vec2 nearer(vec2 p) { vec2 first = floor(p), f = p - first; return first + f * f * (3.0 - 2.0 * f) + 0.5; }
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -17,11 +20,11 @@ void main()
     vec2 px = 1.0 / frame, uv = (vec2(at) + 0.5) * px;
     vec3 c0 = texelFetch(earlier, at, 0).rgb, c1 = texelFetch(later, at, 0).rgb;
     float cover = textureLod(overlay, uv, 0.0).r, d = dot(abs(c0 - c1), vec3(1.0 / 3.0)), near = smoothstep(0.05, 0.12, textureLod(crowd, uv, 0.0).r);
-    vec2 v = textureLod(motion, uv, 0.0).rg * px; vec4 w = textureLod(shares, uv, 0.0);
+    vec2 v = textureLod(motion, uv, 0.0).rg; vec4 w = textureLod(shares, uv, 0.0);
     /* An overlay that changes (a digit) changes at once: a mix of two digits is neither. */
     vec3 still = mix(c0, c1, mix(t, step(0.5, t), smoothstep(0.1, 0.3, d)));
-    vec2 p0 = uv - (w.b - 0.5 + t) * v, p1 = p0 + v;
-    vec3 m0 = textureLod(earlier, p0, 0.0).rgb, m1 = textureLod(later, p1, 0.0).rgb;
+    vec2 p0 = vec2(at) - (w.b - 0.5 + t) * v, p1 = p0 + v;
+    vec3 m0 = textureLod(earlier, nearer(p0) * px, 0.0).rgb, m1 = textureLod(later, nearer(p1) * px, 0.0).rgb;
     float e = dot(abs(m0 - m1), vec3(1.0 / 3.0)), both = w.r * w.g, s = both * e + (1.0 - both) * (GAP + (1.0 - max(w.r, w.g)) * (GAP + e)) + w.a;
     float k0 = (w.r + 1e-3) * (1.0 - t), k1 = (w.g + 1e-3) * t, g = exp(-s * SHARP) + 1e-9, h = exp(-mix(2.0 * GAP + d, 0.15, near) * SHARP) + 1e-9;
     imageStore(result, at, vec4(mix((g * (k0 * m0 + k1 * m1) / (k0 + k1) + h * still) / (g + h), still, cover), 1.0));

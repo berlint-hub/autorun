@@ -436,8 +436,10 @@ disagree: with many of both the pair is a change of scene, and nothing is made
 between its frames. A picture is made in two passes: which of the motions goes
 through a place at that moment, and which of the two frames shows it, is chosen
 at a quarter of the width and height, and each pixel then reads both frames
-once. The shaders are in `tools/framegen`, compiled into `framegen_spv.h` by
-`tools/make_framegen_shaders.py`.
+once, a little nearer to the texel next to it than it is: halfway between two a
+picture loses its finest detail, and made ones would look softer than the
+game's own. The shaders are in `tools/framegen`, compiled into `framegen_spv.h`
+by `tools/make_framegen_shaders.py`.
 
 They are written for the console's GPU. A texture's value is there hundreds of
 clocks after it is asked for, and with the registers a patch needs only sixteen
@@ -464,9 +466,9 @@ keyboard, the menu, the cursor and the magnifier drawn over it and presents it.
 rate for eight, or more when that was too early before: each change is a hitch,
 so a game between 45 and 60 must not go from one to the other. It shows the
 game's own frames as they come otherwise; `1` holds the game, at DXVK's present,
-at OpenGL's swap or its own, to every second refresh. The picture is half to one of the game's frames later
-than without. With the DXVK HUD on, a label in the top right corner says the
-game's rate and the one shown.
+at OpenGL's swap or its own, to every second refresh. The picture is half to one
+of the game's frames later than without. With the DXVK HUD on, a label in the
+top right corner says the game's rate and the one shown.
 
 The moments frames are handed over do not say how far the game's world went
 between them when that goes in steps of its own: id Tech 4's (Doom 3, Prey, Quake

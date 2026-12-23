@@ -2389,9 +2389,9 @@ int wine_nx_framegen_report( char *line, size_t size )
     if (used > 0 && (size_t)used < size && stats.told)
     {
         i = framegen_world_likely( &world );
-        used += snprintf( line + used, size - used, "; how far things went, known of %u of %u frames, is %.2f off their own "
-                          "moments and %.2f off steps of %.2f ms (%.2f), which %u were shown by", stats.told, stats.seen,
-                          sqrt( world.off ), sqrt( world.tics[i].off ), framegen_tics_long( i ), world.tics[i].cost, stats.tics );
+        used += snprintf( line + used, size - used, "; the world's steps, seen in %u of %u frames, are %.2f off the frames' own "
+                          "and %.2f off tics of %.2f ms (%.2f), %u shown by them", stats.told, stats.seen, sqrt( world.off ),
+                          sqrt( world.tics[i].off ), framegen_tics_long( i ), world.tics[i].cost, stats.tics );
     }
     for (i = 0; i < FG_STAMPS - 1; i++) work[i] /= stats.works ? stats.works : 1;
     making_one = stats.pictures_made ? 1.0 / stats.pictures_made : 0.0;
