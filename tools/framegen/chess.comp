@@ -1,0 +1,3 @@
+/* As spread.comp, for every other patch, in place. */
+#define CHESS
+#include "spread.comp"

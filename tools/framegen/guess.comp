@@ -1,0 +1,3 @@
+/* As patch.comp, for the levels coarse enough to guess what was never seen moving. */
+#define GUESSES 6
+#include "patch.comp"

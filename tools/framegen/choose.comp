@@ -1,0 +1,45 @@
+/* Which motion passes through each place at t between two frames, and how well each of them shows what moves so: the
+ * earlier (r) and the later one (g). Half the frame's size is enough for it; mix.comp makes the picture. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D earlier;      /* the finest level of the search */
+layout(binding = 1) uniform sampler2D later;
+layout(binding = 2) uniform sampler2D field_a;      /* from the earlier frame on */
+layout(binding = 3) uniform sampler2D field_b;      /* from the later one back */
+layout(binding = 4) uniform sampler2D overlay;
+layout(binding = 5) uniform sampler2D crowd;
+layout(binding = 8) uniform writeonly image2D motion;
+layout(binding = 9, rgba8) uniform writeonly image2D shares;
+PARAMS { vec2 size; vec2 frame; vec2 field; vec2 light; float t; };
+const float GAP = 0.1;
+float near, least = 1e9; vec2 best; vec4 share;
+vec4 A(vec2 p) { return textureLod(field_a, p * field, 0.0); }
+vec4 B(vec2 p) { return textureLod(field_b, p * field, 0.0) * vec4(-1.0, -1.0, 1.0, 1.0); }
+float way(float c) { return (1.0 - c) * t / (1.0 - c * t); }
+float within(vec2 p) { return float(all(lessThanEqual(abs(p - 0.5 * frame), 0.5 * frame))); }
+void consider(vec2 p, vec4 m)
+{
+    float gone = way(m.a); vec2 v = m.xy, p0 = p - gone * v, p1 = p0 + v, px = 1.0 / frame; vec4 a = A(p0), b = B(p1);
+    float in0 = within(p0), in1 = within(p1);
+    vec2 da = a.rg - v, db = b.rg - v; float tol = 2.0 + 0.05 * length(v), i = 1.0 / (tol * tol);
+    /* is it seen in each: does that frame's own motion lead here, and is it not covered by the overlay */
+    float w0 = in0 * (1.0 - textureLod(overlay, p0 * px, 0.0).r) * exp(-dot(da, da) * i);
+    float w1 = in1 * (1.0 - textureLod(overlay, p1 * px, 0.0).r) * exp(-dot(db, db) * i);
+    vec4 l0 = textureLod(earlier, p0 * light, 0.0), l1 = textureLod(later, p1 * light, 0.0);
+    float d = dot(abs(l0.rgb * l1.a - l1.rgb * l0.a), vec3(1.0 / 3.0)), both = w0 * w1;
+    float doubt = (0.05 + 0.3 * near) * smoothstep(0.3, 0.9, min(mix(1.0, a.b, in0), mix(1.0, b.b, in1)));
+    float s = both * d + (1.0 - both) * (GAP + (1.0 - max(w0, w1)) * (GAP + d)) + doubt;
+    if (s < least) { least = s; best = v; share = vec4(w0, w1, 0.5 + gone - t, doubt); }
+}
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    vec2 uv = (vec2(at) + 0.5) / size, p = uv * frame;
+    near = smoothstep(0.05, 0.12, textureLod(crowd, uv, 0.0).r);
+    /* what the frames know of this place, and with that of the places it comes from and goes to */
+    vec4 a = A(p), b = B(p);
+    a = A(p - way(a.a) * a.xy); b = B(p + (1.0 - way(b.a)) * b.xy);
+    if (length(a.xy - b.xy) < 0.5) consider(p, 0.5 * (a + b));
+    else { consider(p, a); consider(p, b); }
+    imageStore(motion, at, vec4(best, 0.0, 0.0)); imageStore(shares, at, share);
+}

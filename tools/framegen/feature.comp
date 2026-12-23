@@ -1,13 +1,15 @@
-/* The next level of the search, from the one before. */
+/* The next level of the search, from the one before (feature1.comp). */
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D level;
-layout(binding = 8, rgba16f) uniform writeonly image2D result;
+layout(binding = 8, rgba8) uniform writeonly image2D result;
 PARAMS { vec2 size; vec2 from; };
-float luma(vec2 p) { return textureLod(level, p, 0.0).r; }
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, ivec2(size)))) return;
-    vec2 px = 2.0 / from, uv = (vec2(at) + 0.5) * px; vec4 c = textureLod(level, uv, 0.0);
-    imageStore(result, at, vec4(c.r, 0.5 * (luma(uv + vec2(px.x, 0.0)) - luma(uv - vec2(px.x, 0.0))), 0.5 * (luma(uv + vec2(0.0, px.y)) - luma(uv - vec2(0.0, px.y))), c.a));
+    vec2 p = vec2(at), last = size - 1.0, two = 2.0 / from;
+    vec2 own = textureLod(level, (p + 0.5) * two, 0.0).ra, right = textureLod(level, (min(p + vec2(1.0, 0.0), last) + 0.5) * two, 0.0).ra,
+         below = textureLod(level, (min(p + vec2(0.0, 1.0), last) + 0.5) * two, 0.0).ra;
+    float a = (own.y + right.y + below.y) / 3.0;
+    imageStore(result, at, vec4(a * vec3(own.x, right.x, below.x) / max(vec3(own.y, right.y, below.y), 1e-3), a));
 }

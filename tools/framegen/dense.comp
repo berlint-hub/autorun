@@ -1,34 +1,37 @@
-/* A motion for each texel of the finest level: the mean of the four patches it is in, by how well each fits it there.
- * And how that motion speeds up: what comes nearer has gone (1 - c) t / (1 - c t) of its way at t; c is found from this
- * motion and the one before it, and is right for anything approached at a steady speed. */
-layout(local_size_x = 8, local_size_y = 8) in;
+/* The motion of each 2x2 texels of the finest level: the mean of the four patches they are in, by how well each of them
+ * fits there. And how that motion speeds up: what comes nearer has gone (1 - c) t / (1 - c t) of its way at t; c is found
+ * from this motion and the one before it, and is right for anything approached at a steady speed. */
+layout(local_size_x = 8, local_size_y = 4) in;
 layout(binding = 0) uniform sampler2D here;
 layout(binding = 1) uniform sampler2D there;
 layout(binding = 2) uniform sampler2D found;
 layout(binding = 3) uniform sampler2D found_grow;
 layout(binding = 4) uniform sampler2D before;
 layout(binding = 8, rgba16f) uniform writeonly image2D result;
-PARAMS { vec2 size; vec2 frame; vec2 cells; float scale; float history; float way; float pace; };
+PARAMS { vec2 size; vec2 cells; vec2 field; float scale; float history; float way; float pace; };
 void main()
 {
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(at, ivec2(size)))) return;
-    vec2 p = (vec2(at) + 0.5) * scale, to_uv = 1.0 / (size * scale), cell = (vec2(at) + 0.5) * 0.25 - 0.5, part = fract(cell), sum = vec2(0.0);
-    ivec2 k = ivec2(floor(cell)); vec4 a = texelFetch(here, at, 0); float ws = 0.0, es = 0.0;
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), first = at * 2;
+    if (any(greaterThanEqual(first, ivec2(size)))) return;
+    /* p: the middle of the four texels, uv: that of the first, which is the one looked at */
+    vec2 one = 1.0 / size, to_uv = one / scale, p = (vec2(first) + 1.0) * scale, uv = (vec2(first) + 0.5) * one;
+    vec2 cell = (vec2(first) + 1.0) * 0.25 - 0.5, part = fract(cell);
+    ivec2 k = ivec2(floor(cell)), last = ivec2(cells) - 1; vec4 a = texelFetch(here, first, 0); a.rgb /= max(a.a, 1e-3);
+    vec3 sum = vec3(0.0); float ws = 0.0;
     for (int i = 0; i < 4; i++)
     {
-        ivec2 o = ivec2(i & 1, i >> 1), q = clamp(k + o, ivec2(0), ivec2(cells) - 1);
-        vec4 f = texelFetch(found, q, 0), g = texelFetch(found_grow, q, 0); vec2 away = p - (vec2(q) * 4.0 + 2.0) * scale, v = f.rg + g.xy * away.x + g.zw * away.y;
-        vec2 e = p + v, b = textureLod(there, e * to_uv, 0.0).ra, near = mix(1.1 - part, part + 0.1, vec2(o));
-        float d = mix(0.1, abs(b.x - a.r) * (1.0 - a.a) * (1.0 - b.y) + 0.1 * max(a.a, b.y), all(lessThanEqual(abs(e - 0.5 * frame), 0.5 * frame)));
-        float w = near.x * near.y / max(d, 0.004);
-        sum += w * v; ws += w; es += w * f.b;
+        ivec2 o = ivec2(i & 1, i >> 1), q = clamp(k + o, ivec2(0), last);
+        vec4 f = texelFetch(found, q, 0), g = texelFetch(found_grow, q, 0);
+        vec2 away = p - (vec2(q) * 4.0 + 2.0) * scale, v = f.rg + g.xy * away.x + g.zw * away.y, share = mix(1.1 - part, part + 0.1, vec2(o));
+        vec4 b = textureLod(there, uv + v * to_uv, 0.0);
+        float d = dot(abs(b.rgb - a.rgb * b.a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, b.a)), w = share.x * share.y / max(d, 0.004);
+        sum += w * vec3(v, f.b); ws += w;
     }
-    vec2 v = sum / ws; float curve = 0.0;
+    sum /= ws; float curve = 0.0;
     if (history > 0.5)
     {
-        vec2 f = way * v, b = -textureLod(before, (way < 0.0 ? p + v : p) * to_uv, 0.0).rg, d = f - pace * b, m = f + b; float mm = dot(m, m);
+        vec2 v = sum.xy, f = way * v, b = -textureLod(before, (way < 0.0 ? p + v : p) * field, 0.0).rg, d = f - pace * b, m = f + b; float mm = dot(m, m);
         if (mm > 4.0) curve = clamp(dot(d, m) / mm, -0.4, 0.4) * (1.0 - smoothstep(0.25, 0.5, length(d) / sqrt(mm)));
     }
-    imageStore(result, at, vec4(v, es / ws, curve));
+    imageStore(result, at, vec4(sum, curve));
 }

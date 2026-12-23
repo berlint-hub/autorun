@@ -41,7 +41,10 @@
 # was written to a buffer, in ranges clamped to the end of their memory: the
 # whole object (to the end of its slab, for one past its start) was before,
 # and on the Switch's cached memory each flushed byte is a CPU cache line
-# cleaned, half of the driver thread's time in Prey.
+# cleaned, half of the driver thread's time in Prey. And NVK's compiler keeps
+# the order a program was written in where it waits less for its textures than
+# the order it would choose, which frame generation's programs count on
+# (documentation/technical.md).
 #
 # One option differs from the image's recipe: Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -53,7 +56,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=ff2896f1e61148059dea83f0911c58acbe96a1f5
+commit=fd7b660f91c22b249d68bee59bd1bc6ec529243a
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
