@@ -350,7 +350,7 @@ struct swapchain
     BOOL nx_osk_usable;
     BOOL nx_menu_drawable;
     struct nx_osk_overlay *nx_osk;
-    struct vulkan_device *nx_device;
+    struct vulkan_device *nx_device;    /* the program's on the screen, and OpenGL's */
     BOOL nx_displaced;
     uint64_t nx_acquired;
     BOOL nx_loupe_usable;
@@ -363,6 +363,7 @@ struct swapchain
     struct nx_framegen_device *nx_framegen_device;
     struct wine_nx_framegen *nx_framegen;
     struct list nx_framegen_entry;
+    BOOL nx_gl_wanted;          /* Zink's (winnx_gl_present.h): made for frame generation, whether it got it or not */
 #endif
 #ifdef WINE_NX_LSFG
     struct wine_nx_lsfg *lsfg;
@@ -401,11 +402,12 @@ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
 
 #ifdef WINE_NX_MESA_SWITCH
 /* Frame generation (horizon-wine/source/framegen.c), for a device made while
- * its setting was on. The host's device has one more queue than the program
- * asked for, and the program's swapchains give it images of frame generation's
- * to draw in: only the thread there acquires and presents the screen's, on
- * that queue. What it is made of is kept beside the device, whose functions
- * that would touch the queue or a swapchain behind its back go through here. */
+ * its setting was on, and for OpenGL's (winnx_gl_present.h). The host's device
+ * has one more queue than the program asked for, and the program's swapchains
+ * give it images of frame generation's to draw in: only the thread there
+ * acquires and presents the screen's, on that queue. What it is made of is
+ * kept beside the device, whose functions that would touch the queue or a
+ * swapchain behind its back go through here. */
 struct nx_framegen_device
 {
     struct list entry;
@@ -441,6 +443,7 @@ static VkResult nx_framegen_wait_idle( VkDevice host_device )
     VkResult res;
 
     if (!framegen) return VK_ERROR_DEVICE_LOST;
+    if (wine_nx_framegen_stopped()) return framegen->wait_idle( host_device );
     wine_nx_framegen_device_lock( framegen->framegen );
     res = framegen->wait_idle( host_device );
     wine_nx_framegen_device_unlock( framegen->framegen );
@@ -467,7 +470,21 @@ static VkResult nx_framegen_release_images( VkDevice host_device, const VkReleas
     return found ? VK_SUCCESS : framegen->release_images( host_device, info );
 }
 
-/* What the host's device is asked for with frame generation on: the program's
+/* Whether the device a program is about to make is to be made for it. */
+static BOOL nx_framegen_for_device( void )
+{
+    if (!wine_nx_framegen) return FALSE;
+#ifdef WINE_NX_LSFG
+    if (wine_nx_lsfg_wanted())
+    {
+        nx_vk_trace( "[FRAMEGEN] not on this device: LSFG-VK is on, and makes its frames" );
+        return FALSE;
+    }
+#endif
+    return TRUE;
+}
+
+/* What the host's device is asked for with frame generation: the program's
  * queues and one more, in the family it draws with. index is that one's. */
 static BOOL nx_framegen_add_queue( struct vulkan_physical_device *physical_device, const VkDeviceCreateInfo *create_info,
                                    struct mempool *pool, VkDeviceCreateInfo *with, uint32_t *family, uint32_t *index )
@@ -478,14 +495,6 @@ static BOOL nx_framegen_add_queue( struct vulkan_physical_device *physical_devic
     VkDeviceQueueCreateInfo *queues;
     float *priorities;
 
-    if (!wine_nx_framegen) return FALSE;
-#ifdef WINE_NX_LSFG
-    if (wine_nx_lsfg_wanted())
-    {
-        nx_vk_trace( "[FRAMEGEN] not on this device: LSFG-VK is on, and makes its frames" );
-        return FALSE;
-    }
-#endif
     physical_device->instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical_device->host.physical_device,
                                                                           &count, families );
     for (uint32_t i = 0; i < create_info->queueCreateInfoCount; i++)
@@ -525,8 +534,8 @@ static void nx_framegen_device_made( struct vulkan_device *device, uint32_t fami
     info.instance = physical_device->instance->host.instance;
     info.physical = physical_device->host.physical_device;
     info.device = device->host.device;
-    info.instance_proc = p_vkGetInstanceProcAddr;
-    info.device_proc = p_vkGetDeviceProcAddr;
+    info.instance_proc = wine_nx_vkGetInstanceProcAddr;
+    info.device_proc = wine_nx_vkGetDeviceProcAddr;
     info.family = family;
     info.queue = framegen->queue;
     if (!framegen->queue || !(framegen->framegen = wine_nx_framegen_device_create( &info )))
@@ -1401,7 +1410,8 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
 
     if ((res = convert_device_create_info( physical_device, create_info, &pool, device ))) goto failed;
 #ifdef WINE_NX_MESA_SWITCH
-    if (nx_framegen_add_queue( physical_device, create_info, &pool, &framegen_info, &framegen_family, &framegen_index ))
+    if (nx_framegen_for_device() &&
+        nx_framegen_add_queue( physical_device, create_info, &pool, &framegen_info, &framegen_family, &framegen_index ))
     {
         res = instance->p_vkCreateDevice( physical_device->host.physical_device, &framegen_info, NULL, &host_device );
         if (res) nx_vk_trace( "[FRAMEGEN] not on this device: one more queue answered %d", res );
@@ -3450,9 +3460,29 @@ static struct nx_framegen_device *nx_framegen_for( struct vulkan_device *device,
     return NULL;
 }
 
-/* The program's side of a swapchain whose host's is made for frame generation. */
+/* The screen's side of a swapchain with frame generation, from the program's:
+ * what it is asked for, and how its images are to be presented. The program
+ * draws in images of frame generation's, of its own size and format, and the
+ * screen's are written by it alone. With the screen's refreshes to go by it
+ * hands each over just before its own, and one that is late must not hold back
+ * those after it. */
+static VkPresentModeKHR nx_framegen_screen( const VkSurfaceCapabilitiesKHR *capabilities, VkSwapchainCreateInfoKHR *info )
+{
+    double vsync, period;
+
+    info->imageExtent = capabilities->currentExtent;
+    info->imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    info->imageUsage = VK_IMAGE_USAGE_STORAGE_BIT;
+    info->flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    return wine_nx_low_latency_refresh && wine_nx_low_latency_refresh( &vsync, &period ) >= 0
+           ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+}
+
+/* The program's side of a swapchain whose host's is made for frame generation;
+ * pictures are the ones it draws in already, if they are not to be made. */
 static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct swapchain *swapchain,
-                                   const VkSwapchainCreateInfoKHR *create_info )
+                                   const VkSwapchainCreateInfoKHR *create_info, BOOL vsync, const VkImage *pictures,
+                                   uint32_t picture_count )
 {
     const VkExtent2D *extents = &create_info->imageExtent, *screen = &swapchain->nx_extent;
     const BOOL fsr = nx_upscaling_mode == 1 && screen->width >= extents->width && screen->height >= extents->height;
@@ -3480,7 +3510,9 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
     if (create_info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
         info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     info.images = create_info->minImageCount;
-    info.vsync = nx_present_mode == VK_PRESENT_MODE_FIFO_KHR;
+    info.pictures = pictures;
+    info.picture_count = picture_count;
+    info.vsync = vsync;
     info.clock = nx_framegen_clock;
     info.overlay = nx_framegen_overlay;
     info.context = swapchain;
@@ -3496,6 +3528,78 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
     list_add_tail( &nx_framegen_swapchains, &swapchain->nx_framegen_entry );
     pthread_mutex_unlock( &nx_framegen_lock );
     return VK_SUCCESS;
+}
+
+/* The images the program draws in then, as vkGetSwapchainImagesKHR answers. */
+static VkResult nx_framegen_images( struct swapchain *swapchain, uint32_t *count, VkImage *images )
+{
+    VkImage own[WINE_NX_FRAMEGEN_IMAGES];
+    const uint32_t own_count = wine_nx_framegen_images( swapchain->nx_framegen, own );
+
+    if (!images) *count = own_count;
+    else
+    {
+        if (*count > own_count) *count = own_count;
+        memcpy( images, own, *count * sizeof(*images) );
+    }
+    return *count == own_count ? VK_SUCCESS : VK_INCOMPLETE;
+}
+
+static BOOL nx_surface_has_mode( struct vulkan_physical_device *physical_device, VkSurfaceKHR host_surface, VkPresentModeKHR mode )
+{
+    struct vulkan_instance *instance = physical_device->instance;
+    VkPresentModeKHR *modes;
+    uint32_t count = 0;
+    BOOL found = FALSE;
+
+    if (instance->p_vkGetPhysicalDeviceSurfacePresentModesKHR( physical_device->host.physical_device, host_surface,
+                                                               &count, NULL ) ||
+        !count || !(modes = malloc( count * sizeof(*modes) )))
+        return FALSE;
+    if (!instance->p_vkGetPhysicalDeviceSurfacePresentModesKHR( physical_device->host.physical_device, host_surface,
+                                                                &count, modes ))
+        for (uint32_t i = 0; i < count; ++i) found |= modes[i] == mode;
+    free( modes );
+    return found;
+}
+#endif
+
+#ifdef __SWITCH__
+/* The floating keyboard is copied into the images the screen shows, and the
+ * menu and the cursor drawn: what those are to be made for. info is the host's
+ * swapchain, scaled one whose picture has another size. */
+static void nx_overlay_usage( struct swapchain *swapchain, const VkSurfaceCapabilitiesKHR *capabilities, BOOL scaled,
+                              VkSwapchainCreateInfoKHR *info )
+{
+    swapchain->nx_format = info->imageFormat;
+    swapchain->nx_extent = info->imageExtent;
+    if (!(capabilities->supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        (info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM && info->imageFormat != VK_FORMAT_B8G8R8A8_SRGB &&
+         info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM && info->imageFormat != VK_FORMAT_R8G8B8A8_SRGB))
+        return;
+    info->imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    swapchain->nx_osk_usable = TRUE;
+    if (capabilities->supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    {
+        info->imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        swapchain->nx_menu_drawable = TRUE;
+    }
+    /* The magnifier reads the image it enlarges; a scaled swapchain already has its own picture size. */
+    if (!scaled && (capabilities->supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+    {
+        info->imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        swapchain->nx_loupe_usable = TRUE;
+    }
+}
+
+/* What was made to draw them, and the magnifier. */
+static void nx_overlay_gone( struct vulkan_device *device, struct swapchain *swapchain )
+{
+    if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( -1 );
+    if (!swapchain->nx_osk && !swapchain->nx_loupe) return;
+    nx_overlay_wait_idle( device, swapchain );
+    if (swapchain->nx_osk) nx_osk_free( device, swapchain->nx_osk );
+    if (swapchain->nx_loupe) nx_loupe_free( device, swapchain->nx_loupe );
 }
 #endif
 
@@ -3562,19 +3666,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     if (old_swapchain) wine_nx_framegen_halt( old_swapchain->nx_framegen );
     if ((framegen = nx_framegen_for( device, create_info, &capabilities )))
     {
-        double vsync, period;
-
-        /* The program draws in images of frame generation's, of its own size
-         * and format, and the screen's are written by it alone. With the
-         * screen's refreshes to go by it hands each over just before its own,
-         * and one that is late must not hold back those after it. */
         scaled = nx_scaled_host_extent( &capabilities, &create_info->imageExtent, &swapchain->host_extents );
-        create_info_host.imageExtent = capabilities.currentExtent;
-        create_info_host.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
-        create_info_host.imageUsage = VK_IMAGE_USAGE_STORAGE_BIT;
-        create_info_host.flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
-        present_mode = wine_nx_low_latency_refresh && wine_nx_low_latency_refresh( &vsync, &period ) >= 0
-                       ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+        present_mode = nx_framegen_screen( &capabilities, &create_info_host );
     }
     else
 #endif
@@ -3620,44 +3713,12 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 
 #ifdef WINE_NX_MESA_SWITCH
     create_info_host.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    if (present_mode != VK_PRESENT_MODE_FIFO_KHR)
-    {
-        VkPresentModeKHR *modes;
-        uint32_t count = 0;
-
-        if (!instance->p_vkGetPhysicalDeviceSurfacePresentModesKHR( physical_device->host.physical_device,
-              create_info_host.surface, &count, NULL ) && count && (modes = malloc( count * sizeof(*modes) )))
-        {
-            if (!instance->p_vkGetPhysicalDeviceSurfacePresentModesKHR( physical_device->host.physical_device,
-                  create_info_host.surface, &count, modes ))
-                for (uint32_t i = 0; i < count; ++i)
-                    if (modes[i] == present_mode) create_info_host.presentMode = present_mode;
-            free( modes );
-        }
-    }
+    if (present_mode != VK_PRESENT_MODE_FIFO_KHR &&
+        nx_surface_has_mode( physical_device, create_info_host.surface, present_mode ))
+        create_info_host.presentMode = present_mode;
 #endif
 #ifdef __SWITCH__
-    /* The floating keyboard is copied into the images the screen shows. */
-    swapchain->nx_format = create_info_host.imageFormat;
-    swapchain->nx_extent = create_info_host.imageExtent;
-    if ((capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
-        (swapchain->nx_format == VK_FORMAT_B8G8R8A8_UNORM || swapchain->nx_format == VK_FORMAT_B8G8R8A8_SRGB ||
-         swapchain->nx_format == VK_FORMAT_R8G8B8A8_UNORM || swapchain->nx_format == VK_FORMAT_R8G8B8A8_SRGB))
-    {
-        create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        swapchain->nx_osk_usable = TRUE;
-        if (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
-        {
-            create_info_host.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-            swapchain->nx_menu_drawable = TRUE;
-        }
-        /* The magnifier reads the image it enlarges; a scaled swapchain already has its own picture size. */
-        if (!swapchain->fshack_dpi && !scaled && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
-        {
-            create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-            swapchain->nx_loupe_usable = TRUE;
-        }
-    }
+    nx_overlay_usage( swapchain, &capabilities, swapchain->fshack_dpi || scaled, &create_info_host );
 #endif
 #ifdef WINE_NX_LSFG
 #ifdef WINE_NX_MESA_SWITCH
@@ -3723,7 +3784,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     }
 
 #ifdef WINE_NX_MESA_SWITCH
-    if (framegen && (res = nx_framegen_start( framegen, swapchain, create_info )))
+    if (framegen && (res = nx_framegen_start( framegen, swapchain, create_info, nx_present_mode == VK_PRESENT_MODE_FIFO_KHR,
+                                              NULL, 0 )))
     {
         /* The same without it. The program's old swapchain gave the screen to
          * the one made here, and is not to be named again. */
@@ -3794,13 +3856,7 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
     }
 
 #ifdef __SWITCH__
-    if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( -1 );
-    if (swapchain->nx_osk || swapchain->nx_loupe)
-    {
-        nx_overlay_wait_idle( device, swapchain );
-        if (swapchain->nx_osk) nx_osk_free( device, swapchain->nx_osk );
-        if (swapchain->nx_loupe) nx_loupe_free( device, swapchain->nx_loupe );
-    }
+    nx_overlay_gone( device, swapchain );
 #endif
     if (!nx_swapchain_displaced( swapchain ))
     {
@@ -3930,19 +3986,7 @@ static VkResult win32u_vkGetSwapchainImagesKHR( VkDevice client_device, VkSwapch
     uint32_t i;
 
 #ifdef WINE_NX_MESA_SWITCH
-    if (swapchain->nx_framegen)
-    {
-        VkImage own[WINE_NX_FRAMEGEN_IMAGES];
-        const uint32_t own_count = wine_nx_framegen_images( swapchain->nx_framegen, own );
-
-        if (!images) *count = own_count;
-        else
-        {
-            if (*count > own_count) *count = own_count;
-            memcpy( images, own, *count * sizeof(*images) );
-        }
-        return *count == own_count ? VK_SUCCESS : VK_INCOMPLETE;
-    }
+    if (swapchain->nx_framegen) return nx_framegen_images( swapchain, count, images );
 #endif
     if (images && swapchain->fshack_dpi)
     {
@@ -5608,6 +5652,9 @@ static VkSemaphore nx_framegen_overlay( void *context, VkQueue host_queue, uint3
     mem_free( &pool );
     return wait;
 }
+
+/* The same for an OpenGL program. */
+#include "winnx_gl_present.h"
 #endif
 
 static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )

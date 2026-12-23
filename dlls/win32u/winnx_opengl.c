@@ -59,6 +59,15 @@ static const struct egl_platform *egl;
 static const struct opengl_funcs *funcs;
 static const struct opengl_drawable_funcs nx_drawable_funcs;
 
+/* Vulkan's frame generation, for the frames of Mesa's two drivers as well
+ * (winnx_gl_present.h, with a mesa-switch's Vulkan): before Mesa's display is
+ * opened; when the screen is a program's OpenGL's and when it no longer is;
+ * and what becomes of the frame it draws now, 2 when frame generation shows
+ * it, 1 when one of the next will be such, 0 when none is going to be. */
+extern void wine_nx_gl_present_init( void ) __attribute__((weak));
+extern void wine_nx_gl_present_screen( int has ) __attribute__((weak));
+extern int wine_nx_gl_present_state( void ) __attribute__((weak));
+
 struct nx_gl_drawable
 {
     struct opengl_drawable base;
@@ -196,6 +205,7 @@ static void nx_drawable_destroy( struct opengl_drawable *base )
 
     if (!surface) return;
     funcs->p_eglDestroySurface( egl->display, surface );
+    if (wine_nx_gl_present_screen) wine_nx_gl_present_screen( 0 );
     wine_nx_gl_release_window();
 }
 
@@ -705,17 +715,24 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, EGLint width, EGLint height, 
     }
 }
 
-/* Frame generation (gl_framegen.h), from the program's setting (runtime.c),
- * which Carafe's menu changes while it runs: between each two frames of the
- * screen, a frame of the moment halfway, made from the motion between them,
- * presented a refresh ahead of the later one. A game kept at half the
- * screen's rate, 30 frames a second on its 60 Hz, is shown at 60. Drawn in
- * the swap's hook after the post-processing, the overlays over both frames
- * (nx_osk_draw_gl), and presented from the hook (mesa-switch's
- * horizon_egl_present_from_hook). The swap interval is then 1 whatever VSync says, each frame of
- * the program's being shown for two refreshes (nx_fps_lock_frame), and low
- * latency takes the two as one, its turns two refreshes apart: the hook says
- * which frame queued is the made one (wine_nx_low_latency_made).
+/* Frame generation, from the program's setting (runtime.c), which Carafe's
+ * menu changes while it runs. It is the one Vulkan and Direct3D programs have
+ * (horizon-wine/source/framegen.c): the program's frames go through it instead
+ * of to the screen (winnx_gl_present.h), and its thread shows them, those made
+ * between them and the overlays. What is left to do here is the program's
+ * pace (NX_FRAME_PACED).
+ *
+ * The rest is for when they cannot, OpenGL's own (gl_framegen.h): between each
+ * two frames of the screen, a frame of the moment halfway, made from the
+ * motion between them, presented a refresh ahead of the later one. A game kept
+ * at half the screen's rate, 30 frames a second on its 60 Hz, is shown at 60.
+ * Drawn in the swap's hook after the post-processing, the overlays over both
+ * frames (nx_osk_draw_gl), and presented from the hook (mesa-switch's
+ * horizon_egl_present_from_hook). The swap interval is then 1 whatever VSync
+ * says, each frame of the program's being shown for two refreshes
+ * (nx_fps_lock_frame), and low latency takes the two as one, its turns two
+ * refreshes apart: the hook says which frame queued is the made one
+ * (wine_nx_low_latency_made).
  *
  * Two modes (enum below): locked makes a frame for every one of the
  * program's, which holds it at half the screen's rate; adaptive makes them
@@ -737,10 +754,11 @@ void wine_nx_gl_framegen_configure( int mode )
 }
 
 /* What the screen's next frame gets (nx_osk_draw), for nx_fps_lock_frame to
- * pace: NX_FRAME_KEPT, frame generation on and the frame only kept; or
- * NX_FRAME_MADE, a frame made ahead of it. The swapping thread's, as are the
- * program's own time for a frame and the adaptive mode's state. */
-enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE };
+ * pace: NX_FRAME_KEPT, frame generation on and the frame only kept;
+ * NX_FRAME_MADE, a frame made ahead of it; or NX_FRAME_PACED, Vulkan's frame
+ * generation shows it. The swapping thread's, as are the program's own time
+ * for a frame and the adaptive mode's state. */
+enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE, NX_FRAME_PACED };
 static int nx_framegen_frame;
 static unsigned long long nx_frame_work;  /* the program's time for a frame outside the swap, smoothed; 100 ns */
 /* The same in microseconds, for the automatic refresh rate (the runtime's
@@ -758,25 +776,27 @@ static unsigned long long nx_refresh_period( void )
     return 10000000ull / (panel >= 30 && panel <= 240 ? panel : 60);
 }
 
-/* What frame generation does for the screen's next frame: the setting, and an
- * EGL that presents from its swap hook (said once when it cannot). */
+/* What frame generation does for the screen's next frame: Vulkan's, if it is
+ * to have the frames; or OpenGL's own by the setting, and an EGL that presents
+ * from its swap hook (said once when it cannot). */
 static int nx_framegen_wanted( void )
 {
     static BOOL told;
     static int was;
-    int mode = __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED );
+    const int state = wine_nx_gl_present_state ? wine_nx_gl_present_state() : 0;
+    int mode = state ? NX_FRAMEGEN_OFF : __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED );
 
     if (mode != was)
     {
         was = mode;
         nx_framegen_adapting = FALSE;
-        nx_log( "[NXGL] frame generation %s", mode == NX_FRAMEGEN_LOCKED ? "locked: a frame made for each of the "
+        nx_log( "[NXGL] OpenGL's own frame generation %s", mode == NX_FRAMEGEN_LOCKED ? "locked: a frame made for each of the "
                 "program's, a swap interval of 1, two refreshes for each, low latency's turns two refreshes apart" :
                 mode == NX_FRAMEGEN_ADAPTIVE ? "adaptive: frames made while the program is slower than the screen "
                 "(each then shown for two refreshes, low latency's turns two apart), its own frames as they come otherwise" :
                 "off" );
     }
-    if (mode == NX_FRAMEGEN_OFF) return NX_FRAME_PLAIN;
+    if (mode == NX_FRAMEGEN_OFF) return state == 2 ? NX_FRAME_PACED : NX_FRAME_PLAIN;
     if (!horizon_egl_next_swap_hook || !horizon_egl_present_from_hook)
     {
         if (!told)
@@ -871,6 +891,11 @@ static void nx_osk_draw( struct opengl_drawable *base )
     int framegen = nx_framegen_wanted();
 
     nx_framegen_frame = NX_FRAME_PLAIN;
+    if (framegen == NX_FRAME_PACED)
+    {
+        nx_framegen_frame = framegen;
+        framegen = NX_FRAME_PLAIN;
+    }
     if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && !framegen)
         return;
     if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &target.width ) ||
@@ -893,7 +918,7 @@ static void nx_osk_draw( struct opengl_drawable *base )
 
         *slot = target;
         horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );
-        nx_framegen_frame = framegen;
+        if (framegen) nx_framegen_frame = framegen;
         return;
     }
     nx_osk_draw_gl( &target );
@@ -907,15 +932,20 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     EGLContext context = target->context;
     GLint read_fb, draw_fb, texture, unpack_buffer, row_length, skip_pixels, skip_rows, alignment;
     GLboolean scissor, srgb;
-    BOOL overlay_visible = wine_nx_osk_visible() || wine_nx_osk_map_visible();
+    /* Vulkan's frame generation shows this frame, and draws the overlays over
+     * every picture of its own: in the program's they would be taken for its
+     * motion, and come twice. Asked again here, where the frame is known: with
+     * Mesa's GL thread the program's is ahead of it. */
+    BOOL paced = wine_nx_gl_present_state && wine_nx_gl_present_state() == 2;
+    BOOL overlay_visible = !paced && (wine_nx_osk_visible() || wine_nx_osk_map_visible());
     int cursor_x = 0, cursor_y = 0, cursor_visible = 0;
-    BOOL cursor_on = !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
+    BOOL cursor_on = !paced && !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
-    BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
+    BOOL fps_on = !paced && &wine_nx_fps_counter && wine_nx_fps_counter;
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.cx) || target->render_scaled;
-    int framegen = target->framegen;
+    int framegen = paced ? NX_FRAME_PLAIN : target->framegen;
     BOOL made = FALSE;
     unsigned int i;
 
@@ -1126,9 +1156,11 @@ static void nx_screen_clear( void )
  * generation the swap interval is 1 whatever
  * VSync says, and each of the program's frames takes two refreshes, the made
  * frame's and its own: no target, or one of half the panel's rate, is kept
- * by those; a lower one by waiting. Returns the refreshes the frame takes,
+ * by those; a lower one by waiting. Vulkan's has a picture for every refresh,
+ * and of an interval it knows only whether there is one: a target, and an
+ * interval above 1, are kept by waiting. Returns the refreshes the frame takes,
  * its swap interval (1 when it was never set: EGL's own) or 2 with frame
- * generation, or 0 when FPSLocker made it wait for its time. */
+ * generation, or 0 when it had to wait for its time. */
 static uint64_t nx_fps_lock_due;  /* 100 ns */
 
 /* Whether a swap interval above 1 is kept: nvc0's EGL hands it to the
@@ -1160,7 +1192,20 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
     unsigned long long wait;
 
     if (multiple > 1 && !nx_framegen_frame && !nx_swap_interval_kept()) multiple = 0;
-    if (nx_framegen_frame == NX_FRAME_MADE)
+    if (nx_framegen_frame == NX_FRAME_PACED)
+    {
+        interval = nx_vsync_interval( base->interval != INT_MIN ? abs( base->interval ) : nx_swap_interval_set );
+        if (interval > 1)
+        {
+            const int own = 10000000ull / nx_refresh_period() / interval;
+
+            if (target <= 0 || target > own) target = own;
+            multiple = 0;
+            interval = 1;
+        }
+        else multiple = target <= 0 || (multiple == 1 && interval);
+    }
+    else if (nx_framegen_frame == NX_FRAME_MADE)
     {
         interval = 1;
         multiple = target <= 0 || multiple == 2;
@@ -1474,12 +1519,14 @@ static BOOL nx_surface_create( struct client_surface *client, int format, struct
         goto err;
     }
     gl->screen = TRUE;
+    if (wine_nx_gl_present_screen) wine_nx_gl_present_screen( 1 );
     if (!(gl->base.surface = funcs->p_eglCreateWindowSurface( egl->display, nx_config_for_format( format ),
                                                               (EGLNativeWindowType)window, NULL )))
     {
         ERR( "hwnd %p: eglCreateWindowSurface failed, error %#x\n", hwnd, funcs->p_eglGetError() );
         /* nothing is sharing the screen yet, so give it back here */
         gl->screen = FALSE;
+        if (wine_nx_gl_present_screen) wine_nx_gl_present_screen( 0 );
         wine_nx_gl_release_window();
         goto err;
     }
@@ -1611,6 +1658,7 @@ static void nx_init_egl_platform( struct egl_platform *platform )
     platform->type = 0;
     platform->native_display = 0;
     egl = platform;
+    if (wine_nx_gl_present_init) wine_nx_gl_present_init();
 }
 
 static struct opengl_driver_funcs nx_driver_funcs =

@@ -95,23 +95,33 @@ static void nx_log( const char *format, ... )
     wine_nx_runtime_trace( buffer );
 }
 
+/* On the screen's NWindow, for a program's Vulkan and for OpenGL's frames
+ * (winnx_gl_present.h). */
+VkResult wine_nx_vk_create_surface( VkInstance host_instance, void *window, VkSurfaceKHR *host_surface )
+{
+    struct nx_vi_surface_create_info info = { .sType = NX_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN };
+
+    info.window = window;
+    return wine_nx_vkCreateViSurfaceNN( host_instance, &info, NULL, host_surface );
+}
+
 /* Like an OpenGL window surface, a Vulkan surface covers the whole screen: the
  * Switch has one NWindow, and other windows are not shown meanwhile. */
 static VkResult nx_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance,
                                           VkSurfaceKHR *handle )
 {
-    struct nx_vi_surface_create_info info = { .sType = NX_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN };
     HWND hwnd = client->hwnd;
+    void *window;
     VkResult res;
 
     TRACE( "hwnd %p, raw %u, instance %p\n", hwnd, client->raw, instance );
 
-    if (!(info.window = wine_nx_vk_reserve_window()))
+    if (!(window = wine_nx_vk_reserve_window()))
     {
         ERR( "hwnd %p: the screen already has an OpenGL or Vulkan surface\n", hwnd );
         return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
     }
-    if ((res = wine_nx_vkCreateViSurfaceNN( instance->host.instance, &info, NULL, handle )))
+    if ((res = wine_nx_vk_create_surface( instance->host.instance, window, handle )))
     {
         ERR( "hwnd %p: vkCreateViSurfaceNN failed, res %d\n", hwnd, res );
         nx_log( "[NXVK] hwnd %p: vkCreateViSurfaceNN failed, res %d", hwnd, res );
