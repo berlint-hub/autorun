@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Frame generation for an OpenGL program (source/gl_framegen.h), and the
-setting it shares with a Vulkan or Direct3D program's (source/framegen.c).
+"""Frame generation for an OpenGL program, and the setting it shares with a
+Vulkan or Direct3D program's.
 
-The passes themselves run over Mesa in tests/gl_framegen.c; this holds how
-they are reached: the program's setting to the runtime and Carafe's menu, the
-runtime to win32u, win32u making the frame in the swap's hook after the
-post-processing and presenting it from there (mesa-switch's
-horizon_egl_present_from_hook) under the overlays, ahead of the program's,
-and the pacing that goes with it. The other way is tests/framegen.c's and
-tests/vulkan_framegen.c's; here only that the setting reaches it as well.
+It is theirs (source/framegen.c), which both of Mesa's drivers have their
+frames shown by (win32u's winnx_gl_present.h): tests/framegen.c and
+tests/vulkan_framegen.c run it, and here is how it is reached. For when it
+cannot be had there is OpenGL's own (source/gl_framegen.h). Its passes run
+over Mesa in tests/gl_framegen.c; this holds how they are reached: the
+program's setting to the runtime and Carafe's menu, the runtime to win32u,
+win32u making the frame in the swap's hook after the post-processing and
+presenting it from there (mesa-switch's horizon_egl_present_from_hook) under
+the overlays, ahead of the program's, and the pacing that goes with it.
 """
 from pathlib import Path
 import re
@@ -82,7 +84,7 @@ assert swap_body.rstrip().endswith('nx_swap_left = horizon_interrupt_time();\n  
 setup = body(winnx, 'static void nx_osk_draw( struct opengl_drawable *base )')
 assert setup.index('nx_framegen_frame = NX_FRAME_PLAIN;') < setup.index('return;')
 assert 'target.framegen = framegen;' in setup
-assert setup.index('horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );') < setup.index('nx_framegen_frame = framegen;')
+assert setup.index('horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );') < setup.index('if (framegen) nx_framegen_frame = framegen;')
 # The hook: after the post-processing, the frame made; the overlays over it;
 # presented; the program's frame back and the overlays over it again.
 draw = body(winnx, 'static void nx_osk_draw_gl( const struct nx_osk_target *target )')
@@ -122,11 +124,45 @@ header = (wine / 'source/low_latency.h').read_text()
 assert 'turn = (ll->stride > 1 ? ll->stride : 1) * period;' in header
 assert 'if (refreshes > stride) ll->repeats += (int)(refreshes - stride) * 256;' in header
 
-# mesa-switch's EGL at a commit with the present from the hook.
+# Vulkan's frame generation goes before it: none of OpenGL's own while the
+# frames are its, or are going to be with one of the next; then the program's
+# frame is drawn without the overlays, which it draws over every picture.
+assert 'const int state = wine_nx_gl_present_state ? wine_nx_gl_present_state() : 0;' in wanted
+assert 'int mode = state ? NX_FRAMEGEN_OFF : __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED );' in wanted
+assert 'return state == 2 ? NX_FRAME_PACED : NX_FRAME_PLAIN;' in wanted
+assert re.search(r'if \(framegen == NX_FRAME_PACED\)\s*\{\s*nx_framegen_frame = framegen;\s*framegen = NX_FRAME_PLAIN;\s*\}', setup)
+assert 'BOOL paced = wine_nx_gl_present_state && wine_nx_gl_present_state() == 2;' in draw
+assert 'BOOL overlay_visible = !paced && (' in draw and 'BOOL cursor_on = !paced && !overlay_visible && ' in draw
+assert 'int framegen = paced ? NX_FRAME_PLAIN : target->framegen;' in draw
+# Its thread holds the program's, by low latency's hook or its own.
+assert re.search(r'wine_nx_framegen_turn\(\)', frame)
+# The two drivers of Mesa's are told before anyone opens its display: the
+# compositor, which is the first, and win32u. Whose the screen is follows the
+# surface on it (check_gl_surfaces.py runs that).
+assert winnx.count('wine_nx_gl_present_init();') == 1
+assert 'if (wine_nx_gl_present_init) wine_nx_gl_present_init();' in body(winnx, 'static void nx_init_egl_platform( struct egl_platform *platform )')
+compositor = (wine / 'source/compositor_egl.c').read_text()
+assert compositor.index('wine_nx_gl_present_init();') < compositor.index('eglGetDisplay(')
+vulkan = (root / 'dlls/win32u/vulkan.c').read_text()
+assert vulkan.count('#include "winnx_gl_present.h"') == 1
+present = (root / 'dlls/win32u/winnx_gl_present.h').read_text()
+init = body(present, 'void wine_nx_gl_present_init(void)')
+assert 'if (horizon_zink_set_vulkan) horizon_zink_set_vulkan( nx_zink_get_instance_proc, nx_zink_get_device_proc );' in init
+assert 'horizon_egl_set_presenter( &nx_nvc0_presenter )' in init
+# And its thread ends before the compositor closes Mesa's display, and with it
+# the device Zink has them all on.
+ending = (wine / 'source/runtime.c').read_text()
+assert ending.count('wine_nx_framegen_stop();') == 1 and ending.count('wine_nx_compositor_stop();') == 1
+assert ending.index('wine_nx_framegen_stop();') < ending.index('wine_nx_compositor_stop();')
+
+# mesa-switch's EGL at a commit with the present from the hook, and where Zink
+# and nvc0 can be told to have their frames shown.
 mesa = (wine / 'build-mesa-switch.sh').read_text()
-assert 'horizon_egl_present_from_hook' in mesa
+for name in ('horizon_egl_present_from_hook', 'horizon_egl_set_presenter', 'horizon_zink_set_vulkan'):
+    assert name in mesa, name
 assert re.search(r'^commit=[0-9a-f]{40}$', mesa, re.M)
-assert not re.search(r'^commit=808a46240f5685f9179bd3d002533fab44111a7f$', mesa, re.M)
+for before in ('808a46240f5685f9179bd3d002533fab44111a7f', '1c156cbcca6e37ee88c5bf66389b02b25a0ba2d5'):
+    assert not re.search(rf'^commit={before}$', mesa, re.M), before
 
 # The setting: the program's file, the runtime, Carafe's menu at once.
 settings = (wine / 'source/launcher_settings.h').read_text()
@@ -165,12 +201,11 @@ assert report.index('wine_nx_low_latency_report(lines') < report.index('wine_nx_
 # needs is not LSFG-VK being on.
 lsfg = (wine / 'source/lsfg.cpp').read_text()
 assert 'extern "C" int wine_nx_lsfg_wanted(void)\n{\n    return enabled;\n}' in lsfg
-vulkan = (root / 'dlls/win32u/vulkan.c').read_text()
 device = vulkan[vulkan.index('static VkResult win32u_vkCreateDevice('):vulkan.index('static void win32u_vkDestroyDevice(')]
 assert device.index('wine_nx_lsfg_device_features(') < device.index('nx_framegen_add_queue(')
 
 ci = (root / '.github/workflows/build.yml').read_text()
 assert 'tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"' in ci
-print('OpenGL frame generation: the passes and their state, the swap hook making and presenting the frame under '
-      'the overlays, pacing and low latency, the mesa-switch commit, and the setting for it and for Vulkan\'s: the '
-      'launcher, the runtime and Carafe\'s menu')
+print('OpenGL frame generation: Vulkan\'s told of both drivers and before OpenGL\'s own; its passes and their state, the '
+      'swap hook making and presenting the frame under the overlays, pacing and low latency, the mesa-switch commit, '
+      'and the setting for both: the launcher, the runtime and Carafe\'s menu')

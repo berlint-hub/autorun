@@ -31,6 +31,9 @@
 # with which that hook presents the frame frame generation made ahead of the
 # program's (gl_framegen.h); glBufferData's large data through
 # glthread's upload buffer; and queues that signal only a waiting thread. And
+# horizon_zink_set_vulkan and horizon_egl_set_presenter: Zink takes its Vulkan
+# from win32u, and nvc0's surfaces their buffers' presentation, so Vulkan's
+# frame generation shows both drivers' frames (winnx_gl_present.h). And
 # nvc0's and NVK's samplers take the program's texture filtering settings
 # (forced anisotropy, no trilinear optimization, a negative LOD bias clamped to
 # 0) from NOUVEAU_SWITCH_TEX_ANISO, NOUVEAU_SWITCH_TEX_HQ and
@@ -50,7 +53,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=1c156cbcca6e37ee88c5bf66389b02b25a0ba2d5
+commit=ff2896f1e61148059dea83f0911c58acbe96a1f5
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"

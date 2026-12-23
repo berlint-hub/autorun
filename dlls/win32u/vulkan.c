@@ -3596,10 +3596,13 @@ static void nx_overlay_usage( struct swapchain *swapchain, const VkSurfaceCapabi
 static void nx_overlay_gone( struct vulkan_device *device, struct swapchain *swapchain )
 {
     if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( -1 );
+    swapchain->nx_loupe_usable = FALSE;
     if (!swapchain->nx_osk && !swapchain->nx_loupe) return;
     nx_overlay_wait_idle( device, swapchain );
     if (swapchain->nx_osk) nx_osk_free( device, swapchain->nx_osk );
     if (swapchain->nx_loupe) nx_loupe_free( device, swapchain->nx_loupe );
+    swapchain->nx_osk = NULL;
+    swapchain->nx_loupe = NULL;
 }
 #endif
 

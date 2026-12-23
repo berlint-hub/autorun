@@ -330,8 +330,9 @@ static void queue_leave( struct driver_queue *queue )
 static VkResult drv_vkQueueSubmit( VkQueue handle, uint32_t count, const VkSubmitInfo *infos, VkFence fence )
 {
     struct driver_queue *queue = queue_enter( handle, "a submit" );
-    VkResult res = driver.fail_submits && !--driver.fail_submits ? VK_ERROR_OUT_OF_DEVICE_MEMORY
-                                                                 : host.vkQueueSubmit( driver.queue, count, infos, fence );
+    const int fails = __atomic_load_n( &driver.fail_submits, __ATOMIC_RELAXED ) &&
+                      !__atomic_sub_fetch( &driver.fail_submits, 1, __ATOMIC_RELAXED );
+    VkResult res = fails ? VK_ERROR_OUT_OF_DEVICE_MEMORY : host.vkQueueSubmit( driver.queue, count, infos, fence );
 
     queue_leave( queue );
     return res;
@@ -1839,6 +1840,8 @@ static void test_refused( void )
         info.imageExtent = p.extent;
         info.imageArrayLayers = 1;
         info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
         info.oldSwapchain = p.swapchain;
         driver.fail_create = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2254,6 +2257,7 @@ static void test_zink( void )
 {
     unsigned int i, made, presents, fresh, white;
     const struct swapchain *before;
+    VkSwapchainKHR left;
     struct zink z;
     double begun;
 
@@ -2364,9 +2368,19 @@ static void test_zink( void )
     zink_surface_gone( &z );
     wine_nx_gl_present_screen( 0 );
     expect( !wine_nx_framegen_active() && !wine_nx_gl_present_state() && driver.swapchains == 0, "it goes with the surface" );
+    /* and when Zink still has what the surface was drawn in */
+    wine_nx_gl_present_screen( 1 );
+    for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
+    expect( wine_nx_framegen_active(), "another surface" );
+    wine_nx_gl_present_screen( 0 );
+    expect( !wine_nx_framegen_active() && !screen.windows[0].owner && !loupes, "the screen is free without Zink" );
+    left = z.swapchain;
+    z.swapchain = VK_NULL_HANDLE;
     made = z.made;
     for (i = 0; i < 4; i++) zink_frame( &z, 6.0 );
-    expect( z.made == made + 1 && !wine_nx_framegen_active(), "and the desktop is back" );
+    expect( z.made == made + 1 && !wine_nx_framegen_active() && !driver.refused_creates, "and the desktop is back" );
+    for (i = 0; i < TURNS; i++) gl_turn_wait( &z.turns[i] );
+    z.vkDestroySwapchainKHR( z.device, left, NULL );
     zink_close( &z );
 }
 
@@ -2430,7 +2444,7 @@ static void test_zink_refused( void )
     for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
     expect( wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(), "which the setting is asked for with again" );
     /* and it goes wrong in the middle: the program draws on */
-    driver.fail_submits = 9;
+    __atomic_store_n( &driver.fail_submits, 9, __ATOMIC_RELAXED );
     for (i = 0; i < 12; i++) zink_frame( &z, 6.0 );
     expect( !driver.fail_submits && wine_nx_gl_present_state() == 2 && wine_nx_framegen_active(),
             "a submit that failed is another swapchain, %u of them now", z.made );
@@ -2737,7 +2751,7 @@ static void test_nvc0( void )
     }
 
     /* what goes wrong: a frame, then the ways of three surfaces */
-    driver.fail_submits = 5;
+    __atomic_store_n( &driver.fail_submits, 5, __ATOMIC_RELAXED );
     opened = gl.opened;
     for (i = 0; i < 12; i++) nvc0_frame( &gl, 6.0 );
     expect( !driver.fail_submits && gl.lost && gl.opened == opened + 1 && wine_nx_gl_present_state() == 2,

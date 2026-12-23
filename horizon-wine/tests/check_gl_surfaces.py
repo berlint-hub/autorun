@@ -156,7 +156,8 @@ static void *opengl_drawable_create(const struct opengl_drawable_funcs *f, int f
     return d;
 }
 static void opengl_drawable_add_ref(struct opengl_drawable *d) { d->ref++; }
-static void mock_destroy_surface(void *display, EGLSurface s) { live_surfaces--; free(s); }
+static int present_screen;
+static void mock_destroy_surface(void *display, EGLSurface s) { assert(!s->window || present_screen); live_surfaces--; free(s); }
 static void opengl_drawable_release(struct opengl_drawable *d) {
     if (--d->ref) return;
     d->funcs->destroy(d);
@@ -164,8 +165,14 @@ static void opengl_drawable_release(struct opengl_drawable *d) {
     client_surface_release(d->client);
     live_drawables--; free(d);
 }
+/* Vulkan's frame generation for OpenGL's frames (winnx_gl_present.h) knows
+ * when the screen is the program's: from before its surface is made until
+ * after it is gone, the screen reserved all along. */
+static int present_screen;
+static void mock_present_screen(int has) { assert(screen_busy && present_screen == !has); present_screen = has; }
+static void (*wine_nx_gl_present_screen)(int) = mock_present_screen;
 static void *wine_nx_gl_acquire_window(void) { acquires++; if (screen_busy) return NULL; screen_busy = TRUE; return (void *)1; }
-static void wine_nx_gl_release_window(void) { assert(screen_busy); screen_busy = FALSE; releases++; }
+static void wine_nx_gl_release_window(void) { assert(screen_busy && !present_screen); screen_busy = FALSE; releases++; }
 static void nx_log(const char *format, ...) { }
 static EGLSurface mock_create_pbuffer(void *display, EGLConfig config, const EGLint *attributes) {
     if (fail_pbuffer) return NULL;
@@ -174,6 +181,7 @@ static EGLSurface mock_create_pbuffer(void *display, EGLConfig config, const EGL
     assert(s->width > 0 && s->height > 0); return s;
 }
 static EGLSurface mock_create_window(void *display, EGLConfig config, EGLNativeWindowType window, const EGLint *attributes) {
+    assert(present_screen);
     if (fail_window) return NULL;
     EGLSurface s = calloc(1, sizeof(*s)); s->window = TRUE; live_surfaces++; return s;
 }
@@ -203,7 +211,7 @@ static unsigned long long wine_nx_gl_swap_time;
 static unsigned long long nx_swap_left, nx_frame_work;
 /* For the automatic refresh rate (the runtime's saltynx.c, check_refresh_auto.py). */
 static unsigned int wine_nx_gl_frame_work_us;
-enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE };
+enum { NX_FRAME_PLAIN, NX_FRAME_KEPT, NX_FRAME_MADE, NX_FRAME_PACED };
 static int nx_framegen_frame;
 /* The runtime's [FRAMES] line, not linked here. */
 static void (*wine_nx_frame_presented)(unsigned int, unsigned long long);
@@ -377,7 +385,7 @@ int main(void) {
     assert(nx_surface_create(raw, 1, &hidden));
     assert(hidden->surface->width == 400 && hidden->surface->height == 200);
     clear(&probe, hidden); client_surface_release(raw);
-    assert(!live_drawables && !live_surfaces && !screen_busy && !nx_screen_refs);
+    assert(!live_drawables && !live_surfaces && !screen_busy && !nx_screen_refs && !present_screen);
     for (unsigned int i = 0; i < 64; i++) assert(!clients[i]);
     puts("OpenGL surfaces: offscreen probes, sharing, visibility, resizing, cached references, failures and Vulkan isolation passed");
 }

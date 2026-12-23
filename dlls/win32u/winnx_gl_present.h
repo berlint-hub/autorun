@@ -68,11 +68,28 @@ static void nx_gl_set_picture( int picture )
     if (__atomic_load_n( &nx_gl_screen, __ATOMIC_ACQUIRE )) __atomic_store_n( &nx_gl_picture, picture, __ATOMIC_RELEASE );
 }
 
-/* For winnx_opengl.c: the program's OpenGL gets the screen, or gives it back. */
+/* For winnx_opengl.c: the program's OpenGL gets the screen, or its surface is
+ * gone. Zink can keep the swapchain it had until the program's context draws
+ * somewhere else: the screen is given back without waiting for that. */
 void wine_nx_gl_present_screen( int has )
 {
+    struct swapchain *swapchain;
+    struct nx_gl_device *gl;
+
     __atomic_store_n( &nx_gl_picture, NX_GL_PLAIN, __ATOMIC_RELEASE );
     __atomic_store_n( &nx_gl_screen, has, __ATOMIC_RELEASE );
+    if (has || wine_nx_framegen_stopped()) return;
+    pthread_mutex_lock( &nx_framegen_lock );
+    LIST_FOR_EACH_ENTRY( gl, &nx_gl_devices, struct nx_gl_device, entry )
+        LIST_FOR_EACH_ENTRY( swapchain, &nx_framegen_swapchains, struct swapchain, nx_framegen_entry )
+        {
+            if (swapchain->nx_device != &gl->device) continue;
+            wine_nx_framegen_halt( swapchain->nx_framegen );
+            nx_overlay_gone( &gl->device, swapchain );
+            gl->device.p_vkDestroySwapchainKHR( gl->device.host.device, swapchain->obj.host.swapchain, NULL );
+            swapchain->obj.host.swapchain = VK_NULL_HANDLE;
+        }
+    pthread_mutex_unlock( &nx_framegen_lock );
 }
 
 /* What becomes of the frame the program draws now: 2 when it is one of frame
