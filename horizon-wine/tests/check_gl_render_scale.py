@@ -13,8 +13,8 @@ text) and holds how the pieces are wired:
   changes, answers the program's own rectangles, and reads its pixels back
   enlarged.
 - win32u gives a window's drawable its render size and enlarges it: FSR's
-  EASU at the swap of the screen's surface, the shown framebuffer's draw with
-  display mode emulation on.
+  EASU at the swap of the screen's surface; with display mode emulation on
+  the shown framebuffer's draw, or EASU with Upscaling on FSR 1.0.
 - The launcher's row writes render-resolution, which the runtime reads.
 """
 from pathlib import Path
@@ -140,8 +140,8 @@ assert opengl.count('wine_nx_gl_set_render_size( ') >= 2
 assert 'uv = tex[gl_VertexID] * scale;' in opengl and 'drawable->render_size.cx > 0' in opengl
 fit = nx[nx.index('static void nx_screen_fit( struct opengl_drawable *base )\n{'):]
 assert 'wine_nx_gl_set_render_size( base, render,' in fit[:fit.index('\n}\n')]
-assert 'target.picture = base->render_size;' in nx and '|| target->render_scaled;' in nx
-assert '(nx_postfx_upscale || render_scaled)' in nx
+assert 'target.picture.width = base->render_size.cx;' in nx and '|| target->render_scaled;' in nx
+assert '(nx_postfx_upscale || target->render_scaled)' in nx
 
 # The setting: the launcher's row writes it, the runtime reads it.
 settings = read('horizon-wine/source/launcher_settings.h')

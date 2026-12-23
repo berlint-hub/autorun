@@ -641,6 +641,12 @@ SIZE wine_nx_gl_render_size( SIZE size )
     return render;
 }
 
+/* winnx_opengl.c: whether FSR's upscaling shows a picture over size of the
+ * screen's surface from origin, instead of the draw here: the one in the corner
+ * of framebuffer, or with 0 the one that will be in the surface's own. */
+extern BOOL wine_nx_gl_easu_takes( struct opengl_drawable *base, SIZE surface, GLuint framebuffer, SIZE picture,
+                                   POINT origin, SIZE size );
+
 /* Gives drawable the size it is drawn at, and says so when it changes. */
 void wine_nx_gl_set_render_size( struct opengl_drawable *drawable, SIZE render, const char *enlarged )
 {
@@ -965,6 +971,8 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     struct opengl_drawable *target = framebuffer_from_opengl_drawable( drawable )->target;
     EGLint screen_width = 0, screen_height = 0;
     RECT screen_rect;
+    SIZE screen;
+    BOOL plain;
 
     /* A render resolution forced on the program: it drew in the corner, which
      * is enlarged over the screen's part (wine_nx_gl_render_size). */
@@ -987,7 +995,19 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
         dst.cy = screen_rect.bottom - screen_rect.top;
         origin.x = screen_rect.left;
         origin.y = screen_height - screen_rect.bottom;
-        if (origin.x || origin.y || dst.cx != screen_width || dst.cy != screen_height)
+        screen.cx = screen_width;
+        screen.cy = screen_height;
+        /* FSR's upscaling draws it over that part of the screen when the
+         * surface is swapped (winnx_opengl.c): straight from the framebuffer,
+         * or from the surface's corner where a gamma ramp goes over it here. */
+        plain = use_default_gamma_ramp();
+        if (wine_nx_gl_easu_takes( target, screen, plain ? drawable->read_fbo : 0, src, origin, dst ))
+        {
+            if (plain) return;
+            origin.x = origin.y = 0;
+            dst = src;
+        }
+        else if (origin.x || origin.y || dst.cx != screen_width || dst.cy != screen_height)
         {
             funcs->p_glDisable( GL_SCISSOR_TEST );
             funcs->p_glClearColor( 0.0f, 0.0f, 0.0f, 1.0f );

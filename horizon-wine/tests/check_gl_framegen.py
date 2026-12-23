@@ -89,7 +89,7 @@ assert setup.index('horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );') < se
 # presented; the program's frame back and the overlays over it again.
 draw = body(winnx, 'static void nx_osk_draw_gl( const struct nx_osk_target *target )')
 at = draw.index('if (framegen) made = nx_framegen_draw( osk, width, height, framegen == NX_FRAME_MADE );')
-assert draw.index('nx_postfx_draw( osk, width, height, target->picture, target->render_scaled );') < at
+assert draw.index('if (postfx_on) nx_postfx_draw( osk, target );') < at
 assert 'else if (osk->framegen.frames) gl_framegen_reset( &osk->framegen );' in draw
 loop = draw[draw.index('    for (;;)\n'):]
 assert loop.index('nx_fps_gl_draw( osk, height );') < loop.index('if (!made) break;') < \
