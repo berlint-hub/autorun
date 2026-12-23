@@ -359,26 +359,31 @@ static void reportFrames(void) {
     last_frames = frames;
 }
 
+/* Each of them on a line of the log's own. */
+static void traceLines(char* line) {
+    for (char* end; (end = strchr(line, '\n')) != NULL; line = end + 1) {
+        *end = 0;
+        wine_nx_runtime_trace(line);
+    }
+    wine_nx_runtime_trace(line);
+}
+
 /* How evenly the frames came and what took the time in the slowest
  * (frame_pacing.h). */
 static void reportFramePacing(void) {
     /* A line for the frames, and one or two for each of the slowest. */
     static char lines[8192];
     if (wine_nx_frame_report(lines, sizeof(lines)) > 0) {
-        char* line = lines;
-        for (char* end; (end = strchr(line, '\n')) != NULL; line = end + 1) {
-            *end = 0;
-            wine_nx_runtime_trace(line);
-        }
-        wine_nx_runtime_trace(line);
+        traceLines(lines);
     }
     /* And how long frames waited for the screen, or for their turn with
      * low latency (low_latency.c). */
     if (wine_nx_low_latency_report && wine_nx_low_latency_report(lines, sizeof(lines)) > 0)
         wine_nx_runtime_trace(lines);
     /* And what frame generation made of the program's (framegen.c). */
-    if (wine_nx_framegen_report && wine_nx_framegen_report(lines, sizeof(lines)) > 0)
-        wine_nx_runtime_trace(lines);
+    if (wine_nx_framegen_report && wine_nx_framegen_report(lines, sizeof(lines)) > 0) {
+        traceLines(lines);
+    }
 }
 
 static unsigned int g_bench_mhz;

@@ -454,17 +454,24 @@ shown so too, as is what fits nothing in the other frame either way. The shaders
 are in `tools/framegen`, compiled into `framegen_spv.h` by
 `tools/make_framegen_shaders.py`.
 
-They are written for the console's GPU. A texture's value is there hundreds of
-clocks after it is asked for, and with the registers a patch needs only sixteen
-groups of 32 share a core to fill that time. So each of them asks for everything
-it can before it uses any of it, an order that mesa-switch's compiler keeps
-where it is the faster one; a patch is looked at in seven spots, of three values
-each that come with one read; the finest level's patches pass on what they found
-to each other in place, every other one in turn as on a chessboard; and no pass
-is longer than a small part of a millisecond, since the GPU goes over to a
-picture that is due only between two of them. By a model of that core a frame of
-1280x720 takes about 1.3 ms and a picture 0.7, where the first version took 8 to
-11 and about one on the console; the log says what each part really takes.
+They are written for the console's GPU. There a texture's value comes about a
+thousand clocks after it is asked for, and a group of 32 that waits for it is
+time lost unless others fill it: with the registers a patch takes, only sixteen
+groups share a core. So what counts is how many times in a row a group has to
+wait. Every pass asks for whatever it can before it uses any of it. Where there
+are many motions to try, eight to ten reads are on their way at any time and
+the next goes out as each of them is used (`patch.glsl`); more would cost more
+groups than they save. mesa-switch's compiler does its part: it keeps an order
+that waits less, with more registers where that pays, and it lets all reads that
+are under way share the six barriers a group has to wait by. A patch is looked
+at in seven spots, of three values each that come with one read; the finest
+level's patches pass on what they found to each other in place, every other one
+in turn as on a chessboard; and no pass is longer than a small part of a
+millisecond, since the GPU goes over to a picture that is due only between two of
+them. On the console the first version took 8 to 11 ms for a frame of 1280x720
+and that of build 512 2.4, or 1.4 at 960x540, and half a millisecond for a
+picture. By a model of the core, which gives 2.2 for build 512's, a frame takes
+1.15 now; the log says what each part really takes.
 
 A thread of the runtime's wakes a few milliseconds ahead of each refresh, as
 low latency times them, with as much lead as the last pictures needed. It
@@ -483,17 +490,25 @@ at OpenGL's swap or its own, to every second refresh. The picture is half to one
 of the game's frames later than without. With the DXVK HUD on, a label in the
 top right corner says the game's rate and the one shown.
 
-The moments frames are handed over do not say how far the game's world went
-between them when that goes in steps of its own: id Tech 4's (Doom 3, Prey, Quake
-4) in tics of 16 ms, others' in 60ths or 50ths of a second. At 47 frames a second
-one frame shows it 16 ms on and the next one 32, and evenly shown frames make an
-uneven motion. The judge therefore counts how many times as far as in the pair
-before each patch went, a pass takes the middle of that, and the thread looks for
-the tics that agree with it and with the moments of the last frames
-(`framegen_tics.h`: the least costly way through them). Once it has found some
-that fit well, and better than all others, the frames get their world's moments,
-and the search their distance for how things speed up. Games without tics are
-left as they are.
+When a frame is handed over says little of how far the game's world went in it.
+The processor and the driver's threads take an uneven time first: frames come 10
+and 46 ms apart, one after the other, of a world that went on evenly, and when
+they are taken for what they seem, everything goes at nearly twice its speed and
+too slowly in turns, though 60 pictures a second are shown. Two things say more.
+Games ask for the time when their thread goes on after a present, and the runtime
+is what lets it go on, so that is written down for every frame. And the judge
+counts how many times as far as in the pair before each patch went; a pass takes
+the middle of that. `framegen_world.h` puts the two together. Each of the times a
+frame may be from is a clock: its hand-over, evened, its own beginning, the one
+after it or one of the two before, as an engine that draws on one thread what
+another worked out shows an earlier one. The clock that agrees with how far
+things went is taken, and what is uneven in it is evened by that. The world of
+some games goes in steps of its own on top: id Tech 4's (Doom 3, Prey, Quake 4)
+in tics of 16 ms, others' in 60ths or 50ths of a second. At 47 frames a second one
+frame shows it 16 ms on and the next one 32. So the tics that agree best are
+looked for as well (the least costly way through them), and taken once they fit
+much better than any clock. The frames get their world's moments, and the search
+their distance for how things speed up.
 
 Two things keep that delay from growing. What a load leaves behind does not
 count: its gaps would become the delay, the frames kept for that long would fill
@@ -543,11 +558,17 @@ every ten seconds how many frames came and were shown, how many of them were
 made, held or late, by how much and with what coming of it, how far apart the
 game's frames came and how far its world went on from each picture shown to the
 next (the least and the most but for a twentieth of them, and the middle; as
-many ms as a refresh takes is even), whether the world goes in tics and how many
-frames were shown by them, how far behind the picture is, what the GPU takes for
-a frame and a picture and for the parts of both, and how far a made frame is
-from the two round it.
-`tests/framegen_pace.c` holds the pacing and the tics, `tests/framegen.c` the module over
+many ms as a refresh takes is even), how well each of the clocks and the tics
+agree with how far things went and how many frames got their moment from which,
+how far behind the picture is, what the GPU takes for a frame and a picture and
+for the parts of both, and how far a made frame is from the two round it. The
+last 48 frames follow one by one, as many ms after the one before as each was
+handed over, begun and shown, with what told that (`h` its hand-over, `n` the
+beginning of the next, `b` its own, `p` and `q` those before it, `l` a limit of 30
+a second the game has itself, `t` tics) and how many times as far things went, as
+log2.
+`tests/framegen_pace.c` holds the pacing and the frames' moments, the latter for
+games that keep their time in sixteen ways, `tests/framegen.c` the module over
 Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
 or nvc0's EGL does and a driver made to look like the console's.

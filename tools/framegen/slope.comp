@@ -8,15 +8,18 @@ void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy), last = ivec2(cells) - 1;
     if (any(greaterThan(at, last))) return;
-    vec4 own = texelFetch(found, at, 0), grow = texelFetch(found_grow, at, 0);
+    /* all is asked for at once; the middle one of the nine is its own */
+    vec4 its[9], grow = texelFetch(found_grow, at, 0);
+    UNROLL for (int i = 0; i < 9; i++) its[i] = texelFetch(found, clamp(at + ivec2(i % 3, i / 3) - 1, ivec2(0), last), 0);
+    vec2 own = its[4].rg;
     float cell = 4.0 * scale; const float KEEP = 0.05;
     /* least squares of v(q) - v(p) = grow (q - p) + c, held a little to what it was; what stands out from that counts little */
     float n = 0.0; vec2 s = vec2(0.0), sv = vec2(0.0), xv = vec2(0.0), yv = vec2(0.0); vec3 ss = vec3(0.0);
-    for (int i = 0; i < 9; i++)
+    UNROLL for (int i = 0; i < 9; i++)
     {
-        ivec2 o = ivec2(i % 3, i / 3) - 1, q = at + o, c = clamp(q, ivec2(0), last);
-        vec4 f = texelFetch(found, c, 0); vec2 p = vec2(o), d = f.rg - own.rg, left = (d - (grow.xy * p.x + grow.zw * p.y) * cell) / (3.0 * scale);
-        float w = f.a / (0.05 + f.b * f.b), l = dot(left, left); w = mix(0.0, w / (1.0 + l * l), all(equal(q, c)));
+        ivec2 o = ivec2(i % 3, i / 3) - 1, q = at + o;
+        vec4 f = its[i]; vec2 p = vec2(o), d = f.rg - own, left = (d - (grow.xy * p.x + grow.zw * p.y) * cell) / (3.0 * scale);
+        float w = f.a / (0.05 + f.b * f.b), l = dot(left, left); w = mix(0.0, w / (1.0 + l * l), all(equal(q, clamp(q, ivec2(0), last))));
         n += w; s += w * p; ss += w * p.xxy * p.xyy; sv += w * d; xv += w * p.x * d; yv += w * p.y * d;
     }
     if (n > 1e-3)

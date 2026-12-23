@@ -2628,7 +2628,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                  "game's own OpenAL32.dll, or Wine's. OpenAL Soft is the one the DLL repository carries, and it is "
                  "used in place of the game's own, with nothing to rename. It often takes much less CPU than "
                  "the game's, and with HRTF draws a sound's place for headphones, a sound above or below you "
-                 "included; full HRTF places it more sharply for several times the CPU. "
+                 "included; full HRTF places it more sharply for up to three times the CPU. "
                  "A game that does not use OpenAL is not affected. If a game loses its sound, go back "
                  "to Automatic. "
                  "With HRTF on, set Audio profile to Neutral: two headphone treatments one after the other sound "
@@ -2641,7 +2641,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                  "3D sound and EAX for 32-bit games that use DirectSound, mostly from 1999 to 2007: echoes of a "
                  "room and sounds muffled behind a wall. Automatic is Wine's DirectSound, which has neither. The "
                  "other choices play through DSOAL and OpenAL Soft, which the Windows DLLs carry, and cost a "
-                 "little more CPU, with full HRTF much more; turn on 3D sound or EAX in the game's own options too. With HRTF on, set "
+                 "little more CPU, with full HRTF somewhat more; turn on 3D sound or EAX in the game's own options too. With HRTF on, set "
                  "Audio profile to Neutral. If the game loses its sound, go back to Automatic." );
         row->kind = UI_ROW_DROPDOWN;
         snprintf( row->value, sizeof(row->value), "%s", launcher_directsound_labels[p->settings.directsound] );

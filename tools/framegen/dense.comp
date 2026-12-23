@@ -17,17 +17,22 @@ void main()
     /* p: the middle of the four texels, uv: that of the first, which is the one looked at */
     vec2 one = 1.0 / size, to_uv = one / scale, p = (vec2(first) + 1.0) * scale, uv = (vec2(first) + 0.5) * one;
     vec2 cell = (vec2(first) + 1.0) * 0.25 - 0.5, part = fract(cell);
-    ivec2 k = ivec2(floor(cell)), last = ivec2(cells) - 1; vec4 a = texelFetch(here, first, 0); a.rgb /= max(a.a, 1e-3);
+    ivec2 k = ivec2(floor(cell)), last = ivec2(cells) - 1; vec4 a = texelFetch(here, first, 0), f[4], g[4], b[4]; vec2 v[4];
     vec3 sum = vec3(0.0); float ws = 0.0;
-    for (int i = 0; i < 4; i++)
+    /* all that can be read at once is asked for at once: the four patches, then where their motions take the texel */
+    UNROLL for (int i = 0; i < 4; i++) { ivec2 q = clamp(k + ivec2(i & 1, i >> 1), ivec2(0), last); f[i] = texelFetch(found, q, 0); g[i] = texelFetch(found_grow, q, 0); }
+    UNROLL for (int i = 0; i < 4; i++)
     {
-        ivec2 o = ivec2(i & 1, i >> 1), q = clamp(k + o, ivec2(0), last);
-        vec4 f = texelFetch(found, q, 0), g = texelFetch(found_grow, q, 0);
-        vec2 away = p - (vec2(q) * 4.0 + 2.0) * scale, v = f.rg + g.xy * away.x + g.zw * away.y, share = mix(1.1 - part, part + 0.1, vec2(o));
-        vec4 b = textureLod(there, uv + v * to_uv, 0.0);
-        float d = dot(abs(b.rgb - a.rgb * b.a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, b.a)), w = share.x * share.y / max(d, 0.004);
+        vec2 away = p - (vec2(clamp(k + ivec2(i & 1, i >> 1), ivec2(0), last)) * 4.0 + 2.0) * scale;
+        v[i] = f[i].rg + g[i].xy * away.x + g[i].zw * away.y; b[i] = textureLod(there, uv + v[i] * to_uv, 0.0);
+    }
+    a.rgb /= max(a.a, 1e-3);
+    UNROLL for (int i = 0; i < 4; i++)
+    {
+        vec2 share = mix(1.1 - part, part + 0.1, vec2(i & 1, i >> 1));
+        float d = dot(abs(b[i].rgb - a.rgb * b[i].a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, b[i].a)), w = share.x * share.y / max(d, 0.004);
         /* a patch that sees too little to say how well its motion fits (UNKNOWN in patch.glsl) is not one that it fits badly */
-        sum += w * vec3(v, abs(f.b - 0.6) < 1e-3 ? 0.4 : f.b); ws += w;
+        sum += w * vec3(v[i], abs(f[i].b - 0.6) < 1e-3 ? 0.4 : f[i].b); ws += w;
     }
     sum /= ws; float curve = 0.0;
     if (history > 0.5)

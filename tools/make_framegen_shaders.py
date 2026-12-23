@@ -8,7 +8,8 @@ what they compile to.
 
 Each shader is the GLSL of its passes without a #version, so that the same
 file runs over OpenGL too; PARAMS is the block of its parameters, push
-constants here.
+constants here. UNROLL is for loops whose arrays belong in registers: a
+driver that does not unroll one keeps them in memory.
 """
 from pathlib import Path
 import subprocess
@@ -20,6 +21,8 @@ folder = root / 'tools/framegen'
 header = root / 'horizon-wine/source/framegen_spv.h'
 head = '''#version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#define UNROLL [[unroll]]
 #define PARAMS layout(push_constant) uniform Params
 '''
 

@@ -1,10 +1,10 @@
 /* How much further most of the picture goes than in the pair before: the middle of what judge.comp's patches say, and how
- * far the fifths at both ends are from it. A game's world may go in steps of its own, whatever time passes between its
- * frames (framegen_pace.h): then that is the time between these two, but for what things that come nearer lean to. */
+ * far the fifths at both ends are from it. That is the time between these two frames, in those between the two before, but
+ * for what things that come nearer lean to: truer than the times the frames were handed over (framegen_world.h). */
 layout(local_size_x = 1) in;
 #define RATIOS uvec4 ratios[16]     /* four at a time: the GPU waits as long for one */
 #include "counts.glsl"
-PARAMS { float enough; float steps; float lean; };
+PARAMS { float enough; float lean; };
 void main()
 {
     float all = 0.0, sum = 0.0; vec3 want, at = vec3(0.0);
@@ -22,5 +22,5 @@ void main()
     }
     at = at / 16.0 - 2.0;
     further = at.y; apart = 0.5 * (at.z - at.x); told = uint(all);
-    if (steps > 0.5 && apart < 0.35) pace = exp2(at.y - lean);
+    if (apart < 0.35) pace = exp2(at.y - lean);
 }

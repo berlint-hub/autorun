@@ -320,17 +320,19 @@ until you turn it on:
 - **Adaptive** makes frames while the game is slower than the screen, below
   about 56 frames a second, and until it has kept up for some seconds. A game at
   35 is then shown at 60, each refresh of the screen with a picture of its own
-  moment. A game that keeps up with the screen is shown as it is. The world of
-  some games moves in steps of its own, 62 a second in Doom 3, Prey and Quake 4,
-  at any frame rate: Adaptive sees it in their pictures and evens it out.
+  moment. A game that keeps up with the screen is shown as it is. That moment is
+  the one the game drew, not when its frame was done: Adaptive knows when the
+  game began each of them and sees in the pictures how far things went, so motion
+  is even where the frames are not. It is for games whose world moves in steps of
+  its own too, 62 a second in Doom 3, Prey and Quake 4 at any frame rate.
 - **2x, locked (30 to 60)** holds the game to 30 frames a second all the time
   and makes one between each two. It is the most even picture, for a game that
   can always do 30.
 
 The picture is up to one of the game's frames later while frames are made, and
-the GPU works more: at 1280x720 about 1.3 milliseconds for each of the game's
-frames and 0.7 for each picture, by a model of the console's GPU, and about half
-of that at 960x540. A game that keeps the GPU busy already gets a few
+the GPU works more: at 1280x720 one to two milliseconds for each of the game's
+frames and about half a one for each picture, and at 960x540 half as much for a
+frame. A game that keeps the GPU busy already gets a few
 frames less of its own done. With the DXVK HUD on, the screen's top right corner
 shows the game's own rate and the one shown, `35/60 FPS`. The settings menu
 changes it while the game runs: an OpenGL game at once, with either OpenGL
