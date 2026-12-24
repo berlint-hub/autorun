@@ -12,19 +12,14 @@
 /* Red, green and blue from 0 to 1, a row after another. */
 struct cpu_picture { int width, height; double (*at)[3]; };
 
-/* The header's quick reciprocals (ffx_a.h), which the shaders made of it have;
- * the others divide. */
+/* How evenly the brightness runs with the header's quick reciprocal (ffx_a.h),
+ * which Vulkan's passes have; OpenGL's divide. Where the header has quick
+ * guesses besides, both are exact, and so is this. */
 static int cpu_quick;
 
 static double from_bits( uint32_t bits ) { float v; memcpy( &v, &bits, sizeof(v) ); return v; }
 static uint32_t to_bits( float v ) { uint32_t bits; memcpy( &bits, &v, sizeof(v) ); return bits; }
 static double reciprocal( double v ) { return cpu_quick ? from_bits( 0x7ef07ebb - to_bits( v ) ) : 1 / v; }
-static double reciprocal_root( double v ) { return cpu_quick ? from_bits( 0x5f347d74 - (to_bits( v ) >> 1) ) : 1 / sqrt( v ); }
-static double finer_reciprocal( double v )
-{
-    const double about = from_bits( 0x7ef19fff - to_bits( v ) );
-    return cpu_quick ? about * (2 - about * v) : 1 / v;
-}
 
 static double clamped( double v, double low, double high ) { return v < low ? low : v > high ? high : v; }
 
@@ -67,13 +62,13 @@ static void cpu_easu( const struct cpu_picture *p, double px, double py, double 
                             luma[j][i + 1], luma[j + 1][i], &dir_x, &dir_y, &length );
     square = dir_x * dir_x + dir_y * dir_y;
     if (square < 1.0 / 32768) dir_x = 1;
-    else dir_x *= reciprocal_root( square ), dir_y *= reciprocal_root( square );
+    else dir_x /= sqrt( square ), dir_y /= sqrt( square );
     length = pow( length * 0.5, 2 );
-    stretch = (dir_x * dir_x + dir_y * dir_y) * reciprocal( fmax( fabs( dir_x ), fabs( dir_y ) ) );
+    stretch = (dir_x * dir_x + dir_y * dir_y) / fmax( fabs( dir_x ), fabs( dir_y ) );
     len_x = 1 + (stretch - 1) * length;
     len_y = 1 - 0.5 * length;
     lobe = 0.5 + (0.25 - 0.04 - 0.5) * length;
-    limit = reciprocal( lobe );
+    limit = 1 / lobe;
     for (int t = 0; t < 12; t++)
     {
         const double *c = texel( p, fx + taps[t][0], fy + taps[t][1] );
@@ -128,7 +123,7 @@ static void cpu_rcas( const struct cpu_picture *p, int x, int y, double sharpnes
         lobe = fmax( lobe, fmax( -down, up ) );
     }
     lobe = fmax( -0.1875, fmin( lobe, 0 ) ) * sharpness;
-    for (int k = 0; k < 3; k++) out[k] = (lobe * (b[k] + d[k] + f_[k] + h[k]) + e[k]) * finer_reciprocal( 4 * lobe + 1 );
+    for (int k = 0; k < 3; k++) out[k] = (lobe * (b[k] + d[k] + f_[k] + h[k]) + e[k]) / (4 * lobe + 1);
 }
 
 #endif

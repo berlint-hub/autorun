@@ -2816,18 +2816,27 @@ const uint32_t blit_comp_spv[] =
     0x0000005b, 0x00000021, 0x00040063, 0x00000056, 0x0000005a, 0x0000005b, 0x000100fd, 0x00010038,
 };
 
-/* The blit reads offset and extents; the FSR passes read all of it, with
- * offset and extents as the whole-pixel rectangle the picture is shown in. */
+/* What the blit is told; the FSR passes have their own (fshack_fsr.h). */
 struct fs_hack_constants
 {
     float offset[2];
     float extents[2];
-    float src_extents[2];
-    float sharpness;
-    float padding;
 };
 
-#include "fshack_fsr_spv.h"
+#include "fshack_fsr.h"
+
+/* What a swapchain's scaler is told, and how many groups of 8x8 pixels its
+ * first shader is run for; FSR's second is run for all of the screen. */
+struct fs_hack_scaler
+{
+    union
+    {
+        struct fs_hack_constants blit;
+        struct fsr_constants fsr;
+    } constants;
+    uint32_t size;
+    uint32_t groups[2];
+};
 
 #ifdef __SWITCH__
 /* Places the picture of a swapchain on the screen, and picks what enlarges it. */
@@ -2895,42 +2904,44 @@ static void nx_place_picture( struct swapchain *swapchain )
 }
 #endif
 
-static void get_fs_hack_constants( const struct swapchain *swapchain, const VkExtent2D *host_extents,
-                                   struct fs_hack_constants *constants )
+static void get_fs_hack_scaler( const struct swapchain *swapchain, const VkExtent2D *host_extents,
+                                struct fs_hack_scaler *scaler )
 {
     const VkExtent2D *extents = &swapchain->extents;
+    struct fs_hack_constants *blit = &scaler->constants.blit;
+#ifdef __SWITCH__
+    const struct nx_picture *picture = &swapchain->nx_picture;
+    const float place[4] = { picture->left, picture->top, picture->width, picture->height };
+#else
+    const float place[4] = { 0, 0, host_extents->width, host_extents->height };
+#endif
+
+    if (swapchain->fsr)
+    {
+        const uint32_t image[2] = { extents->width, extents->height }, screen[2] = { host_extents->width, host_extents->height };
+
+        fsr_set_constants( &scaler->constants.fsr, scaler->groups, image, place, screen, nx_upscaling_sharpness );
+        scaler->size = sizeof(scaler->constants.fsr);
+        return;
+    }
 #ifdef __SWITCH__
     /* The image where nx_place_picture has it; the sampler's black border
      * fills the bars. texcoord = (id + 0.5 - offset) / extents. */
-    const float centre = swapchain->fsr ? 0 : 0.5f;
-
-    constants->offset[0] = swapchain->nx_picture.left - centre;
-    constants->offset[1] = swapchain->nx_picture.top - centre;
-    constants->extents[0] = swapchain->nx_picture.width;
-    constants->extents[1] = swapchain->nx_picture.height;
+    blit->offset[0] = place[0] - 0.5f;
+    blit->offset[1] = place[1] - 0.5f;
 #else
-    if (swapchain->fsr)
-    {
-        constants->offset[0] = constants->offset[1] = 0;
-    }
-    else
-    {
-        /* vec2: blit dst offset in real coords */
-        /* offset by 0.5f because sampling is relative to pixel center */
-        constants->offset[0] = -0.5f * host_extents->width / extents->width;
-        constants->offset[1] = -0.5f * host_extents->height / extents->height;
-    }
-
-    /* vec2: blit dst extents in real coords */
-    constants->extents[0] = host_extents->width;
-    constants->extents[1] = host_extents->height;
+    /* vec2: blit dst offset in real coords */
+    /* offset by 0.5f because sampling is relative to pixel center */
+    blit->offset[0] = -0.5f * host_extents->width / extents->width;
+    blit->offset[1] = -0.5f * host_extents->height / extents->height;
 #endif
-    constants->src_extents[0] = extents->width;
-    constants->src_extents[1] = extents->height;
-    /* RCAS counts sharpness in stops down from its strongest: 100% is 0 stops,
-     * 20% is 1.6. 0% leaves EASU's result as it is. */
-    constants->sharpness = nx_upscaling_sharpness > 0 ? exp2f( -2.0f * (1.0f - nx_upscaling_sharpness) ) : 0;
-    constants->padding = 0;
+    /* vec2: blit dst extents in real coords */
+    blit->extents[0] = place[2];
+    blit->extents[1] = place[3];
+    scaler->size = sizeof(*blit);
+    /* local sizes in shader are 8 */
+    scaler->groups[0] = (host_extents->width + 7) / 8;
+    scaler->groups[1] = (host_extents->height + 7) / 8;
 }
 
 static VkResult create_pipeline( struct vulkan_device *device, struct swapchain *swapchain, const uint32_t *code,
@@ -2970,7 +2981,7 @@ static VkResult create_descriptor_set( struct vulkan_device *device, struct swap
     VkDescriptorImageInfo userDescriptorImageInfo = {0}, realDescriptorImageInfo = {0};
     VkDescriptorSetAllocateInfo descriptorAllocInfo = {0};
     VkDescriptorImageInfo midDescriptorImageInfo = {0};
-    VkWriteDescriptorSet descriptorWrites[3] = {{0}, {0}, {0}};
+    VkWriteDescriptorSet descriptorWrites[4] = {{0}, {0}, {0}, {0}};
     VkResult res;
 
     descriptorAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -3009,6 +3020,7 @@ static VkResult create_descriptor_set( struct vulkan_device *device, struct swap
 
     midDescriptorImageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     midDescriptorImageInfo.imageView = hack->mid_view;
+    midDescriptorImageInfo.sampler = swapchain->sampler;
 
     descriptorWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     descriptorWrites[2].dstSet = hack->descriptor_set;
@@ -3018,7 +3030,12 @@ static VkResult create_descriptor_set( struct vulkan_device *device, struct swap
     descriptorWrites[2].descriptorCount = 1;
     descriptorWrites[2].pImageInfo = &midDescriptorImageInfo;
 
-    device->p_vkUpdateDescriptorSets( device->host.device, swapchain->fsr ? 3 : 2, descriptorWrites, 0, NULL );
+    /* EASU writes it, RCAS reads it as a texture */
+    descriptorWrites[3] = descriptorWrites[2];
+    descriptorWrites[3].dstBinding = 3;
+    descriptorWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+
+    device->p_vkUpdateDescriptorSets( device->host.device, swapchain->fsr ? 4 : 2, descriptorWrites, 0, NULL );
     return VK_SUCCESS;
 }
 
@@ -3028,7 +3045,7 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
     VkSamplerCreateInfo samplerInfo = {0};
     VkDescriptorPoolSize poolSizes[2] = {{0}, {0}};
     VkDescriptorPoolCreateInfo poolInfo = {0};
-    VkDescriptorSetLayoutBinding layoutBindings[3] = {{0}, {0}, {0}};
+    VkDescriptorSetLayoutBinding layoutBindings[4] = {{0}, {0}, {0}, {0}};
     VkDescriptorSetLayoutCreateInfo descriptorLayoutInfo = {0};
     VkPipelineLayoutCreateInfo pipelineLayoutInfo = {0};
     VkPushConstantRange pushConstants;
@@ -3065,7 +3082,7 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
     }
 
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[0].descriptorCount = swapchain->n_images;
+    poolSizes[0].descriptorCount = swapchain->n_images * (swapchain->fsr ? 2 : 1);
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     poolSizes[1].descriptorCount = swapchain->n_images * (swapchain->fsr ? 2 : 1);
 
@@ -3094,9 +3111,11 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
 
     layoutBindings[2] = layoutBindings[1];
     layoutBindings[2].binding = 2;
+    layoutBindings[3] = layoutBindings[0];
+    layoutBindings[3].binding = 3;
 
     descriptorLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    descriptorLayoutInfo.bindingCount = swapchain->fsr ? 3 : 2;
+    descriptorLayoutInfo.bindingCount = swapchain->fsr ? 4 : 2;
     descriptorLayoutInfo.pBindings = layoutBindings;
 
     if ((res = device->p_vkCreateDescriptorSetLayout( device->host.device, &descriptorLayoutInfo,
@@ -3108,7 +3127,7 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
 
     pushConstants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pushConstants.offset = 0;
-    pushConstants.size = sizeof(struct fs_hack_constants);
+    pushConstants.size = swapchain->fsr ? sizeof(struct fsr_constants) : sizeof(struct fs_hack_constants);
 
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutInfo.setLayoutCount = 1;
@@ -3298,7 +3317,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
             midInfo.arrayLayers = 1;
             midInfo.samples = VK_SAMPLE_COUNT_1_BIT;
             midInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-            midInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+            midInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
             midInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             midInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if ((res = device->p_vkCreateImage( device->host.device, &midInfo, NULL, &hack->mid_image )))
@@ -3569,12 +3588,14 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
 {
     const BOOL fsr = swapchain->fsr;
     struct wine_nx_framegen_info info = {0};
-    struct fs_hack_constants constants;
+    struct fs_hack_scaler scaler;
     VkResult res;
 
-    C_ASSERT( sizeof(constants) == sizeof(info.scale_push) );
-    get_fs_hack_constants( swapchain, &swapchain->nx_extent, &constants );
-    memcpy( info.scale_push, &constants, sizeof(constants) );
+    C_ASSERT( sizeof(scaler.constants) <= sizeof(info.scale_push) );
+    get_fs_hack_scaler( swapchain, &swapchain->nx_extent, &scaler );
+    memcpy( info.scale_push, &scaler.constants, scaler.size );
+    info.scale_push_size = scaler.size;
+    memcpy( info.scale_groups, scaler.groups, sizeof(info.scale_groups) );
     /* As init_blit_images and create_descriptor_set have it for the blit: it
      * reads light from a view in sRGB, the FSR passes what is stored. */
     info.scale_code[0] = fsr ? easu_comp_spv : blit_comp_spv;
@@ -4132,7 +4153,7 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
     VkResult res;
     VkImageMemoryBarrier barriers[3] = {{0}};
     VkCommandBufferBeginInfo beginInfo = {0};
-    struct fs_hack_constants constants;
+    struct fs_hack_scaler scaler;
 
     TRACE( "recording compute command\n" );
 
@@ -4198,13 +4219,11 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
     device->p_vkCmdBindDescriptorSets( hack->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        swapchain->pipeline_layout, 0, 1, &hack->descriptor_set, 0, NULL );
 
-    get_fs_hack_constants( swapchain, &swapchain->host_extents, &constants );
+    get_fs_hack_scaler( swapchain, &swapchain->host_extents, &scaler );
     device->p_vkCmdPushConstants( hack->cmd, swapchain->pipeline_layout,
-                                  VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants );
+                                  VK_SHADER_STAGE_COMPUTE_BIT, 0, scaler.size, &scaler.constants );
 
-    /* local sizes in shader are 8 */
-    device->p_vkCmdDispatch( hack->cmd, ceil( swapchain->host_extents.width / 8. ),
-                             ceil( swapchain->host_extents.height / 8. ), 1 );
+    device->p_vkCmdDispatch( hack->cmd, scaler.groups[0], scaler.groups[1], 1 );
 
     if (swapchain->fsr)
     {
@@ -4215,6 +4234,7 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
         device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barriers[2] );
         device->p_vkCmdBindPipeline( hack->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, swapchain->rcas_pipeline );
+        /* local sizes in shader are 8 */
         device->p_vkCmdDispatch( hack->cmd, ceil( swapchain->host_extents.width / 8. ),
                                  ceil( swapchain->host_extents.height / 8. ), 1 );
     }

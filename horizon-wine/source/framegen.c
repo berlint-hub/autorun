@@ -815,8 +815,8 @@ static VkResult make_scaler( struct wine_nx_framegen *fg )
     VkComputePipelineCreateInfo pipeline = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     VkShaderModuleCreateInfo code = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(info->scale_push) };
-    VkDescriptorSetLayoutBinding bindings[3];
+    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, info->scale_push_size };
+    VkDescriptorSetLayoutBinding bindings[4];
     VkShaderModule module;
     unsigned int i;
     VkResult res;
@@ -829,14 +829,14 @@ static VkResult make_scaler( struct wine_nx_framegen *fg )
     sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampler.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
     memset( bindings, 0, sizeof(bindings) );
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < 4; i++)
     {
         bindings[i].binding = i;
-        bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[i].descriptorType = i % 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    sets.bindingCount = info->scale_size[1] ? 3 : 2;
+    sets.bindingCount = info->scale_size[1] ? 4 : 2;
     sets.pBindings = bindings;
     layout.setLayoutCount = 1;
     layout.pSetLayouts = &fg->scale_set_layout;
@@ -871,7 +871,7 @@ static VkResult make_sets( struct wine_nx_framegen *fg )
     const uint32_t count = fg->slot_count * FG_WORK_SETS + FG_JOBS * FG_JOB_SETS;
     VkDescriptorPoolSize sizes[3] =
     {
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * FG_SAMPLED + FG_JOBS },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * FG_SAMPLED + FG_JOBS * 2 },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count * FG_STORED + FG_JOBS * 2 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count },
     };
@@ -1916,31 +1916,32 @@ static void scale_picture( struct wine_nx_framegen *fg, struct job *job, VkImage
 {
     const struct funcs *vk = &fg->device->vk;
     const uint32_t across = (fg->info.screen.width + 7) / 8, down = (fg->info.screen.height + 7) / 8;
-    VkDescriptorImageInfo images[3] =
+    VkDescriptorImageInfo images[4] =
     {
         { fg->scale_sampler, picture, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, screen, VK_IMAGE_LAYOUT_GENERAL },
         { VK_NULL_HANDLE, fg->between.view, VK_IMAGE_LAYOUT_GENERAL },
+        { fg->scale_sampler, fg->between.view, VK_IMAGE_LAYOUT_GENERAL },
     };
-    VkWriteDescriptorSet writes[3];
+    VkWriteDescriptorSet writes[4];
     unsigned int i;
 
     memset( writes, 0, sizeof(writes) );
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < 4; i++)
     {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = job->scale;
         writes[i].dstBinding = i;
         writes[i].descriptorCount = 1;
-        writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[i].descriptorType = i % 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[i].pImageInfo = &images[i];
     }
-    vk->UpdateDescriptorSets( fg->device->info.device, fg->scale[1] ? 3 : 2, writes, 0, NULL );
+    vk->UpdateDescriptorSets( fg->device->info.device, fg->scale[1] ? 4 : 2, writes, 0, NULL );
     vk->CmdBindDescriptorSets( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale_layout, 0, 1, &job->scale, 0, NULL );
-    vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fg->info.scale_push),
+    vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, fg->info.scale_push_size,
                           fg->info.scale_push );
     vk->CmdBindPipeline( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale[0] );
-    vk->CmdDispatch( job->cmd, across, down, 1 );
+    vk->CmdDispatch( job->cmd, fg->info.scale_groups[0], fg->info.scale_groups[1], 1 );
     if (!fg->scale[1]) return;
     pass_barrier( fg, job->cmd );
     vk->CmdBindPipeline( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale[1] );

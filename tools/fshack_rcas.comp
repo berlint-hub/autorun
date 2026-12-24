@@ -1,41 +1,40 @@
-/* FSR 1.0 upscaling, second pass: RCAS (tools/fsr1/ffx_fsr1.h) sharpens what
- * EASU wrote to the intermediate image into the swapchain image. Reads stay
- * inside the rectangle the picture is in, as the black bars beside it would
- * leave its edges as they are, and inside the image where the rectangle
- * reaches past it (a picture whose edges are cropped). */
+/* FSR 1.0 upscaling, second pass: RCAS (FsrRcasF of tools/fsr1/ffx_fsr1.h)
+ * sharpens what EASU wrote to the intermediate image into the swapchain
+ * image; beside the picture that is black. It looks one pixel to each side:
+ * at the edges of a picture with bars EASU has that pixel again, and at the
+ * screen's the sampler has.
+ *
+ * The header's arithmetic with each thing worked out once: 113 instructions
+ * where it takes 183. */
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(binding = 1) uniform writeonly image2D outImage;
-layout(binding = 2, rgba8) uniform readonly image2D midImage;
-layout(push_constant) uniform pushConstants {
-    vec2 origin;
-    vec2 extents;
-    vec2 src_extents;
-    float sharpness;
-} constants;
-
-#define A_GPU 1
-#define A_GLSL 1
-#include "fsr1/ffx_a.h"
-
-ivec2 rect_min, rect_max;
-
-#define FSR_RCAS_F 1
-AF4 FsrRcasLoadF( ASU2 p ) { return imageLoad( midImage, clamp( p, rect_min, rect_max ) ); }
-void FsrRcasInputF( inout AF1 r, inout AF1 g, inout AF1 b ) {}
-#include "fsr1/ffx_fsr1.h"
+layout(binding = 3) uniform sampler2D mid;
+#include "fshack_fsr.glsl"
 
 void main()
 {
     ivec2 id = ivec2( gl_GlobalInvocationID.xy );
-    vec4 c = vec4( 0.0, 0.0, 0.0, 1.0 );
+    vec2 at = vec2( id ), p = (at + 0.5) * c.pixel;
 
-    rect_min = max( ivec2( constants.origin ), ivec2( 0 ) );
-    rect_max = min( ivec2( constants.origin ) + ivec2( constants.extents ), imageSize( midImage ) ) - 1;
-    if (all( greaterThanEqual( id, rect_min ) ) && all( lessThanEqual( id, rect_max ) ))
-        FsrRcasF( c.r, c.g, c.b, AU2( id ), AU4( floatBitsToUint( constants.sharpness ), 0u, 0u, 0u ) );
-    imageStore( outImage, id, c );
+    /*   b
+     * d e f
+     *   h   */
+    vec3 e = textureLod( mid, p, 0.0 ).rgb;
+    vec3 b = textureLodOffset( mid, p, 0.0, ivec2( 0, -1 ) ).rgb, d = textureLodOffset( mid, p, 0.0, ivec2( -1, 0 ) ).rgb;
+    vec3 f = textureLodOffset( mid, p, 0.0, ivec2( 1, 0 ) ).rgb, h = textureLodOffset( mid, p, 0.0, ivec2( 0, 1 ) ).rgb;
+    vec3 low = min( min( b, d ), min( f, h ) ), high = max( max( b, d ), max( f, h ) );
+
+    /* How far it can be pushed away from the four before something would leave
+     * 0 to 1, for each colour; as far as all of them can go, and no further
+     * than RCAS goes at all. */
+    vec3 room = min( min( low, e ) / high, (1.0 - max( high, e )) / (1.0 - low) );
+    float push = min( min( room.r, room.g ), min( room.b, 0.75 ) ) * c.strength;
+    vec3 o = (e - push * (b + d + f + h)) / (1.0 - 4.0 * push);
+
+    if (any( greaterThan( abs( at - c.centre ), c.reach ) )) o = vec3( 0.0 );
+    imageStore( outImage, id, vec4( o, 1.0 ) );
 }

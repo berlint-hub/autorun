@@ -654,6 +654,17 @@ runs both ends for every usual mode, and `tests/fshack_fsr.c` and
 `tests/gl_postfx.c` hold the two sets of FSR's shaders to its arithmetic on
 the CPU (`tests/fsr_reference.h`), wherever the picture goes.
 
+The two passes for Vulkan and Direct3D (`tools/fshack_easu.comp`,
+`tools/fshack_rcas.comp`; `dlls/win32u/fshack_fsr.h` has what they are told)
+are FSR's arithmetic written anew for the console's GPU. Compiled from AMD's
+headers they were 529 and 183 instructions a pixel, which was what bounded
+them: DiRT Showdown's 960x540 enlarged to 1280x720 took 2.0 ms of the GPU for
+every picture shown, an eighth of its time at 60 a second. The same results
+take 344 and 113: differences between neighbours and squares of distances are
+worked out once and gone on from, and RCAS reads EASU's picture as a texture.
+Beside a picture with bars EASU writes its edge once more, so RCAS need not
+hold back at it.
+
 `tests/check_gl_render_scale.py` runs the arithmetic on a computer and holds
 the wiring of both ways.
 
@@ -1056,7 +1067,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [libpng](http://www.libpng.org), [zlib](https://zlib.net), [bzip2](https://sourceware.org/bzip2/) | Their authors | libpng, zlib, BSD-style | Program icons and compressed data |
 | [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) | Martin Storsjö; LLVM and mingw-w64 authors | Apache-2.0 with LLVM exception, mingw-w64's licenses | Building Wine's and DXVK's Windows DLLs |
 | [CMAA2](https://github.com/GameTechDev/CMAA2) | Intel Corporation | Apache-2.0 | The Anti-aliasing setting's CMAA2 over an OpenGL game's picture, ported from `CMAA2.hlsl` to GLSL (`horizon-wine/source/gl_postfx.h`, license in `horizon-wine/licenses/CMAA2-Apache-2.0.txt`) |
-| [FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Advanced Micro Devices | MIT | The Upscaling setting's FSR 1.0 (EASU and RCAS, `tools/fsr1`), which isrmicha brought to the launcher; EASU and RCAS also enlarge and sharpen an OpenGL game's picture (`horizon-wine/source/gl_postfx.h`) |
+| [FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Advanced Micro Devices | MIT | The Upscaling setting's FSR 1.0 (EASU and RCAS, `tools/fsr1`, whose arithmetic `tools/fshack_*.comp` have), which isrmicha brought to the launcher; EASU and RCAS also enlarge and sharpen an OpenGL game's picture (`horizon-wine/source/gl_postfx.h`) |
 | [dolphin-nx](https://github.com/NaGaa95/dolphin-nx) | NaGaa95 | GPL-2.0-or-later | The launcher's look (icon grid, program menu, settings and themes) follows its launcher; Autorun's launcher is its own code |
 | [Carafe](https://github.com/carafe-nx/carafe) | The Carafe authors | LGPL-2.1-or-later for its runtime overlay and Autorun patches; GPL-3.0-or-later for the thread orchestrator (`horizon-wine/source/orchestrator.c`, `orchestrator_policy.c`, `orchestrator_policy.h`, its tests `tests/orchestrator.c` and `tools/orchestrator_replay.c`) and for the settings menu's texts in fourteen languages (`horizon-wine/tools/carafe-menu-texts.json`, which the menu's catalog is built with) | The in-game settings menu, the loading and error screens and the registry overlay (`horizon-wine/source/carafe_*.c`), the thread orchestrator behind the **Thread orchestrator** setting, DirectShow and Windows Media playback through FFmpeg (`source/media_unix.c`) and runtime fixes; what was taken and what is still to come is in [carafe/integration/PORTING.md](../carafe/integration/PORTING.md) |
 

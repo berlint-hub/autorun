@@ -1,5 +1,5 @@
 /* Runs the Upscaling setting's FSR 1.0 passes, as dlls/win32u/vulkan.c ships
- * them (fshack_fsr_spv.h), on a real Vulkan driver: Mesa's lavapipe in
+ * them (fshack_fsr.h), on a real Vulkan driver: Mesa's lavapipe in
  * tests/check-fshack-fsr.sh. The images, views, descriptors, barriers and
  * push constants are set up the way vulkan.c sets them for a scaled swapchain:
  * an sRGB game image read through a UNORM view, EASU into an RGBA8 image the
@@ -17,7 +17,7 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 
-#include "../../dlls/win32u/fshack_fsr_spv.h"
+#include "../../dlls/win32u/fshack_fsr.h"
 #include "../source/picture_place.h"
 #include "fsr_reference.h"
 
@@ -28,7 +28,8 @@ static VkPhysicalDevice phys;
 static VkQueue queue;
 static uint32_t family;
 
-struct constants { float offset[2], extents[2], src_extents[2], sharpness, padding; };
+/* Where a picture went on the screen, in whole pixels, and RCAS's sharpness. */
+struct place { float offset[2], extents[2], sharpness; };
 
 static uint32_t memory_type( uint32_t bits, VkMemoryPropertyFlags flags )
 {
@@ -149,25 +150,25 @@ static void barrier( VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkI
 /* src is BGRA, sRGB-encoded, w x h, shown by one of enum picture_mode; out
  * gets the screen's BGRA, W x H, and between, where wanted, EASU's RGBA. */
 static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8_t *between, uint8_t *out, uint32_t W,
-                     uint32_t H, float sharpness, struct constants *c )
+                     uint32_t H, float sharpness, struct place *c )
 {
     VkImage game, mid, screen;
     VkImageView gamma_view, mid_view, screen_view;
     VkSampler sampler;
     VkSamplerCreateInfo sampler_info = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-    VkDescriptorSetLayoutBinding bindings[3] = {{0}};
+    VkDescriptorSetLayoutBinding bindings[4] = {{0}};
     VkDescriptorSetLayoutCreateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     VkDescriptorSetLayout set_layout;
-    VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct constants) };
+    VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct fsr_constants) };
     VkPipelineLayoutCreateInfo layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     VkPipelineLayout layout;
-    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 } };
+    VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 } };
     VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     VkDescriptorPool pool;
     VkDescriptorSetAllocateInfo alloc = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     VkDescriptorSet set;
-    VkDescriptorImageInfo images[3] = {{0}};
-    VkWriteDescriptorSet writes[3] = {{0}};
+    VkDescriptorImageInfo images[4] = {{0}};
+    VkWriteDescriptorSet writes[4] = {{0}};
     VkPipeline easu, rcas;
     VkCommandPoolCreateInfo cmd_pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     VkCommandPool cmd_pool;
@@ -178,6 +179,8 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8
     VkBufferImageCopy copy = {0};
     VkBuffer upload, download, download_mid;
     struct picture_scale scale;
+    struct fsr_constants constants;
+    uint32_t groups[2];
     void *up, *down, *down_mid;
     double width, height;
     int i;
@@ -186,7 +189,8 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8
     game = make_image( VK_FORMAT_B8G8R8A8_SRGB, w, h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT );
     gamma_view = make_view( game, VK_FORMAT_B8G8R8A8_UNORM );
-    mid = make_image( VK_FORMAT_R8G8B8A8_UNORM, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0 );
+    mid = make_image( VK_FORMAT_R8G8B8A8_UNORM, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0 );
     mid_view = make_view( mid, VK_FORMAT_R8G8B8A8_UNORM );
     screen = make_image( VK_FORMAT_B8G8R8A8_UNORM, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0 );
     screen_view = make_view( screen, VK_FORMAT_B8G8R8A8_UNORM );
@@ -196,14 +200,14 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8
     sampler_info.maxAnisotropy = 1;
     CHECK( vkCreateSampler( dev, &sampler_info, NULL, &sampler ) );
 
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < 4; i++)
     {
         bindings[i].binding = i;
         bindings[i].descriptorCount = 1;
-        bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[i].descriptorType = i % 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    set_info.bindingCount = 3;
+    set_info.bindingCount = 4;
     set_info.pBindings = bindings;
     CHECK( vkCreateDescriptorSetLayout( dev, &set_info, NULL, &set_layout ) );
     layout_info.setLayoutCount = 1;
@@ -226,7 +230,9 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8
     images[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     images[2].imageView = mid_view;
     images[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    for (i = 0; i < 3; i++)
+    images[3] = images[2];
+    images[3].sampler = sampler;
+    for (i = 0; i < 4; i++)
     {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = set;
@@ -235,7 +241,7 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8
         writes[i].descriptorType = bindings[i].descriptorType;
         writes[i].pImageInfo = &images[i];
     }
-    vkUpdateDescriptorSets( dev, 3, writes, 0, NULL );
+    vkUpdateDescriptorSets( dev, 4, writes, 0, NULL );
     easu = make_pipeline( layout, easu_comp_spv, sizeof(easu_comp_spv) );
     rcas = make_pipeline( layout, rcas_comp_spv, sizeof(rcas_comp_spv) );
 
@@ -250,9 +256,9 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8
     c->offset[1] = floor( (H - height) / 2 );
     c->extents[0] = width;
     c->extents[1] = height;
-    c->src_extents[0] = w;
-    c->src_extents[1] = h;
     c->sharpness = sharpness > 0 ? exp2f( -2.0f * (1.0f - sharpness) ) : 0;
+    fsr_set_constants( &constants, groups, (uint32_t[]){ w, h },
+                       (float[]){ c->offset[0], c->offset[1], c->extents[0], c->extents[1] }, (uint32_t[]){ W, H }, sharpness );
 
     upload = make_buffer( (VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &up );
     download = make_buffer( (VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &down );
@@ -284,8 +290,8 @@ static void upscale( const uint8_t *src, uint32_t w, uint32_t h, int mode, uint8
              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT );
     vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, easu );
     vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL );
-    vkCmdPushConstants( cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*c), c );
-    vkCmdDispatch( cmd, (W + 7) / 8, (H + 7) / 8, 1 );
+    vkCmdPushConstants( cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants );
+    vkCmdDispatch( cmd, groups[0], groups[1], 1 );
     barrier( cmd, mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT );
     vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rcas );
@@ -330,7 +336,7 @@ static uint8_t *pixel( uint8_t *image, uint32_t stride, uint32_t x, uint32_t y )
 /* What the plain blit would show, for the comparison PNG: bilinear on the
  * same rectangle, filtered in the same (perceptual) values. */
 static void bilinear( const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, uint32_t W, uint32_t H,
-                      const struct constants *c )
+                      const struct place *c )
 {
     uint32_t x, y, k;
 
@@ -411,7 +417,7 @@ static void test_places(void)
         const int w = cases[n / 2].width, h = cases[n / 2].height;
         const float sharpness = n % 2 ? 0.4f : 0;
         int x, y, left, top, right, bottom, place_x, place_y;
-        struct constants c;
+        struct place c;
 
         assert( w * h <= W * H * 2 );
         /* Edges of every direction, a slope and some noise, another in each colour. */
@@ -452,7 +458,12 @@ static void test_places(void)
 
                 if (x < left || x >= right || y < top || y >= bottom)
                 {
-                    assert( !easu[0] && !easu[1] && !easu[2] && !rcas[0] && !rcas[1] && !rcas[2] );
+                    const int near_x = x < left ? left : x >= right ? right - 1 : x, near_y = y < top ? top : y >= bottom ? bottom - 1 : y;
+
+                    assert( !rcas[0] && !rcas[1] && !rcas[2] );
+                    /* Right beside the picture its edge is there again, for RCAS. */
+                    if (abs( near_x - x ) <= 1 && abs( near_y - y ) <= 1)
+                        assert( !memcmp( easu, pixel( between, W, near_x, near_y ), 3 ) );
                     continue;
                 }
                 off[0] = off_easu( &picture, x - place_x, y - place_y, c.extents[0], c.extents[1], easu );
@@ -486,7 +497,7 @@ int main( int argc, char **argv )
     uint32_t count = 1, w = 320, h = 240, W = 1280, H = 720, x, y;
     float priority = 1.0f;
     uint8_t *src, *out, *ref;
-    struct constants c;
+    struct place c;
     int fsr_edge, bilinear_edge, sharp_edge;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
