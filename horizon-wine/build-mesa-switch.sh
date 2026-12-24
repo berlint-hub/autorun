@@ -50,7 +50,9 @@
 # of the GPU's clock is 1.63 ns to both drivers, as it is, not 1: every time
 # measured on the GPU was that much too short. And the queue to the GL thread
 # holds 64 batches, a frame's calls, not 8: Doom 3's thread waited for a free
-# one, 3% of its time.
+# one, 3% of its time. And NVK waits for what it submitted before it gives up a
+# shader local memory area that became too small: Horizon unmaps it at once, and
+# a program could lose its device when it first used a larger shader.
 #
 # One option differs from the image's recipe: Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -62,7 +64,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=c8a5ee5fc04927645c34d47a30c6c9d77a25e2cd
+commit=8cbf5b6a36c023fe216a73fef1ccd0d753970ab1
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
