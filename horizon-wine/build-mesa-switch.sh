@@ -19,7 +19,7 @@
 # build.sh links every runtime with it. A package already there for this
 # commit and image is kept: the first build takes a while.
 #
-# What the pinned commit has that the image's does not: Mesa 26.2.4, the
+# What the pinned commit has that the image's does not: Mesa 26.3.1, the
 # GPFIFO submission capacity accounting, NVK's depth-stencil memory bindings,
 # and nouveau_horizon_runtime_shutdown closing the devices' cached buffers,
 # without which the homebrew menu could not take the heap back (0xD401) after
@@ -54,17 +54,23 @@
 # shader local memory area that became too small: Horizon unmaps it at once, and
 # a program could lose its device when it first used a larger shader.
 #
-# One option differs from the image's recipe: Gallium's Zink is built next to
+# Two options differ from the image's recipe. Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
 # (src/egl/meson.build, HAVE_SWITCH_ZINK), which MESA_SWITCH_GL_DRIVER=zink
 # picks, so a game set to mesa-switch (Zink) is drawn by this runtime, with
 # frame generation, instead of being sent to the nxvk runtime (runtime.c,
 # runtime_mesa_has_zink). The image's mesa-switch has no Zink.
+#
+# And the driver gets a name for its shader cache on the card (sdmc:/.mesa):
+# without one that is Mesa's version, so games went on with the shaders which an
+# older compiler of the same version had made. It is made of what makes a shader
+# (shader_parts below): with another compiler the shaders are built again, one
+# game after the other, and a change elsewhere keeps them.
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=8cbf5b6a36c023fe216a73fef1ccd0d753970ab1
+commit=206cdcbb51934aad745c88d8907abb1a89503d36
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
@@ -72,7 +78,10 @@ image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
 libs="EGL GL glapi vulkan mesa_util_c11 blake3 mesa_util mesa_util_simd xmlconfig GLESv1_CM GLESv2"
 # The recipe's -Dgallium-drivers=nouveau, with Zink.
 gallium_drivers=nouveau,zink
-stamp="$commit $image gallium-drivers=$gallium_drivers"
+# What decides what a shader in NVK's and Zink's caches is.
+shader_parts="VERSION src/compiler src/nouveau/compiler src/nouveau/headers src/nouveau/vulkan src/vulkan
+    src/gallium/auxiliary src/gallium/drivers/zink src/mesa/state_tracker"
+stamp="$commit $image gallium-drivers=$gallium_drivers nvk-build-id"
 
 if [ -f "$pkg/lib/libvulkan.a" ] && [ "$(cat "$pkg/commit" 2>/dev/null)" = "$stamp" ]; then
     echo "mesa-switch $commit: package already built in $pkg"
@@ -91,6 +100,13 @@ fi
 # From the commit's own files each time. The Rust crates Meson downloaded
 # (subprojects/) are kept: they are named by version and checked by hash.
 git -C "$src" checkout -q --force "$commit"
+parts=
+for part in $shader_parts; do
+    id="$(git -C "$src" rev-parse -q --verify "$commit:$part")" ||
+        { echo "mesa-switch $commit has no $part" >&2; exit 1; }
+    parts="$parts $id"
+done
+shader_id="$(echo "$parts" | sha1sum | cut -d' ' -f1)"
 
 rm -rf "$pkg.new"
 mkdir -p "$pkg.new"
@@ -101,13 +117,14 @@ docker run --rm -v "$src:/mesa" -v "$pkg.new:/out" -w /mesa "$image" bash -ec '
     # What the container writes is given back to the caller, also on failure.
     trap "chown -R \"$1\" /out /mesa" EXIT
     (cd $portlibs/include && find . -type f -exec md5sum {} + | sort) > /tmp/include-before
-    # The image recipe with its Gallium drivers replaced; a recipe that no
-    # longer names them in that one line stops the build here.
+    # The image recipe with its Gallium drivers replaced, and the name for the
+    # shader cache; a recipe that no longer names the drivers in that one line
+    # stops the build here.
     recipe=/usr/local/share/switch-dev/mesa-build.sh
     [ "$(grep -c -- "-Dgallium-drivers=nouveau \\\\\$" $recipe)" = 1 ] ||
         { echo "mesa-build.sh: no single -Dgallium-drivers=nouveau line to add Zink to" >&2; exit 1; }
-    sed "s/-Dgallium-drivers=nouveau \\\\\$/-Dgallium-drivers=$3 \\\\/" $recipe > /tmp/mesa-build.sh
-    grep -q -- "-Dgallium-drivers=$3 \\\\\$" /tmp/mesa-build.sh
+    sed "s/-Dgallium-drivers=nouveau \\\\\$/-Dgallium-drivers=$3 -Dnvk-build-id=$4 \\\\/" $recipe > /tmp/mesa-build.sh
+    grep -q -- "-Dgallium-drivers=$3 -Dnvk-build-id=$4 \\\\\$" /tmp/mesa-build.sh
     bash /tmp/mesa-build.sh
     # Zink is in the EGL archive, as the runtime finds it (zink_create_screen).
     case ",$3," in *,zink,*)
@@ -115,6 +132,8 @@ docker run --rm -v "$src:/mesa" -v "$pkg.new:/out" -w /mesa "$image" bash -ec '
             grep -q " T zink_create_screen\$" ||
             { echo "libEGL.a has no zink_create_screen" >&2; exit 1; } ;;
     esac
+    grep -q -a "$4" $portlibs/lib/libvulkan.a ||
+        { echo "libvulkan.a does not have its name for the shader cache" >&2; exit 1; }
     (cd $portlibs/include && find . -type f -exec md5sum {} + | sort) > /tmp/include-after
     mkdir -p /out/lib /out/include
     for lib in $2; do
@@ -123,7 +142,7 @@ docker run --rm -v "$src:/mesa" -v "$pkg.new:/out" -w /mesa "$image" bash -ec '
     comm -13 /tmp/include-before /tmp/include-after | sed "s/^[0-9a-f]*  //" > /tmp/include-changed
     tar -C $portlibs/include -cf - -T /tmp/include-changed | tar -C /out/include -xf -
     cp -p $portlibs/share/licenses/mesa-switch/license.rst /out/
-    ' sh "$(id -u):$(id -g)" "$libs" "$gallium_drivers"
+    ' sh "$(id -u):$(id -g)" "$libs" "$gallium_drivers" "$shader_id"
 for lib in EGL GL glapi vulkan mesa_util_c11 blake3 mesa_util mesa_util_simd xmlconfig; do
     [ -f "$pkg.new/lib/lib$lib.a" ] || { echo "mesa-switch did not install lib$lib.a" >&2; exit 1; }
 done
