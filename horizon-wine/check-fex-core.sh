@@ -5,7 +5,8 @@
 # WINE_NX_FEX_PATCH, in WINE_NX_FEX_DIR). With WINE_NX_FEX_SERIES=carafe
 # Carafe's series (carafe/dlls/fex) goes on top as carafe/dlls/build-fex.sh puts
 # it, and with WINE_NX_FEX_SERIES=experimental the experimental patches too: the
-# code of the builds a card downloads.
+# code of the builds a card downloads. Those have threads suspended in all kinds
+# of code as well, which has no suspend checks until then.
 #
 # On an ARM64 Linux host they run natively. Elsewhere they are built with clang
 # for aarch64-linux-gnu, against the libraries of g++-aarch64-linux-gnu and with
@@ -107,8 +108,9 @@ cmake --build "$build" --target FEXCore FEXCore_Base JemallocDummy fmt xxhash ce
 # The options a game runs with are Carafe's (the fast x87 stack among them).
 series_flags=""
 if [ -n "$series" ]; then series_flags="-DFEX_TEST_CARAFE"; fi
-for test in fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward \
-    fex_x87_compare; do
+tests="fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward fex_x87_compare"
+if [ "$series" = experimental ]; then tests="$tests fex_lazy_suspend"; fi
+for test in $tests; do
     # shellcheck disable=SC2086 # cross_flags are several words
     "$host_cxx" $cross_flags $series_flags -std=c++20 -O2 -g -Wall -Wextra -Werror \
         -DARCHITECTURE_arm64=1 -DFEX_DISABLE_TELEMETRY=1 -DFEX_HORIZON_CACHE_TEST \
@@ -166,6 +168,12 @@ if [ "$series" = experimental ]; then
         exit 1
     fi
     echo "x87 compares: 4 of 4 branches on the compare itself, 1 of 4 stores of C2 and 1 of 15 conversions left"
+fi
+# Threads suspended in every kind of loop, call and jump (fex-experimental
+# 0008), several times each, and for the first time in one process after another.
+if [ "$series" = experimental ]; then
+    $run "$build/fex_lazy_suspend"
+    $run "$build/fex_lazy_suspend" 2 1 120
 fi
 WINE_NX_FEX_DIR="$source_dir" WINE_NX_FEX_CORE_BUILD_DIR="$build" WINE_NX_HOST_CXX="$host_cxx" \
     WINE_NX_HOST_FLAGS="$cross_flags" WINE_NX_RUN="$run" python3 "$horizon_wine/tests/check_fex_cpu_features.py"

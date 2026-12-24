@@ -5,7 +5,7 @@ fex=2612-1
 # The experimental FEX: Carafe's above plus carafe/dlls/fex-experimental. It has
 # releases of its own (fex-experimental-<version>), so raising it never touches
 # the Carafe build.
-fex-experimental=2612-4
+fex-experimental=2612-5
 dxvk=3.1.1-4
 # DXVK-Sarek from berlint-hub/dxvk-sarek (build-sarek.sh): Sarek's release, then
 # this fork's build number. Released as dxvk-sarek-<version>.

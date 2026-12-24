@@ -227,6 +227,16 @@ static int profiling;
 static uintptr_t runtime_base, runtime_end;
 static struct nx_prof_table jit_blocks;
 static struct nx_prof_bucket jit_pcs[NX_PROF_JIT_PCS];
+/* Where the last blocks found by looking back from a PC name their header, by
+ * the 64 bytes of code the PC was in. The thread sampled stands still for as
+ * long as that takes, and most samples of a FEX that keeps no suspend checks
+ * in its blocks need it: those blocks never store their header. Only the
+ * sampler uses it. */
+#define NX_PROF_FEX_FOUND 512
+static struct nx_prof_fex_found
+{
+    uint64_t line, header;
+} fex_found[NX_PROF_FEX_FOUND];
 /* The last samples taken, of every thread sampled, with when: what a slow
  * frame was made of on the thread that presented it (frame_pacing.c). 2048 at
  * a round every 2 ms over at most four threads keep the last second or so.
@@ -1131,28 +1141,43 @@ static int fex_entry_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *start )
     return fex_block_pc_to_x86( *start, pc, x86 );
 }
 
-static int fex_scan_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *start )
+/* The block of a PC by the two instructions at an address before it: the
+ * adr of the block's header, and its store. */
+static int fex_header_to_x86( uint64_t at, uint64_t pc, uintptr_t *x86, uint64_t *start )
 {
-    uint64_t at, low;
     uint32_t word;
     int64_t offset;
+
+    if (read_word32( at + 4 ) != NX_PROF_FEX_STORE_HEADER) return 0;
+    word = read_word32( at );
+    if ((word & 0x9f00001fu) != 0x10000000u) return 0;
+    offset = (int64_t)((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3));
+    if (offset & 0x100000) offset -= 0x200000;
+    if (offset >= 0 || !fex_block_pc_to_x86( at + offset, pc, x86 )) return 0;
+    *start = at + offset;
+    return 1;
+}
+
+static int fex_scan_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *start )
+{
+    struct nx_prof_fex_found *found = &fex_found[(pc >> 6) & (NX_PROF_FEX_FOUND - 1)];
+    uint64_t at, low, end;
     MemoryInfo info;
 
     if (in_runtime( pc ) || !readable_size( pc, sizeof(uint32_t), &info )) return 0;
+    /* The code of a DLL: no block is there, however far back one looks. */
+    if ((info.type & 0xff) == MemType_ModuleCodeStatic || (info.type & 0xff) == MemType_ModuleCodeMutable) return 0;
+    end = info.addr + info.size;
+    at = found->header;
+    if (found->line == pc >> 6 && at >= info.addr && at < pc && end - at >= 8 && fex_header_to_x86( at, pc, x86, start ))
+        return 1;
     low = pc - info.addr > NX_PROF_FEX_SCAN_MAX ? pc - NX_PROF_FEX_SCAN_MAX : info.addr;
-    for (at = (pc & ~3ull) - 4; at >= low && at + 8 <= info.addr + info.size; at -= 4)
+    for (at = (pc & ~3ull) - 4; at >= low && at + 8 <= end; at -= 4)
     {
-        if (read_word32( at + 4 ) != NX_PROF_FEX_STORE_HEADER) continue;
-        word = read_word32( at );
-        if ((word & 0x9f00001fu) != 0x10000000u) continue;
-        offset = (int64_t)((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3));
-        if (offset & 0x100000) offset -= 0x200000;
-        if (offset >= 0) continue;
-        if (fex_block_pc_to_x86( at + offset, pc, x86 ))
-        {
-            *start = at + offset;
-            return 1;
-        }
+        if (!fex_header_to_x86( at, pc, x86, start )) continue;
+        found->line = pc >> 6;
+        found->header = at;
+        return 1;
     }
     return 0;
 }

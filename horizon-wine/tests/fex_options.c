@@ -25,13 +25,16 @@ int main(void)
         if (option->advanced) advanced_count++;
         else main_count++;
     }
-    assert( main_count == 7 && advanced_count == 12 && carafe_count == 12 );
+    assert( main_count == 7 && advanced_count == 12 && carafe_count == 13 );
     assert( !nx_fex_option_carafe( nx_fex_options + NX_FEX_L1_DECREASE ) );
     option = nx_fex_options + NX_FEX_DISK_CACHE;
     assert( nx_fex_option_carafe( option ) && !strcmp( option->name, "FEX_DISKCACHE" ) );
     assert( !strcmp( nx_fex_option_default( option ), "0" ) );
     option = nx_fex_options + NX_FEX_SLIM_RETURN_POINTS;
     assert( nx_fex_option_carafe( option ) && !strcmp( option->name, "FEX_SLIMRETURNPOINTS" ) );
+    assert( !strcmp( nx_fex_option_default( option ), "1" ) );
+    option = nx_fex_options + NX_FEX_LAZY_SUSPEND_CHECKS;
+    assert( nx_fex_option_carafe( option ) && !strcmp( option->name, "FEX_LAZYSUSPENDCHECKS" ) );
     assert( !strcmp( nx_fex_option_default( option ), "1" ) );
     option = nx_fex_options + NX_FEX_TSO;
     assert( !strcmp( option->name, "FEX_TSOENABLED" ) );
