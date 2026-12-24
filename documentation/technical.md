@@ -428,6 +428,26 @@ Mesa's GL thread, in the swap's hook. `[NXGL] post-processing
 over the frame at its swap` says which passes run, from what size to what.
 `tests/gl_postfx.c` runs the passes over Mesa's llvmpipe on the host.
 
+The Scanlines setting (`scanlines`: `light`, `medium` or `strong`, and
+`scanline-spacing=coarse`; both also in Carafe's menu while the game runs)
+multiplies every second or third line of the screen, or as many more as the
+screen has more lines than 720, by 0.78, 0.58 or 0.38, and the others by a
+little more than one (`horizon-wine/source/scanlines.h`). It is a triangle
+blended over the finished picture, for OpenGL in the swap's hook
+(`winnx_opengl.c`) and for Vulkan, Direct3D and OpenGL through frame generation
+in the screen's own image (`vulkan.c`, `nx_scan_present`).
+
+What is done to a picture comes in this order: the game's own frame, its
+anti-aliasing (OpenGL), FSR's upscaling and sharpening, a gamma ramp (OpenGL
+with display mode emulation), frame generation, scanlines, then the magnifier,
+the keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and
+Direct3D frame generation comes before the upscaling, which costs its search
+less; the frame rate it shows is under the scanlines. LSFG-VK works on the
+upscaled picture, and what goes over a picture is drawn over each one it shows
+(`nx_lsfg_overlay`), not into what it makes them from.
+`tests/vulkan_framegen.c` (`scanlines`) holds the lines to the picture without
+them for each of these ways, and `tests/gl_postfx.c` OpenGL's.
+
 A game's Frame generation setting (`gl-framegen`, also in Carafe's menu while
 it runs) makes frames between the game's own and shows them apart from the
 game's present, so any rate below the screen's can be filled in

@@ -70,6 +70,7 @@ extern int wine_nx_auto_refresh __attribute__((weak));
  * its frames cannot go there (winnx_opengl.c): read at each frame. */
 extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_framegen_configure(int mode) __attribute__((weak));
+extern void wine_nx_scanlines_configure(int strength, int coarse) __attribute__((weak));
 extern int wine_nx_framegen_active(void) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
@@ -1116,7 +1117,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
         && (strcmp(text, "1") == 0 || strcasecmp(text, "on") == 0)) {
         return "-";
     } else if ((strcasecmp(key, "lsfg") == 0 || strcasecmp(key, "gl-framegen") == 0
-                   || strcasecmp(key, "auto-refresh") == 0
+                   || strcasecmp(key, "auto-refresh") == 0 || strcasecmp(key, "scanlines") == 0
                    || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
         && (strcmp(text, "0") == 0 || strcasecmp(text, "off") == 0)) {
@@ -1884,6 +1885,30 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
             __atomic_store_n(&wine_nx_auto_refresh, on, __ATOMIC_RELAXED);
         }
         note("[CARAFE] settings menu: automatic refresh rate %s while the game runs", on ? "on" : "off");
+    } else if (strcasecmp(setting->key, "scanlines") == 0 || strcasecmp(setting->key, "scanline-spacing") == 0) {
+        /* The next frame of the screen follows both; "-" is off and fine. */
+        static const char* const strengths[] = {"-", "light", "medium", "strong"};
+        int strength = 0, coarse = 0;
+        for (int i = 0; i < catalog->setting_count; i++) {
+            const CarafeSetting* other = &catalog->settings[i];
+            if (strcasecmp(other->key, "scanlines") == 0) {
+                for (int k = 1; k < 4; k++) {
+                    if (strcasecmp(other->current_text, strengths[k]) == 0) {
+                        strength = k;
+                    }
+                }
+            } else if (strcasecmp(other->key, "scanline-spacing") == 0) {
+                coarse = strcasecmp(other->current_text, "coarse") == 0;
+            }
+        }
+        applyOneKeyToDisk(CarafeFileProgram, setting->key, setting->current_text[0] == '\0' ? "-" : setting->current_text);
+        removeChange(CarafeFileProgram, setting->key);
+        carafeSaveChanges();
+        if (wine_nx_scanlines_configure != NULL) {
+            wine_nx_scanlines_configure(strength, coarse);
+        }
+        note("[CARAFE] settings menu: scanlines %s%s while the game runs", strength ? strengths[strength] : "off",
+             coarse && strength ? ", coarse," : "");
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
         /* The next frame of the screen follows it; "-" is off, "1" locked. A
          * Vulkan or Direct3D program that began with it off, whose device was

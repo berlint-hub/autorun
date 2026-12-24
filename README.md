@@ -199,7 +199,8 @@ The touchscreen works everywhere too.
   best by FSR 1.0: fewer pixels to draw), for an OpenGL game and, through its
   swapchain, a Direct3D one on DXVK or VKD3D,
   anisotropic filtering forced up to 16x and the drivers' texture filtering
-  optimization turned off for the highest quality, and **Frame Generation**;
+  optimization turned off for the highest quality, **Scanlines** as an old CRT
+  monitor had them, in three strengths, and **Frame Generation**;
 - pick the CPU translator (FEX or Box64), and give it its own controls;
 - pick its language. Games start in the console's language; one that has no
   files for it may want English, an old Japanese game needs Japanese, and an

@@ -1006,7 +1006,7 @@ fork has it in its own form, which the last column names.
 | 0039 | horizon a runtime fault ends the program for the error screen | 17 | 100 % | in the fork |
 | 0041 | runtime settings menu buttons | 3 | 66 % | in the fork; its quit test is now the latched one of stage 8's `0198` |
 | 0042 | vulkan menu over the frame | 461 | 90 % | in the fork, grown since: one routine records the upload of the menu's and the pointer's picture, and the pointer has a descriptor set of its own |
-| 0043 | winnx opengl menu over the frame | 155 | 99 % | in the fork, with the call made weak |
+| 0043 | winnx opengl menu over the frame | 155 | 96 % | in the fork, with the call made weak |
 | 0044 | compositor gl quad blends | 0 | 100 % | in the fork |
 | 0045 | compositor gl draws blended quads | 8 | 100 % | in the fork |
 | 0046 | compositor menu layer blends | 3 | 100 % | in the fork |

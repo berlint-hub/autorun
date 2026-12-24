@@ -18,8 +18,13 @@ struct wine_nx_lsfg *wine_nx_lsfg_create(VkInstance instance, VkPhysicalDevice p
                                         VkDevice device, VkSwapchainKHR swapchain,
                                         const VkSwapchainCreateInfoKHR *info);
 void wine_nx_lsfg_destroy(struct wine_nx_lsfg *state);
+/* Draws what goes over every picture shown into the swapchain's image, after
+ * wait and in the layout it is presented in; returns what to wait for then. */
+typedef VkSemaphore (*wine_nx_lsfg_overlay)(void *context, uint32_t image, VkSemaphore wait);
+/* 0 when the frame is left for the caller to present, nothing drawn over it. */
 int wine_nx_lsfg_present(struct wine_nx_lsfg *state, VkQueue queue, unsigned int family,
-                         int generate, const VkPresentInfoKHR *info, VkResult *result);
+                         int generate, const VkPresentInfoKHR *info, wine_nx_lsfg_overlay overlay,
+                         void *context, VkResult *result);
 
 #ifdef __cplusplus
 }

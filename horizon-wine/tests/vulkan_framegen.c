@@ -215,9 +215,11 @@ void nx_vulkan_shows( enum nx_vulkan_picture picture, UINT width, UINT height )
 
 /* LSFG-VK, which is not built here (it needs a file of the user's own): what
  * is given to it when it is on. */
-struct wine_nx_lsfg { unsigned int presents; };
+struct wine_nx_lsfg { unsigned int presents, taken; };
 static struct wine_nx_lsfg lsfg;
 static int lsfg_on, lsfg_swapchains;
+static int lsfg_takes;          /* it shows the frames itself */
+static VkResult drv_vkQueuePresentKHR( VkQueue handle, const VkPresentInfoKHR *info );
 
 int wine_nx_lsfg_wanted(void) { return lsfg_on; }
 void wine_nx_lsfg_device_features( VkInstance instance, VkPhysicalDevice physical, VkPhysicalDeviceFeatures *features ) {}
@@ -236,10 +238,20 @@ void wine_nx_lsfg_destroy( struct wine_nx_lsfg *state )
     if (state) lsfg_swapchains--;
 }
 int wine_nx_lsfg_present( struct wine_nx_lsfg *state, VkQueue queue, unsigned int family, int generate,
-                          const VkPresentInfoKHR *info, VkResult *result )
+                          const VkPresentInfoKHR *info, wine_nx_lsfg_overlay overlay, void *context, VkResult *result )
 {
+    VkPresentInfoKHR shown = *info;
+    VkSemaphore wait;
+
     if (state) state->presents++;
-    return 0;
+    if (!state || !lsfg_takes) return 0;
+    /* a picture of its own would come first, drawn over the same way */
+    state->taken++;
+    wait = overlay( context, info->pImageIndices[0], info->pWaitSemaphores[0] );
+    shown.waitSemaphoreCount = 1;
+    shown.pWaitSemaphores = &wait;
+    *result = drv_vkQueuePresentKHR( queue, &shown );
+    return 1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -535,7 +547,8 @@ static VkResult drv_vkCreateSwapchainKHR( VkDevice device, const VkSwapchainCrea
     unsigned int i;
 
     expect( info->minImageCount <= 3 && info->imageExtent.width <= SCREEN_WIDTH && info->imageExtent.height <= SCREEN_HEIGHT &&
-            (info->imageFormat == VK_FORMAT_B8G8R8A8_UNORM || info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM) &&
+            (info->imageFormat == VK_FORMAT_B8G8R8A8_UNORM || info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
+             info->imageFormat == VK_FORMAT_B8G8R8A8_SRGB) &&
             info->imageArrayLayers == 1 && info->imageSharingMode == VK_SHARING_MODE_EXCLUSIVE &&
             info->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
             "a swapchain of %u images, %ux%u, format %d, usage %#x, flags %#x, mode %d", info->minImageCount,
@@ -1760,6 +1773,137 @@ static void test_over( void )
         expect( apart( screen.shots[2].pixels, without, &inside ) < 0.5, "and gone with it" );
         program_close( &p, 0 );
     }
+    free( without );
+}
+
+/* How far each line of a picture is from what the scanlines make of the one
+ * without them, at the most, of 255. */
+static unsigned int apart_from_lines( const unsigned char *shot, const unsigned char *without, const struct scanlines *lines,
+                                      int linear )
+{
+    unsigned int x, y, k, worst = 0;
+
+    for (y = 0; y < SCREEN_HEIGHT; y++)
+    {
+        const double turn = 2.0 * M_PI * (y % (int)lines->period) / lines->period;
+        const double bright = fmin( (0.5 - 0.5 * cos( turn )) / lines->top, 1.0 );
+        const double by = lines->dark + (lines->light - lines->dark) * bright;
+
+        for (x = 0; x < SCREEN_WIDTH; x++)
+            for (k = 0; k < 3; k++)
+            {
+                double want = without[4 * (y * SCREEN_WIDTH + x) + k] / 255.0;
+                unsigned int off;
+
+                if (linear)
+                {
+                    want = want <= 0.04045 ? want / 12.92 : pow( (want + 0.055) / 1.055, 2.4 );
+                    want = fmin( want * by, 1.0 );
+                    want = want <= 0.0031308 ? want * 12.92 : 1.055 * pow( want, 1.0 / 2.4 ) - 0.055;
+                }
+                else want = fmin( want * by, 1.0 );
+                off = abs( (int)(want * 255.0 + 0.5) - shot[4 * (y * SCREEN_WIDTH + x) + k] );
+                if (off > worst) worst = off;
+            }
+    }
+    return worst;
+}
+
+/* Scanlines are the last thing done to a picture, once, whoever shows it: the
+ * picture without them with each line multiplied, at the lines of the screen. */
+static void test_scanlines( void )
+{
+    static const struct { uint32_t width, height; VkFormat format; int framegen, lsfg, upscaling; const char *what; } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0, "the program's picture" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 1, "after FSR" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 0, 0, 0, "sRGB" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, "after frame generation" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 1, "after frame generation and FSR" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 1, 0, "left by LSFG-VK" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 2, 0, "shown by LSFG-VK" },
+    };
+    unsigned char *without = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    unsigned int c, i, k, most, off, checked;
+    struct scanlines lines;
+    struct program p;
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        nx_upscaling_mode = cases[c].upscaling;
+        lsfg_on = cases[c].lsfg != 0;
+        lsfg_takes = cases[c].lsfg == 2;
+        wine_nx_framegen_configure( cases[c].framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_scanlines_configure( 0, 0 );
+        program_open( &p, cases[c].width, cases[c].height, cases[c].format );
+        p.shift = 100.0;
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+        record_shots( 1 );
+        while (shots() < 3) program_frame( &p, 0.0 );
+        record_shots( 0 );
+        memcpy( without, screen.shots[screen.shot_count - 1].pixels, 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+        expect( !swapchain_of( &p )->nx_scan, "%s: nothing is made for them while they are off", cases[c].what );
+        /* changed while the program runs, as Carafe's menu does */
+        for (k = 0; k < 4; k++)
+        {
+            wine_nx_scanlines_configure( k == 3 ? 0 : k + 1, k == 1 );
+            for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+            record_shots( 1 );
+            for (i = 0; i < 6 || shots() < 6; i++) program_frame( &p, 0.0 );
+            record_shots( 0 );
+            if (k == 3)
+            {
+                apart( screen.shots[screen.shot_count - 1].pixels, without, &most );
+                expect( most <= 1, "%s: and off again, %u of 255 off", cases[c].what, most );
+                break;
+            }
+            /* a driver's image of sRGB is presented as it is stored */
+            expect( scanlines_for( wine_nx_scanlines, SCREEN_HEIGHT, cases[c].format == VK_FORMAT_B8G8R8A8_SRGB, &lines ) &&
+                    lines.period == (k == 1 ? 3 : 2), "a dark line every %d", (int)lines.period );
+            for (i = checked = most = 0; i < screen.shot_count; i++)
+            {
+                if (!screen.shots[i].fresh) continue;
+                off = apart_from_lines( screen.shots[i].pixels, without, &lines, cases[c].format == VK_FORMAT_B8G8R8A8_SRGB );
+                if (off > most) most = off;
+                checked++;
+            }
+            expect( checked >= 3 && most <= 3, "%s, strength %u: %u of 255 off at most in %u pictures", cases[c].what, k + 1,
+                    most, checked );
+        }
+        if (cases[c].lsfg) expect( !!lsfg.taken == lsfg_takes, "%u frames shown by LSFG-VK", lsfg.taken );
+        lsfg.taken = 0;
+        expect( !logged( "could not" ), "%s: all of it could be set up", cases[c].what );
+        /* it goes with a swapchain that has them */
+        wine_nx_scanlines_configure( 2, 0 );
+        for (i = 0; i < 4; i++) program_frame( &p, 0.0 );
+        program_swapchain( &p, 1 );
+        for (i = 0; i < 4; i++) program_frame( &p, 4.0 );
+        program_close( &p, 0 );
+    }
+    /* moving, over pictures frame generation made: the lines stay where they are */
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+    wine_nx_scanlines_configure( 3, 0 );
+    lsfg_on = lsfg_takes = nx_upscaling_mode = 0;
+    program_open( &p, SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+    program_swapchain( &p, 0 );
+    for (i = 0; i < 16; i++) program_frame( &p, 6.0 );
+    record_shots( 1 );
+    for (i = 0; i < 12; i++) program_frame( &p, 6.0 );
+    record_shots( 0 );
+    for (i = checked = 0, most = 0; i < screen.shot_count; i++)
+    {
+        double sum[2] = { 0.0, 0.0 };
+        unsigned int n;
+
+        if (!screen.shots[i].fresh) continue;
+        for (n = 0; n < SCREEN_WIDTH * SCREEN_HEIGHT; n++) sum[n / SCREEN_WIDTH % 2] += screen.shots[i].pixels[4 * n + 1];
+        most += fabs( sum[0] / sum[1] - 0.38 / 1.16 ) < 0.03;
+        checked++;
+    }
+    expect( checked > 12 && most == checked, "in motion %u of %u pictures have them", most, checked );
+    program_close( &p, 0 );
+    wine_nx_scanlines_configure( 0, 0 );
     free( without );
 }
 
@@ -3080,7 +3224,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); int alone; } tests[] =
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
-        { "over", test_over },
+        { "over", test_over }, { "scanlines", test_scanlines },
         { "counter", test_counter }, { "displaced", test_displaced }, { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },
         { "end", test_end, 1 }, { "zink-end", test_zink_end, 1 }, { "nvc0-end", test_nvc0_end, 1 },

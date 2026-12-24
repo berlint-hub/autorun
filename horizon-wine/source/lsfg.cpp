@@ -90,8 +90,10 @@ public:
     bool uses_queue(VkQueue queue) const { return queue == vk.queue(); }
     void reset_history() { warmup = 2; }
 
-    VkResult present(const VkPresentInfoKHR& info)
+    VkResult present(const VkPresentInfoKHR& info, wine_nx_lsfg_overlay over, void *over_context)
     {
+        overlay = over;
+        overlay_context = over_context;
         uint32_t index = info.pImageIndices[0];
         if (index >= images.size())
             return VK_ERROR_OUT_OF_DATE_KHR;
@@ -185,6 +187,8 @@ private:
     VkResult show(const VkPresentInfoKHR& original, uint32_t index, VkSemaphore wait, bool generated)
     {
         VkPresentInfoKHR info = original;
+        if (overlay)
+            wait = overlay(overlay_context, index, wait);
         info.pNext = generated ? nullptr : original.pNext;
         info.waitSemaphoreCount = 1;
         info.pWaitSemaphores = &wait;
@@ -203,6 +207,8 @@ private:
     std::vector<FrameSlot> slots;
     uint64_t frame_index{};
     unsigned int warmup{2};
+    wine_nx_lsfg_overlay overlay{};
+    void *overlay_context{};
 };
 }
 
@@ -322,7 +328,8 @@ extern "C" void wine_nx_lsfg_destroy(wine_nx_lsfg *state)
 }
 
 extern "C" int wine_nx_lsfg_present(wine_nx_lsfg *state, VkQueue queue, unsigned int family,
-                                    int generate, const VkPresentInfoKHR *info, VkResult *result)
+                                    int generate, const VkPresentInfoKHR *info,
+                                    wine_nx_lsfg_overlay overlay, void *context, VkResult *result)
 {
     if (!state || state->failed) return 0;
     if (state->error != VK_SUCCESS)
@@ -371,7 +378,7 @@ extern "C" int wine_nx_lsfg_present(wine_nx_lsfg *state, VkQueue queue, unsigned
         return 0;
     }
     try {
-        *result = state->presentation->present(*info);
+        *result = state->presentation->present(*info, overlay, context);
     } catch (const std::exception& e) {
         trace(e.what());
         *result = VK_ERROR_INITIALIZATION_FAILED;
