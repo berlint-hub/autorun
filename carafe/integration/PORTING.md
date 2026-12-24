@@ -900,7 +900,7 @@ U2, what each does here:
 |---|---|---|
 | `929ceff` | `quartz/parser.c`, `winegstreamer/main.c`, `media_unix.c`, `autorun_setup.c`, `runtime.c`, `make-directshow-reg.py` | winegstreamer's splitter, which plays every kind of file through the runtime's FFmpeg parser, comes before quartz's splitters for one kind of file each (`MERIT_NORMAL + 1`), in the entry the runtime seeds at every start as in what its `DllRegisterServer` writes: the components setup registers it since its version 2, and runs again once (`registry/components-2.done`). A file whose picture FFmpeg cannot decode is refused (`parser_create_streams`), and goes to quartz's own AVI splitter, which hands the stream as it is to the codec the game brings; quartz's AVI splitter no longer asks winegstreamer's first |
 | `0856069` | `kernelbase/memory.c`, `kernelbase.spec`, `sysinfoapi.h` | `GetOsSafeBootMode` answers a normal boot |
-| Carafe's Wine `0003` | `ntdll/sync.c` | The card's `ntdll.dll`, both, rebuilt: `RtlWaitOnAddress` hands its wait to the runtime (`0x46555458`), which takes it out when the thread ends (Carafe `0126`, `0127`) |
+| Carafe's Wine `0003` | `ntdll/sync.c` | The card's `ntdll.dll`, both, rebuilt: `RtlWaitOnAddress` hands its wait to the runtime (`0x46555458`), which takes it out when the thread ends (Carafe `0126`, `0127`), and here also ends a wait at once whose waker came before it began (`carafe_futex_woken`) |
 | Carafe's Wine `0004`, upstream `b6b94c9f` | `dinput/dinput.c`, `joystick_nx.c` | The card's `dinput.dll` and `dinput8.dll`, both, rebuilt: DirectInput finds the controller among the HID devices (Carafe `0128` to `0131`), and `joystick_nx.c` only where the HID gamepad's instance key is not there, a runtime from before it, as upstream has it. They also bring the keyboard's hardware state (`dinput/keyboard.c`), here since November |
 
 The DLL repository's `quartz.dll`, `winegstreamer.dll`, `kernelbase.dll`,
@@ -1072,7 +1072,7 @@ fork has it in its own form, which the last column names.
 | 0123 | runtime wow64 registers come from fex state | 42 | 100 % | in the fork (with the profiler's merge, stage 3) |
 | 0124 | runtime checks the fex state offsets | 4 | 100 % | in the fork |
 | 0125 | horizon a thread let go in a wait looks again before it sleeps | 0 | 100 % | in the fork |
-| 0126 | ntdll an ended thread takes its address wait out of the table | 47 | 93 % | in the fork; the stop request is read through `wine_nx_stop_state()` |
+| 0126 | ntdll an ended thread takes its address wait out of the table | 47 | 91 % | in the fork; the stop request is read through `wine_nx_stop_state()` |
 | 0127 | thread an ending thread takes its address wait out first | 4 | 100 % | in the fork |
 | 0128 | horizon kernel devices open read and answer ioctls | 170 | 98 % | in the fork |
 | 0129 | ntdll a read done at once fills the status block | 6 | 100 % | in the fork |

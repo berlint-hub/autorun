@@ -77,6 +77,16 @@ runtime; the full package now ships the Mesa 26 one.
   second.
   `yield_sleeps` on the `[PROGRESS]` line counts the yields that slept, and
   `yield-backoff` (below) turns it off.
+  A thread has one alert for all the waits it makes by address
+  (`RtlWaitOnAddress`: critical sections, condition variables, SRW locks). A
+  32-bit program's wait enters itself in ntdll's table and then goes through
+  the CPU module, which may first have to wait for a lock of its own, and that
+  wait took the alert when the program's waker came just then. The program's
+  went on until its time was over: 5 s at every start of Prey, while it opened
+  its sound device, and of DiRT Showdown (Wine's "wait timed out ... blocked by
+  0000"), or without end. A waker takes the entry out of the table before it
+  alerts the thread, so a wait whose entry is out when it begins ends at once
+  (`dlls/ntdll/unix/sync.c`, `carafe_futex_woken`; `[CSWAIT] woken` in the log).
 - **Sockets.** Overlapped Winsock on I/O completion ports: pending
   `WSARecv`/`WSASend`, `AcceptEx`, `ConnectEx`, cancellation, and the
   completion rules of wineserver's `async_set_result`. Horizon has only IPv4:
@@ -455,23 +465,40 @@ are in `tools/framegen`, compiled into `framegen_spv.h` by
 `tools/make_framegen_shaders.py`.
 
 They are written for the console's GPU. There a texture's value comes about a
-thousand clocks after it is asked for, and a group of 32 that waits for it is
-time lost unless others fill it: with the registers a patch takes, only sixteen
-groups share a core. So what counts is how many times in a row a group has to
-wait. Every pass asks for whatever it can before it uses any of it. Where there
-are many motions to try, eight to ten reads are on their way at any time and
-the next goes out as each of them is used (`patch.glsl`); more would cost more
-groups than they save. mesa-switch's compiler does its part: it keeps an order
-that waits less, with more registers where that pays, and it lets all reads that
-are under way share the six barriers a group has to wait by. A patch is looked
-at in seven spots, of three values each that come with one read; the finest
-level's patches pass on what they found to each other in place, every other one
-in turn as on a chessboard; and no pass is longer than a small part of a
-millisecond, since the GPU goes over to a picture that is due only between two of
-them. On the console the first version took 8 to 11 ms for a frame of 1280x720
-and that of build 512 2.4, or 1.4 at 960x540, and half a millisecond for a
-picture. By a model of the core, which gives 2.2 for build 512's, a frame takes
-1.15 now; the log says what each part really takes.
+thousand clocks after it is asked for, so every pass asks for whatever it can
+before it uses any of it: where there are many motions to try, ten reads are on
+their way at any time, and the next goes out as each of them is used
+(`patch.comp`). mesa-switch's compiler does its part: it keeps an order that
+waits less, with more registers where that pays, and it lets all reads that are
+under way share the six barriers a group has to wait by. A patch is looked at in
+seven spots, of three values each that come with one read.
+
+Beyond that the time does not go by the number of reads. Two versions of the
+search that the console has measured agree with this sum within a few hundredths:
+the lines of the texture cache (8x4 texels) that four threads next to each other
+touch with a read, a quarter of a clock each; what comes from the slower memory;
+and an eighth of a clock for an instruction of a group of 32. So four such
+threads belong close together. In the first pass of a level they do neighbouring
+patches, which are expected to go the same way. When a patch then tries what its
+neighbours have found, up to four different motions, the four threads share the
+patch and take one of them each (`chess.comp`). That is for the patches that need
+it: one that fits well and goes along with its neighbours gains nothing by
+another look, and that is half of a picture. `slope.comp`, which has all of a
+patch's neighbours anyway, puts the others on a list, those of either colour of a
+chessboard by themselves; each round then does one colour and goes by what the
+round before has found for the other, in place. A round is
+started for as many patches as there could be, and a group for which none is left
+ends at once: an indirect dispatch would stop the GPU's front end at a semaphore,
+where it may go over to another channel's work. No pass is longer than a small
+part of a millisecond, since the GPU goes over to a picture that is due only
+between two of them.
+
+On the console the first version took 13 to 18 ms for a frame of 1280x720, that
+of build 512 3.9 and that of build 515 4.4, or 2.3 and 2.6 at 960x540, and a
+picture takes 0.7 before it is scaled. By the sum above a frame takes about 2.6
+now; the log says what each part really takes, and how many of the patches were
+done again. (Logs of builds up to 515 have 1.63 times less: the GPU's clock ticks
+614.4 million times a second, and Mesa took it for one of a thousand million.)
 
 A thread of the runtime's wakes a few milliseconds ahead of each refresh, as
 low latency times them, with as much lead as the last pictures needed. It
@@ -654,6 +681,17 @@ runs both ends for every usual mode, and `tests/fshack_fsr.c` and
 `tests/gl_postfx.c` hold the two sets of FSR's shaders to its arithmetic on
 the CPU (`tests/fsr_reference.h`), wherever the picture goes.
 
+The two passes for Vulkan and Direct3D (`tools/fshack_easu.comp`,
+`tools/fshack_rcas.comp`; `dlls/win32u/fshack_fsr.h` has what they are told)
+are FSR's arithmetic written anew for the console's GPU. Compiled from AMD's
+headers they were 529 and 183 instructions a pixel, which was what bounded
+them: DiRT Showdown's 960x540 enlarged to 1280x720 took 2.0 ms of the GPU for
+every picture shown, an eighth of its time at 60 a second. The same results
+take 344 and 113: differences between neighbours and squares of distances are
+worked out once and gone on from, and RCAS reads EASU's picture as a texture.
+Beside a picture with bars EASU writes its edge once more, so RCAS need not
+hold back at it.
+
 `tests/check_gl_render_scale.py` runs the arithmetic on a computer and holds
 the wiring of both ways.
 
@@ -771,7 +809,8 @@ fault had left Wine's dispatcher going round at 100% with nothing on the
 screen.
 
 `check-fex-core.sh` runs FEX's own checks of the patch (the lookup caches, the
-code buffers, self-modifying code, the faults of POP, the CPU features) on
+code buffers, self-modifying code, the faults of POP, x87 floats stored and
+reloaded, x87 compares and the maths on floats, the CPU features) on
 FEX-2612.1, with `WINE_NX_FEX_SERIES=carafe` or `experimental` on the build a
 card downloads. On an ARM64 Linux host they run natively; elsewhere they are
 built with clang for `aarch64-linux-gnu` (the libraries of
@@ -936,7 +975,12 @@ changes, and fails if the pinned text moves.
   `horizon_egl_next_swap_hook` draws win32u's overlays there; glBufferData
   and glBufferSubData at offset 0 with more than a batch of data go through
   the upload buffer; and Mesa's queues signal a condition only when a thread
-  waits on it. A swap after a glFlush,
+  waits on it. The queue to the GL thread holds 64 batches of 8 KB, about a
+  frame's calls, where Mesa's holds 8: Doom 3 makes its calls in one go at the
+  end of a frame, faster than they can be run, and waited for a free batch 3%
+  of its time (4 ms in some slow frames) while the GL thread was idle for two
+  thirds of it. The free batch with the lowest number is filled next, so a
+  short queue stays in the cache. A swap after a glFlush,
   which leaves glthread's batch empty, is the GL thread's as well: an empty
   batch carries the present. `MESA_SWITCH_GLTHREAD_SWAP=false` has the
   program's thread present, as before.
@@ -1055,7 +1099,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [libpng](http://www.libpng.org), [zlib](https://zlib.net), [bzip2](https://sourceware.org/bzip2/) | Their authors | libpng, zlib, BSD-style | Program icons and compressed data |
 | [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) | Martin Storsjö; LLVM and mingw-w64 authors | Apache-2.0 with LLVM exception, mingw-w64's licenses | Building Wine's and DXVK's Windows DLLs |
 | [CMAA2](https://github.com/GameTechDev/CMAA2) | Intel Corporation | Apache-2.0 | The Anti-aliasing setting's CMAA2 over an OpenGL game's picture, ported from `CMAA2.hlsl` to GLSL (`horizon-wine/source/gl_postfx.h`, license in `horizon-wine/licenses/CMAA2-Apache-2.0.txt`) |
-| [FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Advanced Micro Devices | MIT | The Upscaling setting's FSR 1.0 (EASU and RCAS, `tools/fsr1`), which isrmicha brought to the launcher; EASU and RCAS also enlarge and sharpen an OpenGL game's picture (`horizon-wine/source/gl_postfx.h`) |
+| [FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Advanced Micro Devices | MIT | The Upscaling setting's FSR 1.0 (EASU and RCAS, `tools/fsr1`, whose arithmetic `tools/fshack_*.comp` have), which isrmicha brought to the launcher; EASU and RCAS also enlarge and sharpen an OpenGL game's picture (`horizon-wine/source/gl_postfx.h`) |
 | [dolphin-nx](https://github.com/NaGaa95/dolphin-nx) | NaGaa95 | GPL-2.0-or-later | The launcher's look (icon grid, program menu, settings and themes) follows its launcher; Autorun's launcher is its own code |
 | [Carafe](https://github.com/carafe-nx/carafe) | The Carafe authors | LGPL-2.1-or-later for its runtime overlay and Autorun patches; GPL-3.0-or-later for the thread orchestrator (`horizon-wine/source/orchestrator.c`, `orchestrator_policy.c`, `orchestrator_policy.h`, its tests `tests/orchestrator.c` and `tools/orchestrator_replay.c`) and for the settings menu's texts in fourteen languages (`horizon-wine/tools/carafe-menu-texts.json`, which the menu's catalog is built with) | The in-game settings menu, the loading and error screens and the registry overlay (`horizon-wine/source/carafe_*.c`), the thread orchestrator behind the **Thread orchestrator** setting, DirectShow and Windows Media playback through FFmpeg (`source/media_unix.c`) and runtime fixes; what was taken and what is still to come is in [carafe/integration/PORTING.md](../carafe/integration/PORTING.md) |
 

@@ -46,7 +46,11 @@
 # order the program was written in where that waits less, with a few more
 # registers if need be, asks for every texture before it uses the first, and
 # has more than six of them under way, since a barrier counts. Frame
-# generation's programs count on it (documentation/technical.md).
+# generation's programs count on it (documentation/technical.md). And a tick
+# of the GPU's clock is 1.63 ns to both drivers, as it is, not 1: every time
+# measured on the GPU was that much too short. And the queue to the GL thread
+# holds 64 batches, a frame's calls, not 8: Doom 3's thread waited for a free
+# one, 3% of its time.
 #
 # One option differs from the image's recipe: Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -58,7 +62,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=9f7c54aa6a4c39cf1a775f44caf9a4da0b699946
+commit=580aef544a38f7879709f768915263f98df53c00
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"

@@ -279,7 +279,7 @@ jobs:
           done
 
       - name: Vulkan's FSR 1.0
-        # EASU and RCAS as dlls/win32u/vulkan.c has them (fshack_fsr_spv.h), on
+        # EASU and RCAS as dlls/win32u/vulkan.c has them (fshack_fsr.h), on
         # the same lavapipe: a picture of another mode wherever the setting
         # puts it, held to FSR's own arithmetic on the CPU.
         run: |

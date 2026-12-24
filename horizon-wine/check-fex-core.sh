@@ -1,11 +1,11 @@
 #!/bin/sh
 # The FEX core checks: the lookup caches, the code buffers, self-modifying code,
-# the faults of POP, x87 floats stored and reloaded and the CPU features, on
-# FEX-2612.1 with horizon-2612.patch
-# (another with WINE_NX_FEX_PATCH, in WINE_NX_FEX_DIR). With
-# WINE_NX_FEX_SERIES=carafe Carafe's series (carafe/dlls/fex) goes on top as
-# carafe/dlls/build-fex.sh puts it, and with WINE_NX_FEX_SERIES=experimental the
-# experimental patches too: the code of the builds a card downloads.
+# the faults of POP, x87 floats stored and reloaded, x87 compares and maths, and
+# the CPU features, on FEX-2612.1 with horizon-2612.patch (another with
+# WINE_NX_FEX_PATCH, in WINE_NX_FEX_DIR). With WINE_NX_FEX_SERIES=carafe
+# Carafe's series (carafe/dlls/fex) goes on top as carafe/dlls/build-fex.sh puts
+# it, and with WINE_NX_FEX_SERIES=experimental the experimental patches too: the
+# code of the builds a card downloads.
 #
 # On an ARM64 Linux host they run natively. Elsewhere they are built with clang
 # for aarch64-linux-gnu, against the libraries of g++-aarch64-linux-gnu and with
@@ -104,9 +104,13 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cmake -S "$source_dir" -B "$build" -G Ninja "$@
 # externals as part of FEXCore.
 cmake --build "$build" --target FEXCore FEXCore_Base JemallocDummy fmt xxhash cephes_128bit softfloat_3e \
     -j "${WINE_NX_JOBS:-4}"
-for test in fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward; do
+# The options a game runs with are Carafe's (the fast x87 stack among them).
+series_flags=""
+if [ -n "$series" ]; then series_flags="-DFEX_TEST_CARAFE"; fi
+for test in fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward \
+    fex_x87_compare; do
     # shellcheck disable=SC2086 # cross_flags are several words
-    "$host_cxx" $cross_flags -std=c++20 -O2 -g -Wall -Wextra -Werror \
+    "$host_cxx" $cross_flags $series_flags -std=c++20 -O2 -g -Wall -Wextra -Werror \
         -DARCHITECTURE_arm64=1 -DFEX_DISABLE_TELEMETRY=1 -DFEX_HORIZON_CACHE_TEST \
         -I"$horizon_wine/fex" -isystem "$source_dir/FEXCore/include" -isystem "$source_dir/FEXHeaderUtils" \
         -isystem "$source_dir/FEXCore/Source" -isystem "$source_dir/Source" \
@@ -146,5 +150,22 @@ if [ "$floats $integers" != "$expected" ]; then
     exit 1
 fi
 echo "x87 store forwarding: $floats of 5 float and $integers of 4 integer loads of the stack left"
+# x87 compares, the branches on them and maths on floats: right on every build.
+# On the experimental one (fex-experimental 0006 and 0007) each of the dump's
+# four branches is on the compare itself, one of its compares stores the
+# condition bits, the last, and of its fifteen conversions one is left.
+$run "$build/fex_x87_compare"
+if [ -n "$series" ]; then $run "$build/fex_x87_compare" slow; fi
+if [ "$series" = experimental ]; then
+    ir=$($run "$build/fex_x87_compare" dump 2>/dev/null)
+    branches=$(printf '%s\n' "$ir" | grep -c 'CondJump %Invalid, %Invalid, ' || true)
+    stores=$(printf '%s\n' "$ir" | grep -c 'StoreContext GPR, .*, #0x41a' || true)
+    conversions=$(printf '%s\n' "$ir" | grep -c 'Float_FToF' || true)
+    if [ "$branches $stores $conversions" != "4 1 1" ]; then
+        echo "x87 compares: $branches branches on the compare, $stores stores of C2 and $conversions conversions, 4 1 1 expected" >&2
+        exit 1
+    fi
+    echo "x87 compares: 4 of 4 branches on the compare itself, 1 of 4 stores of C2 and 1 of 15 conversions left"
+fi
 WINE_NX_FEX_DIR="$source_dir" WINE_NX_FEX_CORE_BUILD_DIR="$build" WINE_NX_HOST_CXX="$host_cxx" \
     WINE_NX_HOST_FLAGS="$cross_flags" WINE_NX_RUN="$run" python3 "$horizon_wine/tests/check_fex_cpu_features.py"

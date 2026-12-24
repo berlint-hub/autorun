@@ -35,11 +35,15 @@
  * it gets no address (NULL) but the wait's time, which the section's waiter
  * keeps on its stack beside RtlWaitOnAddress's entry (struct futex_entry:
  * list next, list prev, addr, tid). Found there by its own links and its
- * section's shape, the flag is read every HORIZON_CS_WAIT_SLICE_NS: given
+ * section's shape, or named by an ntdll that gives it (sync.c,
+ * carafe_futex_exit), the flag is read every HORIZON_CS_WAIT_SLICE_NS: given
  * and not followed by an alert, the wait returns as a spurious wake, which
  * wait_semaphore takes as one (it loops and takes the flag). A flag still 0
  * leaves the wait as it was. Only a wait of 5, 60 or 300 s is looked at:
- * RtlpWaitForCriticalSection's, no other caller of Wine's uses them. */
+ * RtlpWaitForCriticalSection's, no other caller of Wine's uses them.
+ *
+ * Where the alerts went, and what ends such a wait before it sleeps: sync.c,
+ * carafe_futex_woken. */
 #define HORIZON_CS_WAIT_SLICE_NS   50000000LL   /* 50 ms */
 #define HORIZON_CS_WAIT_SEARCH     0x400        /* bytes each side of the wait's time */
 #define HORIZON_CS_WAIT_TICKS_SEC  10000000LL   /* 100 ns units */
@@ -101,22 +105,28 @@ static inline uint64_t horizon_cs_wait_word( const struct horizon_cs_wait_memory
 }
 
 /* Whether entry, of the given pointer size and thread, is a queued
- * futex_entry of a critical section's flag; its section in *crit. */
+ * futex_entry of a critical section's flag; its section in *crit. named: it
+ * is known to be an entry, and only the section is asked for. The list is
+ * read without its lock, and another waiter that comes or goes at that very
+ * moment makes an entry look like none. */
 static inline int horizon_cs_wait_entry( const struct horizon_cs_wait_memory *mem, uint64_t entry,
-                                         unsigned int pointer, uint32_t tid, uint64_t *crit )
+                                         unsigned int pointer, uint32_t tid, int named, uint64_t *crit )
 {
     uint64_t next, prev, flag, section, debug, all = pointer == 4 ? 0xffffffffull : ~0ull;
     uint32_t value;
 
     if (mem->read32( entry + 3 * pointer ) != tid) return 0;
-    next = horizon_cs_wait_word( mem, entry, pointer );
-    prev = horizon_cs_wait_word( mem, entry + pointer, pointer );
     flag = horizon_cs_wait_word( mem, entry + 2 * pointer, pointer );
-    if (!next || !prev || (next | prev) % pointer || !flag || flag % 4 || flag < horizon_cs_wait_flag_offset( pointer ))
-        return 0;
-    /* Its own list: the queue's head or another waiter on each side. */
-    if (!mem->readable( next, 2 * pointer ) || horizon_cs_wait_word( mem, next + pointer, pointer ) != entry) return 0;
-    if (!mem->readable( prev, pointer ) || horizon_cs_wait_word( mem, prev, pointer ) != entry) return 0;
+    if (!flag || flag % 4 || flag < horizon_cs_wait_flag_offset( pointer )) return 0;
+    if (!named)
+    {
+        /* Its own list: the queue's head or another waiter on each side. */
+        next = horizon_cs_wait_word( mem, entry, pointer );
+        prev = horizon_cs_wait_word( mem, entry + pointer, pointer );
+        if (!next || !prev || (next | prev) % pointer) return 0;
+        if (!mem->readable( next, 2 * pointer ) || horizon_cs_wait_word( mem, next + pointer, pointer ) != entry) return 0;
+        if (!mem->readable( prev, pointer ) || horizon_cs_wait_word( mem, prev, pointer ) != entry) return 0;
+    }
     section = flag - horizon_cs_wait_flag_offset( pointer );
     if (!mem->readable( section, horizon_cs_wait_flag_offset( pointer ) + pointer )) return 0;
     /* A section's flag is 0 or 1; a handle there would be waited for in
@@ -171,7 +181,7 @@ static inline int horizon_cs_wait_find( const struct horizon_cs_wait_memory *mem
         {
             /* The time itself, eight bytes, is no entry. */
             if (at + 4 * pointer > look->time && at < look->time + 8) continue;
-            if (!horizon_cs_wait_entry( mem, at, pointer, look->tid, &crit )) continue;
+            if (!horizon_cs_wait_entry( mem, at, pointer, look->tid, 0, &crit )) continue;
             look->pointer = pointer;
             look->entry = at;
             look->crit = crit;
@@ -180,6 +190,16 @@ static inline int horizon_cs_wait_find( const struct horizon_cs_wait_memory *mem
         }
     }
     return 0;
+}
+
+/* The same with the entry its ntdll names. */
+static inline int horizon_cs_wait_named( const struct horizon_cs_wait_memory *mem, struct horizon_cs_wait_look *look,
+                                         uint64_t entry, unsigned int pointer )
+{
+    look->looked = 1;
+    look->pointer = pointer;
+    look->entry = entry;
+    return look->found = horizon_cs_wait_entry( mem, entry, pointer, look->tid, 1, &look->crit );
 }
 
 static inline void horizon_cs_wait_read( const struct horizon_cs_wait_memory *mem,
@@ -224,7 +244,7 @@ static inline int horizon_cs_wait_format( char *line, size_t size, enum horizon_
         snprintf( section, sizeof(section), "section %0*llX", look->pointer == 4 ? 8 : 16,
                   (unsigned long long)look->crit );
     else
-        snprintf( section, sizeof(section), "a section's wait (not found on the stack)" );
+        snprintf( section, sizeof(section), "a section's wait (not found)" );
     if (!look->found)
         return snprintf( line, size, "[CSWAIT] #%u tid=%04x %s: the %lld s wait timed out after %llu ms; %u alerts "
                          "to the thread during it; %s", number, look->tid, section, look->seconds, waited_ms, alerts,

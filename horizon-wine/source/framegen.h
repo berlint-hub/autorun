@@ -76,10 +76,13 @@ struct wine_nx_framegen_info
     /* How a picture of another size gets into the screen's image (win32u's
      * scalers): one compute shader, or two with an image of the screen's size
      * between them; the picture at binding 0, the screen's image at 1, the
-     * one between at 2. Not used for a picture of the screen's size. */
+     * one between at 2 to write and at 3 to read. Not used for a picture of
+     * the screen's size. */
     const uint32_t *scale_code[2];
     size_t scale_size[2];       /* in bytes; the second 0 for one shader */
-    float scale_push[8];        /* their push constants */
+    uint32_t scale_push[32];    /* their push constants, */
+    uint32_t scale_push_size;   /* so many bytes */
+    uint32_t scale_groups[2];   /* the first is run for so many groups; a second for the screen's, of 8x8 pixels */
     int scale_linear;           /* the picture is read as sRGB, as light */
     int scale_nearest;          /* and its nearest pixel, */
     int scale_border[2];        /* with black at its sides; above and below */

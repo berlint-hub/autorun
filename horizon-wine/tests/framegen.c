@@ -13,7 +13,7 @@
 
 #include <dlfcn.h>
 
-#include "../../dlls/win32u/fshack_fsr_spv.h"
+#include "../../dlls/win32u/fshack_fsr.h"
 
 /* win32u's plain scaler, cut out of dlls/win32u/vulkan.c by who builds this. */
 #if defined(__has_include)
@@ -1694,13 +1694,15 @@ static void scaled( int plain )
     info = fg_info();
     info.format = plain ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_SRGB;
     info.overlay = draw_over;
-    info.scale_push[2] = 2 * WIDTH;
-    info.scale_push[3] = 2 * HEIGHT;
-    info.scale_push[4] = WIDTH;
-    info.scale_push[5] = HEIGHT;
     if (plain)
     {
 #ifdef HAVE_BLIT
+        const float place[4] = { 0, 0, 2 * WIDTH, 2 * HEIGHT };
+
+        memcpy( info.scale_push, place, sizeof(place) );
+        info.scale_push_size = sizeof(place);
+        info.scale_groups[0] = (2 * WIDTH + 7) / 8;
+        info.scale_groups[1] = (2 * HEIGHT + 7) / 8;
         info.scale_code[0] = blit_comp_spv;
         info.scale_size[0] = sizeof(blit_comp_spv);
         info.scale_linear = info.scale_border[0] = info.scale_border[1] = 1;
@@ -1708,11 +1710,16 @@ static void scaled( int plain )
     }
     else
     {
+        struct fsr_constants fsr;
+
+        fsr_set_constants( &fsr, info.scale_groups, (uint32_t[]){ WIDTH, HEIGHT }, (float[]){ 0, 0, 2 * WIDTH, 2 * HEIGHT },
+                           (uint32_t[]){ 2 * WIDTH, 2 * HEIGHT }, 0.2f );
+        memcpy( info.scale_push, &fsr, sizeof(fsr) );
+        info.scale_push_size = sizeof(fsr);
         info.scale_code[0] = easu_comp_spv;
         info.scale_size[0] = sizeof(easu_comp_spv);
         info.scale_code[1] = rcas_comp_spv;
         info.scale_size[1] = sizeof(rcas_comp_spv);
-        info.scale_push[6] = exp2f( -2.0f * (1.0f - 0.2f) );
     }
     fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
     CHECK( program_run( &p, fg, &how, 16 ) );

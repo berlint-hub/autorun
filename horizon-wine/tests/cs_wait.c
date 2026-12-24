@@ -3,8 +3,9 @@
  * cut from the tree into cs_wait_cuts.c: the PE side's critical sections and
  * RtlWaitOnAddress (dlls/ntdll/sync.c) and the unix side's alerts
  * (dlls/ntdll/unix/sync.c), with Horizon's futex as Linux's. The alerts the
- * PE side sends go through alert_hook, which can lose one, as DmC lost them
- * */
+ * PE side sends go through alert_hook, which can lose one, and its waits
+ * through wait_hook, where a wait of the CPU module's can come in between and
+ * take one, as DmC, Prey and DiRT lost them. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/futex.h>
@@ -194,6 +195,25 @@ static NTSTATUS NtAlertMultipleThreadByThreadId( HANDLE *tids, ULONG count, void
 }
 static NTSTATUS NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout );
 static NTSTATUS RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size, const LARGE_INTEGER *timeout );
+/* A program's wait goes through the CPU module on its way from ntdll to the
+ * system call. It may have to wait for a lock of its own there. */
+static int module_lock;     /* 1: held */
+static volatile int arrived;
+static __thread int on_the_way;
+static int plain;           /* Wine's own ntdll: it does not name the wait's entry */
+static NTSTATUS wait_hook( const void *ending, const LARGE_INTEGER *timeout )
+{
+    if (on_the_way)
+    {
+        static const int held = 1;
+
+        on_the_way = 0;
+        __atomic_add_fetch( &arrived, 1, __ATOMIC_SEQ_CST );
+        while (__atomic_load_n( &module_lock, __ATOMIC_SEQ_CST ))
+            RtlWaitOnAddress( &module_lock, &held, sizeof(held), NULL );
+    }
+    return NtWaitForAlertByThreadId( plain ? NULL : ending, timeout );
+}
 static BOOL RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit );
 /* A section with a semaphore of its own: none here. */
 static NTSTATUS NtWaitForSingleObject( HANDLE h, BOOL a, const LARGE_INTEGER *t ) { (void)h; (void)a; (void)t; abort(); }
@@ -281,6 +301,17 @@ static int found( unsigned int p, int wow64, uint32_t tid )
     return 1;
 }
 
+static int named( unsigned int p, uint32_t tid )
+{
+    struct horizon_cs_wait_look look;
+
+    memset( &look, 0, sizeof(look) );
+    look.tid = tid;
+    if (!horizon_cs_wait_named( &fake, &look, TIME - 0x40, p )) return 0;
+    CHECK( look.looked && look.found && look.pointer == p && look.entry == TIME - 0x40 && look.crit == CRIT );
+    return 1;
+}
+
 static void test_header( void )
 {
     struct horizon_cs_wait_look look;
@@ -314,21 +345,23 @@ static void test_header( void )
         CHECK( !found( p, wow64, 0xfc ) );
         layout( p, TIME - HORIZON_CS_WAIT_SEARCH - 0x40 );
         CHECK( !found( p, wow64, 0xf8 ) );
-        /* Not linked both ways. */
+        /* Not linked both ways, or not for the moment: one that is named is
+         * an entry all the same. */
         layout( p, TIME - 0x40 );
+        CHECK( named( p, 0xf8 ) && !named( p, 0xfc ) );
         put( HEAD, HEAD, p );
-        CHECK( !found( p, wow64, 0xf8 ) );
+        CHECK( !found( p, wow64, 0xf8 ) && named( p, 0xf8 ) );
         layout( p, TIME - 0x40 );
         put( HEAD + p, HEAD, p );
-        CHECK( !found( p, wow64, 0xf8 ) );
+        CHECK( !found( p, wow64, 0xf8 ) && named( p, 0xf8 ) );
         /* A flag that is no section's: a handle, no waiter counted, a debug
          * info naming another section, an address of none. */
         layout( p, TIME - 0x40 );
         put( CRIT + 2 * p + 8, 2, 4 );
-        CHECK( !found( p, wow64, 0xf8 ) );
+        CHECK( !found( p, wow64, 0xf8 ) && !named( p, 0xf8 ) );
         layout( p, TIME - 0x40 );
         put( CRIT + p, (uint32_t)-1, 4 );
-        CHECK( !found( p, wow64, 0xf8 ) );
+        CHECK( !found( p, wow64, 0xf8 ) && !named( p, 0xf8 ) );
         layout( p, TIME - 0x40 );
         put( CRIT, DEBUG, p );
         put( DEBUG + p, CRIT + 0x40, p );
@@ -337,7 +370,7 @@ static void test_header( void )
         CHECK( found( p, wow64, 0xf8 ) );
         layout( p, TIME - 0x40 );
         put( TIME - 0x40 + 2 * p, 0, p );
-        CHECK( !found( p, wow64, 0xf8 ) );
+        CHECK( !found( p, wow64, 0xf8 ) && !named( p, 0xf8 ) );
         if (p == 8)
         {
             layout( p, TIME - 0x40 );
@@ -387,7 +420,7 @@ static void test_header( void )
     CHECK( strstr( line, "taken out by a waker, its list not pointing at it; 0 alerts" ) && strstr( line, "; note" ) );
     look.found = 0;
     horizon_cs_wait_format( line, sizeof(line), HORIZON_CS_WAIT_TIMED_OUT, &look, &state, 1, 5000, 2, "n" );
-    CHECK( strstr( line, "not found on the stack): the 5 s wait timed out after 5000 ms; 2 alerts" ) );
+    CHECK( strstr( line, "a section's wait (not found): the 5 s wait timed out after 5000 ms; 2 alerts" ) );
     printf( "header: ok\n" );
 }
 
@@ -476,6 +509,153 @@ static void *worker( void *arg )
     return NULL;
 }
 
+/* The same with the CPU module's lock on every third way, and an address
+ * waited for with no time limit. */
+static int turn;
+static void *module_worker( void *arg )
+{
+    int i, now, n = (int)(ULONG_PTR)arg, tid = harness_thread.tid;
+
+    for (i = 0; i < n; i++)
+    {
+        on_the_way = !(i % 3);
+        RtlEnterCriticalSection( &section );
+        on_the_way = 0;
+        CHECK( !inside );
+        inside = 1;
+        counter++;
+        if (!(i % 7)) usleep( 200 );
+        inside = 0;
+        RtlLeaveCriticalSection( &section );
+        /* Two threads take turns. */
+        if (tid >= 0x108) continue;
+        while ((now = __atomic_load_n( &turn, __ATOMIC_SEQ_CST )) % 2 != (tid - 0x100) / 4)
+        {
+            on_the_way = !(i % 5);
+            RtlWaitOnAddress( &turn, &now, sizeof(now), NULL );
+            on_the_way = 0;
+        }
+        __atomic_store_n( &turn, now + 1, __ATOMIC_SEQ_CST );
+        RtlWakeAddressSingle( &turn );
+    }
+    return NULL;
+}
+
+static void *address_waiter( void *address )
+{
+    static const int zero;
+
+    on_the_way = 1;
+    while (!__atomic_load_n( (int *)address, __ATOMIC_SEQ_CST )) RtlWaitOnAddress( address, &zero, sizeof(zero), NULL );
+    entered_at = now_ms();
+    return NULL;
+}
+
+static void *section_waiter( void *arg )
+{
+    on_the_way = 1;
+    return waiter( arg );
+}
+
+static void module_unlock( void )
+{
+    __atomic_store_n( &module_lock, 0, __ATOMIC_SEQ_CST );
+    RtlWakeAddressAll( &module_lock );
+}
+
+/* The waker comes while the waiter is held up by the CPU module's lock, on
+ * its way to the wait. The ms from the lock's release to the waiter's going
+ * on. */
+static unsigned long long one_way( int slices, void *(*fn)( void * ), int *address )
+{
+    struct runner r;
+    pthread_t thread;
+    unsigned long long left;
+
+    section_init();
+    horizon_cs_wait_slices = slices;
+    line_count = err_count = arrived = 0;
+    entered_at = 0;
+    module_lock = 1;
+    harness_thread.tid = 4;
+    if (!address) RtlEnterCriticalSection( &section );
+    thread = start( &r, 0xf8, fn, address );
+    while (!arrived) usleep( 1000 );
+    usleep( 20000 );
+    if (address)
+    {
+        __atomic_store_n( address, 1, __ATOMIC_SEQ_CST );
+        RtlWakeAddressSingle( address );
+    }
+    else RtlLeaveCriticalSection( &section );
+    usleep( 50000 );    /* the module's wait takes the alert, and goes on waiting */
+    CHECK( !entered_at );
+    left = now_ms();
+    module_unlock();
+    pthread_join( thread, NULL );
+    return entered_at - left;
+}
+
+static void test_module( void )
+{
+    struct runner r[4];
+    pthread_t threads[4];
+    unsigned long long ms, began;
+    int i, address = 0;
+
+    for (i = 0; i < 2; i++)
+    {
+        ms = one_way( i, section_waiter, NULL );
+        printf( "alert taken on the way, a section, slices %s: %llu ms\n", i ? "on" : "off", ms );
+        CHECK( ms < 1000 && !err_count && section.LockCount == -1 );
+        /* Said for the first, the second, the fourth. */
+        CHECK( line_count == 1 && strstr( lines[0], "tid=00f8: a wait of 5000 ms had its waker before it began" ) );
+    }
+    ms = one_way( 1, address_waiter, &address );
+    printf( "alert taken on the way, an address: %llu ms\n", ms );
+    CHECK( ms < 1000 && !err_count && !line_count );
+    address = 0;
+    ms = one_way( 1, address_waiter, &address );
+    CHECK( ms < 1000 && line_count == 1 && strstr( lines[0], "woken #4 tid=00f8: a wait with no time limit" ) );
+
+    /* A section's flag given and no alert, while the entry's neighbours
+     * change: the entry is the one that was named. */
+    {
+        RTL_CRITICAL_SECTION given = { (void *)(ULONG_PTR)-1, 0, 0, 0, (HANDLE)(ULONG_PTR)1, 0 };
+        struct list elsewhere = { &elsewhere, &elsewhere };
+        struct futex_entry entry = { { &elsewhere, &elsewhere }, &given.LockSemaphore, 0x300 };
+        struct futex_exit ending = { FUTEX_EXIT_MAGIC, sizeof(void *), (ULONG_PTR)&entry, 0 };
+        LARGE_INTEGER time = { .QuadPart = -50000000 };
+
+        harness_thread.tid = 0x300;
+        horizon_cs_wait_slices = 1;
+        line_count = 0;
+        began = now_ms();
+        CHECK( NtWaitForAlertByThreadId( &ending, &time ) == STATUS_ALERTED );
+        ms = now_ms() - began;
+        CHECK( ms >= 40 && ms < 2000 && line_count == 1 && strstr( lines[0], "given and no wake came" ) );
+    }
+
+    /* Four threads, the module's lock taken and given back all the time. */
+    section_init();
+    horizon_cs_wait_slices = 0;
+    line_count = err_count = counter = turn = 0;
+    began = now_ms();
+    for (i = 0; i < 4; i++) threads[i] = start( &r[i], 0x100 + 4 * i, module_worker, (void *)(ULONG_PTR)1500 );
+    while (counter < 6000 && now_ms() - began < 60000)
+    {
+        __atomic_store_n( &module_lock, 1, __ATOMIC_SEQ_CST );
+        usleep( 300 );
+        module_unlock();
+        usleep( 100 );
+    }
+    for (i = 0; i < 4; i++) pthread_join( threads[i], NULL );
+    ms = now_ms() - began;
+    printf( "four threads and the module's lock: %d in %llu ms, %d lines, %d ERR\n", counter, ms, line_count, err_count );
+    CHECK( counter == 6000 && turn == 3000 && section.LockCount == -1 && !err_count && ms < 4900 );
+    printf( "module: ok\n" );
+}
+
 static void *late_alert( void *tid )
 {
     usleep( 200000 );
@@ -483,13 +663,17 @@ static void *late_alert( void *tid )
     return NULL;
 }
 
-static void test_waits( void )
+static void test_waits( int names )
 {
     struct runner r[4];
     pthread_t threads[4];
     unsigned long long ms, began;
     LARGE_INTEGER time;
     int i;
+
+    printf( names ? "an ntdll that names the wait's entry:\n" : "one that does not:\n" );
+    plain = !names;
+    alerts_lost = wakes_lost = 0;
 
     /* The unix side counts every alert to a thread. */
     {
@@ -521,12 +705,15 @@ static void test_waits( void )
     CHECK( strstr( lines[0], "still queued (no waker took it out), its list intact" ) );
 
     /* The look off: Wine's 5 s and its ERR, and the line before it. */
-    ms = one_wait( 0, 1, 0, 100 );
-    printf( "alert lost, not looked at: %llu ms\n", ms );
-    CHECK( alerts_lost == 2 && ms > 4800 && ms < 6000 && err_count == 1 && line_count == 1 );
-    CHECK( strstr( last_err, "wait timed out in thread 00f8, blocked by 0000" ) );
-    CHECK( strstr( lines[0], "the wait timed out after 50" ) && strstr( lines[0], "LockSemaphore=1" ) &&
-           strstr( lines[0], "taken out by a waker" ) && strstr( lines[0], "not looked at (cs-wait-slices=0)" ) );
+    if (names)
+    {
+        ms = one_wait( 0, 1, 0, 100 );
+        printf( "alert lost, not looked at: %llu ms\n", ms );
+        CHECK( alerts_lost == 2 && ms > 4800 && ms < 6000 && err_count == 1 && line_count == 1 );
+        CHECK( strstr( last_err, "wait timed out in thread 00f8, blocked by 0000" ) );
+        CHECK( strstr( lines[0], "the wait timed out after 50" ) && strstr( lines[0], "LockSemaphore=1" ) &&
+               strstr( lines[0], "taken out by a waker" ) && strstr( lines[0], "not looked at (cs-wait-slices=0)" ) );
+    }
 
     /* Four threads, every 20th alert lost: all through, one at a time. */
     section_init();
@@ -545,9 +732,10 @@ static void test_waits( void )
     for (i = 0; i < 4; i++) pthread_join( threads[i], NULL );
     printf( "four threads: %d in %llu ms, %d alerts lost, %d lines, %d ERR\n", counter, now_ms() - began,
             alerts_lost, line_count, err_count );
-    /* A waker that takes the entry out before the wait begins leaves nothing
-     * to find: that one waits its 5 s, said first (horizon_cs_wait_begin). */
-    CHECK( counter == 12000 && section.LockCount == -1 && err_count <= line_count );
+    /* Without the entry's name, a waker that takes it out before the wait
+     * begins leaves nothing to find, and another waiter that comes or goes
+     * hides it for a moment: that wait lasts its 5 s, said first. */
+    CHECK( counter == 12000 && section.LockCount == -1 && err_count <= (names ? 0 : line_count) );
     CHECK( !alerts_lost || line_count >= 1 );
 
     /* A wait of another time is not looked at, nor one with no section. */
@@ -570,6 +758,7 @@ static void test_waits( void )
         pthread_join( alerter, NULL );
         CHECK( ms >= 150 && ms < 400 && !line_count );
     }
+    plain = 0;
     printf( "waits: ok\n" );
 }
 
@@ -577,7 +766,9 @@ int main( void )
 {
     setvbuf( stdout, NULL, _IONBF, 0 );
     test_header();
-    test_waits();
+    test_module();
+    test_waits( 1 );
+    test_waits( 0 );
     printf( "all ok\n" );
     return 0;
 }
