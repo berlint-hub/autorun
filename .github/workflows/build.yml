@@ -335,7 +335,7 @@ jobs:
                        check_fps_counter \
                        check_fpslocker check_wine_mono check_gl_postfx check_gl_framegen check_screen_fit \
                        check_picture_place check_own_size_windows check_text_edit check_texture_filtering \
-                       check_low_latency check_refresh_auto check_heap_reservation; do
+                       check_low_latency check_refresh_auto check_heap_reservation check_gamma_ramp; do
             python3 tests/$check.py > "$RUNNER_TEMP/$check.log" 2>&1 || {
               echo "::error::horizon-wine/tests/$check.py failed: $(grep -m 4 -E 'error|Assertion|Error|never true|data race|failed' "$RUNNER_TEMP/$check.log" | tr '\n' ' ' | cut -c1-900)"
               exit 1

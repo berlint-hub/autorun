@@ -1309,9 +1309,32 @@ BOOL WINAPI NtGdiGetDeviceGammaRamp( HDC hdc, void *ptr )
     return ret;
 }
 
+/* Windows takes no ramp with a value more than half of the range away from the
+ * plain one's, so nothing a program sets turns the screen black (or white).
+ * Wine's own test says so (gdi32, test_gamma: a ramp of bytes instead of words,
+ * "low"). With display mode emulation off a ramp goes nowhere here. */
+static BOOL gamma_ramps_near_plain( const WORD *ramp )
+{
+    unsigned int i;
+
+    for (i = 0; i < 3 * 256; i++)
+    {
+        int plain = (i % 256) * 256;
+
+        if (ramp[i] < plain - 0x8000 || ramp[i] > plain + 0x8000) return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOL check_gamma_ramps(void *ptr)
 {
     WORD *ramp = ptr;
+
+    if (!gamma_ramps_near_plain( ramp ))
+    {
+        TRACE( "gamma ramp too far from the plain one, rejected\n" );
+        return FALSE;
+    }
 
     while (ramp < (WORD*)ptr + 3 * 256)
     {
@@ -1387,6 +1410,26 @@ static BOOL check_gamma_ramps(void *ptr)
     return TRUE;
 }
 
+#ifdef __SWITCH__
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+
+/* A line for each ramp unlike the last: what the program asked for says why
+ * its picture is dark, or light. */
+static void log_gamma_ramp( const WORD *ramp, BOOL taken )
+{
+    static LONG last;
+    char text[200];
+    LONG key = 1 + taken + 2 * (ramp[64] ^ (ramp[128] << 8) ^ (ramp[255] << 4) ^ (ramp[384] << 6) ^ (ramp[640] << 2));
+
+    if (!&wine_nx_runtime_trace || InterlockedExchange( &last, key ) == key) return;
+    snprintf( text, sizeof(text), "[GAMMA] the program sets a gamma ramp: red %u %u %u, green %u %u %u, blue %u %u %u of 65535 "
+              "at a quarter, a half and full; %s", ramp[64], ramp[128], ramp[255], ramp[320], ramp[384], ramp[511],
+              ramp[576], ramp[640], ramp[767], !taken ? "refused, as Windows does" : emulate_modeset ? "used" :
+              "not used, display mode emulation is off" );
+    wine_nx_runtime_trace( text );
+}
+#endif
+
 /***********************************************************************
  *           NtGdiSetDeviceGammaRamp    (win32u.@)
  */
@@ -1401,7 +1444,12 @@ BOOL WINAPI NtGdiSetDeviceGammaRamp( HDC hdc, void *ptr )
         if (get_gdi_object_type( hdc ) != NTGDI_OBJ_MEMDC)
         {
             PHYSDEV physdev = GET_DC_PHYSDEV( dc, pSetDeviceGammaRamp );
-            if (check_gamma_ramps(ptr)) ret = emulate_modeset ? -1 : physdev->funcs->pSetDeviceGammaRamp( physdev, ptr );
+            BOOL taken = check_gamma_ramps( ptr );
+
+#ifdef __SWITCH__
+            log_gamma_ramp( ptr, taken );
+#endif
+            if (taken) ret = emulate_modeset ? -1 : physdev->funcs->pSetDeviceGammaRamp( physdev, ptr );
             if (ret == -1) ret = set_global_gamma_ramp( ptr );
         }
         if (!ret) RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );

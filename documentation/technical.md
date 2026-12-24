@@ -967,6 +967,11 @@ changes, and fails if the pinned text moves.
   `[NXGL] the screen's surface is WxH`. Whether a window covers the mode is
   asked of the mode: its size on the monitor keeps its shape, 960x720 for any
   4:3 mode, which left those in the corner (Anachronox, Kingpin).
+- A program's gamma ramp goes over its OpenGL picture only with display mode
+  emulation on. win32u takes the ramps Windows does, no value more than half
+  of the range from the plain one's (`check_gamma_ramps`): Wine also took a
+  ramp of bytes where words belong, which shows black. `[GAMMA]` in the log
+  says what a program asked for and whether it was used.
 - A game of the Quake 2 years can crash as it starts drawing: it copies the
   OpenGL extension list into a buffer sized for the drivers of its day, and
   Mesa's list overruns it (Kingpin: a write past the top of its stack, then
@@ -989,7 +994,10 @@ changes, and fails if the pinned text moves.
   end of a frame, faster than they can be run, and waited for a free batch 3%
   of its time (4 ms in some slow frames) while the GL thread was idle for two
   thirds of it. The free batch with the lowest number is filled next, so a
-  short queue stays in the cache. A swap after a glFlush,
+  short queue stays in the cache. glArrayElement goes through the queue too,
+  with the vertex's data from arrays in the program's memory; in Mesa it waits
+  for the GL thread at every vertex, which was 70% of the main thread of
+  Anachronox, whose Quake 2 engine draws models that way. A swap after a glFlush,
   which leaves glthread's batch empty, is the GL thread's as well: an empty
   batch carries the present. `MESA_SWITCH_GLTHREAD_SWAP=false` has the
   program's thread present, as before.
