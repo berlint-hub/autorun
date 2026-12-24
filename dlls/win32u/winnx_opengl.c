@@ -1370,6 +1370,21 @@ typedef EGLBoolean (*PFN_eglResizeSurfaceMESA)( EGLDisplay display, EGLSurface s
 static SIZE nx_screen_size = { 1280, 720 };    /* of the screen's surface; the swapping thread's */
 static SIZE nx_screen_refused;                 /* a size the driver would not give */
 
+/* Whether the window covers the display mode the program is in. Its
+ * monitor_size does not say so: win32u scales that by the smaller of the two
+ * ratios, so a 4:3 mode's is 960x720, whatever the mode. */
+static BOOL nx_covers_mode( struct opengl_drawable *base )
+{
+    HWND hwnd = base->client ? base->client->hwnd : NULL;
+    RECT mode;
+
+    if (!hwnd) return FALSE;
+    if (base->virtual_size.cx == 1280 && base->virtual_size.cy == 720) return TRUE;  /* the same either way */
+    mode = get_primary_monitor_rect( get_dpi_for_window( hwnd ) );
+    return mode.right > mode.left && mode.bottom > mode.top &&
+           base->virtual_size.cx >= mode.right - mode.left && base->virtual_size.cy >= mode.bottom - mode.top;
+}
+
 static void nx_screen_fit( struct opengl_drawable *base )
 {
     static PFN_eglResizeSurfaceMESA resize;
@@ -1388,9 +1403,9 @@ static void nx_screen_fit( struct opengl_drawable *base )
     if (&wine_nx_picture_mode && wine_nx_picture_mode == 3) return;
     /* A window over the whole screen in a mode of its own; anything else
      * draws at the screen's size, as before. */
-    if (base->monitor_size.cx >= 1280 && base->monitor_size.cy >= 720 &&
-        base->virtual_size.cx >= 320 && base->virtual_size.cy >= 200 &&
-        base->virtual_size.cx <= 4096 && base->virtual_size.cy <= 4096)
+    if (base->virtual_size.cx >= 320 && base->virtual_size.cy >= 200 &&
+        base->virtual_size.cx <= 4096 && base->virtual_size.cy <= 4096 &&
+        nx_covers_mode( base ))
         want = base->virtual_size;
     /* FSR's upscaling: a mode below the screen's is drawn in a corner of a
      * surface of the screen's size, and EASU enlarges it there. */

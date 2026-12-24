@@ -964,7 +964,9 @@ changes, and fails if the pinned text moves.
   `stretched` whatever **Picture of another mode** says, except `own-size`,
   which leaves the picture at its own size. A Vulkan or Direct3D program's
   picture goes by that setting all the same. The log says
-  `[NXGL] the screen's surface is WxH`.
+  `[NXGL] the screen's surface is WxH`. Whether a window covers the mode is
+  asked of the mode: its size on the monitor keeps its shape, 960x720 for any
+  4:3 mode, which left those in the corner (Anachronox, Kingpin).
 - A game of the Quake 2 years can crash as it starts drawing: it copies the
   OpenGL extension list into a buffer sized for the drivers of its day, and
   Mesa's list overruns it (Kingpin: a write past the top of its stack, then

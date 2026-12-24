@@ -2131,6 +2131,9 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
         /* 4:3 */
         { 640,  480},
         { 800,  600},
+#ifdef __SWITCH__
+        { 960,  720},  /* Quake II's gl_mode 5 (Anachronox, Kingpin), and the console's own height */
+#endif
         {1024,  768},
         {1152,  864},
         {1280,  960},
