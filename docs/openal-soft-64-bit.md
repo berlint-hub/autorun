@@ -66,7 +66,7 @@ and the game keeps its own OpenAL, with no HRTF.
 
 | | 32-bit | 64-bit |
 |---|---|---|
-| File | `drive_c/openal-soft/OpenAL32.dll`, version 4 | `drive_c/openal-soft64/OpenAL32.dll`, version 3 |
+| File | `drive_c/openal-soft/OpenAL32.dll`, version 5 | `drive_c/openal-soft64/OpenAL32.dll`, version 4 |
 | Recipe | `tools/build-openal.py --arch i386`, `EXTRA` key `openal-soft-i386` | `tools/build-openal.py --arch x86_64`, `EXTRA` key `openal-soft-amd64` |
 | Validator | `tools/openal_payload.py`: PE32, i386 | the same: PE32+, AMD64 |
 | Source | OpenAL Soft 1.25.2, `kcat/openal-soft@b2c48f77` | the same |
@@ -99,6 +99,16 @@ The cycles are `llvm-mca`'s for a Cortex-A57 and the code FEX makes of each
 loop, not a measurement on the console. On a PC 512 samples of 24 sounds take
 203 µs with full HRTF and 69 µs with the simple one; before it was 587 and
 156 µs.
+
+The patch also changes how a game's thread waits for the mixer. Starting,
+stopping or changing a sound waits until the mixer is between two pieces
+(`waitForMix`), and OpenAL Soft only looked at its counter in a loop. When the
+mixer was interrupted in a piece by a thread of the same core, and that thread
+then waited for it, neither got on until the kernel's 10 ms turn was over.
+Now the wait looks for 2 ms and then gives up its turn on the core between
+looks. In Doom 3 with the profiler on, which cut the mixer's own turns to 2 ms,
+such waits took up to 137 ms (`autorun-515`); the profiler no longer does that
+(`horizon-wine/source/sampled_turns.h`).
 
 ## How they are built
 

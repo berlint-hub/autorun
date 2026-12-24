@@ -18,7 +18,9 @@
  * the thread was running or blocked.
  *
  * While a thread is paused the sampler allocates nothing and takes no lock, so
- * the paused thread cannot hold up its own resumption.
+ * the paused thread cannot hold up its own resumption. And so that a sampled
+ * thread doesn't lose its turn on its core to the others with each pause, the
+ * sampler gives out turns (sampled_turns.h).
  */
 #include <pthread.h>
 #include <stdarg.h>
@@ -28,6 +30,7 @@
 
 #include "thread_profile.h"
 #include "frame_pacing.h"
+#include "sampled_turns.h"
 
 #define NX_PROF_MAX_THREADS  128
 #define WINE_NX_STOP_SUSPEND 1
@@ -45,6 +48,13 @@
 #define NX_PROF_ALL_TARGETS  (NX_PROF_TARGETS + NX_PROF_NATIVE_TARGETS)
 #define NX_PROF_PERIOD_NS    2000000
 #define NX_PROF_MIN_PERMILLE 30  /* sample threads that used at least 3% of a core */
+/* The program's threads all have the first; a sampled one that goes on ahead
+ * of the others of its core has the second until it is sampled again, as one
+ * waiting for a lock has with the lock wait boost (carafe_lock_boost.c). */
+#define NX_PROF_PROGRAM_PRIORITY 59
+#define NX_PROF_TURN_PRIORITY    58
+#define NX_PROF_SVC_LOCK         0x1a  /* svcArbitrateLock */
+#define NX_PROF_CORES_ROUNDS     64    /* the cores of the threads sampled are asked again every so many rounds */
 #define NX_PROF_DEPTH        8
 #define NX_PROF_LINE         1000
 #define NX_PROF_MAX_REQUESTS 1024
@@ -190,6 +200,7 @@ struct nx_prof_target
     char kind;
     uint64_t teb;
     uint32_t samples, missed;
+    uint32_t coreless;  /* of the samples, those that found it ready to run, but on no core */
     uint32_t kinds[NX_PROF_KINDS];
     uint32_t fex_parts[NX_PROF_FEX_PARTS];
     struct nx_prof_table tables[NX_PROF_TABLES];
@@ -209,6 +220,7 @@ static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
  * leaving; registry_mutex is never taken while holding it. */
 static pthread_mutex_t profile_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct nx_prof_target targets[NX_PROF_ALL_TARGETS];
+static struct sampled_turn turns[NX_PROF_ALL_TARGETS];
 static int profiling;
 /* The runtime's image: __start__ is an absolute 0, so the base comes from the
  * kernel's view of the code mapping. */
@@ -268,6 +280,8 @@ static int offload_thread_locked( struct nx_prof_thread *thread )
     if (!four_cores_enabled || thread->fixed || thread->helper) return 0;
     if (R_FAILED( svcGetThreadCoreMask( &thread->app_core, &thread->app_mask, thread->handle ) ) ||
         R_FAILED( svcGetThreadPriority( &thread->app_priority, thread->handle ) )) return -1;
+    /* Not its own: for a turn the sampler gave it, or for a lock it waits for. */
+    if (thread->app_priority == NX_PROF_TURN_PRIORITY) thread->app_priority = NX_PROF_PROGRAM_PRIORITY;
     if (R_FAILED( __real_svcSetThreadCoreMask( thread->handle, 3, 8 ) )) return -1;
     if (R_FAILED( svcSetThreadPriority( thread->handle, 63 ) ))
     {
@@ -527,6 +541,27 @@ void wine_nx_thread_unregister( void )
     wine_nx_profile_thread_gone( handle );
 }
 
+/* Puts a sampled thread ahead of the other threads of its core, or back among
+ * them. Only one of the program's priority goes ahead: a graphics helper on
+ * core 3 has a lower one, and one that waits for a lock with the lock wait
+ * boost on is ahead by itself. */
+static void set_turn( unsigned int i, int ahead )
+{
+    Handle handle = targets[i].handle;
+    s32 priority;
+
+    if (turns[i].ahead == ahead || !handle || R_FAILED( svcGetThreadPriority( &priority, handle ) )) return;
+    if (ahead)
+    {
+        if (priority == NX_PROF_PROGRAM_PRIORITY && R_SUCCEEDED( svcSetThreadPriority( handle, NX_PROF_TURN_PRIORITY ) ))
+            turns[i].ahead = 1;
+    }
+    /* A lower priority than the sampler gave it is someone else's, given since.
+     * A higher one is that of a thread waiting for a lock it holds. */
+    else if (priority > NX_PROF_TURN_PRIORITY || R_SUCCEEDED( svcSetThreadPriority( handle, NX_PROF_PROGRAM_PRIORITY ) ))
+        turns[i].ahead = 0;
+}
+
 /* A thread ending, of the program's or the runtime's (carafe_diag.c): not
  * sampled past it. */
 void wine_nx_profile_thread_gone( Handle handle )
@@ -535,7 +570,12 @@ void wine_nx_profile_thread_gone( Handle handle )
 
     pthread_mutex_lock( &profile_mutex );
     for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
-        if (targets[i].handle == handle) targets[i].handle = 0;
+    {
+        if (targets[i].handle != handle) continue;
+        set_turn( i, 0 );
+        targets[i].handle = 0;
+        memset( &turns[i], 0, sizeof(turns[i]) );
+    }
     pthread_mutex_unlock( &profile_mutex );
 }
 
@@ -1141,19 +1181,27 @@ static int fex_dispatcher_part( const ThreadContext *ctx )
     return NX_PROF_FEX_DISPATCHER;
 }
 
-static void record( struct nx_prof_target *target, const ThreadContext *ctx, int translated, uintptr_t x86,
-                    const uint64_t *callers, unsigned int count, const uint32_t *x86_callers, unsigned int x86_count )
+/* The system call a thread is in, by its number, or -1. */
+static int system_call( const ThreadContext *ctx, int translated )
+{
+    uintptr_t pc = ctx->pc.x;
+
+    if (translated || !in_runtime( pc ) || pc - runtime_base < 4) return -1;
+    return nx_prof_svc_at( *(const uint32_t *)pc, *(const uint32_t *)(pc - 4) );
+}
+
+static void record( struct nx_prof_target *target, const ThreadContext *ctx, int translated, uintptr_t x86, int svc,
+                    enum sampled_state state, const uint64_t *callers, unsigned int count, const uint32_t *x86_callers,
+                    unsigned int x86_count )
 {
     uintptr_t pc = ctx->pc.x;
     uint32_t sites[4] = { NX_PROF_NO_SITE, NX_PROF_NO_SITE, NX_PROF_NO_SITE, NX_PROF_NO_SITE };
-    int native = in_runtime( pc ), svc = -1;
+    int native = in_runtime( pc );
     unsigned int i, n = 0;
     enum nx_prof_kind kind;
     struct nx_prof_recent *sample, unkept;
     uint64_t key;
 
-    if (!translated && native && pc - runtime_base >= 4)
-        svc = nx_prof_svc_at( *(const uint32_t *)pc, *(const uint32_t *)(pc - 4) );
     kind = nx_prof_classify( translated, native, svc );
     if (kind == NX_PROF_X86) key = x86 & ~0x1full;
     else if (kind == NX_PROF_IMAGE) key = pc & ~0xffull;
@@ -1161,6 +1209,7 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
     else key = (pc - runtime_base) & ~0x1full;
     target->samples++;
     target->kinds[kind]++;
+    target->coreless += state == SAMPLED_READY;
     nx_prof_add( &target->tables[kind], key );
     /* A slow frame is told by the program's threads (frame_pacing.c): Mesa's
      * have their time there already, from their tick counts. */
@@ -1169,7 +1218,8 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
     sample->key = key;
     sample->chain = 0;
     sample->tid = target->tid;
-    sample->kind = (uint8_t)kind;
+    sample->kind = (uint8_t)kind | (state == SAMPLED_READY ? FRAME_SAMPLE_NO_CORE :
+                                    state == SAMPLED_WAITS ? FRAME_SAMPLE_WAITS : 0);
     if (kind == NX_PROF_X86)
     {
         /* Who called the function running: which lock a spin loop is on, say. */
@@ -1214,28 +1264,48 @@ static void sampler( void *arg )
     uint32_t stage_chains[NX_PROF_ALL_TARGETS][NX_PROF_STAGE_DEPTH];
     unsigned int stage_counts[NX_PROF_ALL_TARGETS], stage_anchors[NX_PROF_ALL_TARGETS];
     Handle stage_handles[NX_PROF_ALL_TARGETS];
-    unsigned int i, tries, count, x86_count;
+    unsigned int i, k, tries, count, x86_count, round = 0, order[NX_PROF_ALL_TARGETS];
     uintptr_t x86 = 0;
-    uint64_t block = 0;
-    int translated, fex, part;
+    uint64_t block = 0, ticks, used, period = armNsToTicks( NX_PROF_PERIOD_NS );
+    unsigned int own_core = 1u << svcGetCurrentProcessorNumber();
+    int translated, fex, part, svc = -1, ahead;
 
     (void)arg;
-    for (;;)
+    for (;; round++)
     {
         svcSleepThread( NX_PROF_PERIOD_NS );
         /* It reads other threads' stacks and contexts, so it must stop before
          * they and the memory they ran in are taken away. */
-        if (&wine_nx_quit_requested && wine_nx_quit_requested) break;
+        if (&wine_nx_quit_requested && wine_nx_quit_requested)
+        {
+            /* Not waited for: its holder may have been stopped. */
+            if (!pthread_mutex_trylock( &profile_mutex ))
+            {
+                for (i = 0; i < NX_PROF_ALL_TARGETS; i++) set_turn( i, 0 );
+                pthread_mutex_unlock( &profile_mutex );
+            }
+            break;
+        }
         memset( stage_counts, 0, sizeof(stage_counts) );
         pthread_mutex_lock( &profile_mutex );
-        for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
+        sampled_turn_order( turns, NX_PROF_ALL_TARGETS, order );
+        for (k = 0; k < NX_PROF_ALL_TARGETS; k++)
         {
-            struct nx_prof_target *target = &targets[i];
+            struct nx_prof_target *target = &targets[i = order[k]];
+            enum sampled_state state = SAMPLED_WAITS;
             ThreadContext ctx;
             Result rc;
 
             stage_handles[i] = 0;
             if (!target->handle) continue;
+            if (!turns[i].cores || !(round % NX_PROF_CORES_ROUNDS))
+            {
+                s32 core;
+                u64 mask;
+
+                if (R_SUCCEEDED( svcGetThreadCoreMask( &core, &mask, target->handle ) )) turns[i].cores = (unsigned char)mask;
+            }
+            ticks = thread_ticks( target->handle );
             if (R_FAILED( svcSetThreadActivity( target->handle, ThreadActivity_Paused ) ))
             {
                 target->missed++;
@@ -1260,10 +1330,19 @@ static void sampler( void *arg )
                             translated ? walk_x86_frames( &ctx, NX_PROF_BOX64_ESP, NX_PROF_BOX64_EBP, x86_callers ) :
                                          walk_x86( target->teb, x86_callers );
                 stage_counts[i] = stage_chain( target, &ctx, translated, fex, stage_chains[i] );
+                svc = system_call( &ctx, translated );
+                used = thread_ticks( target->handle );
+                state = sampled_turn_state( &turns[i], ticks, used, svc >= 0, turns[i].cores & own_core );
+                /* Without the kernel's count (0) there is no telling whose turn it is. */
+                ahead = used && sampled_turn_next( turns, NX_PROF_ALL_TARGETS, i, state, used, period );
+                /* The owner of a lock has the priority of who waits for it, and
+                 * would go to the back of its queue whenever that changes. */
+                if (state == SAMPLED_RUNNING || svc != NX_PROF_SVC_LOCK) set_turn( i, ahead );
             }
             svcSetThreadActivity( target->handle, ThreadActivity_Runnable );
             stage_handles[i] = target->handle;
-            if (R_SUCCEEDED( rc )) record( target, &ctx, translated, x86, callers, count, x86_callers, x86_count );
+            if (R_SUCCEEDED( rc ))
+                record( target, &ctx, translated, x86, svc, state, callers, count, x86_callers, x86_count );
             else target->missed++;
             if (R_SUCCEEDED( rc ) && fex)
             {
@@ -1407,8 +1486,9 @@ static void name_site( uint32_t site, int guest, char *buf, size_t size )
 
 /* The samples taken after from and up to to (system ticks), of every thread
  * sampled, the newest first, at most max (frame_pacing.c, for a slow frame).
- * Their kinds are enum nx_prof_kind's, their keys and a system call's wait
- * chain the ones the profile's tables count. */
+ * Their kinds are enum nx_prof_kind's with FRAME_SAMPLE_NO_CORE or
+ * FRAME_SAMPLE_WAITS added, their keys and a system call's wait chain the ones
+ * the profile's tables count. */
 unsigned int wine_nx_prof_frame_samples( unsigned long long from, unsigned long long to, unsigned int *tids,
                                          unsigned char *kinds, unsigned long long *keys,
                                          unsigned long long *chains, unsigned int max )
@@ -1679,6 +1759,9 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
      * sites, each a binary search of the file on the card otherwise. */
     if (wine_nx_runtime_symbols_keep) wine_nx_runtime_symbols_keep();
     pthread_mutex_lock( &profile_mutex );
+    /* Nobody stays ahead for as long as the report takes: the sampler waits
+     * for it. */
+    for (i = 0; i < NX_PROF_ALL_TARGETS; i++) set_turn( i, 0 );
     for (i = 0; i < NX_PROF_ALL_TARGETS; i++)
     {
         const struct nx_prof_target *target = &targets[i];
@@ -1688,6 +1771,8 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
         for (k = 0; k < NX_PROF_KINDS; k++)
             len = appendf( line, len, " %s=%u.%u%%", table_names[k], share( target->kinds[k], target->samples ) / 10,
                            share( target->kinds[k], target->samples ) % 10 );
+        appendf( line, len, ", ready without a core %u.%u%%", share( target->coreless, target->samples ) / 10,
+                 share( target->coreless, target->samples ) % 10 );
         wine_nx_runtime_trace( line );
         if (target->kinds[NX_PROF_X86]) report_modules( target, NX_PROF_X86, "x86", "unknown", line );
         if (target->kinds[NX_PROF_IMAGE]) report_modules( target, NX_PROF_IMAGE, "pe", "jit", line );
@@ -1727,6 +1812,7 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
     }
     /* The next interval samples the threads busiest in this one. */
     memset( targets, 0, sizeof(targets) );
+    memset( turns, 0, sizeof(turns) );
     for (i = j = 0; i < count && j < NX_PROF_TARGETS && rows[i].permille >= NX_PROF_MIN_PERMILLE; i++, j++)
     {
         targets[j].handle = rows[i].handle;

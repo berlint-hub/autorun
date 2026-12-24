@@ -240,6 +240,13 @@ What differs from Carafe:
   (`carafe_lock_boost_enabled` starts at 0) unless a program's settings turn it
   on (stage 4).
 - `[BUDGET]` had no `pool=` field until stage 6 brought the server thread pool.
+- The sampler gives the threads it pauses their turns on the core back
+  (`horizon-wine/source/sampled_turns.h`). Horizon puts a paused thread behind
+  the others of its priority, so a thread sampled every 2 ms got a tenth of a
+  core it shared with a busy one, and in Doom 3 the sound's mixer kept the game
+  waiting for 47 to 152 ms at a time. `[PROF]` says how often a thread was
+  `ready without a core`. `tests/check_sampled_turns.py` runs the rule on a
+  model of a core and the sampler's loop on a small kernel in memory.
 - The stock FEX is asked for its counters too. Its record has the same size as
   Carafe's, with padding where Carafe's counts returns that miss the
   call-return stack, so that one number reads 0.
@@ -1009,10 +1016,10 @@ fork has it in its own form, which the last column names.
 | 0052 | horizon server grants file locks | 15 | 80 % | in the fork: upstream has its own file locks (HORIZON_REQ_LOCK_FILE 53, UNLOCK_FILE 54) |
 | 0053 | profiler tables hold more addresses | 3 | 100 % | ported in stage 1 |
 | 0054 | fex options carry x87 conversion rounding | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
-| 0055 | profiler writes the busiest translated blocks | 91 | 98 % | taken (stage 3) |
+| 0055 | profiler writes the busiest translated blocks | 91 | 97 % | taken (stage 3) |
 | 0056 | fex options carry x87 fast stack and single precision | 8 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0057 | fex options carry gdb symbols | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
-| 0058 | profiler splits fex time outside blocks | 79 | 98 % | taken (stage 3); its `[PROF]` line takes the thread's label, which names Mesa's threads |
+| 0058 | profiler splits fex time outside blocks | 79 | 97 % | taken (stage 3); its `[PROF]` line takes the thread's label, which names Mesa's threads |
 | 0059 | fex options carry the flag option | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0060 | dxvk options carry the unchanged state path | 3 | 66 % | done in stage 5: the row is in `dxvk_options.c`, for the DXVK Carafe source only |
 | 0061 | horizon aslr region traced once | 5 | 100 % | ported in stage 1 |

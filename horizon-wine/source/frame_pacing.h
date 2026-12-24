@@ -15,10 +15,16 @@
  * GL thread also the time the presenting thread spent handing it calls or
  * waiting for it, what the GL thread and the driver's thread ran, and the
  * faults handed to the program; with the profiler, where the presenting
- * thread was sampled within the frame, and the server calls of 4 ms or more
+ * thread and the one that worked most beside it were sampled within the frame,
+ * how often without a core to run on, and the server calls of 4 ms or more
  * it made in it: what each was, how it was served and what it waited for. A
  * gap of a second or more is a loading screen or a menu, counted apart. */
 void wine_nx_frame_presented( unsigned int tid, unsigned long long present_100ns );
+
+/* What the profiler's sampler adds to the kind of a sample: the thread was
+ * ready to run and had no core, or it waited in a system call. */
+#define FRAME_SAMPLE_NO_CORE 0x80
+#define FRAME_SAMPLE_WAITS   0x40
 
 /* A server call of 4 ms or more (ntdll's server.c through the profiler,
  * thread_profile.c): the request, how it was served ("by the server's thread
