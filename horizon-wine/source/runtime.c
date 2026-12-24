@@ -7300,6 +7300,7 @@ int main( int argc, char **argv )
         wine_nx_gl_framegen_configure( 0 );
         wine_nx_framegen_configure( 0 );
         wine_nx_scanlines_configure( 0, 0 );
+        wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
         unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
         unsetenv( "NOUVEAU_SWITCH_TEX_CLAMP_LOD_BIAS" );
@@ -7402,6 +7403,9 @@ int main( int argc, char **argv )
             wine_nx_gl_framegen_configure( settings.gl_framegen );
             wine_nx_framegen_configure( settings.gl_framegen );
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
+            wine_nx_vk_aa_configure( settings.anti_aliasing, launcher_aa_thresholds[settings.anti_aliasing_threshold],
+                                     settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,
+                                     launcher_fxaa_presets[settings.fxaa_quality] );
             /* The program's texture filtering: nvc0 and NVK read these for
              * each sampler they make (nv50_state.c, nvk_sampler.c), so the program's OpenGL, Direct3D
              * and Vulkan all have them. */

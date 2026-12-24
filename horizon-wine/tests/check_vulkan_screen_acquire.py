@@ -87,7 +87,7 @@ struct swapchain
     uint64_t nx_acquired;
     struct { VkImageView blit_view; } *fs_hack_images;
     uint32_t n_images;
-    void *nx_osk;
+    void *nx_osk, *nx_scan, *nx_aa;
     struct wine_nx_framegen *nx_framegen;
 };
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle ) { return handle; }
@@ -101,6 +101,8 @@ static BOOL nx_framegen_presentable( VkQueue queue, const VkPresentInfoKHR *info
 static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain )
 { (void)device; (void)swapchain; }
 static void nx_osk_free( struct vulkan_device *device, void *osk ) { (void)device; (void)osk; }
+static void nx_scan_free( struct vulkan_device *device, void *scan ) { (void)device; (void)scan; }
+static void nx_aa_free( struct vulkan_device *device, void *aa ) { (void)device; (void)aa; }
 static unsigned gone;
 static void nx_swapchain_gone( void ) { gone++; }
 static void destroy_swapchain( VkDevice device, VkSwapchainKHR swapchain, const void *allocator )

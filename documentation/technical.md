@@ -438,15 +438,28 @@ blended over the finished picture, for OpenGL in the swap's hook
 in the screen's own image (`vulkan.c`, `nx_scan_present`).
 
 What is done to a picture comes in this order: the game's own frame, its
-anti-aliasing (OpenGL), FSR's upscaling and sharpening, a gamma ramp (OpenGL
-with display mode emulation), frame generation, scanlines, then the magnifier,
-the keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and
-Direct3D frame generation comes before the upscaling, which costs its search
-less; the frame rate it shows is under the scanlines. LSFG-VK works on the
-upscaled picture, and what goes over a picture is drawn over each one it shows
+anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL with
+display mode emulation), frame generation, scanlines, then the magnifier, the
+keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
+frame generation comes before the upscaling, which costs its search less; the
+frame rate it shows is under the scanlines. LSFG-VK works on the upscaled
+picture, and what goes over a picture is drawn over each one it shows
 (`nx_lsfg_overlay`), not into what it makes them from.
 `tests/vulkan_framegen.c` (`scanlines`) holds the lines to the picture without
 them for each of these ways, and `tests/gl_postfx.c` OpenGL's.
+
+The same Anti-aliasing settings hold for a Vulkan game and a Direct3D one on
+DXVK or VKD3D. `dlls/win32u/winnx_aa.h` does it as a frame is presented, in the
+image the game drew in, whether that is the screen's, a scaled swapchain's or
+frame generation's: the picture is copied out, FXAA draws it back smoothed or
+CMAA2 changes it in place and it is copied back. The shaders are
+`gl_postfx.h`'s own, which `tools/make_postfx_shaders.py` compiles to
+`horizon-wine/source/postfx_spv.h`; run it after changing them (`--check`
+tells). CMAA2 needs `shaderStorageImageExtendedFormats`, which the device is
+made with then, and gives way to FXAA. Swapchains of 8-bit RGB formats have it,
+others (HDR, 10 bits) are left alone. The log says what it costs the GPU every
+600 frames (`[NXVK] anti-aliasing`). `tests/vulkan_framegen.c` (`smooth`)
+compares each way with what OpenGL's makes of the same picture.
 
 A game's Frame generation setting (`gl-framegen`, also in Carafe's menu while
 it runs) makes frames between the game's own and shows them apart from the
@@ -1143,7 +1156,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [HarfBuzz](https://harfbuzz.github.io) | HarfBuzz authors | MIT | Text shaping in the launcher |
 | [libpng](http://www.libpng.org), [zlib](https://zlib.net), [bzip2](https://sourceware.org/bzip2/) | Their authors | libpng, zlib, BSD-style | Program icons and compressed data |
 | [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) | Martin Storsjö; LLVM and mingw-w64 authors | Apache-2.0 with LLVM exception, mingw-w64's licenses | Building Wine's and DXVK's Windows DLLs |
-| [CMAA2](https://github.com/GameTechDev/CMAA2) | Intel Corporation | Apache-2.0 | The Anti-aliasing setting's CMAA2 over an OpenGL game's picture, ported from `CMAA2.hlsl` to GLSL (`horizon-wine/source/gl_postfx.h`, license in `horizon-wine/licenses/CMAA2-Apache-2.0.txt`) |
+| [CMAA2](https://github.com/GameTechDev/CMAA2) | Intel Corporation | Apache-2.0 | The Anti-aliasing setting's CMAA2 over a game's picture, ported from `CMAA2.hlsl` to GLSL (`horizon-wine/source/gl_postfx.h`, for Vulkan compiled to `horizon-wine/source/postfx_spv.h`, license in `horizon-wine/licenses/CMAA2-Apache-2.0.txt`) |
 | [FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Advanced Micro Devices | MIT | The Upscaling setting's FSR 1.0 (EASU and RCAS, `tools/fsr1`, whose arithmetic `tools/fshack_*.comp` have), which isrmicha brought to the launcher; EASU and RCAS also enlarge and sharpen an OpenGL game's picture (`horizon-wine/source/gl_postfx.h`) |
 | [dolphin-nx](https://github.com/NaGaa95/dolphin-nx) | NaGaa95 | GPL-2.0-or-later | The launcher's look (icon grid, program menu, settings and themes) follows its launcher; Autorun's launcher is its own code |
 | [Carafe](https://github.com/carafe-nx/carafe) | The Carafe authors | LGPL-2.1-or-later for its runtime overlay and Autorun patches; GPL-3.0-or-later for the thread orchestrator (`horizon-wine/source/orchestrator.c`, `orchestrator_policy.c`, `orchestrator_policy.h`, its tests `tests/orchestrator.c` and `tools/orchestrator_replay.c`) and for the settings menu's texts in fourteen languages (`horizon-wine/tools/carafe-menu-texts.json`, which the menu's catalog is built with) | The in-game settings menu, the loading and error screens and the registry overlay (`horizon-wine/source/carafe_*.c`), the thread orchestrator behind the **Thread orchestrator** setting, DirectShow and Windows Media playback through FFmpeg (`source/media_unix.c`) and runtime fixes; what was taken and what is still to come is in [carafe/integration/PORTING.md](../carafe/integration/PORTING.md) |

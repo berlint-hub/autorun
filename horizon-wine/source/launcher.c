@@ -2951,10 +2951,10 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
 
             ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",
-                     "Smooths jagged edges over an OpenGL game's picture before it is shown. FXAA costs about a "
-                     "millisecond of the GPU a frame and softens the picture slightly. CMAA2 smooths only clear "
-                     "stair-step edges and keeps text and textures sharp; it needs OpenGL 4.3 and gives way to "
-                     "FXAA without it." );
+                     "Smooths jagged edges of an OpenGL, Vulkan or Direct3D game's picture, before upscaling and frame "
+                     "generation. FXAA costs about a millisecond of the GPU a frame and softens the picture slightly. "
+                     "CMAA2 smooths only clear stair-step edges and keeps text and textures sharp; where it cannot run "
+                     "(OpenGL below 4.3), FXAA does." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s", launcher_anti_aliasing_labels[p->settings.anti_aliasing] );
             row->choices = LAUNCHER_ANTI_ALIASING_COUNT;

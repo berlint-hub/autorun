@@ -378,6 +378,11 @@ struct swapchain
     BOOL nx_menu_drawable;
     struct nx_osk_overlay *nx_osk;
     struct nx_scan_overlay *nx_scan;
+    /* The program's own images, for its anti-aliasing (winnx_aa.h). */
+    BOOL nx_aa_usable;
+    VkFormat nx_aa_format;
+    VkExtent2D nx_aa_extent;
+    struct nx_aa *nx_aa;
     struct vulkan_device *nx_device;    /* the program's on the screen, and OpenGL's */
     BOOL nx_displaced;
     uint64_t nx_acquired;
@@ -420,6 +425,10 @@ struct swapchain
 #ifdef __SWITCH__
 static void nx_osk_free( struct vulkan_device *device, struct nx_osk_overlay *osk );
 static void nx_scan_free( struct vulkan_device *device, struct nx_scan_overlay *scan );
+static void nx_aa_free( struct vulkan_device *device, struct nx_aa *aa );
+static void nx_aa_device_features( struct vulkan_instance *instance, VkPhysicalDevice physical_device,
+                                   VkPhysicalDeviceFeatures *features );
+static VkImageUsageFlags nx_aa_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
 static void nx_loupe_free( struct vulkan_device *device, struct nx_loupe_overlay *loupe );
 static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain );
 #endif
@@ -615,6 +624,8 @@ static void nx_framegen_device_gone( struct vulkan_device *device )
             if (swapchain->nx_framegen_device == framegen) left = swapchain;
         pthread_mutex_unlock( &nx_framegen_lock );
         if (!left) break;
+        nx_aa_free( device, left->nx_aa );
+        left->nx_aa = NULL;
         nx_framegen_swapchain_gone( left );
         left->nx_framegen_device = NULL;
     } while (left);
@@ -1432,6 +1443,9 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
             features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
             create_info->pEnabledFeatures = &features;
         }
+#ifdef __SWITCH__
+        nx_aa_device_features( instance, physical_device->host.physical_device, features2 ? &features2->features : &features );
+#endif
 #ifdef WINE_NX_LSFG
         wine_nx_lsfg_device_features( instance->host.instance, physical_device->host.physical_device,
                                      features2 ? &features2->features : &features );
@@ -3738,6 +3752,10 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     VkSwapchainCreateInfoKHR create_info_host = *create_info;
     VkSurfaceCapabilitiesKHR capabilities;
     VkSwapchainKHR host_swapchain;
+#ifdef __SWITCH__
+    VkSwapchainCreateInfoKHR drawn = *create_info;  /* what the program's images are made for, if not the screen's */
+    VkImageUsageFlags aa;
+#endif
 #ifdef WINE_NX_LSFG
     BOOL lsfg = FALSE;
 #endif
@@ -3841,7 +3859,25 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         create_info_host.presentMode = present_mode;
 #endif
 #ifdef __SWITCH__
+#ifdef WINE_NX_MESA_SWITCH
+    if (framegen) aa = nx_aa_usage( create_info, ~0u );
+    else
+#endif
+    aa = nx_aa_usage( create_info, swapchain->fshack_dpi ? ~0u : capabilities.supportedUsageFlags );
+    drawn.imageUsage |= aa;
+    swapchain->nx_aa_usable = aa != 0;
+    swapchain->nx_aa_format = create_info->imageFormat;
+    swapchain->nx_aa_extent = create_info->imageExtent;
     nx_overlay_usage( swapchain, &capabilities, swapchain->fshack_dpi || scaled, &create_info_host );
+    if (!swapchain->fshack_dpi
+#ifdef WINE_NX_MESA_SWITCH
+        && !framegen
+#endif
+        )
+    {
+        create_info_host.imageUsage |= aa;
+        swapchain->nx_aa_extent = create_info_host.imageExtent;
+    }
 #endif
 #ifdef WINE_NX_LSFG
 #ifdef WINE_NX_MESA_SWITCH
@@ -3889,7 +3925,11 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         swapchain->fsr = nx_upscaling_mode == 1 && swapchain->host_extents.width >= swapchain->extents.width &&
                          swapchain->host_extents.height >= swapchain->extents.height;
 #endif
+#ifdef __SWITCH__
+        if ((res = init_fs_hack_images( device, swapchain, &drawn )))
+#else
         if ((res = init_fs_hack_images( device, swapchain, create_info )))
+#endif
         {
             ERR( "creating fs hack images failed: %d\n", res );
             device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
@@ -3912,7 +3952,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     }
 
 #ifdef WINE_NX_MESA_SWITCH
-    if (framegen && (res = nx_framegen_start( framegen, swapchain, create_info, nx_present_mode == VK_PRESENT_MODE_FIFO_KHR,
+    if (framegen && (res = nx_framegen_start( framegen, swapchain, &drawn, nx_present_mode == VK_PRESENT_MODE_FIFO_KHR,
                                               NULL, 0 )))
     {
         /* The same without it. The program's old swapchain gave the screen to
@@ -3957,6 +3997,9 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
     if (!swapchain) return;
 
+#ifdef __SWITCH__
+    nx_aa_free( device, swapchain->nx_aa );
+#endif
 #ifdef WINE_NX_LSFG
     wine_nx_lsfg_destroy( swapchain->lsfg );
 #endif
@@ -6041,6 +6084,8 @@ static void nx_loupe_present( struct vulkan_queue *queue, VkPresentInfoKHR *pres
 #endif
 
 #ifdef __SWITCH__
+#include "winnx_aa.h"
+
 /* All that goes over a finished picture, in its order: nothing after it changes
  * the picture any more. */
 static void nx_overlays_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info,
@@ -6183,6 +6228,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         client_surface_update( surface->client );
     }
 
+#ifdef __SWITCH__
+    /* Before the scaling, frame generation and all that is drawn over it. */
+    if (present_info->swapchainCount == 1)
+        nx_aa_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+#endif
     if (blit_count)
     {
         VkSubmitInfo submit_info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -7237,6 +7287,8 @@ static void nx_displace_swapchain( struct swapchain *swapchain )
             swapchain->fs_hack_images[i].blit_view = VK_NULL_HANDLE;
         }
     }
+    nx_aa_free( device, swapchain->nx_aa );
+    swapchain->nx_aa = NULL;
     if (swapchain->nx_osk || swapchain->nx_scan)
     {
         nx_overlay_wait_idle( device, swapchain );

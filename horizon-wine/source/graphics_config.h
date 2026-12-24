@@ -10,6 +10,9 @@ void wine_nx_upscaling_configure(int mode, float sharpness);
  * sharpening; for FXAA its quality preset (0 for 12). */
 void wine_nx_gl_postfx_configure(int anti_aliasing, int upscaling, float sharpness, float edge_threshold,
                                  int color_edges, int sharpening, int fxaa_preset);
+/* The same anti-aliasing for Vulkan programs, DXVK's and VKD3D's too, over
+ * their picture as it is presented (win32u's winnx_aa.h). */
+void wine_nx_vk_aa_configure(int anti_aliasing, float edge_threshold, int color_edges, int sharpening, int fxaa_preset);
 /* Scanlines over the finished picture (scanlines.h), after frame generation:
  * strength 0 off to 3 strong, coarse the lines far apart. */
 void wine_nx_scanlines_configure(int strength, int coarse);

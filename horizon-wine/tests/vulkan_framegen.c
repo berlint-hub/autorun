@@ -1230,6 +1230,9 @@ static VkResult program_acquire( struct program *p )
     return res;
 }
 
+/* A picture to draw in place of the scene. */
+static const unsigned char *drawn_picture;
+
 static void program_draw( struct program *p )
 {
     const unsigned int t = p->turn % TURNS;
@@ -1239,7 +1242,8 @@ static void program_draw( struct program *p )
     VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkBufferImageCopy copy = whole_copy( p->extent );
 
-    scene_draw( &p->extent, p->shift, p->turns[t].mapped );
+    if (drawn_picture) memcpy( p->turns[t].mapped, drawn_picture, 4 * p->extent.width * p->extent.height );
+    else scene_draw( &p->extent, p->shift, p->turns[t].mapped );
     cmd_begin( cmd );
     layout_change( cmd, p->images[p->image], p->drawn[p->image] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED, 0,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT );
@@ -1905,6 +1909,169 @@ static void test_scanlines( void )
     program_close( &p, 0 );
     wine_nx_scanlines_configure( 0, 0 );
     free( without );
+}
+
+/* What needs smoothing: triangles and stripes of every slope and thin lines,
+ * each pixel all of one colour or of another, up to the picture's border. */
+static void jagged_draw( unsigned int width, unsigned int height, unsigned char *pixels )
+{
+    unsigned int x, y, i, seed = 7;
+    double edges[24][4];
+
+    for (i = 0; i < 24; i++)
+    {
+        double turn, at;
+
+        seed = seed * 1103515245u + 12345u;
+        turn = (seed >> 8) % 6283 / 1000.0;
+        seed = seed * 1103515245u + 12345u;
+        at = (seed >> 8) % 1000 / 1000.0 - 0.5;
+        edges[i][0] = cos( turn );
+        edges[i][1] = sin( turn );
+        edges[i][2] = at * height * 1.4;
+        edges[i][3] = i % 3 ? 1e9 : 1.5 + i % 5;    /* a half plane, or a line this wide */
+    }
+    for (y = 0; y < height; y++)
+        for (x = 0; x < width; x++, pixels += 4)
+        {
+            unsigned int color = 0x305070;
+
+            for (i = 0; i < 24; i++)
+            {
+                const double off = (x - width / 2.0) * edges[i][0] + (y - height / 2.0) * edges[i][1] - edges[i][2];
+
+                if (off >= 0.0 && off < edges[i][3]) color ^= 0x231F47 * (i + 1) & 0xF8FCF8;
+            }
+            pixels[0] = color;
+            pixels[1] = color >> 8;
+            pixels[2] = color >> 16;
+            pixels[3] = 255;
+        }
+}
+
+int postfx_reference( unsigned char *pixels, int width, int height, int blue_first, int aa, float threshold,
+                      int color_edges, int sharpening, int fxaa_preset );
+
+/* What the screen shows of picture, still, with the settings as they are. */
+static void smooth_shown( unsigned int width, unsigned int height, VkFormat format, const unsigned char *picture, int recreate,
+                          unsigned char *shown, unsigned int *apart_most )
+{
+    struct program p;
+    unsigned int i, most;
+
+    drawn_picture = picture;
+    program_open( &p, width, height, format );
+    program_swapchain( &p, 0 );
+    if (recreate)
+    {
+        for (i = 0; i < 4; i++) program_frame( &p, 0.0 );
+        program_swapchain( &p, 1 );
+    }
+    for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+    record_shots( 1 );
+    for (i = 0; i < 4 || shots() < 5; i++) program_frame( &p, 0.0 );
+    record_shots( 0 );
+    memcpy( shown, screen.shots[screen.shot_count - 1].pixels, 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    for (i = *apart_most = 0; i < screen.shot_count; i++)
+    {
+        apart( screen.shots[i].pixels, shown, &most );
+        if (screen.shots[i].fresh && most > *apart_most) *apart_most = most;
+    }
+    if (nx_aa_mode)
+    {
+        const struct nx_aa *aa = swapchain_of( &p )->nx_aa;
+
+        expect( aa && aa->ready && aa->mode == nx_aa_mode, "it is done, as asked" );
+        if (aa && aa->times) expect( aa->costs + aa->cost > 0.0, "and what it costs is counted" );
+    }
+    else expect( !swapchain_of( &p )->nx_aa, "nothing is made without it" );
+    program_close( &p, 0 );
+    drawn_picture = NULL;
+}
+
+/* FXAA and CMAA2 over the program's picture before all else: what is shown is
+ * what would be of a picture that OpenGL's had smoothed before it was drawn. */
+static void test_smooth( void )
+{
+    static const struct
+    {
+        unsigned int width, height;
+        VkFormat format;
+        int aa, framegen, lsfg, upscaling, scanlines;
+        float threshold;
+        int color_edges, sharpening, preset;
+        const char *what;
+    } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, 0, 0.07f, 0, 0, 12, "FXAA" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 1, 0, 0, 0, 0, 0.07f, 0, 0, 15, "FXAA, sRGB, preset 15" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 2, 0, 0, 0, 0, 0.07f, 0, 0, 12, "CMAA2" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 2, 0, 0, 0, 0, 0.05f, 1, 1, 12, "CMAA2, sRGB, colour, sharp" },
+        { WIDTH, HEIGHT, VK_FORMAT_R8G8B8A8_UNORM, 1, 0, 0, 1, 0, 0.07f, 0, 0, 10, "FXAA, red first, then FSR" },
+        { 383, 215, VK_FORMAT_R8G8B8A8_SRGB, 2, 0, 0, 0, 0, 0.07f, 0, 0, 12, "CMAA2, an odd size, red first, then scaled" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 1, 0, 0, 0, 0.07f, 0, 0, 13, "FXAA, then frame generation" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 2, 1, 0, 1, 2, 0.10f, 0, 0, 12, "CMAA2, frame generation, FSR and scanlines" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 2, 0, 1, 0, 1, 0.07f, 0, 1, 12, "CMAA2, LSFG-VK and scanlines" },
+    };
+    unsigned char *jagged = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT ), *smooth = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    unsigned char *shown = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT ), *want = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    unsigned int c, i, most, steady, changed, reference = 1;
+    double mean;
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        const unsigned int pixels = cases[c].width * cases[c].height;
+        const int blue_first = nx_aa_plain( cases[c].format ) == VK_FORMAT_B8G8R8A8_UNORM;
+
+        nx_upscaling_mode = cases[c].upscaling;
+        lsfg_on = lsfg_takes = cases[c].lsfg;
+        wine_nx_framegen_configure( cases[c].framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_scanlines_configure( cases[c].scanlines, 0 );
+        jagged_draw( cases[c].width, cases[c].height, jagged );
+        wine_nx_vk_aa_configure( cases[c].aa, cases[c].threshold, cases[c].color_edges, cases[c].sharpening, cases[c].preset );
+        smooth_shown( cases[c].width, cases[c].height, cases[c].format, jagged, c & 1, shown, &steady );
+        expect( steady <= 1, "%s: %u of 255 between its frames", cases[c].what, steady );
+        wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
+
+        memcpy( smooth, jagged, 4 * pixels );
+        if (reference && !postfx_reference( smooth, cases[c].width, cases[c].height, blue_first, cases[c].aa, cases[c].threshold,
+                                            cases[c].color_edges, cases[c].sharpening, cases[c].preset ))
+        {
+            printf( "        no OpenGL here to compare with\n" );
+            reference = 0;
+        }
+        if (!reference) continue;
+        for (i = changed = 0; i < pixels; i++) changed += !!memcmp( smooth + 4 * i, jagged + 4 * i, 3 );
+        expect( changed > pixels / 100, "%s: OpenGL's changes %u of %u pixels", cases[c].what, changed, pixels );
+        smooth_shown( cases[c].width, cases[c].height, cases[c].format, smooth, 0, want, &steady );
+        mean = apart( shown, want, &most );
+        for (i = changed = 0; i < 4 * SCREEN_WIDTH * SCREEN_HEIGHT; i++) changed += abs( shown[i] - want[i] ) > 2;
+        expect( changed <= SCREEN_WIDTH * SCREEN_HEIGHT / 2000 && mean < 0.05,
+                "%s: %u of 255 off OpenGL's at most, %.4f on average, %u values more than 2", cases[c].what, most, mean, changed );
+    }
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    wine_nx_scanlines_configure( 0, 0 );
+    lsfg_on = lsfg_takes = nx_upscaling_mode = 0;
+
+    /* Without the format for CMAA2's edges FXAA does it; of a format neither
+     * knows the picture stays. */
+    wine_nx_vk_aa_configure( 2, 0.07f, 0, 0, 12 );
+    {
+        struct program p;
+
+        program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+        nx_aa_no_edge_format = TRUE;
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 8; i++) program_frame( &p, 4.0 );
+        expect( swapchain_of( &p )->nx_aa && swapchain_of( &p )->nx_aa->mode == 1 && logged( "FXAA instead" ),
+                "FXAA where CMAA2 cannot be" );
+        program_close( &p, 0 );
+    }
+    wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
+    free( jagged );
+    free( smooth );
+    free( shown );
+    free( want );
 }
 
 /* The frame rate counter, when DXVK's is on: the program's rate and the one
@@ -3224,7 +3391,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); int alone; } tests[] =
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
-        { "over", test_over }, { "scanlines", test_scanlines },
+        { "over", test_over }, { "scanlines", test_scanlines }, { "smooth", test_smooth },
         { "counter", test_counter }, { "displaced", test_displaced }, { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },
         { "end", test_end, 1 }, { "zink-end", test_zink_end, 1 }, { "nvc0-end", test_nvc0_end, 1 },
