@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory() as temp:
     settings = {(file, key): texts for (file, key, _), texts in by_kind['setting'].items()}
     ids = {(file, key): sid for (file, key, sid) in by_kind['setting']}
     values = by_kind['value']
-    assert len(settings) == 161, len(settings)
+    assert len(settings) == 162, len(settings)
     # Low latency is on with no line in the file, and followed at once.
     assert setting_modes[('program', 'low-latency')] == 'now'
     assert values[('low-latency', '-')][0][EN] == 'Enabled' and values[('low-latency', '0')][0][EN] == 'Disabled'
@@ -141,6 +141,9 @@ with tempfile.TemporaryDirectory() as temp:
     assert setting_modes[('program', 'gl-framegen')] == 'now'
     assert values[('gl-framegen', '-')][0][EN] == 'Disabled' and values[('gl-framegen', '1')][0][EN] == '2x, locked (30 to 60)'
     assert values[('gl-framegen', 'adaptive')][0][EN] == 'Adaptive'
+    # So is motion blur.
+    assert setting_modes[('program', 'motion-blur')] == 'now'
+    assert values[('motion-blur', '-')][0][EN] == 'Off' and values[('motion-blur', 'medium')][0][EN] == 'Medium'
     # Scanlines are off with no line in the file, and both of theirs followed at once.
     assert setting_modes[('program', 'scanlines')] == setting_modes[('program', 'scanline-spacing')] == 'now'
     assert values[('scanlines', '-')][0][EN] == 'Off' and values[('scanline-spacing', '-')][0][EN] == 'Fine'
@@ -317,5 +320,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 161 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 162 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))

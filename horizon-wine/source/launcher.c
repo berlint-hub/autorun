@@ -1824,7 +1824,7 @@ enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
-    ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
+    ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
@@ -3097,6 +3097,18 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->kind = UI_ROW_DROPDOWN;
         snprintf( row->value, sizeof(row->value), "%s", launcher_gl_framegen_labels[p->settings.gl_framegen] );
         row->choices = LAUNCHER_GL_FRAMEGEN_COUNT;
+        if (p->settings.gl_framegen)
+        {
+            ADD_ROW( ROW_MOTION_BLUR, SECTION_FRAME_GENERATION, "Motion blur",
+                     "Blurs what moves along its motion, as a camera does, over the game's own frames and those made "
+                     "between them alike: hides uneven steps. Light is as if each picture were taken over half of a "
+                     "refresh of the screen, Medium over all of it. What stays where it is on the screen stays sharp: "
+                     "text, the speedometer, your car or weapon. Costs the GPU some tenths of a millisecond a "
+                     "picture. Autorun's own frame generation only, not LSFG-VK. Carafe's menu changes it at once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_motion_blur_labels[p->settings.motion_blur] );
+            row->choices = LAUNCHER_MOTION_BLUR_COUNT;
+        }
 #endif
 
 #ifdef WINE_NX_LSFG
@@ -3696,6 +3708,23 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                                                  p->settings.gl_framegen );
                 if (selected < 0) break;
                 p->settings.gl_framegen = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_MOTION_BLUR:
+            if (action == UI_ACTION_RESET) p->settings.motion_blur = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_MOTION_BLUR_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_MOTION_BLUR_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_motion_blur_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_MOTION_BLUR_COUNT, p->settings.motion_blur );
+                if (selected < 0) break;
+                p->settings.motion_blur = selected;
             }
             else break;
             save_program_settings( l, p );

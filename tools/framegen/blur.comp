@@ -1,0 +1,29 @@
+/* Motion blur: each pixel is the mean of what passes through it while the picture is looked at, along streak.comp's ways.
+ * Of what lies on that way only that counts which goes as far itself: a car the camera follows, a weapon and the overlay
+ * stand still, stay sharp, and leave nothing in what goes by behind them. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1) uniform sampler2D streak;
+layout(binding = 8) uniform writeonly image2D result;
+PARAMS { vec2 px; ivec2 frame; };
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, frame))) return;
+    vec2 uv = (vec2(at) + 0.5) * px, v = textureLod(streak, uv, 0.0).rg; vec3 c = texelFetch(picture, at, 0).rgb; float far = length(v);
+    if (far > 0.4)
+    {
+        /* Two pixels apart, each read is the mean of two: no more are needed. Squares are near enough to light: a lamp
+         * leaves a bright streak, not a grey one. */
+        float n = min(ceil(0.5 * far), 6.0), ws = n / far; vec2 way = v / far, by = v / n * px; vec3 sum = ws * c * c;
+        for (float i = 0.75; i < n; i += 1.0)
+        {
+            float off = i / n * far - 1.0; vec2 p = uv + i * by, q = uv - i * by;
+            float w = clamp(abs(dot(textureLod(streak, p, 0.0).rg, way)) - off, 0.0, 1.0), u = clamp(abs(dot(textureLod(streak, q, 0.0).rg, way)) - off, 0.0, 1.0);
+            vec3 a = textureLod(picture, p, 0.0).rgb, b = textureLod(picture, q, 0.0).rgb;
+            sum += w * a * a + u * b * b; ws += w + u;
+        }
+        c = mix(c, sqrt(sum / ws), clamp(2.0 * far - 0.8, 0.0, 1.0));
+    }
+    imageStore(result, at, vec4(c, 1.0));
+}

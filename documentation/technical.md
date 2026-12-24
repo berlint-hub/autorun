@@ -501,14 +501,32 @@ shown so too, as is what fits nothing in the other frame either way. The shaders
 are in `tools/framegen`, compiled into `framegen_spv.h` by
 `tools/make_framegen_shaders.py`.
 
-They are written for the console's GPU. There a texture's value comes about a
-thousand clocks after it is asked for, so every pass asks for whatever it can
-before it uses any of it: where there are many motions to try, ten reads are on
-their way at any time, and the next goes out as each of them is used
+Motion blur (`motion-blur=light` or `medium`, also in Carafe's menu while the
+game runs) is two passes more for each picture, after it is made and before it is
+scaled. `streak.comp` says how far each four by four pixels go while the picture
+is looked at, half a refresh of the screen or a whole one, whatever the game's
+rate, so that a made picture and one of the game's own are blurred alike: for a
+made one from the motion it was made with, for one of the game's own from the
+better of the motions to its two neighbours, and to the one before alone while
+there is no next. What is marked as overlay has none, a mark or two alone do not
+count, and where no motion fits, that of what is round there is taken: a sharp
+spot would stand out. A twenty-fifth of the picture's width is the most.
+`blur.comp` is the mean of up to eleven reads along that way, in light rather
+than in the values stored, and only of what goes as far itself, so that the
+overlay, a weapon and a car the camera follows keep their edges and leave nothing
+in what goes by behind them. Where nothing moves the picture is copied as it is.
+With motion blur on, the search goes on where the game reaches the screen's rate,
+else the picture's looks would change at each switch. Off, neither pass runs. The
+report's line about the GPU says what it takes.
+
+The shaders are written for the console's GPU. There a texture's value comes
+about a thousand clocks after it is asked for, so every pass asks for whatever
+it can before it uses any of it: where there are many motions to try, ten reads
+are on their way at any time, and the next goes out as each of them is used
 (`patch.comp`). mesa-switch's compiler does its part: it keeps an order that
 waits less, with more registers where that pays, and it lets all reads that are
-under way share the six barriers a group has to wait by. A patch is looked at in
-seven spots, of three values each that come with one read.
+under way share the six barriers a group has to wait by. A patch is looked at
+in seven spots, of three values each that come with one read.
 
 Beyond that the time does not go by the number of reads. Two versions of the
 search that the console has measured agree with this sum within a few hundredths:

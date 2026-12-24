@@ -303,6 +303,7 @@ struct launcher_settings
      * first: frames made between its own; 1 for every frame, the program held
      * to half the screen's rate, 2 while it is slower than the screen. */
     int gl_framegen;
+    int motion_blur;    /* of its pictures: 0 off, 1 light, 2 medium */
     /* Scanlines over the finished picture (scanlines.h): how strong, 0 none,
      * and whether they are far apart. */
     int scanlines;
@@ -358,6 +359,7 @@ enum {
     LAUNCHER_FXAA_COUNT = 4,
     LAUNCHER_SCANLINES_COUNT = 4,
     LAUNCHER_GL_FRAMEGEN_COUNT = 3,
+    LAUNCHER_MOTION_BLUR_COUNT = 3,
     LAUNCHER_RENDER_RESOLUTION_COUNT = 5,
     LAUNCHER_ANISOTROPY_COUNT = 6,
     LAUNCHER_AUDIO_PROFILE_COUNT = 5,
@@ -394,6 +396,8 @@ static const int launcher_fxaa_presets[] = { 12, 10, 13, 15 };
  * was first written), or adaptive. */
 static const char *const launcher_gl_framegen_labels[] = { "Disabled", "2x, locked (30 to 60)", "Adaptive" };
 static const char *const launcher_gl_framegen_values[] = { NULL, "1", "adaptive" };
+static const char *const launcher_motion_blur_labels[] = { "Off", "Light", "Medium" };
+static const char *const launcher_motion_blur_values[] = { NULL, "light", "medium" };
 static const char *const launcher_scanlines_labels[] = { "Off", "Light", "Medium", "Strong" };
 static const char *const launcher_scanlines_values[] = { NULL, "light", "medium", "strong" };
 static const char *const launcher_scanline_spacing_labels[] = { "Fine", "Coarse" };
@@ -742,6 +746,10 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->gl_framegen = 0;
     if (launcher_kv_get( kv, "gl-framegen", value, sizeof(value) ))
         settings->gl_framegen = !strcasecmp( value, "adaptive" ) ? 2 : launcher_setting_state( kv, "gl-framegen" ) == 1;
+    settings->motion_blur = 0;
+    if (launcher_kv_get( kv, "motion-blur", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_MOTION_BLUR_COUNT; i++)
+            if (!strcasecmp( value, launcher_motion_blur_values[i] )) settings->motion_blur = i;
     settings->scanlines = 0;
     if (launcher_kv_get( kv, "scanlines", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
@@ -840,6 +848,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->anti_aliasing_sharpening < 0 || settings->anti_aliasing_sharpening > 1 ||
         settings->fxaa_quality < 0 || settings->fxaa_quality >= LAUNCHER_FXAA_COUNT ||
         settings->gl_framegen < 0 || settings->gl_framegen >= LAUNCHER_GL_FRAMEGEN_COUNT ||
+        settings->motion_blur < 0 || settings->motion_blur >= LAUNCHER_MOTION_BLUR_COUNT ||
         settings->scanlines < 0 || settings->scanlines >= LAUNCHER_SCANLINES_COUNT ||
         settings->scanlines_coarse < 0 || settings->scanlines_coarse > 1 ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
@@ -906,6 +915,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "lsfg-flow", settings->lsfg_flow == 1 ? NULL :
                             launcher_lsfg_flow_values[settings->lsfg_flow] ) &&
            launcher_kv_set( kv, "gl-framegen", launcher_gl_framegen_values[settings->gl_framegen] ) &&
+           launcher_kv_set( kv, "motion-blur", launcher_motion_blur_values[settings->motion_blur] ) &&
            launcher_kv_set( kv, "scanlines", launcher_scanlines_values[settings->scanlines] ) &&
            launcher_kv_set( kv, "scanline-spacing", settings->scanlines_coarse ? "coarse" : NULL ) &&
            launcher_kv_set( kv, "upscaling", settings->upscaling ?
