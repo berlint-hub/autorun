@@ -1,12 +1,13 @@
 #!/bin/sh
 # The FEX core checks: the lookup caches, the code buffers, self-modifying code,
-# the faults of POP, x87 floats stored and reloaded, x87 compares and maths, and
-# the CPU features, on FEX-2612.1 with horizon-2612.patch (another with
-# WINE_NX_FEX_PATCH, in WINE_NX_FEX_DIR). With WINE_NX_FEX_SERIES=carafe
-# Carafe's series (carafe/dlls/fex) goes on top as carafe/dlls/build-fex.sh puts
-# it, and with WINE_NX_FEX_SERIES=experimental the experimental patches too: the
-# code of the builds a card downloads. Those have threads suspended in all kinds
-# of code as well, which has no suspend checks until then.
+# the faults of POP, x87 floats stored and reloaded, x87 compares and maths,
+# compares of bytes and words, and the CPU features, on FEX-2612.1 with
+# horizon-2612.patch (another with WINE_NX_FEX_PATCH, in WINE_NX_FEX_DIR). With
+# WINE_NX_FEX_SERIES=carafe Carafe's series (carafe/dlls/fex) goes on top as
+# carafe/dlls/build-fex.sh puts it, and with WINE_NX_FEX_SERIES=experimental the
+# experimental patches too: the code of the builds a card downloads. Those have
+# threads suspended in all kinds of code as well, which has no suspend checks
+# until then.
 #
 # On an ARM64 Linux host they run natively. Elsewhere they are built with clang
 # for aarch64-linux-gnu, against the libraries of g++-aarch64-linux-gnu and with
@@ -108,7 +109,7 @@ cmake --build "$build" --target FEXCore FEXCore_Base JemallocDummy fmt xxhash ce
 # The options a game runs with are Carafe's (the fast x87 stack among them).
 series_flags=""
 if [ -n "$series" ]; then series_flags="-DFEX_TEST_CARAFE"; fi
-tests="fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward fex_x87_compare"
+tests="fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward fex_x87_compare fex_narrow_compare"
 if [ "$series" = experimental ]; then tests="$tests fex_lazy_suspend"; fi
 for test in $tests; do
     # shellcheck disable=SC2086 # cross_flags are several words
@@ -153,24 +154,42 @@ if [ "$floats $integers" != "$expected" ]; then
 fi
 echo "x87 store forwarding: $floats of 5 float and $integers of 4 integer loads of the stack left"
 # x87 compares, the branches on them and maths on floats: right on every build.
-# On the experimental one (fex-experimental 0006 and 0007) each of the dump's
-# four branches is on the compare itself, one of its compares stores the
-# condition bits, the last, and of its fifteen conversions one is left.
+# On the experimental one (fex-experimental 0006, 0007 and 0009) each of the
+# dump's four branches is on the compare itself, only the last leaves something
+# behind, the condition bits on its two ways out, and of its fifteen conversions
+# one is left.
 $run "$build/fex_x87_compare"
 if [ -n "$series" ]; then $run "$build/fex_x87_compare" slow; fi
 if [ "$series" = experimental ]; then
     ir=$($run "$build/fex_x87_compare" dump 2>/dev/null)
     branches=$(printf '%s\n' "$ir" | grep -c 'CondJump %Invalid, %Invalid, ' || true)
-    stores=$(printf '%s\n' "$ir" | grep -c 'StoreContext GPR, .*, #0x41a' || true)
+    results=$(printf '%s\n' "$ir" | grep -c 'X87CompareResult #0x1, ' || true)
+    others=$(printf '%s\n' "$ir" | grep -c -e 'StoreContext GPR, .*, #0x41c' -e 'X87CompareResult #0x[^1]' || true)
     conversions=$(printf '%s\n' "$ir" | grep -c 'Float_FToF' || true)
-    if [ "$branches $stores $conversions" != "4 1 1" ]; then
-        echo "x87 compares: $branches branches on the compare, $stores stores of C2 and $conversions conversions, 4 1 1 expected" >&2
+    if [ "$branches $results $others $conversions" != "4 2 0 1" ]; then
+        echo "x87 compares: $branches branches on the compare, condition bits on $results ways out, $others other results and $conversions conversions, 4 2 0 1 expected" >&2
         exit 1
     fi
-    echo "x87 compares: 4 of 4 branches on the compare itself, 1 of 4 stores of C2 and 1 of 15 conversions left"
+    echo "x87 compares: 4 of 4 branches on the compare itself, the condition bits on 2 of 8 ways out and 1 of 15 conversions left"
 fi
-# Threads suspended in every kind of loop, call and jump (fex-experimental
-# 0008), several times each, and for the first time in one process after another.
+# Compares and tests of bytes, words and whole registers: right on every build.
+# On the experimental one (fex-experimental 0010 and 0012) none of the dump's six
+# of bytes and words goes to the top of a register, and seven of its eleven are
+# the branch's own test.
+$run "$build/fex_narrow_compare"
+if [ "$series" = experimental ]; then
+    ir=$($run "$build/fex_narrow_compare" dump 2>/dev/null)
+    narrow=$(printf '%s\n' "$ir" | grep -cE ' i(8|16)\) (SubNZCV|TestNZ|TestZ) ' || true)
+    own=$(printf '%s\n' "$ir" | grep -c 'CondJump [rR][0-9]' || true)
+    if [ "$narrow $own" != "0 7" ]; then
+        echo "compares: $narrow of bytes or words and $own that are the branch's own test, 0 7 expected" >&2
+        exit 1
+    fi
+    echo "compares: 0 of 6 of bytes and words left, 7 of 11 are the branch's own test"
+fi
+# Threads suspended in every kind of loop, call and jump (fex-experimental 0008,
+# and 0009 and 0012 for the loops' ends), several times each, and for the first
+# time in one process after another.
 if [ "$series" = experimental ]; then
     $run "$build/fex_lazy_suspend"
     $run "$build/fex_lazy_suspend" 2 1 120

@@ -1,0 +1,1457 @@
+Experimental: what an x87 compare leaves behind is made only where it is read.
+MIT, as the files it changes.
+
+With 0006 the branch on an x87 compare (FCOMP, FNSTSW AX, TEST AH,0x41, JNE) is
+one on the FCMP itself. The condition bits, AX and the flags of the TEST were
+still made in front of it when either way out of the branch might read them,
+and nearly always one does: it ends in a call or a return. They go to the ways
+out now. The jump carries what the TEST took (CondJump's X87Test), and the flag
+pass puts on each way what is read there and nothing else (X87CompareResult):
+often the condition bits alone, often nothing. On a way fewer outcomes are
+left, so there most of it is a constant or a single instruction. On the way
+back of a loop it comes before the suspend check.
+
+For that the condition bits are one word of the context, not four bytes: NZCV
+as FCMP left it, or C0, C2 and C3 at their places in the status word when those
+four bits are zero, with C1 in a byte of its own
+(CPUState::X87StatusOfConditions). A compare stores it with an MRS and an STR,
+and who reads the status word looks NZCV up in a table of sixteen. The WOW64 and
+ARM64EC modules and FEX's own Linux frontend get and set the whole status word
+through CPUState.
+
+A TEST AH right after makes its flags from the condition bits, so AX is put
+together only for somebody who reads it. The pass follows the two halves of RAX
+apart, so the next FNSTSW AX frees the one before it although it leaves the
+upper half as it was, and XOR EAX,EAX no longer counts as a read of EAX.
+
+In a log of Doom 3 with the Phobos mod, its busiest blocks translated again, the
+game's thread runs 2.7% fewer instructions.
+
+Checked by horizon-wine/tests/fex_x87_compare.cpp: every mask of the condition
+bits with every jump on them, for each outcome, with AX, the flags or the status
+word read on both ways, on one of them or on none, and compares in a row whose
+jumps go to one place; by fex_lazy_suspend.cpp: threads suspended in loops that
+end in such a compare and read one of the three at their head; and by some
+300,000 random pieces of x87 code against a real x86 CPU.
+
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index 45631a8..eaf63c9 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -280,6 +280,9 @@ namespace CPU {
+ 
+     // Copy named vector constants.
+     memcpy(Ptrs.NamedVectorConstants, NamedVectorConstants, sizeof(NamedVectorConstants));
++    for (uint32_t i = 0; i < std::size(Ptrs.X87StatusOfNZCV); ++i) {
++      Ptrs.X87StatusOfNZCV[i] = FEXCore::Core::CPUState::X87StatusOfNZCV(i);
++    }
+ 
+     // Initialize Indexed named vector constants.
+     Ptrs.IndexedNamedVectorConstantPointers[FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFLW] =
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index d7b716c..8b8644a 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -12,6 +12,7 @@ $end_info$
+ #include "Interface/Core/CPUID.h"
+ #include "Interface/Core/JIT/JITClass.h"
+ #include "Interface/IR/RegisterAllocationData.h"
++#include "Interface/IR/X87Compare.h"
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/MathUtils.h>
+ 
+@@ -552,6 +553,92 @@ DEF_OP(LoadNZCV) {
+   mrs(Dst, ARMEmitter::SystemRegister::NZCV);
+ }
+ 
++// See X87Compare.h.
++DEF_OP(X87CompareResult) {
++  namespace X87Compare = IR::X87Compare;
++  auto Op = IROp->C<IR::IROp_X87CompareResult>();
++  const uint32_t Results = Op->Results;
++  const uint8_t Outcomes = Op->Outcomes;
++
++  // With one outcome left the condition bits are known.
++  const bool One = std::has_single_bit(Outcomes);
++  const uint32_t Conditions = One ? X87Compare::StatusOf(Outcomes) : 0;
++
++  const bool ToAX = Results & X87Compare::ResultAX;
++  const bool ToContext = Results & X87Compare::ResultConditions;
++  const bool NeedsNZCV = One ? ToContext && Conditions : ToContext || ToAX;
++  if (NeedsNZCV) {
++    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++  }
++
++  if (ToContext) {
++    str(NeedsNZCV ? TMP1.W() : ARMEmitter::WReg::zr, STATE,
++        offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_CONDITIONS_LOC]));
++  }
++
++  if (ToAX) {
++    const auto AX = GetReg(IR::PhysicalRegister(IR::RegClass::GPRFixed, FEXCore::X86State::REG_RAX));
++    ldrb(TMP2, STATE, offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_IE_LOC]));
++    ldrb(TMP3, STATE, offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_TOP_LOC]));
++    orr(ARMEmitter::Size::i32Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, 11);
++    if (!One) {
++      // As X87StatusOfNZCV
++      add(ARMEmitter::Size::i64Bit, TMP1, STATE, TMP1, ARMEmitter::ShiftType::LSR, 27);
++      ldrh(TMP1, TMP1, offsetof(FEXCore::Core::CpuStateFrame, Pointers.X87StatusOfNZCV));
++      orr(ARMEmitter::Size::i32Bit, TMP2, TMP2, TMP1);
++    } else if (Conditions) {
++      LoadConstant(ARMEmitter::Size::i32Bit, TMP1, Conditions);
++      orr(ARMEmitter::Size::i32Bit, TMP2, TMP2, TMP1);
++    }
++    bfxil(ARMEmitter::Size::i64Bit, AX, TMP2, 0, 16);
++  }
++
++  // The parity is that of the value, which has the other flags too if it's right
++  // for both.
++  const auto Test = X87Compare::OutcomesOfTest(Op->Test);
++  auto Set = [&](ARMEmitter::Register Reg, uint8_t Wanted) {
++    if (!(Wanted & Outcomes)) {
++      movz(ARMEmitter::Size::i32Bit, Reg, 0);
++    } else if ((Wanted & Outcomes) == Outcomes) {
++      movz(ARMEmitter::Size::i32Bit, Reg, 1);
++    } else {
++      const auto Cond = X87Compare::ConditionFor(Wanted & Outcomes, Outcomes);
++      LOGMAN_THROW_A_FMT(Cond.has_value(), "No condition for these outcomes of an x87 compare");
++      cset(ARMEmitter::Size::i32Bit, Reg, MapCC(*Cond));
++    }
++  };
++
++  if (Results & X87Compare::ResultPF) {
++    Set(REG_PF, Test.Odd);
++  }
++
++  if (Results & X87Compare::ResultNZCV) {
++    // Never negative, no carry and no overflow. CF is kept inverted.
++    if (!(Test.NotZero & Outcomes)) {
++      cmp(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::zr, ARMEmitter::Reg::zr);
++    } else if ((Test.NotZero & Outcomes) == Outcomes) {
++      cmp(ARMEmitter::Size::i64Bit, STATE, 0);
++    } else {
++      ARMEmitter::Register Reg = TMP1;
++      if ((Results & X87Compare::ResultPF) && ((Test.NotZero ^ Test.Odd) & Outcomes) == 0) {
++        Reg = REG_PF;
++      } else {
++        Set(Reg, Test.NotZero);
++      }
++      cmp(ARMEmitter::Size::i32Bit, Reg, 0);
++    }
++  }
++}
++
++DEF_OP(X87StatusOfNZCV) {
++  auto Op = IROp->C<IR::IROp_X87StatusOfNZCV>();
++
++  // The four flags are the top of the word and nothing is right below them, so
++  // this is them, times the two bytes of an entry.
++  add(ARMEmitter::Size::i64Bit, TMP1, STATE, GetReg(Op->NZCV), ARMEmitter::ShiftType::LSR, 27);
++  ldrh(GetReg(Node), TMP1, offsetof(FEXCore::Core::CpuStateFrame, Pointers.X87StatusOfNZCV));
++}
++
+ DEF_OP(StoreNZCV) {
+   auto Op = IROp->C<IR::IROp_StoreNZCV>();
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 5fccf8b..e8112c5 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -13,6 +13,7 @@ $end_info$
+ #include "Interface/Core/X86Tables/X86Tables.h"
+ #include "Interface/IR/IR.h"
+ #include "Interface/IR/IREmitter.h"
++#include "Interface/IR/X87Compare.h"
+ 
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/Context.h>
+@@ -662,15 +663,12 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
+ }
+ 
+ // Carafe: the outcome of an x87 compare that this Jcc jumps on, when it comes
+-// right after a TEST AH,imm of the compare's status word (X87Compare): a value
+-// that is not zero, or zero, when the jump is taken.
++// right after a TEST AH,imm of the compare's status word (X87Compare).
+ //
+ // Of the condition bits, less has C0, equal C3, greater none and unordered all
+ // three. For each of these the TEST and the Jcc say whether the jump is taken,
+-// and nearly every set of them is one condition after FCMP. The value is made
+-// right after the FCMP, where NZCV is still its own; the flag pass makes it the
+-// branch's own condition when nothing in between writes NZCV.
+-std::optional<std::pair<Ref, bool>> OpDispatchBuilder::X87CompareOutcome(X86Tables::DecodedOp Op) {
++// and nearly every set of them is one condition after FCMP.
++std::optional<OpDispatchBuilder::X87Jump> OpDispatchBuilder::X87CompareOutcome(X86Tables::DecodedOp Op) {
+   const auto Condition = Op->OP & 0xF;
+   const bool OnParity = Condition == 0xA || Condition == 0xB; // JP, JNP
+   const bool OnZero = Condition == 0x4 || Condition == 0x5;   // JE, JNE
+@@ -678,49 +676,36 @@ std::optional<std::pair<Ref, bool>> OpDispatchBuilder::X87CompareOutcome(X86Tabl
+     return std::nullopt;
+   }
+ 
+-  constexpr uint8_t Less = 1, Equal = 2, Greater = 4, Unordered = 8;
+-  constexpr std::pair<uint8_t, uint8_t> StatusBits[] = {
+-    {Less, X87_AH_C0},
+-    {Equal, X87_AH_C3},
+-    {Greater, 0},
+-    {Unordered, X87_AH_C0 | X87_AH_C2 | X87_AH_C3},
+-  };
+-  uint8_t Taken = 0;
+-  for (const auto& [Outcome, Bits] : StatusBits) {
+-    const uint32_t Result = Bits & X87Compare.Tested;
+-    const bool Flag = OnParity ? (std::popcount(Result) & 1) == 0 : Result == 0;
+-    if (Flag != ((Condition & 1) != 0)) {
+-      Taken |= Outcome;
++  // PF is set for an even number of ones, ZF for none.
++  const auto Test = IR::X87Compare::OutcomesOfTest(X87Compare.Tested);
++  const uint8_t FlagClear = OnParity ? Test.Odd : Test.NotZero;
++  const uint8_t Taken = Condition & 1 ? FlagClear : IR::X87Compare::AnyOutcome & ~FlagClear;
++
++  if (const auto Cond = IR::X87Compare::ConditionFor(Taken)) {
++    // With the condition bits still the compare's, the jump can leave all that
++    // the four instructions did to its two ways.
++    if (X87Conditions.Block == CurrentCodeBlock && X87Conditions.Word == X87Compare.NZCV) {
++      return X87Jump {
++        .Value = X87Compare.NZCV,
++        .Cond = *Cond,
++        .X87Test = static_cast<uint8_t>(X87Compare.Tested | (X87Compare.AtOnce ? IR::X87Compare::StatusInAX : 0)),
++      };
+     }
+-  }
+ 
+-  constexpr std::pair<uint8_t, CondClass> Conditions[] = {
+-    {Equal, CondClass::EQ},
+-    {Less | Greater | Unordered, CondClass::NEQ},
+-    {Less, CondClass::MI},
+-    {Equal | Greater | Unordered, CondClass::PL},
+-    {Unordered, CondClass::FU},
+-    {Less | Equal | Greater, CondClass::FNU},
+-    {Greater | Unordered, CondClass::UGT},
+-    {Less | Equal, CondClass::ULE},
+-    {Equal | Greater, CondClass::FGE},
+-    {Less | Unordered, CondClass::FLU},
+-    {Greater, CondClass::FGT},
+-    {Less | Equal | Unordered, CondClass::FLEU},
+-  };
+-  for (const auto& [Outcomes, Cond] : Conditions) {
+-    if (Outcomes == Taken) {
+-      auto Cursor = GetWriteCursor();
+-      SetWriteCursor(X87Compare.Flags);
+-      Ref Value = _NZCVSelect01(Cond);
+-      SetWriteCursor(Cursor);
+-      return std::pair {Value, true};
+-    }
++    // The value is made right after the FCMP, where NZCV is still its own; the
++    // flag pass makes it the branch's own condition when nothing in between
++    // writes NZCV.
++    auto Cursor = GetWriteCursor();
++    SetWriteCursor(X87Compare.NZCV);
++    Ref Value = _NZCVSelect01(*Cond);
++    SetWriteCursor(Cursor);
++    return X87Jump {.Value = Value, .Cond = CondClass::NEQ};
+   }
+ 
+   // What is left is C3 on its own, equal or unordered.
+-  if (Taken == (Equal | Unordered) || Taken == (Less | Greater)) {
+-    return std::pair {X87Compare.C3, Taken == (Equal | Unordered)};
++  constexpr uint8_t C3 = IR::X87Compare::Equal | IR::X87Compare::Unordered;
++  if (Taken == C3 || Taken == (IR::X87Compare::AnyOutcome & ~C3)) {
++    return X87Jump {.Value = X87Compare.C3, .Cond = Taken == C3 ? CondClass::NEQ : CondClass::EQ};
+   }
+   return std::nullopt;
+ }
+@@ -764,8 +749,8 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+     auto Cond = X87Outcome ? std::nullopt : DecodeNZCVCondition(OP);
+     if (X87Outcome) {
+       FlushRegisterCache();
+-      const auto [Value, JumpIfSet] = *X87Outcome;
+-      CondJump_ = _CondJump(Value, _InlineConstant(0), InvalidNode, InvalidNode, JumpIfSet ? CondClass::NEQ : CondClass::EQ, OpSize::i64Bit);
++      CondJump_ = _CondJump(X87Outcome->Value, _InlineConstant(0), InvalidNode, InvalidNode, X87Outcome->Cond, OpSize::i64Bit, false,
++                            X87Outcome->X87Test);
+     } else if (Cond) {
+       CondJump_ = CondJumpNZCV(*Cond);
+     } else {
+@@ -1121,6 +1106,30 @@ void OpDispatchBuilder::TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
+     X87Compare.Tested = Mask & (X87_AH_C0 | X87_AH_C2 | X87_AH_C3);
+     if (X87Compare.Tested && !(Mask & ~(X87_AH_C0 | X87_AH_C1 | X87_AH_C2 | X87_AH_C3))) {
+       X87Compare.JumpPC = Op->PC + Op->InstSize;
++      X87Compare.AtOnce = X87Compare.TestPC == Op->PC;
++
++      // The flags of the TEST itself come from the condition bits too, so that
++      // the status word is put together only for a reader of AX. ZF, SF and PF
++      // are the same wherever in the result the bits are.
++      Ref Res {};
++      uint32_t First {};
++      for (const auto& [Bit, Value] : {std::pair {X87_AH_C0, X87Compare.C0}, {X87_AH_C2, X87Compare.C2}, {X87_AH_C3, X87Compare.C3}}) {
++        if (X87Compare.Tested & Bit) {
++          const uint32_t Shift = std::countr_zero(Bit);
++          Res = Res ? _Orlshl(OpSize::i32Bit, Res, Value, Shift - First) : (First = Shift, Value);
++        }
++      }
++
++      if (std::has_single_bit(X87Compare.Tested)) {
++        SetNZP_ZeroCV(OpSize::i32Bit, Res);
++      } else {
++        CalculatePF(Res);
++        SetNZ_ZeroCV(OpSize::i32Bit, Res);
++      }
++
++      InvalidateAF();
++      AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
++      return;
+     }
+   }
+ 
+@@ -4919,8 +4928,7 @@ void OpDispatchBuilder::ResetWorkingList() {
+   CurrentCodeBlock = nullptr;
+   RegCache.Written = 0;
+   RegCache.Cached = 0;
+-  X87ConditionBlock = nullptr;
+-  X87ConditionValues.fill(nullptr);
++  X87Conditions = {};
+   X87Compare = {};
+ }
+ 
+@@ -4949,7 +4957,9 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
+     // Set flags for zero result with inverted carry. We subtract an arbitrary
+     // register from itself to get the zero, since `subs wzr, #0` is not
+     // encodable. This is optimal and works regardless of the opsize.
+-    auto Zero = LoadGPR(Op->Dest.Data.GPR.GPR);
++    // Carafe: not RAX, or a status word that XOR EAX,EAX throws away would seem
++    // to be read (see the flag pass).
++    auto Zero = LoadGPR(Op->Dest.Data.GPR.GPR == X86State::REG_RAX ? X86State::REG_RSP : Op->Dest.Data.GPR.GPR);
+     HandleNZ00Write();
+     InvalidateAF();
+     CalculatePF(SubWithFlags(OpSize::i32Bit, Zero, Zero));
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index adab1d9..0215821 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1440,8 +1440,15 @@ private:
+     }
+     return _Float_FToF(X87StackSize(), Width, Value);
+   }
+-  Ref X87ConditionBlock {};
+-  std::array<Ref, 8> X87ConditionValues {};
++
++  // Carafe: what the current block knows of the x87 condition bits, which are
++  // one word of the context (see CPUState::X87StatusOfConditions).
++  struct {
++    Ref Block {};
++    Ref Word {};       // what the word holds
++    bool Compared {};  // the word is NZCV as an FCMP left it
++    bool C1Clear {};   // C1 is zero
++  } X87Conditions;
+ 
+   // Carafe: an x87 compare whose outcome the program reads through the status
+   // word, as code built for the x87 does: FCOM, FNSTSW AX, TEST AH,imm, Jcc.
+@@ -1449,11 +1456,13 @@ private:
+   // that changes it ends the chain. See CondJUMPOp.
+   struct {
+     Ref Block {};              // the block all of them are in
+-    Ref Flags {};              // right after this node NZCV has the outcome
++    Ref NZCV {};               // the outcome, and right after this node NZCV has it
+     Ref C0 {}, C2 {}, C3 {};   // the condition bits it set
+     bool StatusInAX {};        // AX still has the status word FNSTSW put there
++    uint64_t TestPC {};        // where the instruction right after the FNSTSW is
+     uint64_t JumpPC {};        // where the instruction right after the TEST is
+     uint8_t Tested {};         // the bits of AH the TEST took, of C0, C2 and C3
++    bool AtOnce {};            // nothing is between the FNSTSW and the TEST
+   } X87Compare;
+ 
+   static constexpr uint8_t X87_AH_C0 = 1U << 0;
+@@ -1461,10 +1470,36 @@ private:
+   static constexpr uint8_t X87_AH_C2 = 1U << 2;
+   static constexpr uint8_t X87_AH_C3 = 1U << 6;
+ 
+-  Ref& X87ConditionValue(unsigned BitOffset) {
+-    return X87ConditionValues[BitOffset - FEXCore::X86State::X87FLAG_C0_LOC];
++  void StoreX87Conditions(Ref Word, bool Compared, bool C1Clear) {
++    _StoreContextGPR(OpSize::i32Bit, Word, offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_CONDITIONS_LOC]));
++    X87Conditions = {.Block = CurrentCodeBlock, .Word = Word, .Compared = Compared, .C1Clear = C1Clear};
++  }
++
++  // From one bit each, C1 being zero if there is none.
++  void StoreX87Conditions(Ref C0, Ref C1, Ref C2, Ref C3) {
++    Ref Word = _Lshl(OpSize::i32Bit, C0, Constant(8));
++    Word = _Orlshl(OpSize::i32Bit, Word, C2, 10);
++    Word = _Orlshl(OpSize::i32Bit, Word, C3, 14);
++    if (C1) {
++      Word = _Orlshl(OpSize::i32Bit, Word, C1, 16);
++    }
++    StoreX87Conditions(Word, false, C1 == nullptr);
++  }
++
++  void ClearX87C1() {
++    if (X87Conditions.Block != CurrentCodeBlock) {
++      X87Conditions = {.Block = CurrentCodeBlock};
++    }
++    if (!X87Conditions.C1Clear) {
++      _StoreContextGPR(OpSize::i8Bit, Constant(0), offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_C1_LOC]));
++      X87Conditions.Word = nullptr;
++      X87Conditions.C1Clear = true;
++    }
+   }
+ 
++  void ClearX87C2();
++  Ref X87StatusConditions();
++
+   struct JumpTargetInfo {
+     Ref BlockEntry;
+     bool HaveEmitted;
+@@ -2030,27 +2065,10 @@ private:
+         _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Value, Constant(0), _And(OpSize::i32Bit, PackedTF, Constant(~1)), Constant(1));
+       _StoreContextGPR(OpSize::i8Bit, NewPackedTF, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
+     } else {
+-      if (FastStackMode && IsX87ConditionFlag(BitOffset)) {
+-        if (X87ConditionBlock != CurrentCodeBlock) {
+-          X87ConditionValues.fill(nullptr);
+-          X87ConditionBlock = CurrentCodeBlock;
+-        }
+-        Ref& Cached = X87ConditionValues[BitOffset - FEXCore::X86State::X87FLAG_C0_LOC];
+-        uint64_t Old {}, New {};
+-        if (Cached && IsValueConstant(WrapNode(Cached), &Old) && IsValueConstant(WrapNode(Value), &New) && Old == New) {
+-          return;
+-        }
+-        Cached = Value;
+-      }
+       _StoreContextGPR(OpSize::i8Bit, Value, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
+     }
+   }
+ 
+-  static bool IsX87ConditionFlag(unsigned BitOffset) {
+-    return BitOffset == FEXCore::X86State::X87FLAG_C0_LOC || BitOffset == FEXCore::X86State::X87FLAG_C1_LOC ||
+-           BitOffset == FEXCore::X86State::X87FLAG_C2_LOC || BitOffset == FEXCore::X86State::X87FLAG_C3_LOC;
+-  }
+-
+   void SetAF(unsigned K) {
+     // AF is stored in bit 4 of the AF flag byte, with garbage in the other
+     // bits. This allows us to defer the extract in the usual case. When it is
+@@ -2373,10 +2391,6 @@ private:
+       // Recover the sign bit, it is the logical DF value
+       return _Lshr(OpSize::i64Bit, LoadDF(), Constant(63));
+     } else {
+-      if (FastStackMode && IsX87ConditionFlag(BitOffset) && X87ConditionBlock == CurrentCodeBlock &&
+-          X87ConditionValues[BitOffset - FEXCore::X86State::X87FLAG_C0_LOC]) {
+-        return X87ConditionValues[BitOffset - FEXCore::X86State::X87FLAG_C0_LOC];
+-      }
+       return _LoadContextGPR(OpSize::i8Bit, ARRAY_OFFSETOF(Core::CPUState, flags, BitOffset));
+     }
+   }
+@@ -2467,26 +2481,18 @@ private:
+     LOGMAN_THROW_A_FMT(NZCVDirty && CachedNZCV, "NZCV must be saved");
+ 
+     if (FastStackMode) {
+-      // Carafe: FCMP leaves less N, equal ZC, greater C and unordered CV. C0
+-      // is less or unordered, C2 unordered and C3 equal or unordered: one
+-      // instruction each, and C1, always zero, goes into memory with C0. NZCV
+-      // stays as FCMP left it, for a branch on the outcome.
++      // Carafe: NZCV itself is what a compare leaves in the context, and it
++      // stays as FCMP left it, for a branch on the outcome. For a TEST that has
++      // to make flags of its own: FCMP leaves less N, equal ZC, greater C and
++      // unordered CV. C0 is less or unordered, C2 unordered and C3 equal or
++      // unordered, one instruction each.
++      Ref NZCV = _LoadNZCV();
++      StoreX87Conditions(NZCV, true, true);
++
+       Ref C2 = _NZCVSelect01(CondClass::FU);
+       Ref C0 = _NZCVSelect01(CondClass::FLU);
+       Ref C3 = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, C2, _InlineConstant(0));
+-
+-      static_assert(FEXCore::X86State::X87FLAG_C1_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 1);
+-      _StoreContextGPR(OpSize::i16Bit, C0, offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_C0_LOC]));
+-      _StoreContextGPR(OpSize::i8Bit, C2, offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_C2_LOC]));
+-      _StoreContextGPR(OpSize::i8Bit, C3, offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_C3_LOC]));
+-
+-      X87ConditionValues.fill(nullptr);
+-      X87ConditionBlock = CurrentCodeBlock;
+-      X87ConditionValue(FEXCore::X86State::X87FLAG_C0_LOC) = C0;
+-      X87ConditionValue(FEXCore::X86State::X87FLAG_C1_LOC) = Constant(0);
+-      X87ConditionValue(FEXCore::X86State::X87FLAG_C2_LOC) = C2;
+-      X87ConditionValue(FEXCore::X86State::X87FLAG_C3_LOC) = C3;
+-      X87Compare = {.Block = CurrentCodeBlock, .Flags = C2, .C0 = C0, .C2 = C2, .C3 = C3};
++      X87Compare = {.Block = CurrentCodeBlock, .NZCV = NZCV, .C0 = C0, .C2 = C2, .C3 = C3};
+       return;
+     }
+ 
+@@ -2506,10 +2512,7 @@ private:
+       Z = _Or(OpSize::i32Bit, Z, V);
+     }
+ 
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C);
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(V);
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Z);
++    StoreX87Conditions(C, nullptr, V, Z);
+   }
+ 
+   // Helper to store a variable shift and calculate its flags for a variable
+@@ -2594,7 +2597,14 @@ private:
+   }
+ 
+   std::optional<CondClass> DecodeNZCVCondition(uint8_t OP);
+-  std::optional<std::pair<Ref, bool>> X87CompareOutcome(X86Tables::DecodedOp Op);
++  // What a jump on it is to be: on Value not being zero, or being zero, or with
++  // X87Test on a condition of NZCV after the FCMP, which Value is.
++  struct X87Jump {
++    Ref Value;
++    CondClass Cond;
++    uint8_t X87Test {};
++  };
++  std::optional<X87Jump> X87CompareOutcome(X86Tables::DecodedOp Op);
+   Ref SelectCC0All1(uint8_t OP);
+ 
+   /**
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index 3fa0347..63c661f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -445,10 +445,7 @@ Ref OpDispatchBuilder::ReconstructX87StateFromFSW_Helper(Ref FSW) {
+   auto C3 = _Bfe(OpSize::i32Bit, 1, 14, FSW);
+   auto IE = _Bfe(OpSize::i32Bit, 1, 0, FSW);
+ 
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(C1);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(C3);
++  StoreX87Conditions(C0, C1, C2, C3);
+   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(IE);
+   return Top;
+ }
+@@ -643,7 +640,7 @@ void OpDispatchBuilder::FXCH(OpcodeArgs) {
+   if (Offset != 0) {
+     _F80StackXchange(Offset);
+   }
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++  ClearX87C1();
+   StoreX87FIP(Op);
+ }
+ 
+@@ -688,10 +685,7 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
+   HostFlag_ZF = _Or(OpSize::i32Bit, HostFlag_ZF, HostFlag_Unordered);
+ 
+   if (WhichFlags == FCOMIFlags::FLAGS_X87) {
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(HostFlag_CF);
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(HostFlag_Unordered);
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(HostFlag_ZF);
++    StoreX87Conditions(HostFlag_CF, nullptr, HostFlag_Unordered, HostFlag_ZF);
+   } else {
+     SetCFDirect(HostFlag_CF);
+     SetRFLAG<FEXCore::X86State::RFLAG_ZF_RAW_LOC>(HostFlag_ZF);
+@@ -730,10 +724,7 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
+   HostFlag_CF = _Or(OpSize::i32Bit, HostFlag_CF, HostFlag_Unordered);
+   HostFlag_ZF = _Or(OpSize::i32Bit, HostFlag_ZF, HostFlag_Unordered);
+ 
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(HostFlag_CF);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(HostFlag_Unordered);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(HostFlag_ZF);
++  StoreX87Conditions(HostFlag_CF, nullptr, HostFlag_Unordered, HostFlag_ZF);
+ 
+   // Set Invalid Operation flag when unordered (NaN comparison)
+   // The x87 exception flags are sticky. Preserve earlier result
+@@ -744,7 +735,7 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
+ void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool ZeroC2) {
+   DeriveOp(Result, IROp, _F80SCALEStack());
+   if (ZeroC2) {
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Constant(0));
++    ClearX87C2();
+   }
+   StoreX87FIP(Op);
+ }
+@@ -757,12 +748,43 @@ void OpDispatchBuilder::X87ModifySTP(OpcodeArgs, bool Inc) {
+   }
+ 
+   // C1 set to 0
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++  ClearX87C1();
+   StoreX87FIP(Op);
+ }
+ 
+ // Operations dealing with loading and storing environment pieces
+ 
++// Carafe: the condition bits as the status word has them, C0, C1, C2 and C3 at
++// bits 8, 9, 10 and 14 and nothing else. See CPUState::X87StatusOfConditions.
++Ref OpDispatchBuilder::X87StatusConditions() {
++  const bool InBlock = X87Conditions.Block == CurrentCodeBlock;
++  const bool Known = InBlock && X87Conditions.Word;
++  if (Known && X87Conditions.Compared) {
++    return _X87StatusOfNZCV(X87Conditions.Word);
++  }
++
++  Ref Word = Known ? X87Conditions.Word :
++                     _LoadContextGPR(OpSize::i32Bit, offsetof(FEXCore::Core::CPUState, flags[FEXCore::X86State::X87FLAG_CONDITIONS_LOC]));
++  Ref Status = _And(OpSize::i32Bit, Word, Constant(Core::CPUState::X87_STATUS_C0 | Core::CPUState::X87_STATUS_C2 | Core::CPUState::X87_STATUS_C3));
++  if (!Known) {
++    Status = _Or(OpSize::i32Bit, Status, _X87StatusOfNZCV(Word));
++  }
++  if (!InBlock || !X87Conditions.C1Clear) {
++    Status = _Orlshl(OpSize::i32Bit, Status, _Bfe(OpSize::i32Bit, 1, 16, Word), 9);
++  }
++  return Status;
++}
++
++void OpDispatchBuilder::ClearX87C2() {
++  Ref Status = X87StatusConditions();
++  const bool C1Clear = X87Conditions.Block == CurrentCodeBlock && X87Conditions.C1Clear;
++  Ref Word = _And(OpSize::i32Bit, Status, Constant(Core::CPUState::X87_STATUS_C0 | Core::CPUState::X87_STATUS_C3));
++  if (!C1Clear) {
++    Word = _Orlshl(OpSize::i32Bit, Word, _Bfe(OpSize::i32Bit, 1, 9, Status), 16);
++  }
++  StoreX87Conditions(Word, false, C1Clear);
++}
++
+ // Reconstruct as a constant the Status Word of the FPU.
+ // We only track stack top and each of the code conditions (C flags)
+ // Top is 3 bits at bit 11.
+@@ -778,20 +800,7 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
+   Ref FSW = _Lshl(OpSize::i64Bit, Top, Constant(11));
+ 
+   // We must construct the FSW from our various bits
+-  const std::pair<unsigned, unsigned> Conditions[] = {
+-    {FEXCore::X86State::X87FLAG_C0_LOC, 8},
+-    {FEXCore::X86State::X87FLAG_C1_LOC, 9},
+-    {FEXCore::X86State::X87FLAG_C2_LOC, 10},
+-    {FEXCore::X86State::X87FLAG_C3_LOC, 14},
+-  };
+-  for (const auto& [Flag, Shift] : Conditions) {
+-    Ref C = GetRFLAG(Flag);
+-    uint64_t Value {};
+-    if (FastStackMode && IsValueConstant(WrapNode(C), &Value) && Value == 0) {
+-      continue;
+-    }
+-    FSW = _Orlshl(OpSize::i64Bit, FSW, C, Shift);
+-  }
++  FSW = _Or(OpSize::i64Bit, FSW, X87StatusConditions());
+ 
+   auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
+   FSW = _Or(OpSize::i64Bit, FSW, IE);
+@@ -809,10 +818,9 @@ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
+     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
+ 
+     // Carafe: AH has a compare's condition bits now, see X87Compare.
+-    X87Compare.StatusInAX = X87Compare.Block && X87Compare.Block == CurrentCodeBlock && X87ConditionBlock == CurrentCodeBlock &&
+-                            X87ConditionValue(FEXCore::X86State::X87FLAG_C0_LOC) == X87Compare.C0 &&
+-                            X87ConditionValue(FEXCore::X86State::X87FLAG_C2_LOC) == X87Compare.C2 &&
+-                            X87ConditionValue(FEXCore::X86State::X87FLAG_C3_LOC) == X87Compare.C3;
++    X87Compare.StatusInAX = X87Compare.Block && X87Compare.Block == CurrentCodeBlock && X87Conditions.Block == CurrentCodeBlock &&
++                            X87Conditions.Word == X87Compare.NZCV;
++    X87Compare.TestPC = Op->PC + Op->InstSize;
+   } else {
+     StoreResultGPR(Op, StatusWord);
+   }
+@@ -844,10 +852,7 @@ void OpDispatchBuilder::FNINIT(OpcodeArgs) {
+   // Reinits the simulated stack
+   _InitStack();
+ 
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(Zero);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Zero);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Zero);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Zero);
++  StoreX87Conditions(Zero, false, true);
+   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(Zero);
+ 
+   // fninit resets the FIP.
+@@ -909,8 +914,7 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
+   Ref Value = ReducedPrecisionMode ? _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, a, 0) : _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, a, 1);
+ 
+   // Extract the sign bit, which goes in C1. With X87SinglePrecision the stack holds floats.
+-  Ref Result = ReducedPrecisionMode ? _Bfe(OpSize::i64Bit, 1, SinglePrecisionMode() ? 31 : 63, Value) : _Bfe(OpSize::i64Bit, 1, 15, Value);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Result);
++  Ref C1 = ReducedPrecisionMode ? _Bfe(OpSize::i64Bit, 1, SinglePrecisionMode() ? 31 : 63, Value) : _Bfe(OpSize::i64Bit, 1, 15, Value);
+ 
+   auto NotEmpty = _StackValidTag(0);
+   Ref IsEmpty = _Xor(OpSize::i64Bit, NotEmpty, Constant(1));
+@@ -1005,9 +1009,7 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
+   Ref C3 = _Or(OpSize::i64Bit, IsZero, IsEmpty);
+   C3 = _Or(OpSize::i64Bit, C3, IsDenormal);
+ 
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(C3);
++  StoreX87Conditions(C0, C1, C2, C3);
+   StoreX87FIP(Op);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 03de0ce..b3584dc 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -308,7 +308,10 @@
+         "HasSideEffects": true,
+         "RAOverride": "0"
+       },
+-      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}": {
++      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}, u8:$X87Test{0}": {
++        "Desc": ["With X87Test the condition is one of NZCV right after an FCmp, which Cmp1 is until the flag pass is through",
++                 "See X87Compare.h"
++                ],
+         "Inline": ["", "AddSub"],
+         "HasSideEffects": true,
+         "RAOverride": "2"
+@@ -522,6 +525,20 @@
+         "DestSize": "OpSize::i32Bit"
+       },
+ 
++      "X87CompareResult u32:$Results, u8:$Test, u8:$Outcomes": {
++        "Desc": ["Puts what an x87 compare, FNSTSW AX and TEST AH,Test leave behind into place, from NZCV as the FCmp left it",
++                 "Outcomes are the ones the compare can have had here. See X87Compare.h"
++                ],
++        "HasSideEffects": true
++      },
++
++      "GPR = X87StatusOfNZCV GPR:$NZCV": {
++        "Desc": ["The condition bits of the x87 status word, of NZCV as an FCmp left it",
++                 "Of the context's word of them (CPUState::X87StatusOfConditions) it is the part that comes from NZCV"
++                ],
++        "DestSize": "OpSize::i32Bit"
++      },
++
+       "StoreNZCV GPR:$Value": {
+         "HasSideEffects": true,
+         "Desc": ["Stores value to NZCV register"],
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 2e4359b..b9faa0d 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -10,6 +10,7 @@ $end_info$
+ #include "Interface/IR/Passes.h"
+ #include "Interface/IR/PassManager.h"
+ #include "Interface/IR/RegisterAllocationData.h"
++#include "Interface/IR/X87Compare.h"
+ 
+ #include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/Core/X86Enums.h>
+@@ -20,6 +21,8 @@ $end_info$
+ #include <FEXCore/fextl/deque.h>
+ #include <FEXCore/fextl/vector.h>
+ 
++#include <algorithm>
++
+ // Flag bit flags
+ #define FLAG_V (1U << 0)
+ #define FLAG_C (1U << 1)
+@@ -32,15 +35,16 @@ $end_info$
+ // condition bits in the context and the status word in RAX. A program reads
+ // the outcome with FNSTSW AX and TEST AH and needs neither afterwards, and the
+ // branch no longer needs them either (see OpDispatchBuilder::X87CompareOutcome).
+-#define FLAG_X87_C0 (1U << 6)
++// RAX is followed in two halves: FNSTSW AX leaves the upper one as it was.
++#define FLAG_X87_CONDITIONS (1U << 6)
+ #define FLAG_X87_C1 (1U << 7)
+-#define FLAG_X87_C2 (1U << 8)
+-#define FLAG_X87_C3 (1U << 9)
+-#define FLAG_RAX (1U << 10)
++#define FLAG_RAX_LOW (1U << 8)
++#define FLAG_RAX_HIGH (1U << 9)
+ 
+ #define FLAG_ZCV (FLAG_Z | FLAG_C | FLAG_V)
+ #define FLAG_NZCV (FLAG_N | FLAG_ZCV)
+-#define FLAG_X87 (FLAG_X87_C0 | FLAG_X87_C1 | FLAG_X87_C2 | FLAG_X87_C3)
++#define FLAG_X87 (FLAG_X87_CONDITIONS | FLAG_X87_C1)
++#define FLAG_RAX (FLAG_RAX_LOW | FLAG_RAX_HIGH)
+ #define FLAG_STATE (FLAG_X87 | FLAG_RAX)
+ #define FLAG_ALL (FLAG_NZCV | FLAG_A | FLAG_P | FLAG_STATE)
+ 
+@@ -172,6 +176,24 @@ private:
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+   void FoldSelectBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op, Ref CodeNode);
++  bool KeepsNZCV(IRListView& CurrentIR, IROp_CodeBlock* Block, Ref From, Ref To);
++  void FoldX87Jump(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op, Ref CodeNode);
++
++  // A way that a jump on an x87 compare goes, and what is to be put into place
++  // on it.
++  struct X87Way {
++    Ref Block;
++    IROp_CondJump* Jump;
++    Ref Target;
++    bool Taken;
++    bool OnlyWay; // to Target
++    uint32_t Results;
++    uint8_t Test;
++    uint8_t Outcomes;
++    uint32_t GuestEntryOffset;
++  };
++  fextl::vector<X87Way> FindX87Ways(IRListView& CurrentIR, ControlFlowGraph& CFG);
++  void PlaceX87Results(IREmitter* IREmit, IRListView& CurrentIR, const fextl::vector<X87Way>& Ways);
+   CondClass X86ToArmFloatCond(CondClass X86);
+   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
+   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+@@ -214,21 +236,25 @@ unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond)
+   }
+ }
+ 
+-// Carafe: the x87 condition bits among Size bytes of the context at Offset.
++// Carafe: the x87 condition bits, a word of the context with C1 in a byte of
++// its own, that Size bytes of it at Offset have something of.
++static constexpr uint32_t X87ConditionsOffset = offsetof(Core::CPUState, flags) + X86State::X87FLAG_CONDITIONS_LOC;
++static constexpr uint32_t X87C1Offset = offsetof(Core::CPUState, flags) + X86State::X87FLAG_C1_LOC;
++
+ static unsigned X87ConditionsAt(uint32_t Offset, uint32_t Size) {
+-  constexpr std::pair<uint32_t, unsigned> Bits[] = {
+-    {offsetof(Core::CPUState, flags) + X86State::X87FLAG_C0_LOC, FLAG_X87_C0},
+-    {offsetof(Core::CPUState, flags) + X86State::X87FLAG_C1_LOC, FLAG_X87_C1},
+-    {offsetof(Core::CPUState, flags) + X86State::X87FLAG_C2_LOC, FLAG_X87_C2},
+-    {offsetof(Core::CPUState, flags) + X86State::X87FLAG_C3_LOC, FLAG_X87_C3},
+-  };
+-  unsigned Result = 0;
+-  for (const auto& [At, Bit] : Bits) {
+-    if (At >= Offset && At < Offset + Size) {
+-      Result |= Bit;
+-    }
++  if (Offset == X87C1Offset && Size == 1) {
++    return FLAG_X87_C1;
++  }
++  return Offset < X87ConditionsOffset + 4 && Offset + Size > X87ConditionsOffset ? FLAG_X87 : 0;
++}
++
++// Carafe: what a jump on an x87 compare leaves to its two ways, so that nothing
++// before it has to make it. See X87Compare.h.
++static unsigned X87JumpWrites(const IROp_CondJump* Op) {
++  if (!Op->X87Test) {
++    return 0;
+   }
+-  return Result;
++  return FLAG_X87 | FLAG_NZCV | FLAG_P | (Op->X87Test & X87Compare::StatusInAX ? FLAG_RAX_LOW : 0);
+ }
+ 
+ // Carafe: ops with side effects that read neither RAX nor the x87 condition
+@@ -498,9 +524,10 @@ FlagInfo DeadFlagCalculationEliminination::Classify(Ref CodeNode, IROp_Header* I
+   case OP_STORECONTEXT: {
+     auto Op = IROp->C<IR::IROp_StoreContext>();
+     const auto Size = IR::OpSizeToSize(IROp->Size);
+-    const auto Write = X87ConditionsAt(Op->Offset, Size);
+-    // Only a store of nothing but condition bits may go.
+-    return FlagInfo::Pack({.Write = Write, .CanEliminate = std::popcount(Write) == Size});
++    // Only a store of all the condition bits or of C1 makes the ones before it
++    // needless, and may go itself.
++    const bool Whole = (Op->Offset == X87ConditionsOffset && Size == 4) || (Op->Offset == X87C1Offset && Size == 1);
++    return FlagInfo::Pack({.Write = Whole ? X87ConditionsAt(Op->Offset, Size) : 0, .CanEliminate = Whole});
+   }
+ 
+   case OP_NZCVSELECT:
+@@ -675,6 +702,149 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+ // after it (OpDispatchBuilder::X87CompareOutcome) is a branch on the condition
+ // itself when nothing since then has written NZCV: the flags of the TEST AH in
+ // between are gone when the program does not read them after the jump.
++// Whether nothing after From and before To in a block writes NZCV.
++bool DeadFlagCalculationEliminination::KeepsNZCV(IRListView& CurrentIR, IROp_CodeBlock* Block, Ref From, Ref To) {
++  auto Begin = CurrentIR.at(Block->Begin);
++  for (auto It = CurrentIR.at(To); !(It == Begin);) {
++    --It;
++    auto [Node, IROp] = It();
++    if (Node == From) {
++      return true;
++    }
++    if ((Classify(Node, IROp).Write() & FLAG_NZCV) || ImplicitFlagClobber(IROp->Op) || IROp->Op == OP_TESTZ) {
++      return false;
++    }
++  }
++  return false;
++}
++
++// Carafe: a jump with X87Test goes by NZCV as an FCMP left it. So do the results
++// put into place on its two ways, so where something wrote NZCV since, it is put
++// back.
++void DeadFlagCalculationEliminination::FoldX87Jump(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op,
++                                                   Ref CodeNode) {
++  Ref NZCV = CurrentIR.GetNode(Op->Cmp1);
++  if (!KeepsNZCV(CurrentIR, Block, NZCV, CodeNode)) {
++    IREmit->SetWriteCursorBefore(CodeNode);
++    IREmit->_StoreNZCV(NZCV);
++  }
++
++  IREmit->ReplaceNodeArgument(CodeNode, 0, IREmit->Invalid());
++  IREmit->ReplaceNodeArgument(CodeNode, 1, IREmit->Invalid());
++  Op->FromNZCV = true;
++  Op->CompareSize = OpSize::iInvalid;
++  if (NZCV->GetUses() == 0) {
++    IREmit->Remove(NZCV);
++  }
++}
++
++// Carafe: what a jump with X87Test leaves to its two ways, see X87Compare.h.
++fextl::vector<DeadFlagCalculationEliminination::X87Way>
++DeadFlagCalculationEliminination::FindX87Ways(IRListView& CurrentIR, ControlFlowGraph& CFG) {
++  fextl::vector<X87Way> Ways;
++  fextl::vector<bool> Passed(CurrentIR.GetHeader()->BlockCount);
++
++  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
++    auto BlockIROp = BlockHeader->C<IROp_CodeBlock>();
++    Passed[BlockIROp->ID] = true;
++
++    const auto Begin = CurrentIR.at(BlockIROp->Begin);
++    auto Last = CurrentIR.at(BlockIROp->Last);
++    --Last;
++    auto [Jump, ExitOp] = Last();
++    if (ExitOp->Op != OP_CONDJUMP || !ExitOp->C<IROp_CondJump>()->X87Test) {
++      continue;
++    }
++
++    const auto Op = ExitOp->CW<IROp_CondJump>();
++    uint32_t GuestEntryOffset = BlockIROp->GuestEntryOffset;
++    for (auto It = Last; !(It == Begin); --It) {
++      auto [Node, IROp] = It();
++      if (IROp->Op == OP_GUESTOPCODE) {
++        GuestEntryOffset = IROp->C<IROp_GuestOpcode>()->GuestEntryOffset;
++        break;
++      }
++    }
++
++    const uint8_t TakenFor = X87Compare::OutcomesOf(Op->Cond);
++    for (const bool Taken : {true, false}) {
++      Ref Target = CurrentIR.GetNode(Taken ? Op->TrueBlock : Op->FalseBlock);
++      const auto TargetOp = CurrentIR.GetOp<IROp_CodeBlock>(Target);
++      const auto Info = CFG.Get(TargetOp);
++      const uint32_t Read = Info->Flags & X87JumpWrites(Op);
++      const uint32_t Results = (Read & FLAG_X87 ? X87Compare::ResultConditions : 0) | (Read & FLAG_RAX_LOW ? X87Compare::ResultAX : 0) |
++                               (Read & FLAG_P ? X87Compare::ResultPF : 0) | (Read & FLAG_NZCV ? X87Compare::ResultNZCV : 0);
++      if (!Results) {
++        continue;
++      }
++
++      // A block's start and end are uses of it, jump tables and calls that
++      // return to it are more. Before a jump back a thread may be suspended,
++      // and then it goes on at the target with nothing left to be done.
++      const bool OnlyWay = !TargetOp->EntryPoint && Info->Predecessors.size() == 1 && Target->GetUses() == 2 && !Passed[TargetOp->ID];
++
++      Ways.push_back({
++        .Block = Block,
++        .Jump = Op,
++        .Target = Target,
++        .Taken = Taken,
++        .OnlyWay = OnlyWay,
++        .Results = Results,
++        .Test = static_cast<uint8_t>(Op->X87Test & ~X87Compare::StatusInAX),
++        .Outcomes = static_cast<uint8_t>(Taken ? TakenFor : X87Compare::AnyOutcome & ~TakenFor),
++        .GuestEntryOffset = GuestEntryOffset,
++      });
++    }
++  }
++
++  return Ways;
++}
++
++void DeadFlagCalculationEliminination::PlaceX87Results(IREmitter* IREmit, IRListView& CurrentIR, const fextl::vector<X87Way>& Ways) {
++  struct Common {
++    size_t First; // of Ways
++    Ref Between;
++  };
++  fextl::vector<Common> Commons;
++
++  for (size_t i = 0; i < Ways.size(); ++i) {
++    const auto& Way = Ways[i];
++    if (Way.OnlyWay) {
++      IREmit->SetWriteCursor(CurrentIR.GetNode(CurrentIR.GetOp<IROp_CodeBlock>(Way.Target)->Begin));
++      IREmit->_X87CompareResult(Way.Results, Way.Test, Way.Outcomes);
++      continue;
++    }
++
++    // The jumps out of a row of compares often go to one place, with the same to
++    // do on the way.
++    if (Way.Taken) {
++      const auto Same = std::find_if(Commons.begin(), Commons.end(), [&](const auto& Other) {
++        const auto& First = Ways[Other.First];
++        return First.Target == Way.Target && First.Results == Way.Results && First.Test == Way.Test && First.Outcomes == Way.Outcomes;
++      });
++      if (Same != Commons.end()) {
++        IREmit->SetTrueJumpTarget(Way.Jump, Same->Between);
++        continue;
++      }
++    }
++
++    // The way not taken goes on right behind the jump, the other one is out of
++    // the way.
++    IREmit->SetCurrentCodeBlock(Way.Block);
++    Ref Between = Way.Taken ? IREmit->CreateNewCodeBlockAtEnd() : IREmit->CreateNewCodeBlockAfter(Way.Block);
++    IREmit->SetCurrentCodeBlock(Between);
++    IREmit->_GuestOpcode(Way.GuestEntryOffset);
++    IREmit->_X87CompareResult(Way.Results, Way.Test, Way.Outcomes);
++    IREmit->_Jump(Way.Target);
++    if (Way.Taken) {
++      Commons.push_back({i, Between});
++      IREmit->SetTrueJumpTarget(Way.Jump, Between);
++    } else {
++      IREmit->SetFalseJumpTarget(Way.Jump, Between);
++    }
++  }
++}
++
+ void DeadFlagCalculationEliminination::FoldSelectBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op,
+                                                         Ref CodeNode) {
+   auto InlineConstantIs = [&](OrderedNodeWrapper Arg, uint64_t Value) {
+@@ -695,19 +865,8 @@ void DeadFlagCalculationEliminination::FoldSelectBranch(IREmitter* IREmit, IRLis
+   }
+ 
+   Ref SelectNode = CurrentIR.GetNode(Op->Cmp1);
+-  auto Begin = CurrentIR.at(Block->Begin);
+-  for (auto It = CurrentIR.at(CodeNode);;) {
+-    if (It == Begin) {
+-      return;
+-    }
+-    --It;
+-    auto [Node, IROp] = It();
+-    if (Node == SelectNode) {
+-      break;
+-    }
+-    if ((Classify(Node, IROp).Write() & FLAG_NZCV) || ImplicitFlagClobber(IROp->Op) || IROp->Op == OP_TESTZ) {
+-      return;
+-    }
++  if (!KeepsNZCV(CurrentIR, Block, SelectNode, CodeNode)) {
++    return;
+   }
+ 
+   const auto Cond = Select->Cond;
+@@ -741,7 +900,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+   auto [ExitNode, ExitOp] = CodeLast();
+   if (ExitOp->Op == IR::OP_CONDJUMP) {
+     auto Op = ExitOp->C<IR::IROp_CondJump>();
+-    FlagsRead = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
++    FlagsRead = (CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags) & ~X87JumpWrites(Op);
+   } else if (ExitOp->Op == IR::OP_JUMP) {
+     FlagsRead = CFG.Get(ExitOp->Args[0])->Flags;
+   }
+@@ -797,6 +956,42 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+     return false;
+   };
+ 
++  // Carafe: a write of AX is a value put into the low half of what RAX was. It
++  // reads the upper half only, and with nobody reading AX it changes nothing.
++  auto IsRAXLoad = [&](OrderedNodeWrapper Value) {
++    auto Op = CurrentIR.GetOp<IR::IROp_Header>(Value);
++    return Op->Op == OP_LOADREGISTER && (Classify(CurrentIR.GetNode(Value), Op).Read() & FLAG_RAX);
++  };
++
++  auto IntoAX = [&](OrderedNodeWrapper Value) -> Ref {
++    auto Op = CurrentIR.GetOp<IR::IROp_Header>(Value);
++    if (Op->Op != OP_BFI) {
++      return nullptr;
++    }
++    auto Bfi = Op->C<IR::IROp_Bfi>();
++    return Bfi->lsb == 0 && Bfi->Width == 16 && IsRAXLoad(Bfi->Dest) ? CurrentIR.GetNode(Bfi->Dest) : nullptr;
++  };
++
++  auto StoresOnlyAX = [&](Ref CodeNode, IROp_Header* IROp) {
++    Ref Load = IntoAX(IROp->Args[0]);
++    if (!Load) {
++      return false;
++    }
++    for (auto It = CurrentIR.at(CodeNode); !(It == CodeBegin);) {
++      --It;
++      auto [Node, Op] = It();
++      if (Node == Load) {
++        return true;
++      }
++      if (Op->Op == OP_STOREREGISTER && (Classify(Node, Op).Write() & FLAG_RAX)) {
++        return false;
++      }
++    }
++    return false;
++  };
++
++  fextl::vector<Ref> UpperHalfReads;
++
+   // Iterate the block in reverse
+   while (true) {
+     auto [CodeNode, IROp] = CodeLast();
+@@ -820,6 +1015,24 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+       // the block backwards, that means we handle the write first.
+       struct FlagInfo Info = Classify(CodeNode, IROp);
+ 
++      if (IROp->Op == OP_BFI && !IROp->Args[0].IsInvalid()) {
++        if (Ref Load = IntoAX(CurrentIR.WrapNode(CodeNode))) {
++          UpperHalfReads.push_back(Load);
++        }
++      } else if (Info.Write() & FLAG_RAX && StoresOnlyAX(CodeNode, IROp)) {
++        Info = FlagInfo::Pack({.Write = FLAG_RAX_LOW, .CanEliminate = true});
++      } else if (Info.Write() & FLAG_RAX && !(FlagsRead & FLAG_RAX_LOW)) {
++        // AX is written again before it's read, so what was put into it last is
++        // not needed.
++        auto Value = CurrentIR.GetOp<IR::IROp_Header>(IROp->Args[0]);
++        if (Value->Op == OP_BFI && Value->C<IR::IROp_Bfi>()->lsb == 0 && Value->C<IR::IROp_Bfi>()->Width == 16) {
++          IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(Value->C<IR::IROp_Bfi>()->Dest));
++        }
++      } else if (IROp->Op == OP_LOADREGISTER && (Info.Read() & FLAG_RAX) &&
++                 std::count(UpperHalfReads.begin(), UpperHalfReads.end(), CodeNode) == CodeNode->GetUses()) {
++        Info = FlagInfo::Pack({.Read = FLAG_RAX_HIGH});
++      }
++
+       if (!Info.Trivial()) {
+         bool Eliminated = false;
+ 
+@@ -1040,6 +1253,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+   // Fold compares into branches now that we're otherwise optimized. This needs
+   // to run after eliminating carries etc and it needs the global flag metadata.
+   // But it only needs to run once, we don't do it in the loop.
++  bool X87Jumps = false;
+   for (auto [Block, _] : CurrentIR.GetBlocks()) {
+     // Grab the jump
+     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+@@ -1051,7 +1265,10 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+       auto Op = ExitOp->CW<IR::IROp_CondJump>();
+       uint32_t FlagsOut = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+ 
+-      if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
++      if (Op->X87Test) {
++        FoldX87Jump(IREmit, CurrentIR, BlockIROp, Op, ExitNode);
++        X87Jumps = true;
++      } else if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
+         FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+       } else if (!Op->FromNZCV) {
+         FoldSelectBranch(IREmit, CurrentIR, BlockIROp, Op, ExitNode);
+@@ -1059,9 +1276,19 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+     }
+   }
+ 
++  fextl::vector<X87Way> X87Ways;
++  if (X87Jumps) {
++    X87Ways = FindX87Ways(CurrentIR, CFG);
++  }
++
++  // Afterwards the CFG has the state of the parity, and no longer the live flags.
+   if (CurrentIR.GetHeader()->ReadsParity) {
+     OptimizeParity(IREmit, CurrentIR, CFG);
+   }
++
++  // The last thing, as it adds blocks. The parity it writes is 0 or 1, right
++  // for a block that takes it for its low bit and for one that doesn't.
++  PlaceX87Results(IREmit, CurrentIR, X87Ways);
+ }
+ 
+ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination() {
+diff --git a/FEXCore/Source/Interface/IR/X87Compare.h b/FEXCore/Source/Interface/IR/X87Compare.h
+new file mode 100644
+index 0000000..c830d18
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/X87Compare.h
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "Interface/IR/IR.h"
++
++#include <FEXCore/Core/CoreState.h>
++
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <optional>
++#include <utility>
++
++// Carafe: an x87 compare whose outcome is jumped on through the status word, as
++// code built for the x87 does it: FCOM, FNSTSW AX, TEST AH,imm, Jcc. One FCMP
++// and one conditional branch do the same. What the four instructions leave
++// behind besides, the condition bits, AX and the flags of the TEST, is rarely
++// read again, and hardly ever on both ways the jump goes: the next compare of a
++// chain makes them anew. So a jump that has X87Test set leaves them to its two
++// ways, and the flag pass puts what is read there into place (X87CompareResult).
++namespace FEXCore::IR::X87Compare {
++// What an FCMP can find. Several of them make a set.
++constexpr uint8_t Less = 1, Equal = 2, Greater = 4, Unordered = 8;
++constexpr uint8_t AnyOutcome = Less | Equal | Greater | Unordered;
++
++// In X87Test, next to the bits of AH tested: AX has the status word, with TOP as
++// it is at the jump.
++constexpr uint8_t StatusInAX = 0x80;
++
++// What X87CompareResult is to put into place.
++constexpr uint32_t ResultConditions = 1; // the condition bits in the context
++constexpr uint32_t ResultAX = 2;         // the status word in AX
++constexpr uint32_t ResultPF = 4;         // PF of the TEST
++constexpr uint32_t ResultNZCV = 8;       // its other flags, CF inverted
++
++struct ConditionOutcomes {
++  uint8_t Outcomes;
++  CondClass Cond;
++};
++
++// The conditions after an FCMP and when they hold.
++constexpr std::array<ConditionOutcomes, 12> Conditions = {{
++  {Equal, CondClass::EQ},
++  {Less | Greater | Unordered, CondClass::NEQ},
++  {Less, CondClass::MI},
++  {Equal | Greater | Unordered, CondClass::PL},
++  {Unordered, CondClass::FU},
++  {Less | Equal | Greater, CondClass::FNU},
++  {Greater | Unordered, CondClass::UGT},
++  {Less | Equal, CondClass::ULE},
++  {Equal | Greater, CondClass::FGE},
++  {Less | Unordered, CondClass::FLU},
++  {Greater, CondClass::FGT},
++  {Less | Equal | Unordered, CondClass::FLEU},
++}};
++
++// A condition that holds for all the outcomes in Wanted and for no other one of
++// those in Possible.
++constexpr std::optional<CondClass> ConditionFor(uint8_t Wanted, uint8_t Possible = AnyOutcome) {
++  for (const auto& [Outcomes, Cond] : Conditions) {
++    if ((Outcomes & Possible) == Wanted) {
++      return Cond;
++    }
++  }
++  return std::nullopt;
++}
++
++constexpr uint8_t OutcomesOf(CondClass Condition) {
++  for (const auto& [Outcomes, Cond] : Conditions) {
++    if (Cond == Condition) {
++      return Outcomes;
++    }
++  }
++  return 0;
++}
++
++// The condition bits of the status word for one outcome.
++constexpr uint16_t StatusOf(uint8_t Outcome) {
++  constexpr uint8_t NZCV[] = {0b1000, 0b0110, 0b0010, 0b0011};
++  return Core::CPUState::X87StatusOfNZCV(NZCV[std::countr_zero(Outcome)]);
++}
++
++// The outcomes for which TEST AH,Test gives a result that isn't zero, and those
++// for which the number of ones in it is odd.
++struct TestOutcomes {
++  uint8_t NotZero;
++  uint8_t Odd;
++};
++
++constexpr TestOutcomes OutcomesOfTest(uint8_t Test) {
++  TestOutcomes Result {};
++  for (uint8_t Outcome = 1; Outcome <= Unordered; Outcome <<= 1) {
++    const uint32_t Bits = (StatusOf(Outcome) >> 8) & Test;
++    Result.NotZero |= Bits ? Outcome : 0;
++    Result.Odd |= std::popcount(Bits) & 1 ? Outcome : 0;
++  }
++  return Result;
++}
++} // namespace FEXCore::IR::X87Compare
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 3efce52..56fbed1 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -280,6 +280,43 @@ struct alignas(64) CPUState {
+     mxcsr = 0x1F80;
+   }
+ 
++  // Carafe: the x87 condition bits are one word among the flags, in one of two
++  // forms, so that a compare stores what it finds and nothing else:
++  // - NZCV as FCMP left it, in its top four bits: less N, equal ZC, greater C
++  //   and unordered CV, so never zero.
++  // - With those four zero, C0, C2 and C3 at their places in the status word.
++  // C1 is bit 16, a byte of its own that can be cleared alone. It is zero after
++  // a compare, as it is in the first form.
++  static constexpr uint32_t X87_STATUS_C0 = 1U << 8;
++  static constexpr uint32_t X87_STATUS_C1 = 1U << 9;
++  static constexpr uint32_t X87_STATUS_C2 = 1U << 10;
++  static constexpr uint32_t X87_STATUS_C3 = 1U << 14;
++  static constexpr uint32_t X87_CONDITIONS_C1 = 1U << 16;
++
++  // The condition bits of the status word, from NZCV after an FCMP, shifted down.
++  static constexpr uint16_t X87StatusOfNZCV(uint32_t Flags) {
++    const bool N = Flags & 8, Z = Flags & 4, V = Flags & 1;
++    return (N || V ? X87_STATUS_C0 : 0) | (V ? X87_STATUS_C2 : 0) | (Z || V ? X87_STATUS_C3 : 0);
++  }
++
++  static constexpr uint16_t X87StatusOfConditions(uint32_t Conditions) {
++    return X87StatusOfNZCV(Conditions >> 28) | (Conditions & (X87_STATUS_C0 | X87_STATUS_C2 | X87_STATUS_C3)) |
++           (Conditions & X87_CONDITIONS_C1 ? X87_STATUS_C1 : 0);
++  }
++
++  uint16_t GetX87StatusWord() const {
++    uint32_t Conditions;
++    memcpy(&Conditions, &flags[X86State::X87FLAG_CONDITIONS_LOC], sizeof(Conditions));
++    return X87StatusOfConditions(Conditions) | (flags[X86State::X87FLAG_TOP_LOC] << 11) | flags[X86State::X87FLAG_IE_LOC];
++  }
++
++  void SetX87StatusWord(uint16_t Status) {
++    const uint32_t Conditions = (Status & (X87_STATUS_C0 | X87_STATUS_C2 | X87_STATUS_C3)) | (Status & X87_STATUS_C1 ? X87_CONDITIONS_C1 : 0);
++    memcpy(&flags[X86State::X87FLAG_CONDITIONS_LOC], &Conditions, sizeof(Conditions));
++    flags[X86State::X87FLAG_TOP_LOC] = (Status >> 11) & 0b111;
++    flags[X86State::X87FLAG_IE_LOC] = Status & 1;
++  }
++
+   // TODO: This should be moved to the frontend.
+   constexpr static uint32_t DEFAULT_USER_CS = 6;
+ 
+@@ -298,6 +335,7 @@ static_assert(offsetof(CPUState, DeferredSignalRefCount) % 8 == 0, "Needs to be
+ static_assert(offsetof(CPUState, L1Pointer) <= 504, "This needs to be <= 504 for ldp");
+ static_assert(offsetof(CPUState, L1Mask) == (offsetof(CPUState, L1Pointer) + 8), "These two variables are paired");
+ static_assert(offsetof(CPUState, pf_raw) <= 252, "pf_raw must be within ldp imm offset range");
++static_assert(offsetof(CPUState, flags[X86State::X87FLAG_CONDITIONS_LOC]) % 4 == 0, "The x87 condition bits are stored as a word");
+ static_assert((offsetof(CPUState, pf_raw) + 4) == offsetof(CPUState, af_raw), "pf_raw and af_raw must be sequential");
+ 
+ // Some CPU architectures have a penalty for alignment of ldp/stp not being 2 * <element_size>.
+@@ -436,6 +474,9 @@ struct JITPointers {
+ 
+   // Copy of process-wide named vector constants data.
+   alignas(16) uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2];
++
++  // Carafe: CPUState::X87StatusOfNZCV for each NZCV.
++  uint16_t X87StatusOfNZCV[16] {};
+ };
+ 
+ // Each guest JIT frame has one of these
+diff --git a/FEXCore/include/FEXCore/Core/X86Enums.h b/FEXCore/include/FEXCore/Core/X86Enums.h
+index 8c3b1c9..d8c8947 100644
+--- a/FEXCore/include/FEXCore/Core/X86Enums.h
++++ b/FEXCore/include/FEXCore/Core/X86Enums.h
+@@ -92,12 +92,10 @@ enum X86RegLocation : uint32_t {
+   X87FLAG_PE_LOC = 37,
+   X87FLAG_SF_LOC = 38,
+   X87FLAG_ES_LOC = 39,
+-  X87FLAG_C0_LOC = 40,
+-  X87FLAG_C1_LOC = 41,
+-  X87FLAG_C2_LOC = 42,
+   X87FLAG_TOP_LOC = 43, // 3 Bits wide
+-  X87FLAG_C3_LOC = 46,
+-  X87FLAG_B_LOC = 47,
++  // Carafe: C0 to C3, 32 bits wide, see CPUState::X87StatusOfConditions.
++  X87FLAG_CONDITIONS_LOC = 44,
++  X87FLAG_C1_LOC = 46, // Part of the above
+ };
+ 
+ // X86 trap number definitions
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
+index b610cac..82f6d9d 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
+@@ -313,12 +313,7 @@ GdbServer::GDBContextDefinition GdbServer::GenerateContextDefinition(const FEX::
+ 
+   GDB.fctrl = state.FCW;
+ 
+-  GDB.fstat = static_cast<uint32_t>(state.flags[FEXCore::X86State::X87FLAG_TOP_LOC]) << 11;
+-  GDB.fstat |= static_cast<uint32_t>(state.flags[FEXCore::X86State::X87FLAG_C0_LOC]) << 8;
+-  GDB.fstat |= static_cast<uint32_t>(state.flags[FEXCore::X86State::X87FLAG_C1_LOC]) << 9;
+-  GDB.fstat |= static_cast<uint32_t>(state.flags[FEXCore::X86State::X87FLAG_C2_LOC]) << 10;
+-  GDB.fstat |= static_cast<uint32_t>(state.flags[FEXCore::X86State::X87FLAG_C3_LOC]) << 14;
+-  GDB.fstat |= static_cast<uint32_t>(state.flags[FEXCore::X86State::X87FLAG_IE_LOC]);
++  GDB.fstat = state.GetX87StatusWord();
+ 
+   __uint128_t XMM_Low[FEXCore::Core::CPUState::NUM_XMMS];
+   __uint128_t YMM_High[FEXCore::Core::CPUState::NUM_XMMS];
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index fa62609..8fe1e27 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -189,12 +189,7 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+     Frame->State.AbridgedFTW = fpstate->ftw;
+ 
+     // Deconstruct FSW
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
++    Frame->State.SetX87StatusWord(fpstate->fsw);
+ 
+     // Copy float registers
+     const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+@@ -266,12 +261,7 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+     Frame->State.AbridgedFTW = FEXCore::FPState::ConvertToAbridgedFTW(fpstate->ftw);
+ 
+     // Deconstruct FSW
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
++    Frame->State.SetX87StatusWord(fpstate->fsw);
+ 
+     // Copy float registers
+     const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+@@ -345,12 +335,7 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
+     Frame->State.AbridgedFTW = FEXCore::FPState::ConvertToAbridgedFTW(fpstate->ftw);
+ 
+     // Deconstruct FSW
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
+-    Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
++    Frame->State.SetX87StatusWord(fpstate->fsw);
+ 
+     // Copy float registers
+     const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+@@ -490,9 +475,7 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
+   fpstate->ftw = Frame->State.AbridgedFTW;
+ 
+   // Reconstruct FSW
+-  fpstate->fsw = (Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+-                 (Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+-                 (Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
++  fpstate->fsw = Frame->State.GetX87StatusWord();
+ 
+   // Copy over signal stack information
+   guest_uctx->uc_stack.ss_flags = GuestStack->ss_flags;
+@@ -613,9 +596,7 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
+   // FCW store default
+   fpstate->fcw = Frame->State.FCW;
+   // Reconstruct FSW
+-  fpstate->fsw = (Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+-                 (Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+-                 (Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
++  fpstate->fsw = Frame->State.GetX87StatusWord();
+   fpstate->ftw = FEXCore::FPState::ConvertFromAbridgedFTW(fpstate->fsw, Frame->State.mm, Frame->State.AbridgedFTW);
+ 
+   // Curiously non-rt signals don't support altstack. So that state doesn't exist here.
+@@ -750,9 +731,7 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState*
+   // FCW store default
+   fpstate->fcw = Frame->State.FCW;
+   // Reconstruct FSW
+-  fpstate->fsw = (Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+-                 (Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+-                 (Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
++  fpstate->fsw = Frame->State.GetX87StatusWord();
+   fpstate->ftw = FEXCore::FPState::ConvertFromAbridgedFTW(fpstate->fsw, Frame->State.mm, Frame->State.AbridgedFTW);
+ 
+   // Copy over signal stack information
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index f325020..d5e28f3 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -445,12 +445,7 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
+     memcpy(State.mm, Context.FltSave.FloatRegisters, sizeof(State.mm));
+ 
+     State.FCW = Context.FltSave.ControlWord;
+-    State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = Context.FltSave.StatusWord & 1;
+-    State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (Context.FltSave.StatusWord >> 8) & 1;
+-    State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (Context.FltSave.StatusWord >> 9) & 1;
+-    State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (Context.FltSave.StatusWord >> 10) & 1;
+-    State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (Context.FltSave.StatusWord >> 14) & 1;
+-    State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (Context.FltSave.StatusWord >> 11) & 0b111;
++    State.SetX87StatusWord(Context.FltSave.StatusWord);
+     State.AbridgedFTW = Context.FltSave.TagWord;
+   }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 1d87dae..645b55f 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -246,12 +246,7 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread, uint64_
+   memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
+ 
+   State.FCW = XSave->ControlWord;
+-  State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (XSave->StatusWord >> 8) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (XSave->StatusWord >> 9) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (XSave->StatusWord >> 10) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
+-  State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
++  State.SetX87StatusWord(XSave->StatusWord);
+   State.AbridgedFTW = XSave->TagWord;
+ 
+   // If any of the debug register state changed then we need to invalidate.
+@@ -350,9 +345,7 @@ void StoreWowContextFromState(FEXCore::Core::InternalThreadState* Thread, WOW64_
+   memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
+ 
+   XSave->ControlWord = State.FCW;
+-  XSave->StatusWord = (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
+-                      (State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
+-                      (State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
++  XSave->StatusWord = State.GetX87StatusWord();
+   XSave->TagWord = State.AbridgedFTW;
+ 
+   Context->FloatSave.ControlWord = XSave->ControlWord;
