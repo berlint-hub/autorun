@@ -360,7 +360,13 @@ With the profiler on, `[THREADS]`, `[SERVER]` and `[PROF]` show where each busy
 thread spends its time. Sites in the runtime's own code (the `native`, `svc`
 and `callers` lines) are named by function from the NRO's `.nro.sym` beside it, a
 long C++ name cut to 36 characters with its offset kept, and stay bare offsets
-(`+0x3e38a0`) without it. DLLs that fail to load are logged (`[NXLDR]`, and
+(`+0x3e38a0`) without it. The sampler pauses the busiest threads every 2 ms to
+see where they are, and Horizon puts a paused thread behind the others of its
+core. So that a sampled thread keeps its part of a core it shares, the sampler
+gives out turns by priority (58 instead of 59, `source/sampled_turns.h`), and a
+thread's `[PROF]` line ends with how often it was `ready without a core`: it
+could have run and had to wait for another thread.
+DLLs that fail to load are logged (`[NXLDR]`, and
 Wine's `err:` lines) even without verbose traces, and so are files a program
 could not open (`[FS]`, with how it asked), the first overlapped socket
 operations (`[ASYNC]`), user APCs (`[APC]`) and x86 faults (`[BOX64]`).
@@ -725,9 +731,10 @@ thread behind it (`gl`, `gdrv`) ran within the frame, and how many faults
 were handed to the program. With the profiler on it adds where the thread
 that presented was sampled within the frame, by module of the game, function
 of the runtime or system call (with the two calls a wait is made from), the
-three it was in most, and the same for the other thread sampled most in the
-frame, the one it may have waited for. Each slow frame has a line of its own,
-`[FRAMES] slow frame`. With the profiler, the server calls of 4 ms or more the
+three it was in most, how many of the samples found it `without a core`, ready
+to run behind another thread, and the same for the other thread that worked in
+most of the frame's samples, the one it may have waited for. Each slow frame
+has a line of its own, `[FRAMES] slow frame`. With the profiler, the server calls of 4 ms or more the
 presenting thread made in the frame follow on a line of their own, the three
 longest: the request, whether the thread served it itself or the server's
 thread did (and why a wait went there), for a select the objects it waited

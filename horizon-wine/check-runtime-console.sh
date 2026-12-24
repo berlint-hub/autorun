@@ -86,6 +86,8 @@ python3 "$root/horizon-wine/tests/check_low_latency.py"
 "$build/refresh_auto"
 python3 "$root/horizon-wine/tests/check_refresh_auto.py"
 python3 "$root/horizon-wine/tests/check_core_affinity.py"
+# The profiler's sampler leaves the threads it pauses their turns (source/sampled_turns.h).
+python3 "$root/horizon-wine/tests/check_sampled_turns.py"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/box64_options.c" -o "$build/box64_options"
 "$build/box64_options"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/fex_options.c" -o "$build/fex_options"

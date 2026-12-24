@@ -271,6 +271,18 @@ static void with_samples( void )
               "gamex86.dll 20 ms, svc0x1c in server_call_unlocked<NtWaitForSingleObject 12 ms (40 samples), "
               "thread 24 in exe 60 ms, svc0x1c<condvarWaitTimeout 20 ms (40 samples), present 0 ms\n" );
     assert( !strstr( line, "thread 12" ) );
+    /* A thread that was ready to run and had no core, and beside one that
+     * waited all the time the one that worked, though it has fewer samples. */
+    for (i = 0; i < 20; i++) sample( i, 4, i < 8 ? FRAME_SAMPLE_NO_CORE : 0, 0x4a0000, 0 );
+    for (i = 20; i < 40; i++) sample( i, 20, 3 | FRAME_SAMPLE_WAITS, 0x1cull << 40, 0 );
+    for (i = 40; i < 58; i++) sample( i, 36, i < 55 ? 0 : 3 | FRAME_SAMPLE_WAITS, i < 55 ? 0x4b0000 : 0x1cull << 40, 0 );
+    frame( 4, 16.7, 0 );
+    prof_count = 58;
+    frame( 4, 40, 0 );
+    prof_count = 0;
+    assert( report() > 0 );
+    contains( "its thread in exe 40 ms (20 samples, 8 of them without a core), "
+              "thread 36 in exe 33 ms, svc0x1c<condvarWaitTimeout 6 ms (18 samples), present 0 ms" );
     /* More samples than are kept: the last of them, at 2 ms each. */
     for (i = 0; i < 200; i++) sample( i, 4, 0, 0x4a0000, 0 );
     frame( 4, 16.7, 0 );

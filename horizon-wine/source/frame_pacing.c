@@ -197,7 +197,7 @@ static int by_time( const void *a, const void *b )
 static int put_samples( char *line, size_t size, const struct frame_cost *cost, unsigned int tid, const char *who )
 {
     struct { char name[96]; unsigned int count; } groups[16], swap;
-    unsigned int count = 0, total = 0, i, j;
+    unsigned int count = 0, total = 0, coreless = 0, i, j;
     unsigned long long per_us;
     int used;
 
@@ -207,8 +207,9 @@ static int put_samples( char *line, size_t size, const struct frame_cost *cost, 
 
         if (cost->sample_tids[i] != tid) continue;
         total++;
-        wine_nx_prof_sample_group( cost->sample_kinds[i], cost->sample_keys[i], cost->sample_chains[i], name,
-                                   sizeof(name) );
+        if (cost->sample_kinds[i] & FRAME_SAMPLE_NO_CORE) coreless++;
+        wine_nx_prof_sample_group( cost->sample_kinds[i] & ~(FRAME_SAMPLE_NO_CORE | FRAME_SAMPLE_WAITS),
+                                   cost->sample_keys[i], cost->sample_chains[i], name, sizeof(name) );
         for (j = 0; j < count && strcmp( groups[j].name, name ); j++) continue;
         if (j == count)
         {
@@ -232,13 +233,17 @@ static int put_samples( char *line, size_t size, const struct frame_cost *cost, 
         used += snprintf( line + used, size - (size_t)used, "%s %s %u ms", i ? "," : "", groups[i].name,
                           (unsigned int)(groups[i].count * per_us / 1000) );
     if (used > 0 && (size_t)used < size)
-        used += snprintf( line + used, size - (size_t)used, " (%s%u samples),",
+        used += snprintf( line + used, size - (size_t)used, " (%s%u samples",
                           cost->samples < FRAME_SAMPLES ? "" : "the last ", total );
+    if (coreless && used > 0 && (size_t)used < size)
+        used += snprintf( line + used, size - (size_t)used, ", %u of them without a core", coreless );
+    if (used > 0 && (size_t)used < size) used += snprintf( line + used, size - (size_t)used, ")," );
     return used;
 }
 
-/* The thread other than the presenting one sampled most in the frame: the
- * one it may have waited for. 0 for none. */
+/* The thread other than the presenting one that worked in most of the frame's
+ * samples: the one it may have waited for. All threads have about as many
+ * samples, and one that waited itself says little. 0 for none. */
 static unsigned int busiest_other( const struct frame_cost *cost )
 {
     unsigned int best = 0, best_count = 0, i, j, count;
@@ -248,7 +253,8 @@ static unsigned int busiest_other( const struct frame_cost *cost )
         unsigned int tid = cost->sample_tids[i];
 
         if (tid == cost->tid || tid == best) continue;
-        for (j = count = 0; j < cost->samples; j++) count += cost->sample_tids[j] == tid;
+        for (j = count = 0; j < cost->samples; j++)
+            if (cost->sample_tids[j] == tid) count += cost->sample_kinds[j] & FRAME_SAMPLE_WAITS ? 1 : FRAME_SAMPLES;
         if (count > best_count)
         {
             best = tid;

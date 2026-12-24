@@ -84,7 +84,8 @@ void horizon_follow_thread_cores(void *teb, unsigned mask) { assert(teb == (void
 '''
 shader_kinds = re.search(r"^enum nx_shader_affinity\s*\{[^}]*\};", source, re.M)
 assert shader_kinds, "the kinds of shader thread"
-globals_ = shader_kinds.group(0) + r'''
+priorities = "\n".join(re.findall(r"^#define NX_PROF_(?:PROGRAM|TURN)_PRIORITY .*", source, re.M))
+globals_ = priorities + "\n" + shader_kinds.group(0) + r'''
 static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int four_cores_enabled;
@@ -141,6 +142,13 @@ int main(void) {
     int previous = calls;
     wine_nx_thread_set_name(4, "dxvk-cs");
     assert(calls == previous);
+    wine_nx_thread_set_name(4, "ordinary-worker");
+    assert(!registry[0].helper && current_mask == 2 && current_priority == 59);
+    /* Named while the profiler's sampler has it ahead of the others of its
+     * core: that priority is not its own, and not the one it gets back. */
+    current_priority = 58;
+    wine_nx_thread_set_name(4, "dxvk-cs");
+    assert(registry[0].helper && current_priority == 63 && registry[0].app_priority == 59);
     wine_nx_thread_set_name(4, "ordinary-worker");
     assert(!registry[0].helper && current_mask == 2 && current_priority == 59);
     wine_nx_thread_set_name(4, "dxvk-cs");
