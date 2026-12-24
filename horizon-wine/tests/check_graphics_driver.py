@@ -77,6 +77,11 @@ wgl = (root / 'dlls/opengl32/unix_wgl.c').read_text()
 vk = wgl[wgl.index('static BOOL initialize_vk_device( TEB *teb, const struct opengl_context *ctx )'):]
 vk = vk[:vk.index('if (!ctx->extensions[GL_EXT_memory_object_fd] )')]
 assert re.search(r'#ifdef __SWITCH__\n(    /\*.*\n|     \*.*\n)*    return FALSE;\n#endif', vk)
+# The page pinned memory is tried with is never given back: Zink lets go of it
+# after ntdll would have given its address out again (Anachronox's Z_Malloc).
+probe = wgl[wgl.index('static BOOL pinned_memory_works( const struct opengl_funcs *funcs )'):]
+probe = probe[:probe.index('\n}\n')]
+assert 'NtAllocateVirtualMemory(' in probe and 'NtFreeVirtualMemory' not in probe
 # The loading screen's first frame is drawn with the program's context, and
 # none is made or destroyed for it: every context of the screen shares the
 # screen's one nvc0 pushbuffer on mesa-switch. (Vampire's freeze on "corrupt or
