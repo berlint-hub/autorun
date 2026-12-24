@@ -7299,6 +7299,7 @@ int main( int argc, char **argv )
         wine_nx_gl_postfx_configure( 0, 0, 0.4f, 0, 0, 0, 0 );
         wine_nx_gl_framegen_configure( 0 );
         wine_nx_framegen_configure( 0 );
+        wine_nx_framegen_blur_configure( 0 );
         wine_nx_scanlines_configure( 0, 0 );
         wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
@@ -7402,6 +7403,7 @@ int main( int argc, char **argv )
                                          launcher_fxaa_presets[settings.fxaa_quality] );
             wine_nx_gl_framegen_configure( settings.gl_framegen );
             wine_nx_framegen_configure( settings.gl_framegen );
+            wine_nx_framegen_blur_configure( settings.motion_blur );
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
             wine_nx_vk_aa_configure( settings.anti_aliasing, launcher_aa_thresholds[settings.anti_aliasing_threshold],
                                      settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,
@@ -7608,11 +7610,13 @@ int main( int argc, char **argv )
               "game's frames, 45 or 40 to 60 Hz in steps of 5, through SaltyNX, while FPSLocker has no target"
               : ", but it goes through FPSLocker's bridge, which fpslocker=0 turns off" );
 #ifdef WINE_NX_MESA_SWITCH
-    log_line( "[INIT] frame generation %s (gl-framegen)%s",
+    log_line( "[INIT] frame generation %s (gl-framegen)%s%s",
               wine_nx_gl_framegen == 2 ? "adaptive" : wine_nx_gl_framegen ? "locked" : "off",
               wine_nx_gl_framegen == 2 ? ": frames made between a game's, OpenGL, Vulkan or Direct3D, while it is "
               "slower than the screen, its own as they come otherwise" : wine_nx_gl_framegen ? ": a frame made "
-              "between each two of a game's, OpenGL, Vulkan or Direct3D, which is held to half the screen's rate" : "" );
+              "between each two of a game's, OpenGL, Vulkan or Direct3D, which is held to half the screen's rate" : "",
+              !wine_nx_gl_framegen || !wine_nx_framegen_blur ? "" : wine_nx_framegen_blur == 2 ?
+              "; motion blur medium (motion-blur)" : "; motion blur light (motion-blur)" );
 #endif
     log_line( "[INIT] yield backoff %s (yield-backoff)%s", wine_nx_yield_backoff ? "on" : "off",
               wine_nx_yield_backoff ? ": after 2 ms of quick Sleep(0) or SwitchToThread, each sleeps 100 us" : "" );

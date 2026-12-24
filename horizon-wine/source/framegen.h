@@ -25,6 +25,12 @@ extern "C" {
 enum { WINE_NX_FRAMEGEN_OFF, WINE_NX_FRAMEGEN_LOCKED, WINE_NX_FRAMEGEN_ADAPTIVE };
 extern int wine_nx_framegen;
 void wine_nx_framegen_configure( int mode );
+/* Motion blur of every picture shown, along the motion the frames are made
+ * from: as if each were looked at for half of a refresh of the screen, or for
+ * all of it. Not with frame generation off; may change at any time. */
+enum { WINE_NX_FRAMEGEN_BLUR_OFF, WINE_NX_FRAMEGEN_BLUR_LIGHT, WINE_NX_FRAMEGEN_BLUR_MEDIUM };
+extern int wine_nx_framegen_blur;
+void wine_nx_framegen_blur_configure( int strength );
 
 /* The most images a program's swapchain gets. */
 #define WINE_NX_FRAMEGEN_IMAGES 8

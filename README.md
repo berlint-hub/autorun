@@ -330,6 +330,14 @@ until you turn it on:
   and makes one between each two. It is the most even picture, for a game that
   can always do 30.
 
+**Motion blur** (Off, Light or Medium; off until you turn it on) blurs what moves
+along its motion, as a camera does, in the game's own frames and the made ones
+alike, and so hides uneven steps. Light is as if each picture were taken over
+half of a refresh of the screen, Medium over all of it. What stays where it is on
+the screen stays sharp: text, the speedometer, the car you follow or your weapon.
+It costs the GPU a little for each picture, works only with this frame
+generation, not with LSFG-VK, and the settings menu changes it at once.
+
 The picture is up to one of the game's frames later while frames are made, and
 the GPU works more: at 1280x720 one to two milliseconds for each of the game's
 frames and about half a one for each picture, and at 960x540 half as much for a

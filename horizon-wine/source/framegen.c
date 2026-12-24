@@ -95,13 +95,15 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 #define FG_BEHIND     6         /* so many of them at most since that of a frame just handed over: a driver's thread is behind */
 #define FG_COUNTED    64        /* frames, and there are too few beginnings after theirs if none has fewer than two */
 #define FG_EVEN       0.12      /* two frames are whole refreshes apart, give or take this part */
+#define FG_SMEAR      0.04f     /* motion blur: a picture is smeared by at most this part of its width */
+#define FG_KNOWN      6         /* frames looked at before what keeps its place on the screen is told apart */
 #define FG_LATELY     48        /* frames the log has the times of, */
 #define FG_LINE       24        /* on a line, which has a thousand characters at most */
 
 enum
 {
     PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_CHESS,
-    PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_COPY, PASS_CHECK, PASSES
+    PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_STREAK, PASS_BLUR, PASS_COPY, PASS_CHECK, PASSES
 };
 
 /* The shaders, and how many rows each of their groups does (8 columns all;
@@ -111,7 +113,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
 {
     FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8), FG_PASS(patch, 4),
     FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(chess, 1), FG_PASS(judge, 4), FG_PASS(pace, 1), FG_PASS(dense, 4),
-    FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
+    FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(streak, 8), FG_PASS(blur, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
 };
 
 #define FG_SAMPLED    8         /* bindings 0 to 7 of a pass's set are pictures it reads, */
@@ -124,7 +126,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
  * level a patch, a slope and a chess both ways, the judge, the pace, and a
  * field both ways. Chess goes in rounds, all with the one set. */
 #define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2)
-#define FG_JOB_SETS   4
+#define FG_JOB_SETS   6
 #define FG_ROUNDS(l)  ((l) == 1 ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
 #define FG_STAMPS     5         /* of the GPU's clock in the work for a frame, and for a picture */
 
@@ -224,7 +226,10 @@ struct frame
     double at;                      /* when it was handed over, */
     double stamp;                   /* and its moment */
     int64_t begun;                  /* the beginning it is from, by the count of them */
-    int motion;                     /* how it differs from the one before is worked out */
+    int motion;                     /* how it differs from the one before is worked out, */
+    int pair;                       /* and frames can be made between the two; */
+    int known;                      /* what keeps its place on the screen is told apart in it */
+    double apart;                   /* from the moment of the one before to its own, once it is ready */
     int ready;                      /* the GPU is done with it, */
     int cut;                        /* and found another scene in it */
 };
@@ -254,7 +259,7 @@ struct job
 struct stats
 {
     double since;
-    unsigned int frames, refreshes, made, own, held, cuts, late, skipped, checks, works, pictures, pictures_made;
+    unsigned int frames, refreshes, made, own, held, cuts, late, skipped, checks, works, pictures, pictures_made, pictures_blurred;
     unsigned int busy, let_go, hurried;     /* had to wait for the screen's image; refreshes without; the clock moved on */
     unsigned int switched;                  /* from making frames to the program's own, or back */
     float unlike, alike;                    /* how unlike the frames before the cuts were, added up, and the others at most */
@@ -292,6 +297,8 @@ struct wine_nx_framegen
     uint64_t numbers, turns;
     unsigned int steps;             /* the refreshes a frame takes, for a program that keeps to whole ones */
     int making;
+    int looking;                    /* frames are looked at and searched: to make others, or for motion blur alone */
+    double ready_stamp;             /* the moment of the latest frame that was ready */
     double vsync, period;           /* the screen's */
     double turn, turn_phase;        /* when the program's next frame may go on */
     double hooked;                  /* when Direct3D's present or OpenGL's swap last asked for it */
@@ -348,7 +355,8 @@ struct wine_nx_framegen
     struct image grow[FG_LEVELS + 1][2][2];     /* as it was taken over, and as its neighbours have it */
     struct image motion, shares;    /* what choose.comp leaves to mix.comp */
     struct image made, between;     /* a frame made, before it is scaled; between the two scalers */
-    VkImageView made_linear;
+    struct image streak, blurred;   /* motion blur: how far each place goes; and the picture, before it is scaled */
+    VkImageView made_linear, blurred_linear;
 
     VkCommandPool work_pool, job_pool;
     VkDescriptorPool set_pool;
@@ -367,6 +375,7 @@ struct wine_nx_framegen
 };
 
 int wine_nx_framegen;
+int wine_nx_framegen_blur;
 
 /* The swapchains there are. Taken before any one's lock, never after. */
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -782,7 +791,8 @@ static VkResult make_images( struct wine_nx_framegen *fg )
         (res = own_make( fg, &fg->arena, &fg->marks[0], byte, w, h )) ||
         (res = own_make( fg, &fg->arena, &fg->marks[1], byte, w, h )) ||
         (res = own_make( fg, &fg->arena, &fg->motion, half, across, down )) ||
-        (res = own_make( fg, &fg->arena, &fg->shares, byte, across, down )))
+        (res = own_make( fg, &fg->arena, &fg->shares, byte, across, down )) ||
+        (res = own_make( fg, &fg->arena, &fg->streak, half, across, down )))
         return res;
     for (l = 1; l <= FG_LEVELS; l++)
         for (k = 0; k < 2; k++)
@@ -804,9 +814,15 @@ static VkResult make_images( struct wine_nx_framegen *fg )
     if (!fg->same_size && info->scale_size[1] &&
         (res = own_make( fg, &fg->arena, &fg->between, byte, info->screen.width, info->screen.height )))
         return res;
+    if (!fg->same_size &&
+        (res = image_make( fg, &fg->arena, &fg->blurred, byte, byte, width, height,
+                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1 )))
+        return res;
     if ((res = arena_fill( fg, &fg->arena ))) return res;
     if (info->scale_linear && !fg->same_size &&
-        (res = view_make( fg, fg->made.image, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_USAGE_SAMPLED_BIT, &fg->made_linear )))
+        ((res = view_make( fg, fg->made.image, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_USAGE_SAMPLED_BIT, &fg->made_linear )) ||
+         (res = view_make( fg, fg->blurred.image, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_USAGE_SAMPLED_BIT, &fg->blurred_linear ))))
         return res;
     return VK_SUCCESS;
 }
@@ -1201,7 +1217,7 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
     const float rate = 1.0f / (fg->seen + 1);
     struct { float size[2], frame[2], scale, rate; } marks =
         { { one[0], one[1] }, { width, height }, fg->scale_down, rate > 1.0f / 16 ? rate : 1.0f / 16 };
-    struct { float size[2], enough; } overlay = { { one[0], one[1] }, fg->seen >= 6 };
+    struct { float size[2], enough; } overlay = { { one[0], one[1] }, fg->seen >= FG_KNOWN };
     struct { float size[2], frame[2]; } crowd = { { (width + 7) / 8, (height + 7) / 8 }, { width, height } };
     struct { float size[2]; } finest = { { one[0], one[1] } };
     struct { float size[2], from[2]; } level;
@@ -1667,7 +1683,7 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
 {
     const struct funcs *vk = &fg->device->vk;
     double at = wine_nx_framegen_now(), stamp, apart, turn = 0.0, begun, before;
-    int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ), making, motion, switched = 0;
+    int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ), making, looking, motion, known, switched = 0;
     struct timing timing = { .pace = 1.0f };
     double interval, period;
     struct slot *slot;
@@ -1695,13 +1711,20 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     if (mode == WINE_NX_FRAMEGEN_OFF) making = 0;
     if (making != fg->making)
     {
-        /* From here on the search has what it needs of each frame, or does
-         * without: what it kept is from another time. */
         fg->making = making;
-        fg->seen = 0;
         fg->pace.running = 0;
         fg->stats.switched++;
         switched = 1;
+    }
+    /* Motion blur goes on where the program is as fast as the screen: the
+     * picture would change its looks at each switch. */
+    looking = making || (mode != WINE_NX_FRAMEGEN_OFF && __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED ));
+    if (looking != fg->looking)
+    {
+        /* From here on the search has what it needs of each frame, or does
+         * without: what it kept is from another time. */
+        fg->looking = looking;
+        fg->seen = 0;
     }
     interval = fg->pace.interval;
     period = fg->period;
@@ -1712,7 +1735,8 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
         framegen_ahead_forget( &fg->ahead );
     }
     fg->steps = framegen_pace_steps( &fg->pace, fg->period, held_to( fg ) );
-    motion = making && fg->seen;
+    motion = looking && fg->seen;
+    known = fg->seen >= FG_KNOWN;
     apart = stamp - fg->last_stamp;
     if (motion && fg->have_motion && fg->last_apart > 0.0)
     {
@@ -1728,7 +1752,7 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
         trace( "[FRAMEGEN] %s: %.1f ms a frame, %.2f ms a refresh", making ? "frames are made" : "the program's frames as they come",
                interval, period );
 
-    res = record_work( fg, slot, making, motion, &timing );
+    res = record_work( fg, slot, looking, motion, &timing );
     if (!res) res = vk->ResetFences( fg->device->info.device, 1, &slot->fence );
     if (!res) res = submit_waiting( fg, queue, wait_count, waits, slot->work, slot->fence );
     if (res)
@@ -1742,7 +1766,7 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     fg->last_stamp = stamp;
     fg->last_apart = motion ? apart : 0.0;
     fg->have_motion = motion;
-    if (making) fg->seen++;
+    if (looking) fg->seen++;
 
     pthread_mutex_lock( &fg->lock );
     slot->state = SLOT_QUEUED;
@@ -1755,6 +1779,8 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     frame->stamp = stamp;
     frame->begun = begun_by( fg, frame->number, at );
     frame->motion = motion;
+    frame->pair = motion && !switched;
+    frame->known = known;
     begun = begun_at( fg, frame->begun );
     before = begun_at( fg, frame->begun - 1 );
     if (fg->stats.frames++) spread_add( fg->stats.gaps, at - fg->last_at );
@@ -1871,6 +1897,8 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
             fg->stats.told += told;
         }
         if (fg->making) place_frame( fg, frame, told, told ? counts.further : 0.0 );
+        frame->apart = frame->stamp - fg->ready_stamp;
+        fg->ready_stamp = frame->stamp;
         if (slot->timed) fg->stats.works += stamps_read( fg, FG_STAMPS * frame->slot, fg->stats.work );
     }
     return i;
@@ -1883,7 +1911,22 @@ struct choice
     uint64_t number;
     double t;                       /* 0: the earlier one itself */
     double moment;                  /* of the program's world */
+    float smear;                    /* the part of the way between two frames it is looked at for, 0 without motion blur */
+    int next;                       /* the slot of the frame after one shown as it is, if it was searched; or -1 */
 };
+
+/* Under fg->lock: motion blur of a picture made between frame and the one
+ * before it, or of frame itself. As if the screen's own refresh were the time
+ * it is looked at, or half of it: how fast the program is makes no difference
+ * then, nor whether the picture is made or not. */
+static float smear( const struct wine_nx_framegen *fg, const struct frame *frame, double apart )
+{
+    const int blur = __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED );
+    const double part = 0.5 * blur * fg->period;
+
+    if (!blur || !fg->looking || !frame->motion || frame->cut || !frame->known || apart < 1.0) return 0.0f;
+    return (float)(part < apart ? part / apart : 1.0);
+}
 
 /* Under fg->lock: what the refresh at vsync shows; 0 when that is what is on
  * the screen already, or nothing yet. */
@@ -1906,7 +1949,7 @@ static int choose( struct wine_nx_framegen *fg, double vsync, struct choice *cho
         }
         /* A program may keep to whole refreshes and its world not. */
         i = framegen_pace_pick( stamps, ready, moment, adaptive() && fg->evenly < FRAMEGEN_PACE_SETTLED ? 0 : fg->steps, &t );
-        if (t > 0.0 && (!fg->frames[i + 1].motion || fg->frames[i + 1].cut))
+        if (t > 0.0 && (!fg->frames[i + 1].pair || fg->frames[i + 1].cut))
         {
             /* Nothing to make it from: the nearer one. */
             if (t >= 0.5) i++;
@@ -1941,6 +1984,9 @@ static int choose( struct wine_nx_framegen *fg, double vsync, struct choice *cho
     choice->number = fg->frames[0].number;
     choice->t = t;
     choice->moment = fg->frames[0].stamp + (t > 0.0 ? t * (fg->frames[1].stamp - fg->frames[0].stamp) : 0.0);
+    choice->smear = t > 0.0 ? smear( fg, &fg->frames[1], fg->frames[1].stamp - fg->frames[0].stamp ) :
+                              smear( fg, &fg->frames[0], fg->frames[0].apart );
+    choice->next = !(t > 0.0) && i + 1 < ready && fg->frames[1].pair && !fg->frames[1].cut ? (int)fg->frames[1].slot : -1;
     if (choice->number < fg->shown || (choice->number == fg->shown && t <= fg->shown_t))
     {
         fg->stats.held++;
@@ -2028,6 +2074,8 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
         { { 1.0f / width, 1.0f / height }, { (float)across / width, (float)down / height }, { across, down },
           { open[0], open[1] }, { back[0] + 0.5f * open[0], back[1] + 0.5f * open[1] }, { width, height },
           (float)choice->t, (float)choice->t - 0.5f };
+    struct { float size[2], share, most, made; } streak = { { across, down }, choice->smear, FG_SMEAR * width, choice->t > 0.0 };
+    struct { float px[2]; int32_t frame[2]; } blur = { { 1.0f / width, 1.0f / height }, { width, height } };
     struct { float size[2]; } copy = { { width, height } }, check = { { width / 8, height / 8 } };
     VkImageView plain = earlier->picture.view, light = earlier->linear;
     const int label = fg->label_across != 0;
@@ -2039,7 +2087,7 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
     VkResult res;
 
     job->checked = choice->t > 0.0 && wine_nx_framegen_now() - fg->checked_at > FG_CHECK;
-    direct = fg->same_size && choice->t > 0.0 && !job->checked;
+    direct = fg->same_size && choice->t > 0.0 && !job->checked && !(choice->smear > 0.0f);
     if ((res = begin( fg, job->cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ))) return res;
     /* What the program's queue wrote is seen here (its fence has said that it
      * is there), and the picture made last has been read. */
@@ -2081,6 +2129,28 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
         }
     }
     else for (i = 1; i < 3; i++) stamp( fg, job->cmd, query + i );
+    if (choice->smear > 0.0f)
+    {
+        /* One of the program's own has a next one, whose field from here on
+         * says more; or none yet, and how it came to here is all there is. */
+        const int made = choice->t > 0.0;
+        const VkImageView on = made ? later->field[0].view : choice->next < 0 ? later->field[1].view :
+                               fg->slots[choice->next].field[0].view;
+
+        pass = (struct pass){ .which = PASS_STREAK, .stored = { fg->streak.view },
+                              .sampled = { fg->motion.view, on, later->field[1].view, later->overlay.view, later->crowd.view },
+                              .width = across, .height = down, PUSH(streak) };
+        run( fg, job->cmd, &job->sets[4], &pass );
+        pass_barrier( fg, job->cmd );
+        pass = (struct pass){ .which = PASS_BLUR, .sampled = { plain, fg->streak.view },
+                              .stored = { fg->same_size ? fg->screen_view[image] : fg->blurred.view },
+                              .width = width, .height = height, PUSH(blur) };
+        run( fg, job->cmd, &job->sets[5], &pass );
+        if (!fg->same_size) pass_barrier( fg, job->cmd );
+        plain = fg->blurred.view;
+        light = fg->blurred_linear;
+        direct = fg->same_size;
+    }
     stamp( fg, job->cmd, query + 3 );
     if (fg->same_size && !direct)
     {
@@ -2205,6 +2275,7 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
         for (i = 0; i < FG_STAMPS - 1; i++) fg->stats.picture[i] += picture[i];
         fg->stats.pictures++;
         fg->stats.pictures_made += choice.t > 0.0;
+        fg->stats.pictures_blurred += choice.smear > 0.0f;
     }
     if (job->checked)
     {
@@ -2474,6 +2545,7 @@ void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
     vk->DestroyDescriptorSetLayout( device, fg->scale_set_layout, NULL );
     vk->DestroySampler( device, fg->scale_sampler, NULL );
     vk->DestroyImageView( device, fg->made_linear, NULL );
+    vk->DestroyImageView( device, fg->blurred_linear, NULL );
     arena_free( fg, &fg->arena );
     for (i = 0; i < fg->slot_count; i++)
     {
@@ -2494,6 +2566,12 @@ void wine_nx_framegen_configure( int mode )
 {
     __atomic_store_n( &wine_nx_framegen, mode == WINE_NX_FRAMEGEN_LOCKED || mode == WINE_NX_FRAMEGEN_ADAPTIVE ?
                       mode : WINE_NX_FRAMEGEN_OFF, __ATOMIC_RELAXED );
+}
+
+void wine_nx_framegen_blur_configure( int strength )
+{
+    __atomic_store_n( &wine_nx_framegen_blur, strength < 0 || strength > WINE_NX_FRAMEGEN_BLUR_MEDIUM ? 0 : strength,
+                      __ATOMIC_RELAXED );
 }
 
 int wine_nx_framegen_active( void )
@@ -2635,6 +2713,9 @@ int wine_nx_framegen_report( char *line, size_t size )
              stats.seen ? 100.0 * stats.again / stats.seen : 0.0,
              stats.pictures ? (picture[0] + picture[1] + picture[2] + picture[3]) / stats.pictures : 0.0,
              picture[0] * making_one, picture[1] * making_one, stats.pictures ? picture[3] / stats.pictures : 0.0 );
+    if (stats.pictures_blurred)
+        add( line, size, &used, ", %.2f of motion blur in %u%% of them", picture[2] / stats.pictures_blurred,
+             100 * stats.pictures_blurred / stats.pictures );
     if (stats.checks && pixels)
     {
         each = 3.0 * pixels * stats.checks;

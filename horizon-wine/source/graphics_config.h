@@ -26,6 +26,9 @@ void wine_nx_scanlines_configure(int strength, int coarse);
 void wine_nx_gl_framegen_configure(int mode);
 extern int wine_nx_gl_framegen;
 void wine_nx_framegen_configure(int mode);
+/* Motion blur of its pictures: 0 off, 1 light, 2 medium. Read at each. */
+void wine_nx_framegen_blur_configure(int strength);
+extern int wine_nx_framegen_blur;
 /* Whether a program's frames go through it now, and how many a second it
  * showed lately, those it made among them. */
 int wine_nx_framegen_active(void);

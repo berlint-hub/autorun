@@ -1,0 +1,37 @@
+/* How far each place of a picture goes while it is looked at, for blur.comp: half of that, to either side. What keeps its
+ * place on the screen (a speedometer, text) has none, nor has what fits no motion, which would be smeared any way at all. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D motion;       /* a made picture's: choose.comp's */
+layout(binding = 1) uniform sampler2D field_a;      /* the search's, of the pair it is made from; or, for one of the program's own, */
+layout(binding = 2) uniform sampler2D field_b;      /* from it to the next, if that is there, and back from it to the one before */
+layout(binding = 3) uniform sampler2D overlay;
+layout(binding = 4) uniform sampler2D crowd;
+layout(binding = 8, rgba16f) uniform writeonly image2D streak;
+PARAMS { vec2 size; float share; float most; float made; }; /* the part of the way between frames; pixels a picture is smeared by at most */
+/* what one of the two frames does not show, the other mostly does */
+vec2 motion_at(ivec2 p)
+{
+    if (made > 0.5) return texelFetch(motion, p, 0).rg;
+    vec4 a = texelFetch(field_a, p, 0), b = texelFetch(field_b, p, 0); return a.b < b.b ? a.rg : -b.rg;
+}
+float fit(ivec2 p) { return 1.0 - smoothstep(0.4, 0.7, min(texelFetch(field_a, p, 0).b, texelFetch(field_b, p, 0).b)); }
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    vec2 uv = (vec2(at) + 0.5) / size, v = 0.5 * share * motion_at(at), on = vec2(0.0); float marks = 0.0;
+    /* The overlay has four texels here. Those round them count too, 36 in all: letters reach a little further than their
+     * marks. One or two alone are a wall's that happened to look the same twice, a crosshair's dot is more. */
+    for (int i = 0; i < 9; i++) { vec2 o = textureLod(overlay, uv + vec2(i % 3 - 1, i / 3 - 1) / size, 0.0).rb; on = max(on, o); marks += 4.0 * o.x; }
+    /* Where nothing fits it is what goes by round there that is looked through: a sharp spot would stand out. */
+    float fits = fit(at);
+    if (fits < 1.0)
+    {
+        vec3 sum = vec3(motion_at(at) * fits, fits);
+        for (int i = 0; i < 8; i++) { ivec2 q = clamp(at + ivec2(round((2.8 + 3.2 * float(i & 1)) * vec2(cos(0.785398 * float(i)), sin(0.785398 * float(i))))), ivec2(0), ivec2(size) - 1); float w = 0.5 * fit(q); sum += w * vec3(motion_at(q), 1.0); }
+        v = 0.5 * share * sum.xy / max(sum.z, 1.0);
+    }
+    float far = length(v), still = max(smoothstep(0.2, 0.45, on.x) * smoothstep(2.5, 5.0, marks), on.y * smoothstep(0.05, 0.12, textureLod(crowd, uv, 0.0).r));
+    v *= min(1.0, 0.5 * most / max(far, 1e-3)) * (1.0 - still);
+    imageStore(streak, at, vec4(v, 0.0, 0.0));
+}

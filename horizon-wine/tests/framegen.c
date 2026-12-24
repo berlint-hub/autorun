@@ -1666,15 +1666,141 @@ static VkSemaphore draw_over( void *context, VkQueue to, uint32_t image, VkSemap
     return over.drawn[image];
 }
 
+/* How far, in 255ths, a picture is from the scene at shift as it goes by over
+ * so many pixels, the text left out; and how rough both are along the way. */
+static double blur_apart( const unsigned char *pixels, double shift, double over, double *rough, double *should )
+{
+    enum { PARTS = 16 };
+    double sum = 0.0, was = 0.0, ought = 0.0;
+    float before[2] = { 0 };
+    unsigned int x, y, i, count = 0;
+
+    *rough = *should = 0.0;
+    for (y = EDGE; y < HUD_Y - 12; y++)
+        for (x = EDGE; x < WIDTH - EDGE; x++)
+        {
+            float light = 0.0f, is = pixels[4 * (y * WIDTH + x) + 1];
+
+            for (i = 0; i < PARTS; i++)
+            {
+                const double at = shift + x + over * ((i + 0.5) / PARTS - 0.5);
+                const int whole = (int)floor( at );
+                const float *a = scenes[0][y][whole % SCENE_WIDTH], *b = scenes[0][y][(whole + 1) % SCENE_WIDTH];
+                const float c = a[1] + (b[1] - a[1]) * (float)(at - whole);
+
+                light += c * c / PARTS;
+            }
+            light = 255.0f * sqrtf( light );
+            sum += (is - light) * (is - light);
+            if (x > EDGE)
+            {
+                was += (is - before[0]) * (is - before[0]);
+                ought += (light - before[1]) * (light - before[1]);
+            }
+            before[0] = is;
+            before[1] = light;
+            count++;
+        }
+    *rough = sqrt( was / count );
+    *should = sqrt( ought / count );
+    return sqrt( sum / count );
+}
+
+/* Motion blur over the pictures of one run: each is the scene as it goes by for
+ * so much of a refresh, the made ones and the program's own alike; the text over
+ * it keeps its edges. Medium's is as long as the scene goes on in a refresh. */
+static void blurred( struct wine_nx_framegen *fg, struct program *p, const char *name, struct run *how, int blur, double refresh )
+{
+    double before, at, rough, should, letters, beside, apart, worst = 0.0, text = 0.0, least = 1e9, most = 0.0, ought = 0.0;
+    unsigned int i, count = 0;
+    struct stats stats;
+
+    wine_nx_framegen_blur_configure( blur );
+    CHECK( program_run( p, fg, how, 10 ) );
+    show_report();
+    before = how->shift - 8.0 * how->speed;
+    record_shots( 1 );
+    CHECK( program_run( p, fg, how, 24 ) );
+    record_shots( 0 );
+    stats = stats_of( fg );
+    show_report();
+    for (i = 0; i < screen.shot_count; i++)
+    {
+        const unsigned char *pixels = screen.shots[i].pixels;
+
+        if (!screen.shots[i].fresh) continue;
+        before = at = scene_where( pixels, screen.width, 0, count ? before - 8.0 : before, before + 9.0 * how->speed, NULL );
+        apart = blur_apart( pixels, at, 0.5 * blur * refresh, &rough, &should );
+        hud_apart( pixels, 0, at, &letters, &beside );
+        if (verbose > 1) printf( "        shot %3u: at %7.2f, %5.2f off, %5.2f rough of %5.2f, the letters %.1f off\n",
+                                 i, at, apart, rough, should, letters );
+        if (apart > worst) worst = apart;
+        if (letters > text) text = letters;
+        if (rough < least) least = rough;
+        if (rough > most) most = rough;
+        ought += should;
+        count++;
+    }
+    ought /= count ? count : 1;
+    expect( count > 20, "%s: %u pictures looked at", name, count );
+    expect( worst < 9.0, "%s: each is the scene over %.1f pixels, %.1f of 255 off at most", name, 0.5 * blur * refresh, worst );
+    expect( least > 0.75 * ought && most < 1.3 * ought, "%s: as rough as that, %.1f to %.1f of %.1f", name, least, most, ought );
+    expect( text < 6.0, "%s: the letters are as sharp as ever, %.1f off at most", name, text );
+    expect( blur ? stats.pictures_blurred + 2 >= stats.pictures && stats.picture[2] > 0.0 : !stats.pictures_blurred,
+            "%s: %u of %u pictures blurred", name, stats.pictures_blurred, stats.pictures );
+}
+
+static void test_blur( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct run how = { .speed = 12.0, .turns = 1 };
+    struct stats stats;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    hud = 0;
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    CHECK( program_run( &p, fg, &how, 12 ) );
+    show_report();
+    /* as the program runs, on and off */
+    blurred( fg, &p, "medium", &how, WINE_NX_FRAMEGEN_BLUR_MEDIUM, 6.0 );
+    blurred( fg, &p, "off", &how, WINE_NX_FRAMEGEN_BLUR_OFF, 6.0 );
+    blurred( fg, &p, "light", &how, WINE_NX_FRAMEGEN_BLUR_LIGHT, 6.0 );
+    /* no frame is made at the screen's rate, and the blur is the same */
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_ADAPTIVE );
+    how.speed = 6.0;
+    blurred( fg, &p, "fast", &how, WINE_NX_FRAMEGEN_BLUR_MEDIUM, 6.0 );
+    stats = stats_of( fg );
+    expect( !stats.made, "%u made at the screen's rate", stats.made );
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    CHECK( program_run( &p, fg, &how, 8 ) );
+    show_report();
+    CHECK( program_run( &p, fg, &how, 8 ) );
+    stats = stats_of( fg );
+    expect( !stats.pictures_blurred && !stats.works, "nothing is searched or blurred without frame generation" );
+    wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_OFF );
+    hud = -1;
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
 /* A screen twice as large, the picture through win32u's scalers, and something
- * drawn over: 0 FSR, 1 the plain one. */
-static void scaled( int plain )
+ * drawn over: 0 FSR, 1 the plain one. With motion blur too. */
+static void scaled( int plain, int blur )
 {
     struct wine_nx_framegen_device *dev;
     struct wine_nx_framegen_info info;
     struct wine_nx_framegen *fg;
     struct program p;
     struct steps steps;
+    struct stats stats;
     struct run how = { .speed = 8.0, .turns = 1 };
     unsigned int i, white = 0, fresh = 0;
     void *mapped;
@@ -1721,12 +1847,14 @@ static void scaled( int plain )
         info.scale_code[1] = rcas_comp_spv;
         info.scale_size[1] = sizeof(rcas_comp_spv);
     }
+    wine_nx_framegen_blur_configure( blur );
     fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
     CHECK( program_run( &p, fg, &how, 16 ) );
     show_report();
     record_shots( 1 );
     CHECK( program_run( &p, fg, &how, 20 ) );
     record_shots( 0 );
+    stats = stats_of( fg );
     show_report();
     if (plain)
         /* The program drew blue where this one has red. */
@@ -1753,7 +1881,9 @@ static void scaled( int plain )
     expect( steps.count > 30 && fabs( steps.mean - 4.0 ) < 0.3, "the scene moves %.2f a refresh, half of the 8 a frame",
             steps.mean );
     expect( steps.off < 18.0, "%.0f%% of the refreshes are off that", steps.off );
-    expect( steps.apart < 14.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    expect( steps.apart < (blur ? 24.0 : 14.0), "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    expect( blur ? stats.pictures_blurred + 2 >= stats.pictures : !stats.pictures_blurred, "%u of %u blurred",
+            stats.pictures_blurred, stats.pictures );
     expect( fresh && white == fresh, "what goes over them is in %u of %u", white, fresh );
     wine_nx_framegen_destroy( fg );
     pthread_mutex_lock( &queue_lock );
@@ -1771,9 +1901,11 @@ static void scaled( int plain )
     screen_close();
 }
 
-static void test_scaled_fsr( void ) { scaled( 0 ); }
+static void test_scaled_fsr( void ) { scaled( 0, 0 ); }
+static void test_blur_fsr( void ) { scaled( 0, WINE_NX_FRAMEGEN_BLUR_MEDIUM ); wine_nx_framegen_blur_configure( 0 ); }
 #ifdef HAVE_BLIT
-static void test_scaled_plain( void ) { scaled( 1 ); }
+static void test_scaled_plain( void ) { scaled( 1, 0 ); }
+static void test_blur_plain( void ) { scaled( 1, WINE_NX_FRAMEGEN_BLUR_LIGHT ); wine_nx_framegen_blur_configure( 0 ); }
 #endif
 
 struct waiter { struct wine_nx_framegen *fg; VkSemaphore semaphore; VkResult res; double took; };
@@ -2072,8 +2204,9 @@ int main( int argc, char **argv )
         { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
         { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
         { "late", test_late }, { "load", test_load }, { "fsr", test_scaled_fsr },
+        { "blur", test_blur }, { "blurfsr", test_blur_fsr },
 #ifdef HAVE_BLIT
-        { "plain", test_scaled_plain },
+        { "plain", test_scaled_plain }, { "blurplain", test_blur_plain },
 #endif
         { "end", test_end },
     };

@@ -576,6 +576,18 @@ static void test_settings( const char *dir )
     assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "gl-framegen=1\n" ) );
     launcher_settings_read( &kv, &back );
     assert( back.gl_framegen == 1 );
+    /* Motion blur: by name, off without a line. */
+    assert( settings.motion_blur == 0 && !strstr( kv.text, "motion-blur" ) );
+    settings.motion_blur = 2;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "motion-blur=medium\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.motion_blur == 2 );
+    load_text( &kv, "motion-blur=light\n" );
+    launcher_settings_read( &kv, &back );
+    assert( back.motion_blur == 1 );
+    settings.motion_blur = 3;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.motion_blur = 0;
     /* Scanlines, their spacing kept while they are off. */
     load_text( &kv, "scanlines=strong\nscanline-spacing=coarse\n" );
     launcher_settings_read( &kv, &settings );

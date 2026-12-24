@@ -519,6 +519,15 @@ def build_menu(horizon_wine: Path) -> str:
         unset="0",
     )
     emit_setting(
+        lines, "motion-blur", "program", "motion-blur", "now", 0, "-", "-",
+        "Motion blur",
+        "With Frame generation on: blurs what moves along its motion, as a camera does, and so hides uneven steps. "
+        "What stays where it is on the screen stays sharp: text, the speedometer, your car or weapon. Takes effect "
+        "immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium")],
+        unset="off",
+    )
+    emit_setting(
         lines, "upscaling", "program", "upscaling", "restart", 0, "-", "-",
         "Upscaling",
         "Scales lower game resolutions to the Switch screen using bilinear filtering, AMD FSR 1.0, or integer scaling.",
