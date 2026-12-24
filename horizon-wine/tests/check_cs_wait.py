@@ -9,12 +9,19 @@ horizon_cs_wait.h) finds such a wait's entry on the waiter's stack, sleeps
 in slices of 50 ms, returns as a spurious wake once the flag was given, and
 says a [CSWAIT] line, as it does for a section's wait that timed out.
 
+Where the alert went: Prey lost five seconds that way at every start, and so
+did DiRT. The program's wait goes through the CPU module, which may wait for
+a lock of its own on the way; a thread has one alert, and that wait took it.
+The waker had taken the entry out of the table by then, so a wait whose entry
+is out when it begins ends at once, whatever its time is.
+
 On the host (tests/cs_wait.c): the header alone on a 32-bit and a 64-bit
 guest's memory, then Wine's own critical sections and RtlWaitOnAddress
 (dlls/ntdll/sync.c) over the unix side's alerts cut from the tree, an alert
 or a wake lost on purpose: taken at once with the look, after Wine's 5 s and
 its ERR without it, nothing said when nothing is lost, four threads through
-lost alerts. The runtime's switch and line are checked in its source. Then
+lost alerts; and an alert taken by the CPU module's wait on the way, for a
+section, for an address with no time limit, and in a crowd. The runtime's switch and line are checked in its source. Then
 each of the mutants must fail."""
 from pathlib import Path
 import os
@@ -69,6 +76,8 @@ def cuts(src):
     text = text.replace('if (tid) NtAlertThreadByThreadId(', 'if (tid) alert_hook(')
     assert text.count('        RtlWakeAddressSingle( lock );') == 1
     text = text.replace('        RtlWakeAddressSingle( lock );', '        wake_hook( lock );')
+    assert text.count('    ret = NtWaitForAlertByThreadId( &ending, timeout );') == 1
+    text = text.replace('    ret = NtWaitForAlertByThreadId(', '    ret = wait_hook(')
 
     unix = src['unix']
     glue = span(unix, '#ifdef __SWITCH__\n/* A critical section\'s wait, looked at while it lasts',
@@ -144,8 +153,10 @@ mutants = {
     'given on any flag': ('unix', '    if (state.flag != 1) return 0;\n', ''),
     'switch ignored': ('unix', 'look->on = look->found && __atomic_load_n( &horizon_cs_wait_slices, __ATOMIC_RELAXED );',
                        'look->on = look->found;'),
-    'not looked for at the start': ('unix', '    horizon_cs_wait_find( &horizon_cs_wait_memory, look );\n    look->on =',
+    'not looked for at the start': ('unix', '    else horizon_cs_wait_find( &horizon_cs_wait_memory, look );\n    look->on =',
                                     '    look->on ='),
+    'the name not taken': ('unix', '    if (entry) horizon_cs_wait_named(', '    if (0) horizon_cs_wait_named('),
+    'the entry not asked': ('unix', '        if (carafe_futex_woken( futex, timeout ))\n', '        if (0)\n'),
     'slice end not looked at': ('unix', 'if (horizon_cs_wait_given( &look ))\n', 'if (0)\n'),
     'timed out unsaid': ('unix', '                horizon_cs_wait_timed_out( &look );\n', ''),
     'alerts not counted': ('unix', '        __atomic_add_fetch( horizon_cs_wait_alert_count( tid ), 1, __ATOMIC_RELAXED );\n', ''),

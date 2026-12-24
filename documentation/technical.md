@@ -77,6 +77,16 @@ runtime; the full package now ships the Mesa 26 one.
   second.
   `yield_sleeps` on the `[PROGRESS]` line counts the yields that slept, and
   `yield-backoff` (below) turns it off.
+  A thread has one alert for all the waits it makes by address
+  (`RtlWaitOnAddress`: critical sections, condition variables, SRW locks). A
+  32-bit program's wait enters itself in ntdll's table and then goes through
+  the CPU module, which may first have to wait for a lock of its own, and that
+  wait took the alert when the program's waker came just then. The program's
+  went on until its time was over: 5 s at every start of Prey, while it opened
+  its sound device, and of DiRT Showdown (Wine's "wait timed out ... blocked by
+  0000"), or without end. A waker takes the entry out of the table before it
+  alerts the thread, so a wait whose entry is out when it begins ends at once
+  (`dlls/ntdll/unix/sync.c`, `carafe_futex_woken`; `[CSWAIT] woken` in the log).
 - **Sockets.** Overlapped Winsock on I/O completion ports: pending
   `WSARecv`/`WSASend`, `AcceptEx`, `ConnectEx`, cancellation, and the
   completion rules of wineserver's `async_set_result`. Horizon has only IPv4:

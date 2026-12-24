@@ -53,6 +53,13 @@ NTSTATUS WINAPI NtYieldExecution( void )
     return 0;
 }
 
+static struct { DWORD tid; } mock_thread = { 0x1c };
+#define get_thread_data() (&mock_thread)
+static char said[256];
+static void mock_trace( const char *msg ) { snprintf( said, sizeof(said), "%s", msg ); }
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+void wine_nx_runtime_trace( const char *msg ) { mock_trace( msg ); }
+
 ''' + unix_code + r'''
 
 struct list64 { ULONG64 next, prev, addr; UINT tid; };
@@ -184,7 +191,37 @@ int main( void )
         if (nodes != MAP_FAILED && nodes != NULL) munmap( nodes, 4096 );
     }
 
-    puts( "carafe_futex_exit: validation, ending flag, 64-bit unlink and lock spin passed" );
+    /* 5. A wait that begins knows from its entry that its waker has come: by an alert or without. */
+    {
+        struct list64 wide = {0};
+        UINT narrow[4] = { 1, 1, 0x400000, 0x1c };
+        LARGE_INTEGER time = {0};
+        struct carafe_futex_exit desc = { CARAFE_FUTEX_EXIT_MAGIC, sizeof(ULONG64), (ULONG64)(uintptr_t)&wide, 0 };
+        LONG futex = 0;
+        int i;
+
+        assert( !carafe_futex_woken( &futex, NULL ) );      /* another caller's wait */
+        carafe_futex_exit = &desc;
+        for (i = 0; i < 2; i++)
+        {
+            if (i) wide.addr = 0x100000000ULL;              /* its low half says nothing */
+            else desc.pointer_size = sizeof(UINT), desc.entry = (ULONG64)(uintptr_t)narrow;
+            futex = 1;
+            assert( !carafe_futex_woken( &futex, NULL ) && futex == 1 );
+            wide.addr = narrow[2] = 0;
+            narrow[3] = 0x1c;                               /* what follows a 32-bit address */
+            assert( carafe_futex_woken( &futex, NULL ) && futex == 0 && !said[0] );
+            time.QuadPart = -50000000;
+            assert( carafe_futex_woken( &futex, &time ) && futex == 0 );
+            assert( strstr( said, i ? "woken #2 tid=001c: a wait of 5000 ms" : "woken #1 tid=001c: a wait of 5000 ms" ) );
+            said[0] = 0;
+            desc.pointer_size = sizeof(ULONG64);
+            desc.entry = (ULONG64)(uintptr_t)&wide;
+        }
+        carafe_futex_exit = NULL;
+    }
+
+    puts( "carafe_futex_exit: validation, ending flag, 64-bit unlink, lock spin and a waker before the wait passed" );
     return 0;
 }
 '''

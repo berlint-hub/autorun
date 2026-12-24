@@ -3771,11 +3771,12 @@ static const struct horizon_cs_wait_memory horizon_cs_wait_memory =
 };
 
 /* A wait of 5, 60 or 300 s with no address: a section's, maybe. Its entry
- * is looked for now, while it is surely queued (a waker that takes it out
- * clears its address): every contended section that sleeps comes this way,
- * so only memory and the clock, a few hundred words of the waiter's stack. */
+ * is the one its ntdll names (of that pointer size), or looked for now,
+ * while it is surely queued (a waker that takes it out clears its address):
+ * every contended section that sleeps comes this way, so only memory and the
+ * clock, a few hundred words of the waiter's stack. */
 static void horizon_cs_wait_begin( struct horizon_cs_wait_look *look, const void *address,
-                                   const LARGE_INTEGER *timeout )
+                                   const LARGE_INTEGER *timeout, ULONG64 entry, ULONG pointer )
 {
     look->seconds = 0;
     look->on = 0;
@@ -3786,7 +3787,8 @@ static void horizon_cs_wait_begin( struct horizon_cs_wait_look *look, const void
     look->wow64 = NtCurrentTeb()->WowTebOffset != 0;
     look->alerts = __atomic_load_n( horizon_cs_wait_alert_count( ULongToHandle( look->tid ) ), __ATOMIC_RELAXED );
     look->start = monotonic_counter();
-    horizon_cs_wait_find( &horizon_cs_wait_memory, look );
+    if (entry) horizon_cs_wait_named( &horizon_cs_wait_memory, look, entry, pointer );
+    else horizon_cs_wait_find( &horizon_cs_wait_memory, look );
     look->on = look->found && __atomic_load_n( &horizon_cs_wait_slices, __ATOMIC_RELAXED );
 }
 
@@ -3978,6 +3980,38 @@ void carafe_futex_exit_take_out( void )
     }
     __atomic_store_n( lock, 0, __ATOMIC_SEQ_CST );
 }
+
+/* Whether the wait that is to begin has had its waker already.
+ *
+ * A thread has one alert for all of its waits. In a WoW64 process the
+ * program's RtlWaitOnAddress puts its entry into the table, and on its way
+ * here goes through the CPU module, which may have to translate what comes
+ * next and wait for a lock of its own: by the 64-bit ntdll, and by the same
+ * alert. If the program's waker came meanwhile, that wait took the alert,
+ * and the program's lasted until its time was over, 5 s for a critical
+ * section ("blocked by 0000"), or for ever where it had none. A waker takes
+ * the entry out before it alerts the thread, though, so the entry says it. */
+static BOOL carafe_futex_woken( LONG *futex, const LARGE_INTEGER *timeout )
+{
+    static unsigned int count;
+    const struct carafe_futex_exit *ending = carafe_futex_exit;
+    unsigned int number;
+    char line[200], limit[32];
+
+    if (!ending || carafe_futex_load( ending->entry + 2 * ending->pointer_size, ending->pointer_size )) return FALSE;
+    /* Mostly the alert is here as well. */
+    if (InterlockedExchange( futex, 0 )) return TRUE;
+    number = __atomic_add_fetch( &count, 1, __ATOMIC_RELAXED );
+    if ((number & (number - 1)) || !&wine_nx_runtime_trace) return TRUE;
+    if (timeout && timeout->QuadPart < 0)
+        snprintf( limit, sizeof(limit), "of %lld ms", (long long)(-timeout->QuadPart / 10000) );
+    else
+        snprintf( limit, sizeof(limit), "%s", timeout ? "until a set time" : "with no time limit" );
+    snprintf( line, sizeof(line), "[CSWAIT] woken #%u tid=%04x: a wait %s had its waker before it began, and no "
+              "alert is left; it ends at once", number, (unsigned int)get_thread_data()->tid, limit );
+    wine_nx_runtime_trace( line );
+    return TRUE;
+}
 #endif
 
 
@@ -3999,6 +4033,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         int ret;
 #ifdef __SWITCH__
         struct carafe_alert_slot *slot = carafe_alert_slot( get_thread_data()->tid );
+        const struct carafe_futex_exit *ending;
         struct horizon_cs_wait_look look;
 
         slot->address = address;
@@ -4015,10 +4050,18 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
                 end = get_absolute_timeout( timeout );
         }
 #ifdef __SWITCH__
-        carafe_futex_exit = carafe_futex_exit_of( address );
+        carafe_futex_exit = ending = carafe_futex_exit_of( address );
         /* RtlWaitOnAddress gives its way out (Carafe's futex exit) where
          * Wine's gives nothing: a section's wait either way. */
-        horizon_cs_wait_begin( &look, carafe_futex_exit ? NULL : address, timeout );
+        horizon_cs_wait_begin( &look, ending ? NULL : address, timeout, ending ? ending->entry : 0,
+                               ending ? ending->pointer_size : 0 );
+        /* After the look: what is still in the table now has been found. */
+        if (carafe_futex_woken( futex, timeout ))
+        {
+            carafe_alert_wait_end( slot );
+            carafe_futex_wait_left();
+            return STATUS_ALERTED;
+        }
 #endif
 
         while (!InterlockedExchange( futex, 0 ))
