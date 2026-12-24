@@ -23,6 +23,7 @@ def body(text, head):
     return text[start:text.index('\n}\n', start) + 3]
 
 
+covers = body(nx, 'static BOOL nx_covers_mode( struct opengl_drawable *base )')
 fit = body(nx, 'static void nx_screen_fit( struct opengl_drawable *base )')
 takes = body(nx, 'BOOL wine_nx_gl_easu_takes( struct opengl_drawable *base, SIZE surface, GLuint framebuffer, SIZE picture, POINT origin,\n'
                  '                            SIZE size )')
@@ -41,9 +42,12 @@ typedef unsigned int GLuint;
 typedef void *EGLDisplay, *EGLSurface;
 typedef struct { int cx, cy; } SIZE;
 typedef struct { int x, y; } POINT;
+typedef struct { int left, top, right, bottom; } RECT;
+typedef void *HWND;
 #define TRUE 1
 #define FALSE 0
-struct opengl_drawable { EGLSurface surface; SIZE virtual_size, monitor_size, render_size; };
+struct client_surface { HWND hwnd; };
+struct opengl_drawable { struct client_surface *client; EGLSurface surface; SIZE virtual_size, monitor_size, render_size; };
 struct nx_gl_drawable { struct opengl_drawable base; BOOL screen; };
 static struct nx_gl_drawable *impl_from_opengl_drawable( struct opengl_drawable *base ) { return (struct nx_gl_drawable *)base; }
 /* The render resolution (win32u's opengl.c): forced_* the setting, 0 none. */
@@ -84,12 +88,17 @@ static void nx_log( const char *format, ... )
     va_list args; va_start( args, format ); vsnprintf( last, sizeof(last), format, args ); va_end( args );
 }
 static BOOL emulate_modeset;
+/* The display mode, and the screen it is shown on. */
+static SIZE mode = { 1280, 720 }, screen = { 1280, 720 };
+static struct client_surface window = { &window };
+static int get_dpi_for_window( HWND hwnd ) { assert( hwnd == window.hwnd ); return 96; }
+static RECT get_primary_monitor_rect( int dpi ) { assert( dpi == 96 ); return (RECT){ 0, 0, mode.cx, mode.cy }; }
 int wine_nx_picture_mode __attribute__((weak));
 typedef EGLBoolean (*PFN_eglResizeSurfaceMESA)( EGLDisplay display, EGLSurface surface, EGLint width, EGLint height );
 static SIZE nx_screen_size = { 1280, 720 };
 static SIZE nx_screen_refused;
 static int nx_postfx_upscale;
-''' + picture + 'static struct gl_postfx_picture nx_easu_picture;\n' + takes + fit + r'''
+''' + picture + 'static struct gl_postfx_picture nx_easu_picture;\n' + takes + covers + fit + r'''
 static const SIZE surface_size = { 1280, 720 };
 
 /* Display mode emulation shows a picture of width x height over place_width x
@@ -101,9 +110,26 @@ static BOOL takes( struct nx_gl_drawable *d, GLuint framebuffer, int width, int 
                                   (SIZE){ place_width, place_height } );
 }
 
+/* A window of width x height in the display mode, with the monitor_size win32u
+ * gives it: by the smaller ratio (sysparams.c, monitor_get_dpi). */
+static void size_window( struct opengl_drawable *d, int width, int height )
+{
+    double x = (double)screen.cx / mode.cx, y = (double)screen.cy / mode.cy, scale = x < y ? x : y;
+
+    d->virtual_size = (SIZE){ width, height };
+    d->monitor_size = (SIZE){ width * scale + 0.5, height * scale + 0.5 };
+}
+
+/* The program takes a display mode, its window over all of it. */
+static void full_screen( struct opengl_drawable *d, int width, int height )
+{
+    mode = (SIZE){ width, height };
+    size_window( d, width, height );
+}
+
 static void test_takes( void )
 {
-    struct nx_gl_drawable d = { { NULL, { 640, 480 }, { 1280, 720 }, { 0, 0 } }, TRUE }, offscreen = d;
+    struct nx_gl_drawable d = { { &window, NULL, { 640, 480 }, { 1280, 720 }, { 0, 0 } }, TRUE }, offscreen = d;
     const struct gl_postfx_picture whole = { 5, 640, 480, 160, 0, 960, 720 }, none = { 0 };
 
     offscreen.screen = FALSE;
@@ -143,7 +169,7 @@ static void test_takes( void )
 
 int main( void )
 {
-    struct opengl_drawable d = { NULL, { 1280, 720 }, { 1280, 720 }, { 0, 0 } };
+    struct opengl_drawable d = { &window, NULL, { 1280, 720 }, { 1280, 720 }, { 0, 0 } };
 
     test_takes();
     /* The screen's own size: nothing to do, the driver is not even asked. */
@@ -168,7 +194,7 @@ int main( void )
     assert( !d.render_size.cx && !resizes && !lookups );
 
     /* Emulation on: win32u's framebuffer object does it. */
-    d.virtual_size = (SIZE){ 800, 600 };
+    full_screen( &d, 800, 600 );
     emulate_modeset = 1;
     nx_screen_fit( &d );
     assert( !resizes );
@@ -186,36 +212,59 @@ int main( void )
     nx_screen_fit( &d );
     assert( resizes == 1 && lookups == 1 );
 
+    /* Every mode Quake II and its kin know, most of them 4:3, whose monitor
+     * size is 960x720 and never the screen's. */
+    {
+        static const SIZE modes[] = { { 640, 480 }, { 960, 720 }, { 1024, 768 }, { 1152, 864 }, { 1280, 960 }, { 800, 600 } };
+        unsigned int i;
+
+        for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++)
+        {
+            full_screen( &d, modes[i].cx, modes[i].cy );
+            assert( d.monitor_size.cx == 960 && d.monitor_size.cy == 720 );
+            nx_screen_fit( &d );
+            assert( width == modes[i].cx && height == modes[i].cy );
+        }
+        resizes = 1;
+    }
+
     /* A larger mode than the screen is scaled down the same way. */
-    d.virtual_size = (SIZE){ 1600, 1200 };
+    full_screen( &d, 1600, 1200 );
     nx_screen_fit( &d );
     assert( resizes == 2 && width == 1600 && height == 1200 );
 
     /* A window that is not the whole screen draws at the screen's size. */
-    d.virtual_size = d.monitor_size = (SIZE){ 640, 480 };
+    mode = (SIZE){ 1280, 720 };
+    size_window( &d, 640, 480 );
     nx_screen_fit( &d );
     assert( resizes == 3 && width == 1280 && height == 720 );
+    size_window( &d, 960, 720 );
+    nx_screen_fit( &d );
+    window.hwnd = NULL;  /* and one that is gone is not asked about */
+    nx_screen_fit( &d );
+    window.hwnd = &window;
+    assert( resizes == 3 );
 
     /* Sizes nobody means are not asked for. */
-    d.monitor_size = (SIZE){ 1280, 720 };
-    d.virtual_size = (SIZE){ 1, 1 };
+    screen = (SIZE){ 1280, 720 };
+    full_screen( &d, 1, 1 );
     nx_screen_fit( &d );
-    d.virtual_size = (SIZE){ 5000, 3000 };
+    full_screen( &d, 5000, 3000 );
     nx_screen_fit( &d );
     assert( resizes == 3 );
 
     /* A refusal is reported and not asked for again every frame, but another
      * size is tried, and after a success the refused one may be again. */
     refuse = 1;
-    d.virtual_size = (SIZE){ 1024, 768 };
+    full_screen( &d, 1024, 768 );
     nx_screen_fit( &d );
     nx_screen_fit( &d );
     assert( resizes == 4 && width == 1280 && strstr( last, "resizing it to 1024x768 failed" ) );
     refuse = 0;
-    d.virtual_size = (SIZE){ 640, 480 };
+    full_screen( &d, 640, 480 );
     nx_screen_fit( &d );
     assert( resizes == 5 && width == 640 );
-    d.virtual_size = (SIZE){ 1024, 768 };
+    full_screen( &d, 1024, 768 );
     nx_screen_fit( &d );
     assert( resizes == 6 && width == 1024 );
     assert( !nx_easu_picture.width );
@@ -223,7 +272,7 @@ int main( void )
     /* FSR's upscaling: a mode below the screen's keeps a surface of the
      * screen's size, its picture in the corner for EASU to enlarge. */
     nx_postfx_upscale = 1;
-    d.virtual_size = (SIZE){ 800, 600 };
+    full_screen( &d, 800, 600 );
     nx_screen_fit( &d );
     assert( resizes == 7 && width == 1280 && height == 720 );
     assert( nx_easu_picture.width == 800 && nx_easu_picture.height == 600 && strstr( last, "draws 800x600 into its corner" ) );
@@ -231,23 +280,23 @@ int main( void )
     assert( resizes == 7 && nx_easu_picture.width == 800 );
     /* One as wide as the screen and lower is enlarged too; one of its size,
      * or larger either way, is not. */
-    d.virtual_size = (SIZE){ 1280, 600 };
+    full_screen( &d, 1280, 600 );
     nx_screen_fit( &d );
     assert( resizes == 7 && nx_easu_picture.width == 1280 && nx_easu_picture.height == 600 );
-    d.virtual_size = (SIZE){ 1280, 720 };
+    full_screen( &d, 1280, 720 );
     nx_screen_fit( &d );
     assert( resizes == 7 && !nx_easu_picture.width );
-    d.virtual_size = (SIZE){ 1600, 1200 };
+    full_screen( &d, 1600, 1200 );
     nx_screen_fit( &d );
     assert( resizes == 8 && width == 1600 && !nx_easu_picture.width );
     /* Docked, on a screen of 1920x1080: a 720p mode drawn in its corner. */
-    d.monitor_size = (SIZE){ 1920, 1080 };
-    d.virtual_size = (SIZE){ 1280, 720 };
+    screen = (SIZE){ 1920, 1080 };
+    full_screen( &d, 1280, 720 );
     nx_screen_fit( &d );
     assert( resizes == 9 && width == 1920 && height == 1080 && nx_easu_picture.width == 1280 && nx_easu_picture.height == 720 );
     /* Refused: the surface stays as it is, and nothing is enlarged. */
-    d.monitor_size = (SIZE){ 1280, 720 };
-    d.virtual_size = (SIZE){ 640, 480 };
+    screen = (SIZE){ 1280, 720 };
+    full_screen( &d, 640, 480 );
     refuse = 1;
     nx_screen_fit( &d );
     assert( resizes == 10 && width == 1920 && !nx_easu_picture.width );
@@ -256,7 +305,7 @@ int main( void )
     refuse = 0;
     /* The refused size is asked for again once another one was given. */
     nx_postfx_upscale = 0;
-    d.virtual_size = (SIZE){ 800, 600 };
+    full_screen( &d, 800, 600 );
     nx_screen_fit( &d );
     assert( resizes == 11 && width == 800 && !nx_easu_picture.width );
     nx_postfx_upscale = 1;
@@ -304,6 +353,8 @@ assert 'nx_screen_size.cx = 1280;' in create and 'nx_screen_refused.cx = nx_scre
 release = runtime[runtime.index('void wine_nx_gl_release_window(void)'):]
 release = release[:release.index('\n}\n')]
 assert release.index('nwindowSetDimensions( nwindowGetDefault(), WINE_NX_FB_W, WINE_NX_FB_H );') < release.index('wine_nx_compositor_resume();')
+# Quake II's gl_mode 5 is offered: refused, it falls back to 640x480 (Anachronox).
+assert '{ 960,  720},' in sysparams[sysparams.index('static SIZE *get_screen_sizes('):sysparams.index('static DEVMODEW *get_virtual_modes(')]
 # A finger lands where the picture is (check_picture_place.py runs it).
 ratios = sysparams[sysparams.index('static void source_virt_to_raw_ratios('):]
 assert ratios.index('if (!emulate_modeset && nx_vulkan.picture == NX_VULKAN_NONE && mode != PICTURE_OWN_SIZE) '
