@@ -774,15 +774,20 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, const struct nx_osk_target *t
     }
 }
 
-/* How bright three rows of the picture about to be shown are, for the log. */
+/* How bright three rows of the picture about to be shown are, for the log. The
+ * program's own framebuffer is still the one bound to be read. */
 static void nx_gamma_measure( EGLint width, EGLint height, unsigned int *brightest, unsigned int *mean )
 {
     unsigned int sum = 0, count = 0, i, row;
     unsigned char *pixels;
+    GLint read_fb = 0;
 
     *brightest = *mean = 0;
     if (!(pixels = malloc( width * 4 ))) return;
     memset( pixels, 0, width * 4 );
+    funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &read_fb );
+    p_glBindFramebuffer( GL_READ_FRAMEBUFFER, 0 );
+    funcs->p_glReadBuffer( GL_BACK );
     for (row = 1; row <= 3; row++)
     {
         funcs->p_glReadPixels( 0, height * row / 4, width, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels );
@@ -794,6 +799,7 @@ static void nx_gamma_measure( EGLint width, EGLint height, unsigned int *brighte
             count++;
         }
     }
+    p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read_fb );
     *mean = count ? sum / count : 0;
     free( pixels );
 }
