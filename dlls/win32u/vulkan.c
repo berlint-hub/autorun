@@ -4553,7 +4553,7 @@ static void nx_osk_release( struct vulkan_device *device, struct nx_osk_overlay 
     }
     if (osk->pool) device->p_vkDestroyCommandPool( device->host.device, osk->pool, NULL );
     osk->pool = VK_NULL_HANDLE;
-    memset( osk->per, 0, osk->count * sizeof(*osk->per) );
+    if (osk->per) memset( osk->per, 0, osk->count * sizeof(*osk->per) );
     osk->width = osk->height = 0;
 }
 
