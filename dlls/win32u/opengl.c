@@ -646,6 +646,8 @@ SIZE wine_nx_gl_render_size( SIZE size )
  * of framebuffer, or with 0 the one that will be in the surface's own. */
 extern BOOL wine_nx_gl_easu_takes( struct opengl_drawable *base, SIZE surface, GLuint framebuffer, SIZE picture,
                                    POINT origin, SIZE size );
+/* winnx_opengl.c: the program's gamma ramp goes over the next frame swapped. */
+extern void wine_nx_gl_gamma_over(void);
 
 /* Gives drawable the size it is drawn at, and says so when it changes. */
 void wine_nx_gl_set_render_size( struct opengl_drawable *drawable, SIZE render, const char *enlarged )
@@ -968,11 +970,15 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     POINT origin = {0, 0};
     BOOL blit;
 #ifdef __SWITCH__
+    /* The draw below that applies the ramp shows black on the console, with
+     * nvc0 and with Zink, and keeps its GPU busy for 28 ms a frame
+     * (Anachronox); why is not known. The picture is always copied here, and
+     * the ramp goes over it as a pass of the post-processing's kind, which
+     * the console draws as it should. */
     struct opengl_drawable *target = framebuffer_from_opengl_drawable( drawable )->target;
     EGLint screen_width = 0, screen_height = 0;
     RECT screen_rect;
     SIZE screen;
-    BOOL plain;
 
     /* A render resolution forced on the program: it drew in the corner, which
      * is enlarged over the screen's part (wine_nx_gl_render_size). */
@@ -981,6 +987,9 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
 
     TRACE( "%s src %s dst %s fbo %u\n", debugstr_opengl_drawable( drawable ), wine_dbgstr_point( (POINT *)&src ),
            wine_dbgstr_point( (POINT *)&dst ), drawable->read_fbo );
+#ifdef __SWITCH__
+    if (!use_default_gamma_ramp()) wine_nx_gl_gamma_over();
+#endif
 
     funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->read_fbo );
     funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
@@ -998,16 +1007,9 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
         screen.cx = screen_width;
         screen.cy = screen_height;
         /* FSR's upscaling draws it over that part of the screen when the
-         * surface is swapped (winnx_opengl.c): straight from the framebuffer,
-         * or from the surface's corner where a gamma ramp goes over it here. */
-        plain = use_default_gamma_ramp();
-        if (wine_nx_gl_easu_takes( target, screen, plain ? drawable->read_fbo : 0, src, origin, dst ))
-        {
-            if (plain) return;
-            origin.x = origin.y = 0;
-            dst = src;
-        }
-        else if (origin.x || origin.y || dst.cx != screen_width || dst.cy != screen_height)
+         * surface is swapped (winnx_opengl.c), straight from the framebuffer. */
+        if (wine_nx_gl_easu_takes( target, screen, drawable->read_fbo, src, origin, dst )) return;
+        if (origin.x || origin.y || dst.cx != screen_width || dst.cy != screen_height)
         {
             funcs->p_glDisable( GL_SCISSOR_TEST );
             funcs->p_glClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
@@ -1019,7 +1021,7 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
 
     blit = drawable->read_fbo == drawable->draw_fbo && use_default_gamma_ramp();
 #ifdef __SWITCH__
-    if (dst.cx != src.cx || dst.cy != src.cy) blit = FALSE;
+    blit = TRUE;
 #endif
     if (blit)
     {

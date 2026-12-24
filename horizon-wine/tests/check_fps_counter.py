@@ -94,9 +94,9 @@ draw = draw[:draw.index('\n}\n')]
 # Not over a frame Vulkan's frame generation is to show: that draws it over
 # each picture of its own (winnx_gl_present.h, tests/vulkan_framegen.c).
 assert 'BOOL fps_on = !paced && &wine_nx_fps_counter && wine_nx_fps_counter;' in draw
-assert draw.count('if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;') == 2
+assert draw.count('if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !target->gamma && !framegen) return;') == 2
 assert ('if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && '
-        '!framegen)\n        return;') in setup
+        '!framegen &&\n        !target.gamma)\n        return;') in setup
 assert 'if (!overlay_visible && !cursor_on) return;' not in draw
 # Every swap counted once, with the frames it showed (two with one made by
 # frame generation), before the overlays; the label drawn over each frame
