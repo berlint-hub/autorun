@@ -1825,7 +1825,7 @@ enum program_row
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN,
-    ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_ANISOTROPY,
+    ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
@@ -2951,10 +2951,10 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
 
             ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",
-                     "Smooths jagged edges over an OpenGL game's picture before it is shown. FXAA costs about a "
-                     "millisecond of the GPU a frame and softens the picture slightly. CMAA2 smooths only clear "
-                     "stair-step edges and keeps text and textures sharp; it needs OpenGL 4.3 and gives way to "
-                     "FXAA without it." );
+                     "Smooths jagged edges of an OpenGL, Vulkan or Direct3D game's picture, before upscaling and frame "
+                     "generation. FXAA costs about a millisecond of the GPU a frame and softens the picture slightly. "
+                     "CMAA2 smooths only clear stair-step edges and keeps text and textures sharp; where it cannot run "
+                     "(OpenGL below 4.3), FXAA does." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s", launcher_anti_aliasing_labels[p->settings.anti_aliasing] );
             row->choices = LAUNCHER_ANTI_ALIASING_COUNT;
@@ -3031,6 +3031,26 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 row->kind = UI_ROW_DROPDOWN;
                 snprintf( row->value, sizeof(row->value), "%s", launcher_sharpness_labels[p->settings.upscaling_sharpness] );
                 row->choices = LAUNCHER_SHARPNESS_COUNT;
+            }
+
+            ADD_ROW( ROW_SCANLINES, SECTION_GRAPHICS, "Scanlines",
+                     "Dark lines across the picture, as an old CRT monitor showed: they hide jagged edges and suit games "
+                     "of that time. For OpenGL, Vulkan and Direct3D games, drawn over the finished picture, after "
+                     "upscaling and frame generation. The menu over a running game changes it at once. Most even "
+                     "with the game at the screen's resolution or Upscaling on FSR 1.0." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.scanlines] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
+            if (p->settings.scanlines)
+            {
+                ADD_ROW( ROW_SCANLINE_SPACING, SECTION_GRAPHICS, "Scanline spacing",
+                         "Fine draws a dark line every second line of the console's own screen, Coarse every third, "
+                         "as games of 240 lines had them; the lines are a little farther apart on a TV." );
+                row->kind = UI_ROW_DROPDOWN;
+                snprintf( row->value, sizeof(row->value), "%s",
+                          launcher_scanline_spacing_labels[p->settings.scanlines_coarse] );
+                row->choices = 2;
             }
         }
 
@@ -3873,6 +3893,29 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             else break;
             save_program_settings( l, p );
             break;
+
+        case ROW_SCANLINES:
+        case ROW_SCANLINE_SPACING:
+        {
+            const int spacing = id == ROW_SCANLINE_SPACING, count = spacing ? 2 : LAUNCHER_SCANLINES_COUNT;
+            const char *const *labels = spacing ? launcher_scanline_spacing_labels : launcher_scanlines_labels;
+            int *setting = spacing ? &p->settings.scanlines_coarse : &p->settings.scanlines;
+
+            if (action == UI_ACTION_RESET) *setting = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_SCANLINES_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < count; i++) snprintf( items[i].label, sizeof(items[i].label), "%s", labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, count, *setting );
+                if (selected < 0) break;
+                *setting = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+        }
 
         case ROW_UPSCALING_SHARPNESS:
             if (action == UI_ACTION_RESET) p->settings.upscaling_sharpness = 2;

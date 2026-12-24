@@ -303,6 +303,10 @@ struct launcher_settings
      * first: frames made between its own; 1 for every frame, the program held
      * to half the screen's rate, 2 while it is slower than the screen. */
     int gl_framegen;
+    /* Scanlines over the finished picture (scanlines.h): how strong, 0 none,
+     * and whether they are far apart. */
+    int scanlines;
+    int scanlines_coarse;
     int upscaling;
     int upscaling_sharpness;
     int anti_aliasing;  /* drawn over an OpenGL program's frame at its swap (gl_postfx.h) */
@@ -352,6 +356,7 @@ enum {
     LAUNCHER_ANTI_ALIASING_COUNT = 3,
     LAUNCHER_AA_THRESHOLD_COUNT = 4,
     LAUNCHER_FXAA_COUNT = 4,
+    LAUNCHER_SCANLINES_COUNT = 4,
     LAUNCHER_GL_FRAMEGEN_COUNT = 3,
     LAUNCHER_RENDER_RESOLUTION_COUNT = 5,
     LAUNCHER_ANISOTROPY_COUNT = 6,
@@ -389,6 +394,9 @@ static const int launcher_fxaa_presets[] = { 12, 10, 13, 15 };
  * was first written), or adaptive. */
 static const char *const launcher_gl_framegen_labels[] = { "Disabled", "2x, locked (30 to 60)", "Adaptive" };
 static const char *const launcher_gl_framegen_values[] = { NULL, "1", "adaptive" };
+static const char *const launcher_scanlines_labels[] = { "Off", "Light", "Medium", "Strong" };
+static const char *const launcher_scanlines_values[] = { NULL, "light", "medium", "strong" };
+static const char *const launcher_scanline_spacing_labels[] = { "Fine", "Coarse" };
 static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };
 static const char *const launcher_render_resolution_labels[] =
     { "Program's own", "640 x 360", "854 x 480", "960 x 540", "1024 x 576" };
@@ -734,6 +742,12 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->gl_framegen = 0;
     if (launcher_kv_get( kv, "gl-framegen", value, sizeof(value) ))
         settings->gl_framegen = !strcasecmp( value, "adaptive" ) ? 2 : launcher_setting_state( kv, "gl-framegen" ) == 1;
+    settings->scanlines = 0;
+    if (launcher_kv_get( kv, "scanlines", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
+            if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->scanlines = i;
+    settings->scanlines_coarse = launcher_kv_get( kv, "scanline-spacing", value, sizeof(value) ) &&
+                                 !strcasecmp( value, "coarse" );
     settings->lsfg_flow = 1;
     if (launcher_kv_get( kv, "lsfg-flow", value, sizeof(value) ))
         for (int i = 0; i < 3; i++)
@@ -826,6 +840,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->anti_aliasing_sharpening < 0 || settings->anti_aliasing_sharpening > 1 ||
         settings->fxaa_quality < 0 || settings->fxaa_quality >= LAUNCHER_FXAA_COUNT ||
         settings->gl_framegen < 0 || settings->gl_framegen >= LAUNCHER_GL_FRAMEGEN_COUNT ||
+        settings->scanlines < 0 || settings->scanlines >= LAUNCHER_SCANLINES_COUNT ||
+        settings->scanlines_coarse < 0 || settings->scanlines_coarse > 1 ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
         settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
         settings->audio_profile < 0 || settings->audio_profile >= LAUNCHER_AUDIO_PROFILE_COUNT ||
@@ -890,6 +906,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "lsfg-flow", settings->lsfg_flow == 1 ? NULL :
                             launcher_lsfg_flow_values[settings->lsfg_flow] ) &&
            launcher_kv_set( kv, "gl-framegen", launcher_gl_framegen_values[settings->gl_framegen] ) &&
+           launcher_kv_set( kv, "scanlines", launcher_scanlines_values[settings->scanlines] ) &&
+           launcher_kv_set( kv, "scanline-spacing", settings->scanlines_coarse ? "coarse" : NULL ) &&
            launcher_kv_set( kv, "upscaling", settings->upscaling ?
                             launcher_upscaling_values[settings->upscaling] : NULL ) &&
            launcher_kv_set( kv, "upscaling-sharpness", settings->upscaling == 1 && settings->upscaling_sharpness != 2 ?

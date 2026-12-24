@@ -133,6 +133,8 @@ enum ai_edit_result ai_edit_ask( const struct ai_edit_config *config, const char
     /* A free model takes its time with a whole file to write back. */
     curl_easy_setopt( curl, CURLOPT_TIMEOUT, 180L );
     curl_easy_setopt( curl, CURLOPT_NOSIGNAL, 1L );
+    curl_easy_setopt( curl, CURLOPT_SSL_VERIFYPEER, 1L );
+    curl_easy_setopt( curl, CURLOPT_SSL_VERIFYHOST, 2L );
     curl_easy_setopt( curl, CURLOPT_USERAGENT, "Autorun/ai-edit" );
     curl_easy_setopt( curl, CURLOPT_ERRORBUFFER, curl_error );
     curl_easy_setopt( curl, CURLOPT_NOPROGRESS, 0L );

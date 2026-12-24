@@ -17,6 +17,9 @@
 #include "picture_place.h"
 #include "fsr_reference.h"
 
+#define SCANLINES_GL
+#include "../source/scanlines.h"
+
 #define W 96
 #define H 64
 #define PICTURE_MAX 128
@@ -514,6 +517,60 @@ static void test_gamma( struct gl_postfx *fx )
     printf( "gamma: two ramps and a plain one, each colour by its own\n" );
 }
 
+/* The scanlines of winnx_opengl.c (scanlines.h), blended as it does: each line
+ * of the window, from its top, is the picture's times what the setting says. */
+static void test_scanlines( void )
+{
+    void (*blend)( unsigned int, unsigned int, unsigned int, unsigned int ) = get( "glBlendFuncSeparate" );
+    void (*uniform4)( int, float, float, float, float ) = get( "glUniform4f" );
+    unsigned int program, array;
+    struct scanlines lines;
+    char error[512];
+
+    program = gl_postfx_program( &f, scanlines_gl_fragment, error, sizeof(error) );
+    if (!program) fprintf( stderr, "%s\n", error );
+    assert( program );
+    f.GenVertexArrays( 1, &array );
+    f.BindVertexArray( array );
+    f.UseProgram( program );
+    assert( !scanlines_for( 0, 720, 0, &lines ) && !scanlines_for( SCANLINES_COARSE, 720, 0, &lines ) );
+    assert( scanlines_for( SCANLINES_LIGHT, 720, 0, &lines ) && lines.period == 2 );
+    assert( scanlines_for( SCANLINES_LIGHT | SCANLINES_COARSE, 720, 0, &lines ) && lines.period == 3 );
+    assert( scanlines_for( SCANLINES_LIGHT, 1080, 0, &lines ) && lines.period == 3 );
+    assert( scanlines_for( SCANLINES_LIGHT | SCANLINES_COARSE, 1080, 0, &lines ) && lines.period == 4 );
+    for (int height = 720; height <= 2160; height += 360)
+    {
+        assert( scanlines_for( SCANLINES_MEDIUM, height, 0, &lines ) );
+        glClearColor_( 0.4f, 0.6f, 1.0f, 1 );
+        glClear_( GLPFX_COLOR_BUFFER_BIT );
+        f.Enable( GLPFX_BLEND );
+        blend( 0x0306, 0x0300, 0, 1 );  /* GL_DST_COLOR, GL_SRC_COLOR; the alpha stays */
+        uniform4( f.GetUniformLocation( program, "lines" ), lines.period, lines.dark, lines.light, lines.top );
+        f.Uniform1f( f.GetUniformLocation( program, "height" ), H );
+        f.DrawArrays( GLPFX_TRIANGLES, 0, 3 );
+        f.Disable( GLPFX_BLEND );
+        no_error();
+        read_back();
+        for (int y = 0; y < H; y++)
+        {
+            int line = y % (int)lines.period, brightest = 0;
+            float by = 0.5f - 0.5f * cosf( 6.2831853f * line / lines.period );
+
+            by = lines.dark + (lines.light - lines.dark) * fminf( by / lines.top, 1.0f );
+            for (int k = 1; k < lines.period; k++)
+                if (0.5f - 0.5f * cosf( 6.2831853f * k / lines.period ) > lines.top + 0.001f) brightest++;
+            assert( !brightest );  /* no line is above what top says */
+            assert( abs( pixels[H - 1 - y][W / 2][0] - (int)(102 * by + 0.5f) ) <= 1 );
+            assert( abs( pixels[H - 1 - y][W / 2][1] - (int)(153 * by + 0.5f) ) <= 1 );
+            assert( abs( pixels[H - 1 - y][W / 2][2] - (int)(255 * fminf( by, 1.0f ) + 0.5f) ) <= 1 );
+            assert( pixels[H - 1 - y][W / 2][3] == 255 );
+        }
+    }
+    f.UseProgram( 0 );
+    f.BindVertexArray( 0 );
+    printf( "scanlines: of whole lines on every screen, dark and brighter ones as asked\n" );
+}
+
 static void test_state( struct gl_postfx *fx )
 {
     unsigned int texture, framebuffer, sampler, array, program;
@@ -757,6 +814,7 @@ int main( void )
     glFinish_ = get( "glFinish" );
 
     test_fxaa( &fx );
+    test_scanlines();
     test_cmaa2( &fx );
     test_cmaa2_fallback();
     test_rcas( &fx );

@@ -192,14 +192,15 @@ The touchscreen works everywhere too.
   smaller than the screen is enlarged (FSR 1.0, for OpenGL, Vulkan and Direct3D
   games, or whole-pixel steps for pixel art) and what it fills of the screen (a
   4:3 game at 640 x 480 all of it, with **Picture of another mode** on
-  Stretched), anti-aliasing (FXAA, with its quality preset, or CMAA2, with its
-  edge threshold, colour edge detection and extra sharpening) and FSR's
-  sharpening over an OpenGL game's picture, a render resolution forced on a
+  Stretched), anti-aliasing over an OpenGL, Vulkan or Direct3D game's picture
+  (FXAA, with its quality preset, or CMAA2, with its edge threshold, colour edge
+  detection and extra sharpening), FSR's sharpening, a render resolution forced on a
   game whatever its own menu says (640 x 360 up to 1024 x 576, enlarged again,
   best by FSR 1.0: fewer pixels to draw), for an OpenGL game and, through its
   swapchain, a Direct3D one on DXVK or VKD3D,
   anisotropic filtering forced up to 16x and the drivers' texture filtering
-  optimization turned off for the highest quality, and **Frame Generation**;
+  optimization turned off for the highest quality, **Scanlines** as an old CRT
+  monitor had them, in three strengths, and **Frame Generation**;
 - pick the CPU translator (FEX or Box64), and give it its own controls;
 - pick its language. Games start in the console's language; one that has no
   files for it may want English, an old Japanese game needs Japanese, and an

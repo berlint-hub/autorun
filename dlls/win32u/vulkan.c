@@ -95,6 +95,18 @@ extern void wine_nx_loupe_drawable_add( int delta );
 #ifdef __SWITCH__
 #include "../../horizon-wine/source/picture_place.h"
 extern int wine_nx_picture_mode __attribute__((weak));  /* runtime.c: one of enum picture_mode */
+#define SCANLINES_VULKAN
+#include "../../horizon-wine/source/scanlines.h"
+
+/* The Scanlines setting (scanlines.h), winnx_opengl.c's as well. Read at each
+ * present: Carafe's menu changes it while the program runs. */
+int wine_nx_scanlines;
+
+void wine_nx_scanlines_configure( int strength, int coarse )
+{
+    if (strength < SCANLINES_OFF || strength >= SCANLINES_STRENGTHS) strength = SCANLINES_OFF;
+    __atomic_store_n( &wine_nx_scanlines, strength ? strength | (coarse ? SCANLINES_COARSE : 0) : 0, __ATOMIC_RELAXED );
+}
 #endif
 
 /* The Upscaling setting a scaled swapchain is made with: 0 bilinear, 1 FSR 1.0
@@ -365,6 +377,12 @@ struct swapchain
     BOOL nx_osk_usable;
     BOOL nx_menu_drawable;
     struct nx_osk_overlay *nx_osk;
+    struct nx_scan_overlay *nx_scan;
+    /* The program's own images, for its anti-aliasing (winnx_aa.h). */
+    BOOL nx_aa_usable;
+    VkFormat nx_aa_format;
+    VkExtent2D nx_aa_extent;
+    struct nx_aa *nx_aa;
     struct vulkan_device *nx_device;    /* the program's on the screen, and OpenGL's */
     BOOL nx_displaced;
     uint64_t nx_acquired;
@@ -406,6 +424,11 @@ struct swapchain
 
 #ifdef __SWITCH__
 static void nx_osk_free( struct vulkan_device *device, struct nx_osk_overlay *osk );
+static void nx_scan_free( struct vulkan_device *device, struct nx_scan_overlay *scan );
+static void nx_aa_free( struct vulkan_device *device, struct nx_aa *aa );
+static void nx_aa_device_features( struct vulkan_instance *instance, VkPhysicalDevice physical_device,
+                                   VkPhysicalDeviceFeatures *features );
+static VkImageUsageFlags nx_aa_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
 static void nx_loupe_free( struct vulkan_device *device, struct nx_loupe_overlay *loupe );
 static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain );
 #endif
@@ -601,6 +624,8 @@ static void nx_framegen_device_gone( struct vulkan_device *device )
             if (swapchain->nx_framegen_device == framegen) left = swapchain;
         pthread_mutex_unlock( &nx_framegen_lock );
         if (!left) break;
+        nx_aa_free( device, left->nx_aa );
+        left->nx_aa = NULL;
         nx_framegen_swapchain_gone( left );
         left->nx_framegen_device = NULL;
     } while (left);
@@ -1418,6 +1443,9 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
             features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
             create_info->pEnabledFeatures = &features;
         }
+#ifdef __SWITCH__
+        nx_aa_device_features( instance, physical_device->host.physical_device, features2 ? &features2->features : &features );
+#endif
 #ifdef WINE_NX_LSFG
         wine_nx_lsfg_device_features( instance->host.instance, physical_device->host.physical_device,
                                      features2 ? &features2->features : &features );
@@ -3701,11 +3729,13 @@ static void nx_overlay_gone( struct vulkan_device *device, struct swapchain *swa
 {
     if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( -1 );
     swapchain->nx_loupe_usable = FALSE;
-    if (!swapchain->nx_osk && !swapchain->nx_loupe) return;
+    if (!swapchain->nx_osk && !swapchain->nx_scan && !swapchain->nx_loupe) return;
     nx_overlay_wait_idle( device, swapchain );
     if (swapchain->nx_osk) nx_osk_free( device, swapchain->nx_osk );
+    if (swapchain->nx_scan) nx_scan_free( device, swapchain->nx_scan );
     if (swapchain->nx_loupe) nx_loupe_free( device, swapchain->nx_loupe );
     swapchain->nx_osk = NULL;
+    swapchain->nx_scan = NULL;
     swapchain->nx_loupe = NULL;
 }
 #endif
@@ -3722,6 +3752,10 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     VkSwapchainCreateInfoKHR create_info_host = *create_info;
     VkSurfaceCapabilitiesKHR capabilities;
     VkSwapchainKHR host_swapchain;
+#ifdef __SWITCH__
+    VkSwapchainCreateInfoKHR drawn = *create_info;  /* what the program's images are made for, if not the screen's */
+    VkImageUsageFlags aa;
+#endif
 #ifdef WINE_NX_LSFG
     BOOL lsfg = FALSE;
 #endif
@@ -3825,7 +3859,25 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         create_info_host.presentMode = present_mode;
 #endif
 #ifdef __SWITCH__
+#ifdef WINE_NX_MESA_SWITCH
+    if (framegen) aa = nx_aa_usage( create_info, ~0u );
+    else
+#endif
+    aa = nx_aa_usage( create_info, swapchain->fshack_dpi ? ~0u : capabilities.supportedUsageFlags );
+    drawn.imageUsage |= aa;
+    swapchain->nx_aa_usable = aa != 0;
+    swapchain->nx_aa_format = create_info->imageFormat;
+    swapchain->nx_aa_extent = create_info->imageExtent;
     nx_overlay_usage( swapchain, &capabilities, swapchain->fshack_dpi || scaled, &create_info_host );
+    if (!swapchain->fshack_dpi
+#ifdef WINE_NX_MESA_SWITCH
+        && !framegen
+#endif
+        )
+    {
+        create_info_host.imageUsage |= aa;
+        swapchain->nx_aa_extent = create_info_host.imageExtent;
+    }
 #endif
 #ifdef WINE_NX_LSFG
 #ifdef WINE_NX_MESA_SWITCH
@@ -3873,7 +3925,11 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         swapchain->fsr = nx_upscaling_mode == 1 && swapchain->host_extents.width >= swapchain->extents.width &&
                          swapchain->host_extents.height >= swapchain->extents.height;
 #endif
+#ifdef __SWITCH__
+        if ((res = init_fs_hack_images( device, swapchain, &drawn )))
+#else
         if ((res = init_fs_hack_images( device, swapchain, create_info )))
+#endif
         {
             ERR( "creating fs hack images failed: %d\n", res );
             device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
@@ -3896,7 +3952,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     }
 
 #ifdef WINE_NX_MESA_SWITCH
-    if (framegen && (res = nx_framegen_start( framegen, swapchain, create_info, nx_present_mode == VK_PRESENT_MODE_FIFO_KHR,
+    if (framegen && (res = nx_framegen_start( framegen, swapchain, &drawn, nx_present_mode == VK_PRESENT_MODE_FIFO_KHR,
                                               NULL, 0 )))
     {
         /* The same without it. The program's old swapchain gave the screen to
@@ -3941,6 +3997,9 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
     if (!swapchain) return;
 
+#ifdef __SWITCH__
+    nx_aa_free( device, swapchain->nx_aa );
+#endif
 #ifdef WINE_NX_LSFG
     wine_nx_lsfg_destroy( swapchain->lsfg );
 #endif
@@ -4553,7 +4612,7 @@ static void nx_osk_release( struct vulkan_device *device, struct nx_osk_overlay 
     }
     if (osk->pool) device->p_vkDestroyCommandPool( device->host.device, osk->pool, NULL );
     osk->pool = VK_NULL_HANDLE;
-    memset( osk->per, 0, osk->count * sizeof(*osk->per) );
+    if (osk->per) memset( osk->per, 0, osk->count * sizeof(*osk->per) );
     osk->width = osk->height = 0;
 }
 
@@ -5379,6 +5438,291 @@ static void nx_osk_present( struct vulkan_queue *queue, VkPresentInfoKHR *presen
     present_info->pWaitSemaphores = &per->done;
 }
 
+/* Scanlines (horizon-wine/source/scanlines.h) over the image this present
+ * shows. Drawn over a finished picture, so they need nothing but the image
+ * itself: a command buffer for each, recorded once and again when the setting
+ * changes, and a semaphore, which is free again when the image comes back. */
+struct nx_scan_image
+{
+    VkImageView view;
+    VkFramebuffer framebuffer;
+    VkCommandBuffer cmd;
+    VkSemaphore done;
+};
+
+struct nx_scan_overlay
+{
+    uint32_t count, family;
+    int setting;                /* what the command buffers draw */
+    BOOL ready, failed;
+    VkCommandPool pool;
+    VkRenderPass pass;
+    VkPipelineLayout layout;
+    VkPipeline pipeline;
+    struct nx_scan_image *per;
+};
+
+/* Nothing uses it any more. It stays, empty. */
+static void nx_scan_release( struct vulkan_device *device, struct nx_scan_overlay *scan )
+{
+    uint32_t i;
+
+    for (i = 0; scan->per && i < scan->count; i++)
+    {
+        device->p_vkDestroySemaphore( device->host.device, scan->per[i].done, NULL );
+        device->p_vkDestroyFramebuffer( device->host.device, scan->per[i].framebuffer, NULL );
+        device->p_vkDestroyImageView( device->host.device, scan->per[i].view, NULL );
+    }
+    free( scan->per );
+    device->p_vkDestroyPipeline( device->host.device, scan->pipeline, NULL );
+    device->p_vkDestroyPipelineLayout( device->host.device, scan->layout, NULL );
+    device->p_vkDestroyRenderPass( device->host.device, scan->pass, NULL );
+    if (scan->pool) device->p_vkDestroyCommandPool( device->host.device, scan->pool, NULL );
+    memset( scan, 0, sizeof(*scan) );
+}
+
+static void nx_scan_free( struct vulkan_device *device, struct nx_scan_overlay *scan )
+{
+    nx_scan_release( device, scan );
+    free( scan );
+}
+
+static BOOL nx_scan_pipeline( struct vulkan_device *device, struct swapchain *swapchain, struct nx_scan_overlay *scan )
+{
+    VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+    VkPipelineVertexInputStateCreateInfo vertex = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    VkPipelineViewportStateCreateInfo viewport_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo raster = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    VkPipelineMultisampleStateCreateInfo multisample = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState blend = {0};
+    VkPipelineColorBlendStateCreateInfo blend_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkGraphicsPipelineCreateInfo info = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    VkViewport viewport = {0};
+    VkRect2D scissor = {{0, 0}, swapchain->nx_extent};
+    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+    VkResult res = VK_ERROR_UNKNOWN;
+
+    if (!nx_menu_shader( device, nx_menu_vert_spv, sizeof(nx_menu_vert_spv), &vert ) &&
+        !nx_menu_shader( device, scanlines_frag_spv, sizeof(scanlines_frag_spv), &frag ))
+    {
+        stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vert;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = frag;
+        stages[0].pName = stages[1].pName = "main";
+        assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        viewport.width = (float)swapchain->nx_extent.width;
+        viewport.height = (float)swapchain->nx_extent.height;
+        viewport.maxDepth = 1.0f;
+        viewport_state.viewportCount = viewport_state.scissorCount = 1;
+        viewport_state.pViewports = &viewport;
+        viewport_state.pScissors = &scissor;
+        raster.polygonMode = VK_POLYGON_MODE_FILL;
+        raster.cullMode = VK_CULL_MODE_NONE;
+        raster.lineWidth = 1.0f;
+        multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        /* 2 * the shader's * the picture's; its alpha is left alone */
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+        blend_state.attachmentCount = 1;
+        blend_state.pAttachments = &blend;
+        info.stageCount = 2;
+        info.pStages = stages;
+        info.pVertexInputState = &vertex;
+        info.pInputAssemblyState = &assembly;
+        info.pViewportState = &viewport_state;
+        info.pRasterizationState = &raster;
+        info.pMultisampleState = &multisample;
+        info.pColorBlendState = &blend_state;
+        info.layout = scan->layout;
+        info.renderPass = scan->pass;
+        res = device->p_vkCreateGraphicsPipelines( device->host.device, VK_NULL_HANDLE, 1, &info, NULL, &scan->pipeline );
+    }
+    device->p_vkDestroyShaderModule( device->host.device, vert, NULL );
+    device->p_vkDestroyShaderModule( device->host.device, frag, NULL );
+    return !res;
+}
+
+static BOOL nx_scan_make( struct vulkan_device *device, struct swapchain *swapchain, struct nx_scan_overlay *scan,
+                          uint32_t family )
+{
+    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkAttachmentDescription attachment = {0};
+    VkAttachmentReference reference = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass = {0};
+    VkSubpassDependency dependencies[2] = {{0}, {0}};
+    VkRenderPassCreateInfo pass_info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    VkPushConstantRange range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(struct scanlines)};
+    VkPipelineLayoutCreateInfo layout_info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkCommandBufferAllocateInfo cmd_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkImageViewCreateInfo view_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    VkFramebufferCreateInfo framebuffer_info = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    VkImage *images = NULL;
+    BOOL ret = FALSE;
+    uint32_t i;
+
+    scan->family = family;
+    pool_info.queueFamilyIndex = family;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    attachment.format = swapchain->nx_format;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &reference;
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    pass_info.attachmentCount = 1;
+    pass_info.pAttachments = &attachment;
+    pass_info.subpassCount = 1;
+    pass_info.pSubpasses = &subpass;
+    pass_info.dependencyCount = 2;
+    pass_info.pDependencies = dependencies;
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &range;
+    if (device->p_vkCreateCommandPool( device->host.device, &pool_info, NULL, &scan->pool ) ||
+        device->p_vkCreateRenderPass( device->host.device, &pass_info, NULL, &scan->pass ) ||
+        device->p_vkCreatePipelineLayout( device->host.device, &layout_info, NULL, &scan->layout ) ||
+        !nx_scan_pipeline( device, swapchain, scan ) ||
+        device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &scan->count, NULL ) ||
+        !(images = calloc( scan->count, sizeof(*images) )) || !(scan->per = calloc( scan->count, sizeof(*scan->per) )) ||
+        device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &scan->count, images ))
+        goto done;
+    cmd_info.commandPool = scan->pool;
+    cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmd_info.commandBufferCount = 1;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = swapchain->nx_format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view_info.subresourceRange.levelCount = view_info.subresourceRange.layerCount = 1;
+    framebuffer_info.renderPass = scan->pass;
+    framebuffer_info.attachmentCount = 1;
+    framebuffer_info.width = swapchain->nx_extent.width;
+    framebuffer_info.height = swapchain->nx_extent.height;
+    framebuffer_info.layers = 1;
+    for (i = 0; i < scan->count; i++)
+    {
+        view_info.image = images[i];
+        framebuffer_info.pAttachments = &scan->per[i].view;
+        if (device->p_vkCreateImageView( device->host.device, &view_info, NULL, &scan->per[i].view ) ||
+            device->p_vkCreateFramebuffer( device->host.device, &framebuffer_info, NULL, &scan->per[i].framebuffer ) ||
+            device->p_vkCreateSemaphore( device->host.device, &semaphore_info, NULL, &scan->per[i].done ) ||
+            device->p_vkAllocateCommandBuffers( device->host.device, &cmd_info, &scan->per[i].cmd ))
+            goto done;
+    }
+    ret = TRUE;
+done:
+    free( images );
+    return ret;
+}
+
+static BOOL nx_scan_record( struct vulkan_device *device, struct swapchain *swapchain, struct nx_scan_overlay *scan,
+                            const struct scanlines *lines )
+{
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    uint32_t i;
+
+    begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    pass.renderPass = scan->pass;
+    pass.renderArea.extent = swapchain->nx_extent;
+    for (i = 0; i < scan->count; i++)
+    {
+        const VkCommandBuffer cmd = scan->per[i].cmd;
+
+        if (device->p_vkBeginCommandBuffer( cmd, &begin )) return FALSE;
+        pass.framebuffer = scan->per[i].framebuffer;
+        device->p_vkCmdBeginRenderPass( cmd, &pass, VK_SUBPASS_CONTENTS_INLINE );
+        device->p_vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scan->pipeline );
+        device->p_vkCmdPushConstants( cmd, scan->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*lines), lines );
+        device->p_vkCmdDraw( cmd, 3, 1, 0, 0 );
+        device->p_vkCmdEndRenderPass( cmd );
+        if (device->p_vkEndCommandBuffer( cmd )) return FALSE;
+    }
+    return TRUE;
+}
+
+/* The present then waits for the lines, which wait for what it waited for. */
+static void nx_scan_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info,
+                             const VkSwapchainKHR *client_swapchains, struct mempool *pool )
+{
+    const int setting = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED );
+    struct vulkan_device *device = queue->device;
+    const uint32_t family = queue->info.queueFamilyIndex;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkPipelineStageFlags *stages;
+    struct swapchain *swapchain;
+    struct nx_scan_overlay *scan;
+    struct scanlines lines;
+    uint32_t index, i;
+
+    if (!setting || present_info->swapchainCount != 1) return;
+    swapchain = swapchain_from_handle( client_swapchains[0] );
+    if (!swapchain->nx_menu_drawable ||
+        !scanlines_for( setting, swapchain->nx_extent.height, swapchain->nx_format == VK_FORMAT_B8G8R8A8_SRGB ||
+                                                              swapchain->nx_format == VK_FORMAT_R8G8B8A8_SRGB, &lines ))
+        return;
+    if (!swapchain->nx_scan && !(swapchain->nx_scan = calloc( 1, sizeof(*swapchain->nx_scan) ))) return;
+    scan = swapchain->nx_scan;
+    if (scan->failed) return;
+    if (!scan->ready || scan->family != family || scan->setting != setting)
+    {
+        BOOL good = TRUE;
+
+        if (scan->ready) nx_overlay_wait_idle( device, swapchain );
+        if (!scan->ready || scan->family != family)
+        {
+            nx_scan_release( device, scan );
+            good = nx_scan_make( device, swapchain, scan, family );
+        }
+        if (!good || !nx_scan_record( device, swapchain, scan, &lines ))
+        {
+            nx_vk_trace( "[NXVK] scanlines: they could not be set up, the picture stays without" );
+            nx_scan_release( device, scan );
+            scan->failed = TRUE;
+            return;
+        }
+        scan->ready = TRUE;
+        scan->setting = setting;
+        nx_vk_trace( "[NXVK] scanlines over the finished picture, %ux%u: a dark line every %d, %d %% as bright",
+                     swapchain->nx_extent.width, swapchain->nx_extent.height, (int)lines.period,
+                     (int)(lines.dark * 100.0f + 0.5f) );
+    }
+    index = present_info->pImageIndices[0];
+    if (index >= scan->count) return;
+    if (!(stages = mem_alloc( pool, sizeof(*stages) * (present_info->waitSemaphoreCount + 1) ))) return;
+    for (i = 0; i < present_info->waitSemaphoreCount; i++) stages[i] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    submit.waitSemaphoreCount = present_info->waitSemaphoreCount;
+    submit.pWaitSemaphores = present_info->pWaitSemaphores;
+    submit.pWaitDstStageMask = stages;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &scan->per[index].cmd;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &scan->per[index].done;
+    if (device->p_vkQueueSubmit( queue->host.queue, 1, &submit, VK_NULL_HANDLE )) return;
+    present_info->waitSemaphoreCount = 1;
+    present_info->pWaitSemaphores = &scan->per[index].done;
+}
+
 /* The finger's magnifier (horizon-wine/source/touch_loupe.h): while the runtime
  * says it is up, the part of the image around the finger is enlarged into an
  * image of its own and copied back above the finger, with a border and a
@@ -5739,6 +6083,44 @@ static void nx_loupe_present( struct vulkan_queue *queue, VkPresentInfoKHR *pres
 }
 #endif
 
+#ifdef __SWITCH__
+#include "winnx_aa.h"
+
+/* All that goes over a finished picture, in its order: nothing after it changes
+ * the picture any more. */
+static void nx_overlays_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info,
+                                 const VkSwapchainKHR *client_swapchains, struct mempool *pool )
+{
+    nx_scan_present( queue, present_info, client_swapchains, pool );
+    nx_loupe_present( queue, present_info, client_swapchains, pool );
+    nx_osk_present( queue, present_info, client_swapchains, pool );
+}
+#endif
+
+#ifdef WINE_NX_LSFG
+/* The same over each picture LSFG-VK shows, its own and the program's: drawn
+ * before it, they were taken for a part of the scene and bent with it. */
+struct nx_lsfg_overlay
+{
+    struct vulkan_queue *queue;
+    const VkSwapchainKHR *client_swapchains;
+    struct mempool *pool;
+};
+
+static VkSemaphore nx_lsfg_overlay( void *context, uint32_t image, VkSemaphore wait )
+{
+    struct nx_lsfg_overlay *over = context;
+    VkPresentInfoKHR present_info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+
+    present_info.waitSemaphoreCount = 1;
+    present_info.pWaitSemaphores = &wait;
+    present_info.swapchainCount = 1;
+    present_info.pImageIndices = &image;
+    nx_overlays_present( over->queue, &present_info, over->client_swapchains, over->pool );
+    return present_info.pWaitSemaphores[0];
+}
+#endif
+
 #ifdef WINE_NX_MESA_SWITCH
 /* What goes over the program's frames, into an image that frame generation is
  * about to present: called by its thread, on its queue. That is no thread of
@@ -5759,8 +6141,7 @@ static VkSemaphore nx_framegen_overlay( void *context, VkQueue host_queue, uint3
     present_info.swapchainCount = 1;
     present_info.pImageIndices = &image;
     wine_nx_framegen_device_lock( framegen->framegen );
-    nx_loupe_present( &queue, &present_info, &swapchain->obj.client.swapchain, &pool );
-    nx_osk_present( &queue, &present_info, &swapchain->obj.client.swapchain, &pool );
+    nx_overlays_present( &queue, &present_info, &swapchain->obj.client.swapchain, &pool );
     wine_nx_framegen_device_unlock( framegen->framegen );
     wait = present_info.pWaitSemaphores[0];
     mem_free( &pool );
@@ -5847,6 +6228,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         client_surface_update( surface->client );
     }
 
+#ifdef __SWITCH__
+    /* Before the scaling, frame generation and all that is drawn over it. */
+    if (present_info->swapchainCount == 1)
+        nx_aa_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+#endif
     if (blit_count)
     {
         VkSubmitInfo submit_info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -5895,9 +6281,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
 #endif
     pthread_mutex_lock( &present_lock );
 #ifdef __SWITCH__
-    nx_loupe_present( queue, present_info, client_swapchains, &pool );
     if (!blit_count && present_info->swapchainCount) nx_window_picture_submitted();
-    nx_osk_present( queue, present_info, client_swapchains, &pool );
+#ifdef WINE_NX_LSFG
+    if (!present_info->swapchainCount || !swapchain_from_handle( client_swapchains[0] )->lsfg)
+#endif
+        nx_overlays_present( queue, present_info, client_swapchains, &pool );
 #endif
 #ifdef WINE_NX_MESA_SWITCH
     if (present_info->swapchainCount)
@@ -5925,10 +6313,19 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     nx_present_time = nx_present_clock();
 #endif
 #ifdef WINE_NX_LSFG
-    if (!present_info->swapchainCount ||
-        !wine_nx_lsfg_present( swapchain_from_handle( client_swapchains[0] )->lsfg,
-                               queue->host.queue, queue->info.queueFamilyIndex,
-                               !swapchain_from_handle( client_swapchains[0] )->lsfg_acquires, present_info, &res ))
+    if (present_info->swapchainCount && swapchain_from_handle( client_swapchains[0] )->lsfg)
+    {
+        struct swapchain *swapchain = swapchain_from_handle( client_swapchains[0] );
+        struct nx_lsfg_overlay over = { queue, client_swapchains, &pool };
+
+        if (!wine_nx_lsfg_present( swapchain->lsfg, queue->host.queue, queue->info.queueFamilyIndex,
+                                   !swapchain->lsfg_acquires, present_info, nx_lsfg_overlay, &over, &res ))
+        {
+            nx_overlays_present( queue, present_info, client_swapchains, &pool );
+            res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+        }
+    }
+    else
 #endif
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
 #ifdef __SWITCH__
@@ -6890,11 +7287,15 @@ static void nx_displace_swapchain( struct swapchain *swapchain )
             swapchain->fs_hack_images[i].blit_view = VK_NULL_HANDLE;
         }
     }
-    if (swapchain->nx_osk)
+    nx_aa_free( device, swapchain->nx_aa );
+    swapchain->nx_aa = NULL;
+    if (swapchain->nx_osk || swapchain->nx_scan)
     {
         nx_overlay_wait_idle( device, swapchain );
-        nx_osk_free( device, swapchain->nx_osk );
+        if (swapchain->nx_osk) nx_osk_free( device, swapchain->nx_osk );
+        if (swapchain->nx_scan) nx_scan_free( device, swapchain->nx_scan );
         swapchain->nx_osk = NULL;
+        swapchain->nx_scan = NULL;
     }
     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
     swapchain->nx_displaced = TRUE;

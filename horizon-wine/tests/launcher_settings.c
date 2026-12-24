@@ -576,6 +576,17 @@ static void test_settings( const char *dir )
     assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "gl-framegen=1\n" ) );
     launcher_settings_read( &kv, &back );
     assert( back.gl_framegen == 1 );
+    /* Scanlines, their spacing kept while they are off. */
+    load_text( &kv, "scanlines=strong\nscanline-spacing=coarse\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.scanlines == 3 && settings.scanlines_coarse == 1 );
+    settings.scanlines = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "scanlines=" ) &&
+            strstr( kv.text, "scanline-spacing=coarse\n" ) );
+    settings.scanlines = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.scanlines = settings.scanlines_coarse = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "scanline" ) );
     load_text( &kv, "gl-framegen=0\n" );
     launcher_settings_read( &kv, &settings );
     assert( settings.gl_framegen == 0 );

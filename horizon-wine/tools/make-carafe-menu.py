@@ -533,6 +533,22 @@ def build_menu(horizon_wine: Path) -> str:
         unset="40%",
     )
     emit_setting(
+        lines, "scanlines", "program", "scanlines", "now", 0, "-", "-",
+        "Scanlines",
+        "Dark lines across the picture, as an old CRT monitor showed: they hide jagged edges and suit games of that "
+        "time. Drawn over the finished picture, after upscaling and frame generation. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "scanline-spacing", "program", "scanline-spacing", "now", 0, "-", "-",
+        "Scanline spacing",
+        "Fine draws a dark line every second line of the console's own screen, Coarse every third. Takes effect "
+        "immediately while Scanlines are on.",
+        [("-", "Fine"), ("coarse", "Coarse")],
+        unset="fine",
+    )
+    emit_setting(
         lines, "picture", "program", "picture", "restart", 0, "-", "-",
         "Picture fitting",
         "Controls how the game's window or aspect ratio fits the 16:9 display.",

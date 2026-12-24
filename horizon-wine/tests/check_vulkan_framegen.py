@@ -42,12 +42,15 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-vk-framegen-') as directory:
                           '-c', str(tests / 'vulkan_framegen.c'), '-o', str(directory / 'vulkan.o')]),
         subprocess.Popen([*common, '-Wall', '-Wextra', '-Werror', '-c', str(root / 'horizon-wine/source/framegen.c'),
                           '-o', str(directory / 'framegen.o')]),
+        subprocess.Popen([*common, '-Wall', '-Wextra', '-Werror', '-I', str(root / 'horizon-wine/source'),
+                          '-c', str(tests / 'postfx_reference.c'), '-o', str(directory / 'reference.o')]),
     ]
     if any([build.wait() for build in builds]):
         sys.exit('it does not build')
     # What vulkan.c asks of the rest of win32u and is never called for here
     # stays without an address.
-    subprocess.run([*common, str(directory / 'vulkan.o'), str(directory / 'framegen.o'), '-Wl,--unresolved-symbols=ignore-all',
+    subprocess.run([*common, str(directory / 'vulkan.o'), str(directory / 'framegen.o'),
+                    str(directory / 'reference.o'), '-Wl,--unresolved-symbols=ignore-all',
                     '-ldl', '-lm', '-lpthread', '-o', str(directory / 'vulkan_framegen')], check=True)
     env = dict(os.environ)
     if 'VK_ICD_FILENAMES' not in env and 'VK_DRIVER_FILES' not in env:

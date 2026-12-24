@@ -35,6 +35,8 @@
 #include "../../horizon-wine/source/gl_postfx.h"
 #include "../../horizon-wine/source/gl_framegen.h"
 #include "../../horizon-wine/source/picture_place.h"
+#define SCANLINES_GL
+#include "../../horizon-wine/source/scanlines.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wgl);
 
@@ -280,6 +282,9 @@ struct nx_osk_gl
     unsigned int fps_shown;  /* the rate the texture holds, plus one; 0 for none */
     unsigned int fps_shown_made;  /* and the rate of frames shown with it, made ones too; 0 for none */
     BOOL menu_failed;
+    GLuint scan_program;
+    GLint scan_lines, scan_height;
+    BOOL scan_failed;
     int width, height;
     unsigned int generation;
     void *pixels;
@@ -315,6 +320,9 @@ static PFN_glBindVertexArray p_glBindVertexArray;
 static PFN_glIsVertexArray p_glIsVertexArray;
 static PFN_glBindSampler p_glBindSampler;
 static PFN_glClipControl p_glClipControl;
+static PFN_glGetUniformLocation p_glGetUniformLocation;
+static PFN_glUniform1f p_glUniform1f;
+static PFN_glUniform4f p_glUniform4f;
 static BOOL nx_menu_gl_loaded, nx_menu_gl_usable, nx_menu_gl_logged;
 #define NX_SCREEN_CLEARS 8
 static BOOL nx_osk_shown;
@@ -364,6 +372,9 @@ static BOOL nx_menu_gl_load( void )
     p_glIsVertexArray = (void *)funcs->p_eglGetProcAddress( "glIsVertexArray" );
     p_glBindSampler = (void *)funcs->p_eglGetProcAddress( "glBindSampler" );
     p_glClipControl = (void *)funcs->p_eglGetProcAddress( "glClipControl" );
+    p_glGetUniformLocation = (void *)funcs->p_eglGetProcAddress( "glGetUniformLocation" );
+    p_glUniform1f = (void *)funcs->p_eglGetProcAddress( "glUniform1f" );
+    p_glUniform4f = (void *)funcs->p_eglGetProcAddress( "glUniform4f" );
     nx_menu_gl_usable = p_glCreateShader && p_glShaderSource && p_glCompileShader && p_glGetShaderiv &&
                         p_glDeleteShader && p_glCreateProgram && p_glAttachShader && p_glLinkProgram &&
                         p_glGetProgramiv && p_glDeleteProgram && p_glUseProgram && p_glIsProgram &&
@@ -386,18 +397,14 @@ static GLuint nx_menu_gl_shader( GLenum type, const char *source )
     return 0;
 }
 
-static BOOL nx_menu_gl_prepare( struct nx_osk_gl *osk )
+/* A program that draws source over the viewport; 0 when it cannot be built. */
+static GLuint nx_menu_gl_program( const char *source )
 {
     GLuint vertex, fragment, program;
     GLint linked = 0;
 
-    if (osk->menu_failed || !nx_menu_gl_load()) return FALSE;
-    if (osk->menu_program && p_glIsProgram( osk->menu_program ) && osk->menu_array &&
-        p_glIsVertexArray( osk->menu_array ))
-        return TRUE;
-    osk->menu_program = osk->menu_array = 0;
     vertex = nx_menu_gl_shader( GL_VERTEX_SHADER, nx_menu_gl_vertex );
-    fragment = nx_menu_gl_shader( GL_FRAGMENT_SHADER, nx_menu_gl_fragment );
+    fragment = nx_menu_gl_shader( GL_FRAGMENT_SHADER, source );
     program = vertex && fragment ? p_glCreateProgram() : 0;
     if (program)
     {
@@ -409,8 +416,20 @@ static BOOL nx_menu_gl_prepare( struct nx_osk_gl *osk )
     }
     if (vertex) p_glDeleteShader( vertex );
     if (fragment) p_glDeleteShader( fragment );
-    if (linked) p_glGenVertexArrays( 1, &osk->menu_array );
-    if (!linked || !osk->menu_array)
+    return linked ? program : 0;
+}
+
+static BOOL nx_menu_gl_prepare( struct nx_osk_gl *osk )
+{
+    GLuint program;
+
+    if (osk->menu_failed || !nx_menu_gl_load()) return FALSE;
+    if (osk->menu_program && p_glIsProgram( osk->menu_program ) && osk->menu_array &&
+        p_glIsVertexArray( osk->menu_array ))
+        return TRUE;
+    osk->menu_program = osk->menu_array = 0;
+    if ((program = nx_menu_gl_program( nx_menu_gl_fragment ))) p_glGenVertexArrays( 1, &osk->menu_array );
+    if (!program || !osk->menu_array)
     {
         osk->menu_failed = TRUE;
         nx_log( "[NXGL] settings menu: the blending program could not be built, it is shown opaque" );
@@ -442,7 +461,9 @@ static GLint nx_quad_gl_clip_origin( void )
     return origin;
 }
 
-static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, int x, int y, int w, int h, EGLint height )
+/* tex blended over the place, or with lines those (scanlines.h) and no texture. */
+static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, const struct scanlines *lines, int x, int y, int w, int h,
+                             EGLint height )
 {
     GLint program, array, active, texture, sampler = 0, viewport[4];
     GLint src_rgb, dst_rgb, src_alpha, dst_alpha, equation_rgb, equation_alpha;
@@ -477,13 +498,19 @@ static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, int x, int y, in
     funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &texture );
     if (p_glBindSampler) funcs->p_glGetIntegerv( GL_SAMPLER_BINDING, &sampler );
 
-    p_glUseProgram( osk->menu_program );
+    p_glUseProgram( lines ? osk->scan_program : osk->menu_program );
+    if (lines)
+    {
+        p_glUniform4f( osk->scan_lines, lines->period, lines->dark, lines->light, lines->top );
+        p_glUniform1f( osk->scan_height, height );
+    }
     p_glBindVertexArray( osk->menu_array );
     funcs->p_glBindTexture( GL_TEXTURE_2D, tex );
     if (p_glBindSampler) p_glBindSampler( 0, 0 );
     funcs->p_glViewport( x, height - y - h, w, h );
     funcs->p_glEnable( GL_BLEND );
-    p_glBlendFuncSeparate( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA );
+    if (lines) p_glBlendFuncSeparate( GL_DST_COLOR, GL_SRC_COLOR, GL_ZERO, GL_ONE );
+    else p_glBlendFuncSeparate( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA );
     p_glBlendEquationSeparate( GL_FUNC_ADD, GL_FUNC_ADD );
     funcs->p_glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
     funcs->p_glDisable( GL_DEPTH_TEST );
@@ -512,7 +539,36 @@ static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, int x, int y, in
 
 static BOOL nx_menu_gl_draw( struct nx_osk_gl *osk, const struct wine_nx_osk_frame *frame, EGLint height )
 {
-    return nx_quad_gl_draw( osk, osk->texture, frame->x, frame->y, frame->width, frame->height, height );
+    return nx_quad_gl_draw( osk, osk->texture, NULL, frame->x, frame->y, frame->width, frame->height, height );
+}
+
+/* Scanlines over the finished picture in the window's framebuffer, which is
+ * bound, without scissor or sRGB. */
+static void nx_scan_gl_draw( struct nx_osk_gl *osk, const struct scanlines *lines, EGLint width, EGLint height )
+{
+    static struct scanlines logged;
+    static EGLint logged_height;
+
+    if (osk->scan_failed || !nx_menu_gl_prepare( osk )) return;
+    if (!osk->scan_program || !p_glIsProgram( osk->scan_program ))
+    {
+        osk->scan_program = p_glGetUniformLocation && p_glUniform1f && p_glUniform4f ?
+                            nx_menu_gl_program( scanlines_gl_fragment ) : 0;
+        if (!osk->scan_program)
+        {
+            osk->scan_failed = TRUE;
+            nx_log( "[NXGL] scanlines: they could not be set up, the picture stays without" );
+            return;
+        }
+        osk->scan_lines = p_glGetUniformLocation( osk->scan_program, "lines" );
+        osk->scan_height = p_glGetUniformLocation( osk->scan_program, "height" );
+    }
+    if (!nx_quad_gl_draw( osk, 0, lines, 0, 0, width, height, height )) return;
+    if (!memcmp( &logged, lines, sizeof(logged) ) && logged_height == height) return;
+    logged = *lines;
+    logged_height = height;
+    nx_log( "[NXGL] scanlines over the finished picture, %dx%d: a dark line every %d, %d %% as bright", (int)width,
+            (int)height, (int)lines->period, (int)(lines->dark * 100.0f + 0.5f) );
 }
 
 static void nx_cursor_gl_draw( struct nx_osk_gl *osk, int cx, int cy, EGLint width, EGLint height )
@@ -537,7 +593,7 @@ static void nx_cursor_gl_draw( struct nx_osk_gl *osk, int cx, int cy, EGLint wid
     draw_y = cy * (int)height / 720;
     draw_w = width > 1280 ? (12 * (int)width + 640) / 1280 : 12;
     draw_h = height > 720 ? (19 * (int)height + 360) / 720 : 19;
-    nx_quad_gl_draw( osk, osk->cursor_texture, draw_x, draw_y, draw_w, draw_h, height );
+    nx_quad_gl_draw( osk, osk->cursor_texture, NULL, draw_x, draw_y, draw_w, draw_h, height );
 }
 
 /* The frame rate over the last half second, from the screen's swaps, and with
@@ -595,7 +651,7 @@ static void nx_fps_gl_draw( struct nx_osk_gl *osk, EGLint height )
         osk->fps_shown_made = nx_fps_shown;
     }
     if (h < 1) h = 1;
-    if (nx_quad_gl_draw( osk, osk->fps_texture, margin, margin, WINE_NX_FPS_W * h / WINE_NX_FPS_H, h, height ) &&
+    if (nx_quad_gl_draw( osk, osk->fps_texture, NULL, margin, margin, WINE_NX_FPS_W * h / WINE_NX_FPS_H, h, height ) &&
         !nx_fps_logged)
     {
         nx_fps_logged = TRUE;
@@ -1003,6 +1059,7 @@ static void nx_osk_draw( struct opengl_drawable *base )
     BOOL cursor_on = !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
+    BOOL scan_on = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) != 0;
     int framegen = nx_framegen_wanted();
 
     nx_framegen_frame = NX_FRAME_PLAIN;
@@ -1013,8 +1070,8 @@ static void nx_osk_draw( struct opengl_drawable *base )
     }
     target.gamma = nx_gamma_wanted;
     nx_gamma_wanted = FALSE;
-    if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && !framegen &&
-        !target.gamma)
+    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted() && !base->render_size.cx &&
+        !framegen && !target.gamma)
         return;
     if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &target.width ) ||
         !funcs->p_eglQuerySurface( egl->display, base->surface, EGL_HEIGHT, &target.height ) ||
@@ -1062,6 +1119,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL cursor_on = !paced && !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = !paced && &wine_nx_fps_counter && wine_nx_fps_counter;
+    struct scanlines lines;
+    BOOL scan_on = !paced && scanlines_for( __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ), height, 0, &lines );
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.width) || target->render_scaled;
@@ -1069,14 +1128,14 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !target->gamma && !framegen) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen) return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
     {
         overlay_visible = FALSE;
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !target->gamma && !framegen) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen) return;
     /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
      * name of ours would look deleted. This frame goes without; the next is as
      * always. */
@@ -1147,6 +1206,17 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         funcs->p_glGetIntegerv( GL_UNPACK_ALIGNMENT, &alignment );
         scissor = funcs->p_glIsEnabled( GL_SCISSOR_TEST );
         srgb = funcs->p_glIsEnabled( GL_FRAMEBUFFER_SRGB );
+
+        /* Over the finished picture, made or the program's, and under all else. */
+        if (scan_on)
+        {
+            p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
+            if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );
+            if (srgb) funcs->p_glDisable( GL_FRAMEBUFFER_SRGB );
+            nx_scan_gl_draw( osk, &lines, width, height );
+            if (scissor) funcs->p_glEnable( GL_SCISSOR_TEST );
+            if (srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );
+        }
 
         p_glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
         funcs->p_glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );

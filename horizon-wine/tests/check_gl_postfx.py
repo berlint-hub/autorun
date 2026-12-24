@@ -7,7 +7,10 @@ and win32u drawing them at the swap, over the game's picture and under the
 overlays.
 """
 from pathlib import Path
+import os
 import re
+import shutil
+import subprocess
 import sys
 
 root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
@@ -97,7 +100,7 @@ for text in ('greaterThan(e - contrast, vec2(edge_threshold))', 'uniform float e
 for p in ('p10[] = { 1.5f, 3.0f, 12.0f }', 'p11[] = { 1.0f, 1.5f, 3.0f, 12.0f }', 'p12[] = { 1.0f, 1.5f, 2.0f, 4.0f, 12.0f }',
           'p13[] = { 1.0f, 1.5f, 2.0f, 2.0f, 4.0f, 12.0f }', 'p14[] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 12.0f }',
           'p15[] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 2.0f, 4.0f, 12.0f }', 'uniform float steps[12];'):
-    assert p in postfx, p
+    assert p in postfx or p in (wine / 'source/fxaa_steps.h').read_text(), p
 # What ran is logged, CMAA2 or the FXAA it gave way to, and why it did, once.
 assert 'gl_postfx_aa_name( osk->postfx.aa ),' in postfx_draw
 assert 'if (error[0]) nx_log( "[NXGL] %s", error );' in postfx_draw
@@ -125,6 +128,28 @@ assert re.search(r'wine_nx_gl_postfx_configure\( settings\.anti_aliasing, settin
 assert 'void wine_nx_gl_postfx_configure(int anti_aliasing, int upscaling, float sharpness, float edge_threshold,' in \
     (wine / 'source/graphics_config.h').read_text()
 
+# The order: the post-processing, the gamma ramp, frame generation, and over
+# each finished picture the scanlines, under the menu, the cursor and the rate.
+order = [overlays.index(step) for step in (
+    'nx_postfx_draw( osk, target );', 'nx_gamma_draw( osk, target );', 'made = nx_framegen_draw( osk,', '    for (;;)\n',
+    'nx_scan_gl_draw( osk, &lines, width, height );', 'nx_menu_gl_draw( osk, &frame, height );',
+    'nx_cursor_gl_draw( osk, cursor_x', 'nx_fps_gl_draw( osk, height );')]
+assert order == sorted(order), order
+# Frame generation of Vulkan's draws them itself, over what it shows.
+assert 'BOOL scan_on = !paced && scanlines_for(' in overlays
+# Vulkan's and Direct3D's: the same settings, before the scaling and frame
+# generation, never for the frames Zink presents.
+assert re.search(r'wine_nx_vk_aa_configure\( settings\.anti_aliasing, launcher_aa_thresholds\[settings\.anti_aliasing_threshold\],\s*'
+                 r'settings\.anti_aliasing_color_edges, settings\.anti_aliasing_sharpening,\s*'
+                 r'launcher_fxaa_presets\[settings\.fxaa_quality\] \);', runtime)
+vulkan = (root / 'dlls/win32u/vulkan.c').read_text()
+present = vulkan[vulkan.index('static VkResult win32u_vkQueuePresentKHR('):]
+order = [present.index(step) for step in ('nx_aa_present( queue,', 'nx_submit_scaled( queue,', 'wine_nx_framegen_present(',
+                                          'nx_overlays_present( queue,', 'wine_nx_lsfg_present(')]
+assert order == sorted(order), order
+assert 'nx_aa_' not in (root / 'dlls/win32u/winnx_gl_present.h').read_text()
+if shutil.which('glslangValidator') and os.environ.get('WINE_NX_CHECK_SPV'):
+    subprocess.run([sys.executable, '-B', str(root / 'tools/make_postfx_shaders.py'), '--check'], check=True)
 launcher = (wine / 'source/launcher.c').read_text()
 assert 'ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",' in launcher
 assert 'case ROW_ANTI_ALIASING:' in launcher
