@@ -561,9 +561,10 @@ static BOOL pinned_memory_works( const struct opengl_funcs *funcs )
     bind_buffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, 0 );
     delete_buffers( 1, &name );
 
-    /* The page goes back only once the buffer that maps it is gone. */
-    size = 0;
-    NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
+    /* The page is kept, one a run. The driver lets go of it when it likes:
+     * Zink after the batch, by which time the kernel would have refused to
+     * unmap it while ntdll gave its address out again. Every allocation there
+     * failed then, with gigabytes free (Anachronox's Z_Malloc). */
     wine_nx_gl_pinned_memory = error == GL_NO_ERROR ? 1 : -1;
     if (error) ERR( "GL_AMD_pinned_memory refused a 32-bit page, error %#x\n", error );
     if (&wine_nx_runtime_trace)
