@@ -153,6 +153,12 @@ struct gl_postfx
     int cmaa2_threshold_loc, cmaa2_contrast_loc, cmaa2_color_loc;
     int cmaa2_blur_loc, cmaa2_dampen_base_loc, cmaa2_dampen_div_loc, cmaa2_blend_dampen_loc;
     int fxaa_steps_loc, fxaa_step_count_loc;
+    /* The program's gamma ramp (gl_postfx_gamma). */
+    int gamma_failed;
+    int gamma_width, gamma_height;  /* of the picture's copy */
+    unsigned int gamma, gamma_array, gamma_scene, gamma_fb;
+    unsigned int gamma_ramp;        /* the ramp as a texture of 256x1 */
+    unsigned char gamma_shown[256 * 4];  /* what it holds */
 };
 
 #define GLPFX_TEXTURE_2D                0x0DE1
@@ -1473,6 +1479,99 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
         f->Uniform2f( fx->rcas_size, right - left, top - bottom );
         gl_postfx_pass_sized( f, fx->rcas, picture, 0, width, height );
     }
+    gl_postfx_restore( f, &saved );
+    return 1;
+}
+
+/* A program's gamma ramp: 256 values of 0 to 1 each for red, green and blue,
+ * four floats apart (win32u's get_float_gamma_ramp). */
+static const char gl_postfx_gamma_source[] =
+    "#version 130\n"
+    "uniform sampler2D frame;\n"
+    "uniform sampler2D ramp;\n"
+    "in vec2 uv;\n"
+    "out vec4 color;\n"
+    "void main()\n"
+    "{\n"
+    "    ivec3 i = ivec3(texture(frame, uv).rgb * 255.0 + 0.5);\n"
+    "    color = vec4(texelFetch(ramp, ivec2(i.r, 0), 0).r, texelFetch(ramp, ivec2(i.g, 0), 0).g,\n"
+    "                 texelFetch(ramp, ivec2(i.b, 0), 0).b, 1.0);\n"
+    "}\n";
+
+/* The ramp over the back buffer of a surface of width x height, the context
+ * that swaps it current: 1 when it was drawn or changes nothing, 0 when it
+ * could not be, which error then says the first time. */
+static inline int gl_postfx_gamma( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
+                                   const float ramp[256 * 4], char *error, size_t error_size )
+{
+    unsigned char bytes[256 * 4];
+    struct gl_postfx_saved saved;
+    int i, plain = 1, texture1 = 0, sampler1 = 0, made = 0;
+
+    if (error_size) error[0] = 0;
+    for (i = 0; i < 256 * 4; i++)
+    {
+        float value = i % 4 == 3 ? 1.0f : ramp[i];
+
+        bytes[i] = value <= 0 ? 0 : value >= 1 ? 255 : (unsigned char)(value * 255.0f + 0.5f);
+        if (i % 4 != 3 && bytes[i] != i / 4) plain = 0;
+    }
+    if (plain) return 1;
+    if (fx->gamma_failed || width <= 0 || height <= 0 || !gl_postfx_takes_calls( f->GetIntegerv )) return 0;
+    gl_postfx_save( f, &saved );
+    f->ActiveTexture( GLPFX_TEXTURE0 + 1 );
+    f->GetIntegerv( GLPFX_TEXTURE_BINDING_2D, &texture1 );
+    if (f->BindSampler) f->GetIntegerv( GLPFX_SAMPLER_BINDING, &sampler1 );
+    if (!fx->gamma || !f->IsProgram( fx->gamma ))
+    {
+        if (!(fx->gamma = gl_postfx_program( f, gl_postfx_gamma_source, error, error_size )))
+        {
+            fx->gamma_failed = 1;
+            f->ActiveTexture( GLPFX_TEXTURE0 );
+            gl_postfx_restore( f, &saved );
+            return 0;
+        }
+        f->UseProgram( fx->gamma );
+        f->Uniform1i( f->GetUniformLocation( fx->gamma, "frame" ), 0 );
+        f->Uniform1i( f->GetUniformLocation( fx->gamma, "ramp" ), 1 );
+    }
+    if (!fx->gamma_array || !f->IsVertexArray( fx->gamma_array )) f->GenVertexArrays( 1, &fx->gamma_array );
+    f->BindVertexArray( fx->gamma_array );
+    f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
+    if (f->BindSampler) f->BindSampler( 1, 0 );
+    if (!fx->gamma_ramp || !f->IsTexture( fx->gamma_ramp )) f->GenTextures( 1, &fx->gamma_ramp ), made = 1;
+    f->BindTexture( GLPFX_TEXTURE_2D, fx->gamma_ramp );
+    if (made || memcmp( fx->gamma_shown, bytes, sizeof(bytes) ))
+    {
+        f->TexImage2D( GLPFX_TEXTURE_2D, 0, GLPFX_RGBA8, 256, 1, 0, GLPFX_RGBA, GLPFX_UNSIGNED_BYTE, bytes );
+        f->TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_MIN_FILTER, GLPFX_NEAREST );
+        f->TexParameteri( GLPFX_TEXTURE_2D, GLPFX_TEXTURE_MAG_FILTER, GLPFX_NEAREST );
+        memcpy( fx->gamma_shown, bytes, sizeof(bytes) );
+    }
+    f->ActiveTexture( GLPFX_TEXTURE0 );
+    if (f->BindSampler) f->BindSampler( 0, 0 );
+    gl_postfx_target( f, &fx->gamma_scene, &fx->gamma_fb, width, height,
+                      fx->gamma_width != width || fx->gamma_height != height );
+    fx->gamma_width = width;
+    fx->gamma_height = height;
+    if (saved.clip_origin == GLPFX_UPPER_LEFT) f->ClipControl( GLPFX_LOWER_LEFT, saved.clip_depth );
+    f->Disable( GLPFX_BLEND );
+    f->Disable( GLPFX_DEPTH_TEST );
+    f->Disable( GLPFX_STENCIL_TEST );
+    f->Disable( GLPFX_CULL_FACE );
+    f->Disable( GLPFX_SCISSOR_TEST );
+    f->Disable( GLPFX_RASTERIZER_DISCARD );
+    f->Disable( GLPFX_FRAMEBUFFER_SRGB );
+    f->Disable( GLPFX_COLOR_LOGIC_OP );
+    f->ColorMask( 1, 1, 1, 1 );
+    f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
+    f->ReadBuffer( GLPFX_BACK );
+    f->BlitFramebuffer( 0, 0, width, height, 0, 0, width, height, GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
+    gl_postfx_pass_sized( f, fx->gamma, fx->gamma_scene, 0, width, height );
+    f->ActiveTexture( GLPFX_TEXTURE0 + 1 );
+    f->BindTexture( GLPFX_TEXTURE_2D, texture1 );
+    if (f->BindSampler) f->BindSampler( 1, sampler1 );
+    f->ActiveTexture( GLPFX_TEXTURE0 );  /* what gl_postfx_restore puts back is the first unit's */
     gl_postfx_restore( f, &saved );
     return 1;
 }

@@ -59,15 +59,20 @@ postfx_draw = postfx_draw[:postfx_draw.index('\n}\n')]
 assert 'gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture, nx_postfx_aa, easu,' in postfx_draw
 # With display mode emulation on, EASU takes the picture from the framebuffer
 # the program drew in, over its place on the screen, instead of win32u's
-# bilinear draw: straight from there, or with a gamma ramp from the surface's
-# corner, where the draw that applies the ramp puts it at its own size.
+# bilinear one. A program's gamma ramp goes over the picture last, under the
+# overlays: win32u's own draw for it was black on the console and is not
+# reached there.
 opengl = (root / 'dlls/win32u/opengl.c').read_text()
 blit = opengl[opengl.index('static void blit_framebuffer_surface( struct opengl_drawable *drawable )\n{'):]
 blit = blit[:blit.index('\n}\n')]
 assert blit.index('origin.y = screen_height - screen_rect.bottom;') < \
-    blit.index('if (wine_nx_gl_easu_takes( target, screen, plain ? drawable->read_fbo : 0, src, origin, dst ))') < \
-    blit.index('if (plain) return;') < blit.index('dst = src;') < blit.index('funcs->p_glClear( GL_COLOR_BUFFER_BIT );') < \
+    blit.index('if (wine_nx_gl_easu_takes( target, screen, drawable->read_fbo, src, origin, dst )) return;') < \
+    blit.index('funcs->p_glClear( GL_COLOR_BUFFER_BIT );') < \
     blit.index('if (drawable->srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );')
+assert blit.index('if (!use_default_gamma_ramp()) wine_nx_gl_gamma_over();') < blit.index('wine_nx_gl_easu_takes(')
+assert '#ifdef __SWITCH__\n    blit = TRUE;\n#endif\n    if (blit)' in blit
+assert at < draw.index('if (target->gamma) nx_gamma_draw( osk, target );') < draw.index('nx_fps_gl_draw( osk, height );')
+assert setup.index('nx_gamma_wanted = FALSE;') < setup.index('return;')
 # A picture EASU could not enlarge is not left to it again.
 fails = winnx[winnx.index('static void nx_easu_fails( BOOL render_scaled, const char *why )\n{'):]
 assert '__atomic_exchange_n( &nx_easu_failed, TRUE, __ATOMIC_RELAXED )' in fails[:fails.index('\n}\n')]

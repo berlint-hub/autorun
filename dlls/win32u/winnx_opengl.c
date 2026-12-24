@@ -611,6 +611,7 @@ struct nx_osk_target
     EGLint width, height;
     struct gl_postfx_picture picture;  /* FSR's upscaling: the program's; empty for all of the surface */
     BOOL render_scaled;  /* the picture is drawn smaller under a render resolution: EASU enlarges it anyway */
+    BOOL gamma;  /* the program's gamma ramp goes over the picture */
     int framegen;  /* NX_FRAME_KEPT: kept for frame generation; NX_FRAME_MADE: a frame made goes first */
 };
 
@@ -684,6 +685,15 @@ BOOL wine_nx_gl_easu_takes( struct opengl_drawable *base, SIZE surface, GLuint f
     nx_easu_picture.place_width = size.cx;
     nx_easu_picture.place_height = size.cy;
     return TRUE;
+}
+
+/* Display mode emulation swaps a frame the program's gamma ramp goes over
+ * (opengl.c, blit_framebuffer_surface). The swapping thread's. */
+static BOOL nx_gamma_wanted;
+
+void wine_nx_gl_gamma_over(void)
+{
+    nx_gamma_wanted = TRUE;
 }
 
 static void *nx_postfx_get( const char *name )
@@ -762,6 +772,56 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, const struct nx_osk_target *t
         /* Nothing enlarged the smaller picture: from the next frame on there is none. */
         if (easu) nx_easu_fails( target->render_scaled, "could not" );
     }
+}
+
+/* How bright three rows of the picture about to be shown are, for the log. */
+static void nx_gamma_measure( EGLint width, EGLint height, unsigned int *brightest, unsigned int *mean )
+{
+    unsigned int sum = 0, count = 0, i, row;
+    unsigned char *pixels;
+
+    *brightest = *mean = 0;
+    if (!(pixels = malloc( width * 4 ))) return;
+    memset( pixels, 0, width * 4 );
+    for (row = 1; row <= 3; row++)
+    {
+        funcs->p_glReadPixels( 0, height * row / 4, width, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels );
+        for (i = 0; i < width * 4; i++)
+        {
+            if (i % 4 == 3) continue;
+            if (pixels[i] > *brightest) *brightest = pixels[i];
+            sum += pixels[i];
+            count++;
+        }
+    }
+    *mean = count ? sum / count : 0;
+    free( pixels );
+}
+
+/* With nx_osk_gl_lock held, win32u's own context current: the program's gamma
+ * ramp over its picture. */
+static void nx_gamma_draw( struct nx_osk_gl *osk, const struct nx_osk_target *target )
+{
+    static unsigned int frames;
+    unsigned int before = 0, before_mean = 0, after = 0, after_mean = 0;
+    BOOL measured, drawn;
+    float ramp[256 * 4];
+    char error[256];
+    LONG serial = 0;
+
+    if (!nx_postfx_loaded) nx_postfx_loaded = gl_postfx_load( &nx_postfx_funcs, nx_postfx_get ) ? 1 : -1;
+    if (nx_postfx_loaded < 0) return;
+    get_float_gamma_ramp( ramp, &serial );
+    /* Twice in a run, a few seconds and half a minute in: a black picture's
+     * log says whether the program drew it so. */
+    measured = ++frames == 300 || frames == 1800;
+    if (measured) nx_gamma_measure( target->width, target->height, &before, &before_mean );
+    drawn = gl_postfx_gamma( &nx_postfx_funcs, &osk->postfx, target->width, target->height, ramp, error, sizeof(error) );
+    if (error[0]) nx_log( "[GAMMA] the ramp is left out: %s", error );
+    if (!measured) return;
+    nx_gamma_measure( target->width, target->height, &after, &after_mean );
+    nx_log( "[GAMMA] frame %u: brightest %u, mean %u of 255 before the ramp; brightest %u, mean %u after it%s", frames,
+            before, before_mean, after, after_mean, drawn ? "" : ", which was not drawn" );
 }
 
 /* Frame generation, from the program's setting (runtime.c), which Carafe's
@@ -945,7 +1005,10 @@ static void nx_osk_draw( struct opengl_drawable *base )
         nx_framegen_frame = framegen;
         framegen = NX_FRAME_PLAIN;
     }
-    if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && !framegen)
+    target.gamma = nx_gamma_wanted;
+    nx_gamma_wanted = FALSE;
+    if (!overlay_visible && !cursor_on && !fps_on && !nx_postfx_wanted() && !base->render_size.cx && !framegen &&
+        !target.gamma)
         return;
     if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &target.width ) ||
         !funcs->p_eglQuerySurface( egl->display, base->surface, EGL_HEIGHT, &target.height ) ||
@@ -1000,14 +1063,14 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !target->gamma && !framegen) return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
     {
         overlay_visible = FALSE;
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !framegen) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !postfx_on && !target->gamma && !framegen) return;
     /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
      * name of ours would look deleted. This frame goes without; the next is as
      * always. */
@@ -1055,6 +1118,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     }
     /* The game's picture first; the overlays go over it untouched. */
     if (postfx_on) nx_postfx_draw( osk, target );
+    if (target->gamma) nx_gamma_draw( osk, target );
     /* With frame generation the frame made halfway takes its place, and the
      * program's, kept, follows it. Off, the frames kept are let go of, and
      * turned on again it starts over. */

@@ -467,6 +467,53 @@ static void test_place( struct gl_postfx *fx, const char *context, EGLContext dr
 }
 
 /* What a game leaves set at its swap comes back as it was. */
+/* A program's gamma ramp over the frame: each colour by its own part of the
+ * ramp, a changed one at the next frame, a plain one not at all. */
+static void test_gamma( struct gl_postfx *fx )
+{
+    static const float exponents[2][3] = { { 0.7f, 1.0f, 1.8f }, { 0.4f, 0.7f, 0.7f } };
+    float ramp[256 * 4] = {0};
+    unsigned char before[W][3];
+    unsigned int texture, sampler;
+    char error[512];
+    int value;
+
+    f.GenTextures( 1, &texture );
+    glGenSamplers_( 1, &sampler );
+    f.ActiveTexture( GLPFX_TEXTURE0 + 1 );
+    f.BindTexture( GLPFX_TEXTURE_2D, texture );
+    f.BindSampler( 1, sampler );
+    f.ActiveTexture( GLPFX_TEXTURE0 );
+    for (int round = 0; round < 3; round++)
+    {
+        for (int x = 0; x < W; x++)
+        {
+            glScissor_( x, 0, 1, H );
+            f.Enable( GLPFX_SCISSOR_TEST );
+            glClearColor_( (float)x / (W - 1), 1 - (float)x / (W - 1), 0.5f, 1 );
+            glClear_( GLPFX_COLOR_BUFFER_BIT );
+        }
+        f.Disable( GLPFX_SCISSOR_TEST );
+        read_back();
+        for (int x = 0; x < W; x++) memcpy( before[x], pixels[H / 2][x], 3 );
+        for (int i = 0; i < 256 * 4; i++)
+            if (i % 4 != 3) ramp[i] = round == 2 ? i / 4 / 255.0f : powf( i / 4 / 255.0f, exponents[round][i % 4] );
+        assert( gl_postfx_gamma( &f, fx, W, H, ramp, error, sizeof(error) ) && !error[0] );
+        no_error();
+        read_back();
+        for (int x = 0; x < W; x++)
+            for (int c = 0; c < 3; c++)
+                for (int y = 0; y < H; y += H - 1)
+                    assert( pixels[y][x][c] == (int)(ramp[before[x][c] * 4 + c] * 255.0f + 0.5f) );
+    }
+    f.ActiveTexture( GLPFX_TEXTURE0 + 1 );
+    f.GetIntegerv( GLPFX_TEXTURE_BINDING_2D, &value ); assert( value == (int)texture );
+    f.GetIntegerv( GLPFX_SAMPLER_BINDING, &value ); assert( value == (int)sampler );
+    f.BindSampler( 1, 0 );
+    f.ActiveTexture( GLPFX_TEXTURE0 );
+    printf( "gamma: two ramps and a plain one, each colour by its own\n" );
+}
+
 static void test_state( struct gl_postfx *fx )
 {
     unsigned int texture, framebuffer, sampler, array, program;
@@ -498,6 +545,12 @@ static void test_state( struct gl_postfx *fx )
     /* The game's own error, waiting for it to ask: left there. */
     f.Enable( 0xffff );
 
+    {
+        float ramp[256 * 4];
+
+        for (int i = 0; i < 256 * 4; i++) ramp[i] = sqrtf( i / 4 / 255.0f );
+        assert( gl_postfx_gamma( &f, fx, W, H, ramp, error, sizeof(error) ) );
+    }
     assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_FXAA, gl_postfx_rcas_strength( 0.4f ), error, sizeof(error) ) );
     assert( f.GetError() == 0x0500 /* GL_INVALID_ENUM */ );
     no_error();
@@ -708,6 +761,7 @@ int main( void )
     test_cmaa2_fallback();
     test_rcas( &fx );
     test_easu( &fx );
+    test_gamma( &fx );
     test_place( &fx, "in the program's context", context, context );
     test_state( &fx );
     test_compute_state( &fx );
@@ -719,8 +773,10 @@ int main( void )
     core = eglCreateContext( display, config, context, core_attribs );
     assert( core != EGL_NO_CONTEXT );
     test_place( &core_fx, "in win32u's own", context, core );
+    assert( eglMakeCurrent( display, surface, surface, core ) );
+    test_gamma( &core_fx );
     glFinish_();
-    printf( "gl_postfx: FXAA, CMAA2, EASU over every place, RCAS, the program's state and errors, names it deleted, "
+    printf( "gl_postfx: FXAA, CMAA2, EASU over every place, RCAS, a gamma ramp, the program's state and errors, names it deleted, "
             "a new size and a frame inside glBegin passed\n" );
     return 0;
 }

@@ -398,9 +398,7 @@ picture of a game in another display mode than the screen's, before RCAS:
   little smaller the other. Down to four fifths of its size there EASU still
   keeps more of a picture than the bilinear draw does; what is shown smaller
   than that, and what is not enlarged at all, stays the bilinear draw's
-  (`picture_is_for_easu`). With a gamma ramp of the game's, that draw puts the
-  picture into the surface's corner at its own size, and EASU goes on from
-  there.
+  (`picture_is_for_easu`).
 - With it off, the game keeps a surface of the screen's size instead of one of
   its mode's (`nx_screen_fit`): it draws into the surface's bottom-left corner
   at its own size, and EASU enlarges that over the whole surface, where the
@@ -970,8 +968,14 @@ changes, and fails if the pinned text moves.
 - A program's gamma ramp goes over its OpenGL picture only with display mode
   emulation on. win32u takes the ramps Windows does, no value more than half
   of the range from the plain one's (`check_gamma_ramps`): Wine also took a
-  ramp of bytes where words belong, which shows black. `[GAMMA]` in the log
-  says what a program asked for and whether it was used.
+  ramp of bytes where words belong, which shows black. The ramp is a last
+  pass over the frame at its swap, under the overlays (`gl_postfx_gamma`).
+  Wine's own draw for it, which reads the ramp from a uniform buffer as it
+  shows the picture, was black on the console with nvc0 and with Zink and took
+  28 ms of GPU time a frame (Anachronox), though a PC draws it as it should;
+  why was not found. `[GAMMA]` in the log says what a program asked for,
+  whether it was used, and twice in a run how bright the picture is before and
+  after the ramp.
 - A game of the Quake 2 years can crash as it starts drawing: it copies the
   OpenGL extension list into a buffer sized for the drivers of its day, and
   Mesa's list overruns it (Kingpin: a write past the top of its stack, then
