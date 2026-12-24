@@ -975,7 +975,12 @@ changes, and fails if the pinned text moves.
   `horizon_egl_next_swap_hook` draws win32u's overlays there; glBufferData
   and glBufferSubData at offset 0 with more than a batch of data go through
   the upload buffer; and Mesa's queues signal a condition only when a thread
-  waits on it. A swap after a glFlush,
+  waits on it. The queue to the GL thread holds 64 batches of 8 KB, about a
+  frame's calls, where Mesa's holds 8: Doom 3 makes its calls in one go at the
+  end of a frame, faster than they can be run, and waited for a free batch 3%
+  of its time (4 ms in some slow frames) while the GL thread was idle for two
+  thirds of it. The free batch with the lowest number is filled next, so a
+  short queue stays in the cache. A swap after a glFlush,
   which leaves glthread's batch empty, is the GL thread's as well: an empty
   batch carries the present. `MESA_SWITCH_GLTHREAD_SWAP=false` has the
   program's thread present, as before.
