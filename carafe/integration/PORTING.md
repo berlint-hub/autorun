@@ -1037,7 +1037,7 @@ fork has it in its own form, which the last column names.
 | 0073 | fex options carry the call cache and the bridge return | 8 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0074 | fex options carry the jump tables | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0075 | fex options carry compact returns | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
-| 0076 | profiler finds the block of a pc after a return point | 18 | 100 % | taken (stage 3) |
+| 0076 | profiler finds the block of a pc after a return point | 18 | 66 % | taken (stage 3) |
 | 0077 | fex options carry slim return points | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0078 | virtual large views start on 2mb | 10 | 100 % | in the fork |
 | 0079 | fex options turn jump tables on | 1 | 100 % | in the fork |

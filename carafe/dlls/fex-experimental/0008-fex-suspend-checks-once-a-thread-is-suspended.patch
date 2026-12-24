@@ -1,0 +1,958 @@
+Experimental: code checks for a suspend only once a thread has been suspended.
+MIT, as the files it changes.
+
+Horizon has no signals: a thread in translated code is suspended by a store to a
+page of its own that the suspender has made read-only, at the entry of every
+block, at the code after every call and in every loop. In logs of Doom 3 with
+the Phobos mod those in its loops alone were 2% of the samples of its busiest
+blocks, and each entry and each return paid for one too. Yet a game that has
+none of its threads suspended while it plays never needs a single one.
+
+With LazySuspendChecks (on by default, needs SlimReturnPoints) code is made
+without them, and with all it takes to put them in:
+
+- A loop ends in its plain conditional branch. Its check stands after the code
+  of the block, followed by a jump to the loop's head, and a table in the
+  block's tail holds the branch that leads there instead.
+- A block's check is its first instruction, where a lookup enters it. A linked
+  jump or call goes to the instruction after it, and so does the cache of an
+  indirect call; the list of a block's links knows how to bring them back.
+- A return the call-return stack predicts goes to the code behind its call for
+  good: the call before it was to an entry. A lookup of that place finds a
+  check of its own, out of the way.
+
+BTCpuSuspendLocalThread calls Context::ArmSuspendChecks before it waits for a
+thread to leave translated code. The first call puts every branch, link and
+cached target of every code buffer back on its check, one aligned word at a
+time, and what is compiled or linked from then on has its checks as before.
+Whatever is made while that goes on finds out under the lock of the list it is
+entered in. A core that runs one of the loops changed takes the new branch with
+its next interrupt at the latest, and Horizon has one every 10 ms.
+
+Two things about the checks themselves are put right as well. One in a loop was
+part of the loop's last instruction, so a suspended thread went on at that jump
+although its flags might be gone; it belongs to the loop's head now. And a block
+no longer stores its header when it is entered: SyncBlockHeader and the
+runtime's profiler find it from the PC, as they do for return points, by the two
+instructions behind the header that are never run.
+
+In that log's blocks, translated again, the game's thread runs 6% fewer
+instructions. With the option off the code is the same as before, byte for byte.
+Tested by horizon-wine/tests/fex_lazy_suspend.cpp, which suspends threads in 22
+kinds of loops, calls and jumps, in code compiled before, during and after the
+first suspend; by some 400,000 random pieces of code against a real x86 CPU with
+the checks out, put in half way and in from the start (one differs, the same
+with the option off: it needs an exponent only a whole x87 register holds); and
+by every address of 252 blocks of that log finding its way back to its
+instruction.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 4938970..363f747 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -759,6 +759,15 @@
+           "back to the nearest entry that stores it."
+         ]
+       },
++      "LazySuspendChecks": {
++        "Type": "bool",
++        "Default": "true",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "WOW64 on Horizon: code carries no check for a suspend request until a thread is suspended for the first time,",
++          "when the checks are patched into all of it. Needs SlimReturnPoints."
++        ]
++      },
+       "StallProcess": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index a38be14..d4d3096 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -226,6 +226,7 @@ public:
+ 
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
++  void ArmSuspendChecks() override;
+   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+@@ -353,6 +354,9 @@ public:
+     // Used if the JIT needs to have its interrupt fault code emitted.
+     bool NeedsPendingInterruptFaultCheck {false};
+ 
++    // The JIT leaves that code out of the way until ArmSuspendChecks().
++    bool LazySuspendChecks {false};
++
+     FEX_CONFIG_OPT(Multiblock, MULTIBLOCK);
+     FEX_CONFIG_OPT(SingleStepConfig, SINGLESTEP);
+     FEX_CONFIG_OPT(GdbServer, GDBSERVER);
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 1d19bc1..9c975e1 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -96,6 +96,20 @@ namespace CPU {
+       bool SingleInst;
+ 
+       uint8_t _Pad[3];
++
++      // Branches that close a loop without a suspend check, and the words that send them through one.
++      uint32_t NumberOfSuspendPatches;
++
++      // Offset after this block to the start of these patches.
++      uint32_t OffsetToSuspendPatches;
++    };
++
++    struct JITSuspendPatch {
++      // Offset of the branch from the start of the header.
++      uint32_t Offset;
++
++      // The branch to the check.
++      uint32_t Inst;
+     };
+ 
+     /**
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index a173bf7..847386a 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -177,7 +177,8 @@ bool ContextImpl::IsHostPCInBlock(FEXCore::Core::InternalThreadState* Thread, ui
+ 
+ void ContextImpl::SyncBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+ #ifndef ARCHITECTURE_arm64ec
+-  constexpr uint64_t MAX_SCAN = 1024 * 1024;
++  // A block with lazy checks never stores its header, however large it is.
++  const uint64_t MAX_SCAN = (Config.LazySuspendChecks ? 16 : 1) * 1024 * 1024;
+   constexpr uint32_t ADR_X0_MASK = 0x9F00001F;
+   constexpr uint32_t ADR_X0 = 0x10000000;
+   constexpr uint32_t STR_X0_HEADER = 0xF9000000 | ((offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader) / 8) << 10) | (28 << 5);
+@@ -448,6 +449,17 @@ bool ContextImpl::InitCore() {
+     Config.NeedsPendingInterruptFaultCheck = true;
+   }
+ 
++#if !defined(ARCHITECTURE_arm64ec) && (defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST))
++  // Only the frontend's suspends arm the checks, not gdbserver's, and the
++  // code cache of files expects code right after a block's header.
++  Config.LazySuspendChecks = Config.NeedsPendingInterruptFaultCheck && FEXCore::Config::Get_LAZYSUSPENDCHECKS() &&
++                             FEXCore::Config::Get_SLIMRETURNPOINTS() && !CodeCache.IsGeneratingCache &&
++                             !FEXCore::Config::Get_ENABLECODECACHINGWIP();
++#ifdef FEX_HORIZON
++  Config.LazySuspendChecks = Config.LazySuspendChecks && !Config.GdbServer;
++#endif
++#endif
++
+   if constexpr (BLOCK_DEBUGGING) {
+     // If the developer wants to do any single-stepping points or watch points.
+     // Add them here.
+@@ -584,6 +596,8 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
+     // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
+     Thread->CPUBackend->ClearCache();
+   } else {
++    // The links go with the cache, and with them the way to give them their checks.
++    ArmSuspendChecks();
+     // Clear L1+L2 cache of this thread, and clear L3 cache across any threads using it
+     auto lk = Thread->LookupCache->AcquireWriteLock();
+     Thread->LookupCache->ClearCache(lk);
+@@ -591,6 +605,12 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
+   Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+ }
+ 
++void ContextImpl::ArmSuspendChecks() {
++  if (Config.LazySuspendChecks) {
++    CPU::ArmSuspendChecks(*this);
++  }
++}
++
+ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
+   FEXCore::File::File FD = FEXCore::File::File::GetStdERR();
+   fextl::ostringstream out;
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 6620d32..94154a0 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -426,12 +426,14 @@ DEF_OP(CondJump) {
+ 
+   auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
+ 
+-#ifdef FEX_HORIZON
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+   // A backward conditional branch closes a loop, which then has no block
+   // entry to check the suspend doorbell at. Elsewhere a signal interrupts
+   // such a loop; Horizon has none, so a thread spinning in one could never be
+-  // suspended. Branch over the check and the jump back when not taken.
+-  if (TrueTargetLabel->Backward.Location) {
++  // suspended. Branch over the check and the jump back when not taken, unless
++  // the check is patched in once it's needed.
++  const bool Loop = TrueTargetLabel->Backward.Location != nullptr;
++  if (Loop && InlineLoopChecks) {
+     ARMEmitter::ForwardLabel NotTaken {};
+ 
+     if (Op->FromNZCV) {
+@@ -455,7 +457,7 @@ DEF_OP(CondJump) {
+         LOGMAN_THROW_A_FMT(false, "CondJump expected simple condition");
+       }
+     }
+-    EmitSuspendInterruptCheck();
++    EmitLoopCheck(TrueTargetLabel);
+     b_OrRestart(TrueTargetLabel);
+     (void)Bind(&NotTaken);
+     PendingTargetLabel = JumpTarget(Op->FalseBlock);
+@@ -492,6 +494,12 @@ DEF_OP(CondJump) {
+     }
+   }
+ 
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  if (Loop) {
++    EndLoop(TrueTargetLabel);
++  }
++#endif
++
+   PendingTargetLabel = JumpTarget(Op->FalseBlock);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 4ed6b57..564488b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -34,9 +34,11 @@ $end_info$
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstring>
+ #include <optional>
++#include <utility>
+ #include <type_traits>
+ #include <unistd.h>
+ #ifdef _WIN32
+@@ -535,6 +537,38 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record,
+   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+ }
+ 
++// The offset of the interrupt fault page a suspend check writes to.
++static constexpr size_t InterruptPageOffset =
++  offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++
++// With lazy suspend checks a lookup finds a block at its check. A direct link goes to the code right after it, which is
++// as good as long as nobody asks for a suspend, and back to the check once somebody has.
++static size_t SuspendCheckSize(FEXCore::Core::InternalThreadState* Thread, uintptr_t HostCode, const LookupCacheWriteLockToken&) {
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  auto CTX = static_cast<Context::ContextImpl*>(Thread->CTX);
++  if (!CTX->Config.LazySuspendChecks || CTX->SuspendChecksArmed.load(std::memory_order::relaxed)) {
++    return 0;
++  }
++
++  uint32_t CheckInst = 0;
++  ARMEmitter::Emitter CheckEmit(reinterpret_cast<uint8_t*>(&CheckInst), 4);
++  CheckEmit.str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
++  return *reinterpret_cast<const uint32_t*>(HostCode) == CheckInst ? 4 : 0;
++#else
++  return 0;
++#endif
++}
++
++static void DirectBlockArmer(FEXCore::Context::ExitFunctionLinkData* Record) {
++  uintptr_t CallerAddress = reinterpret_cast<uintptr_t>(Record) - 0x10 + Record->CallerOffset;
++  auto Site = reinterpret_cast<uint32_t*>(CallerAddress);
++  const uint32_t BranchInst = std::atomic_ref<uint32_t>(*Site).load(std::memory_order::relaxed);
++
++  std::atomic_ref<uint32_t>(*ARMEmitter::Emitter::WritableAddress(Site))
++    .store((BranchInst & 0xFC00'0000) | ((BranchInst - 1) & 0x03FF'FFFF), std::memory_order::relaxed);
++  ARMEmitter::Emitter::ClearICache(Site, 4);
++}
++
+ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
+   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+   uint32_t BranchInst = 0;
+@@ -578,7 +612,6 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
+   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
+-  auto BranchOffset = HostCode / 4 - CallerAddress / 4;
+ 
+   uint32_t ExpectedKnownCallMarkerInst = 0;
+   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
+@@ -590,6 +623,10 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   // Lock here is necessary to prevent simultaneous linking and delinking
+   auto lk = Thread->LookupCache->AcquireWriteLock();
+ 
++  const auto CheckSize = SuspendCheckSize(Thread, HostCode, lk);
++  const auto Armer = CheckSize ? DirectBlockArmer : nullptr;
++  auto BranchOffset = (HostCode + CheckSize) / 4 - CallerAddress / 4;
++
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+@@ -602,11 +639,11 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
+       BranchEmit.bl(BranchOffset);
+       Thread->LookupCache->AddBlockLink(
+-        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, true); }, lk);
++        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, true); }, lk, Armer);
+     } else {
+       BranchEmit.b(BranchOffset);
+       Thread->LookupCache->AddBlockLink(
+-        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
++        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk, Armer);
+     }
+ 
+     std::atomic_ref<uint32_t>(*ARMEmitter::Emitter::WritableAddress(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
+@@ -634,6 +671,15 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   return HostCode;
+ }
+ 
++void Arm64JITCore::CallCacheArmer(FEXCore::Context::ExitFunctionLinkData* Link) {
++  auto Cached = reinterpret_cast<IndirectCallCacheRecord*>(Link);
++  auto HostCode = std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Cached->HostCode));
++  HostCode.store(HostCode.load(std::memory_order::relaxed) - 4, std::memory_order::relaxed);
++#ifdef FEX_HORIZON
++  ARMEmitter::Emitter::ClearICache(&Cached->HostCode, sizeof(Cached->HostCode));
++#endif
++}
++
+ uint64_t Arm64JITCore::IndirectCallLink(FEXCore::Core::CpuStateFrame* Frame, IndirectCallCacheRecord* Record) {
+   auto Thread = Frame->Thread;
+   const uint64_t GuestRip = Frame->State.rip;
+@@ -661,7 +707,8 @@ uint64_t Arm64JITCore::IndirectCallLink(FEXCore::Core::CpuStateFrame* Frame, Ind
+     return HostCode;
+   }
+ 
+-  std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Record->HostCode)).store(HostCode, std::memory_order::relaxed);
++  const auto CheckSize = SuspendCheckSize(Thread, HostCode, lk);
++  std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Record->HostCode)).store(HostCode + CheckSize, std::memory_order::relaxed);
+   std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Record->GuestRIP)).store(GuestRip, std::memory_order::release);
+ #ifdef FEX_HORIZON
+   ARMEmitter::Emitter::ClearICache(Record, sizeof(*Record));
+@@ -672,7 +719,7 @@ uint64_t Arm64JITCore::IndirectCallLink(FEXCore::Core::CpuStateFrame* Frame, Ind
+       auto Cached = reinterpret_cast<IndirectCallCacheRecord*>(Link);
+       std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Cached->GuestRIP)).store(0, std::memory_order::release);
+     },
+-    lk);
++    lk, CheckSize ? CallCacheArmer : nullptr);
+   return HostCode;
+ }
+ 
+@@ -836,8 +883,6 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+     // Trigger a fault if there are any pending interrupts
+     // Used only for gdbserver at the moment
+-    constexpr size_t InterruptPageOffset =
+-      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+     if constexpr (InterruptPageOffset <= 32760) {
+       str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+     } else {
+@@ -873,18 +918,181 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
+     EmitTFCheck();
+   }
+ 
+-  if (SpillSlots) {
+-    const auto TotalSpillSlotsSize = SpillSlots * MaxSpillSlotSize;
++  // Before the spill slots: a suspended thread goes on in the dispatcher, which knows of none.
++  EmitSuspendInterruptCheck();
++  AllocateSpillSlots();
++}
+ 
+-    if (ARMEmitter::IsImmAddSub(TotalSpillSlotsSize)) {
+-      sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, TotalSpillSlotsSize);
+-    } else {
+-      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, TotalSpillSlotsSize);
+-      sub(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::rsp, ARMEmitter::XReg::rsp, TMP1, ARMEmitter::ExtendedType::LSL_64, 0);
+-    }
++uint32_t Arm64JITCore::LoopResumeOffset(const ARMEmitter::BiDirectionalLabel* Head) const {
++  const auto Offset = BlockGuestOffsets[Head - JumpTargets.data()];
++
++  // A loop inside of one instruction, like that of rep cmps, goes on with that instruction.
++  return Offset >= 0 ? static_cast<uint32_t>(Offset) : DebugData->GuestOpcodes.back().GuestEntryOffset;
++}
++
++// The state here is that of the loop's head and no longer that of the last instruction: its flags may be gone. A thread
++// suspended by the check goes on at the head, in the dispatcher, which knows nothing of the spill slots.
++void Arm64JITCore::EmitLoopCheck(const ARMEmitter::BiDirectionalLabel* Head) {
++  if (!CTX->Config.NeedsPendingInterruptFaultCheck) {
++    EmitSuspendInterruptCheck();
++    return;
+   }
+ 
++  const auto GuestOffset = DebugData->GuestOpcodes.back().GuestEntryOffset;
++  DebugData->GuestOpcodes.push_back({LoopResumeOffset(Head), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  ResetStack();
+   EmitSuspendInterruptCheck();
++  DebugData->GuestOpcodes.push_back({GuestOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  AllocateSpillSlots();
++}
++
++// To be called after the branch of a loop without a check in line.
++void Arm64JITCore::EndLoop(ARMEmitter::BiDirectionalLabel* Head) {
++  PendingLoops.push_back({static_cast<uint32_t>(GetCursorOffset() - 4), LoopResumeOffset(Head), Head});
++}
++
++void Arm64JITCore::EmitPendingBranch() {
++  auto Target = std::exchange(PendingTargetLabel, nullptr);
++  const bool Loop = Target->Backward.Location != nullptr;
++
++  if (Loop && InlineLoopChecks) {
++    EmitLoopCheck(Target);
++  }
++  b_OrRestart(Target);
++  if (Loop && !InlineLoopChecks) {
++    EndLoop(Target);
++  }
++}
++
++// The instruction that branches Offset bytes away on the condition of Inst, unless that is too far for it.
++static std::optional<uint32_t> RetargetBranch(uint32_t Inst, int64_t Offset) {
++  const int64_t Words = Offset / 4;
++  const auto Reaches = [Words](unsigned Bits) { return Words >= -(1LL << (Bits - 1)) && Words < (1LL << (Bits - 1)); };
++
++  if ((Inst & 0x7C00'0000) == 0x1400'0000) { // B
++    return Reaches(26) ? std::optional<uint32_t> {(Inst & 0xFC00'0000) | (Words & 0x03FF'FFFF)} : std::nullopt;
++  }
++  if ((Inst & 0x7E00'0000) == 0x3600'0000) { // TBZ, TBNZ
++    return Reaches(14) ? std::optional<uint32_t> {(Inst & 0xFFF8'001F) | ((Words & 0x3FFF) << 5)} : std::nullopt;
++  }
++
++  LOGMAN_THROW_A_FMT((Inst & 0xFF00'0010) == 0x5400'0000 || (Inst & 0x7E00'0000) == 0x3400'0000, "Loop ends with no branch: {:08x}", Inst);
++  // B.cond, CBZ, CBNZ
++  return Reaches(19) ? std::optional<uint32_t> {(Inst & 0xFF00'001F) | ((Words & 0x7'FFFF) << 5)} : std::nullopt;
++}
++
++// The suspend checks that aren't in the way of the code: those of the loops, which only the patches lead to, and those
++// of the return points, for a lookup that finds one.
++void Arm64JITCore::EmitPendingChecks() {
++  struct LoopCheck {
++    const ARMEmitter::BiDirectionalLabel* Head;
++    uint32_t ResumeOffset;
++    uint32_t Offset;
++  };
++  fextl::vector<LoopCheck> Checks;
++
++  for (const auto& Loop : PendingLoops) {
++    auto Check = std::find_if(Checks.begin(), Checks.end(),
++                              [&](const auto& Other) { return Other.Head == Loop.Head && Other.ResumeOffset == Loop.ResumeOffset; });
++    if (Check == Checks.end()) {
++      const auto Offset = static_cast<uint32_t>(GetCursorOffset());
++      Check = Checks.insert(Check, {Loop.Head, Loop.ResumeOffset, Offset});
++      DebugData->GuestOpcodes.push_back({Loop.ResumeOffset, Offset});
++      ResetStack();
++      EmitSuspendInterruptCheck();
++      AllocateSpillSlots();
++      b_OrRestart(Loop.Head);
++    }
++
++    uint32_t Inst;
++    memcpy(&Inst, CodeData.BlockBegin + Loop.Branch, sizeof(Inst));
++    const auto Patch = RetargetBranch(Inst, static_cast<int64_t>(Check->Offset) - Loop.Branch);
++    if (!Patch) {
++      // Only a branch on a bit of a register, which reaches 32 KB, and only in the longest blocks.
++      FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::NeedsInlineLoopChecks));
++    }
++    SuspendPatches.push_back({Loop.Branch, *Patch});
++  }
++
++  for (const auto& Lookup : PendingLookupEntries) {
++    CodeData.EntryPoints.emplace(Lookup.RIP, GetCursorAddress<uint8_t*>());
++    DebugData->GuestOpcodes.push_back({Lookup.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    EmitSuspendInterruptCheck();
++    b_OrRestart(Lookup.Code);
++  }
++}
++
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++static const CPUBackend::JITCodeTail* GetBlockTail(const uint8_t* BlockBegin) {
++  return reinterpret_cast<const CPUBackend::JITCodeTail*>(
++    BlockBegin + reinterpret_cast<const CPUBackend::JITCodeHeader*>(BlockBegin)->OffsetToBlockTail);
++}
++
++static void CheckLoops(uint8_t* BlockBegin) {
++  const auto Tail = GetBlockTail(BlockBegin);
++  const std::span Patches {
++    reinterpret_cast<const CPUBackend::JITSuspendPatch*>(reinterpret_cast<const uint8_t*>(Tail) + Tail->OffsetToSuspendPatches),
++    Tail->NumberOfSuspendPatches};
++
++  for (const auto& Patch : Patches) {
++    auto Site = reinterpret_cast<uint32_t*>(BlockBegin + Patch.Offset);
++    std::atomic_ref<uint32_t>(*ARMEmitter::Emitter::WritableAddress(Site)).store(Patch.Inst, std::memory_order::relaxed);
++  }
++
++  // They are in the order of the code.
++  const auto Begin = Patches.front().Offset;
++  ARMEmitter::Emitter::ClearICache(BlockBegin + Begin, Patches.back().Offset + sizeof(uint32_t) - Begin);
++}
++
++static void AddUncheckedBlock(SharedCodeBufferManager& SharedCodeBuffers, CodeBuffer& Buffer, uint8_t* BlockBegin) {
++  std::scoped_lock lk(Buffer.UncheckedBlocksLock);
++  if (SharedCodeBuffers.SuspendChecksArmed.load(std::memory_order::relaxed)) {
++    // The first suspend came while the block was compiled.
++    CheckLoops(BlockBegin);
++  } else {
++    Buffer.UncheckedBlocks.push_back(BlockBegin);
++  }
++}
++
++void ArmSuspendChecks(SharedCodeBufferManager& SharedCodeBuffers) {
++  std::scoped_lock ArmLock(SharedCodeBuffers.ArmLock);
++  if (SharedCodeBuffers.SuspendChecksArmed.load(std::memory_order::relaxed)) {
++    return;
++  }
++
++  // Whoever takes one of the locks below after this function did sees this, and whoever took it before is in its list.
++  SharedCodeBuffers.SuspendChecksArmed.store(true, std::memory_order::seq_cst);
++
++  for (const auto& Buffer : SharedCodeBuffers.GetLiveCodeBuffers()) {
++    {
++      std::scoped_lock lk(Buffer->UncheckedBlocksLock);
++      for (auto BlockBegin : Buffer->UncheckedBlocks) {
++        CheckLoops(BlockBegin);
++      }
++      Buffer->UncheckedBlocks = {};
++    }
++
++    auto lk = Buffer->LookupCache->AcquireWriteLock();
++    Buffer->LookupCache->ArmBlockLinks(lk);
++  }
++}
++#else
++void ArmSuspendChecks(SharedCodeBufferManager&) {}
++#endif
++
++void Arm64JITCore::AllocateSpillSlots() {
++  if (SpillSlots == 0) {
++    return;
++  }
++
++  const auto TotalSpillSlotsSize = SpillSlots * MaxSpillSlotSize;
++
++  if (ARMEmitter::IsImmAddSub(TotalSpillSlotsSize)) {
++    sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, TotalSpillSlotsSize);
++  } else {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, TotalSpillSlotsSize);
++    sub(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::rsp, ARMEmitter::XReg::rsp, TMP1, ARMEmitter::ExtendedType::LSL_64, 0);
++  }
+ }
+ 
+ 
+@@ -934,6 +1142,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   RequiresFarARM64Jumps = false;
+   SSANodeMultiplier = 24;
+ 
++  const bool LazySuspendChecks = CTX->Config.LazySuspendChecks;
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  // Once a thread was suspended, a loop's check costs least in line.
++  InlineLoopChecks = !LazySuspendChecks || SharedCodeBuffers.SuspendChecksArmed.load(std::memory_order::relaxed);
++#endif
++
+   // Prepare restart via long jump in case branch encoding fails.
+   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
+   switch (static_cast<RestartOptions::Control>(FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump))) {
+@@ -946,6 +1160,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     TempCodeBufferAllocator.UnclaimBuffer();
+     SSANodeMultiplier *= 2;
+     break;
++  case RestartOptions::Control::NeedsInlineLoopChecks: InlineLoopChecks = true; break;
+   default: LOGMAN_MSG_A_FMT("Unhandled Arm64 restart condition!");
+   }
+ 
+@@ -961,7 +1176,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   PendingJumpTables.clear();
+   PendingReturnLookups.clear();
+   PendingCallCacheMisses.clear();
++  PendingLoops.clear();
++  PendingLookupEntries.clear();
++  SuspendPatches.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
++  BlockGuestOffsets.assign(IR->GetHeader()->BlockCount, -1);
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+   CodeData.EntryPoints.clear();
+@@ -992,6 +1211,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   auto CodeBegin = GetCursorAddress<uint8_t*>();
+ 
++  if (LazySuspendChecks) {
++    // Never run: SyncBlockHeader finds the block a host PC is in by these. They leave the code 16B aligned.
++    (void)adr(TMP1, &JITCodeHeaderLabel);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++  }
++
+   // AAPCS64
+   // r30      = LR
+   // r29      = FP
+@@ -1028,13 +1253,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       const auto Node = IR->GetID(BlockNode);
+       const auto Target = &JumpTargets[BlockIROp->ID];
+ 
++      // Only the blocks the frontend made have an address of their own.
++      if (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset) {
++        BlockGuestOffsets[BlockIROp->ID] = BlockIROp->GuestEntryOffset;
++      }
++
+       // if there's a pending branch, and it is not fall-through
+       if (PendingTargetLabel && PendingTargetLabel != Target) {
+-        if (PendingTargetLabel->Backward.Location) {
+-          EmitSuspendInterruptCheck();
+-        }
+-        b_OrRestart(PendingTargetLabel);
+-        PendingTargetLabel = nullptr;
++        EmitPendingBranch();
+       }
+ 
+       if (BlockIROp->EntryPoint) {
+@@ -1043,19 +1269,34 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+         const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
+         if (PendingTargetLabel) {
+           // If there is a fallthrough branch to this block, skip over the entrypoint code.
+-          b_OrRestart(Target);
++          if (!LazySuspendChecks || CheckTF || SpillSlots) {
++            b_OrRestart(Target);
++          }
+         } else if (PendingCallReturnTargetLabel && PendingCallReturnTargetLabel != &IsReturnTarget->second) {
+           // If we just emitted a call, but the block we're now emitting is not the return block so don't fallthrough.
+           b_OrRestart(PendingCallReturnTargetLabel);
+         }
+         PendingCallReturnTargetLabel = nullptr;
+ 
+-        BindOrRestart(&IsReturnTarget->second);
+-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++        const bool ReturnPoint = BlockIROp->GuestEntryOffset != 0;
+         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ 
+-        const bool ReturnPoint = BlockIROp->GuestEntryOffset != 0;
+-        EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !(ReturnPoint && SlimReturnPoints() && !RequiresFarARM64Jumps));
++        if (LazySuspendChecks && !CheckTF) {
++          // Whoever finds the block by a lookup passes a check. A link to it goes to the code, until the first suspend.
++          // A return the call-return stack predicts does so for good: it has had a call before it, to an entry point.
++          if (ReturnPoint) {
++            PendingLookupEntries.push_back({BlockStartRIP, BlockIROp->GuestEntryOffset, &IsReturnTarget->second});
++          } else {
++            CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++            EmitSuspendInterruptCheck();
++          }
++          BindOrRestart(&IsReturnTarget->second);
++          AllocateSpillSlots();
++        } else {
++          BindOrRestart(&IsReturnTarget->second);
++          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++          EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !(ReturnPoint && SlimReturnPoints() && !RequiresFarARM64Jumps));
++        }
+       }
+ 
+       if (PendingCallReturnTargetLabel) {
+@@ -1087,12 +1328,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   // Make sure last branch is generated. It certainly can't be eliminated here.
+   if (PendingTargetLabel) {
+-    if (PendingTargetLabel->Backward.Location) {
+-      EmitSuspendInterruptCheck();
+-    }
+-    b_OrRestart(PendingTargetLabel);
++    EmitPendingBranch();
+   }
+-  PendingTargetLabel = nullptr;
++
++  EmitPendingChecks();
+ 
+   for (auto& ReturnLookup : PendingReturnLookups) {
+     BindOrRestart(&ReturnLookup.Label);
+@@ -1211,6 +1450,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     }
+   }
+ 
++  if (!SuspendPatches.empty()) {
++    const auto Patches = AlignUp(reinterpret_cast<uintptr_t>(JITRIPEntriesLocation), alignof(JITSuspendPatch));
++    const size_t PatchesSize = SuspendPatches.size() * sizeof(JITSuspendPatch);
++    JITBlockTail.NumberOfSuspendPatches = SuspendPatches.size();
++    JITBlockTail.OffsetToSuspendPatches = Patches - reinterpret_cast<uintptr_t>(JITBlockTailLocation);
++    memcpy(reinterpret_cast<void*>(Patches), SuspendPatches.data(), PatchesSize);
++    JITRIPEntriesLocation = reinterpret_cast<uint8_t*>(Patches + PatchesSize);
++  }
++
+   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);
+   // Make sure code is 16B aligned on the tail.
+   // Can't use Align16B here as vl64pair can cause non-4byte alignment.
+@@ -1256,6 +1504,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   ClearICache(CodeBegin, CodeOnlySize);
+ 
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  if (!SuspendPatches.empty()) {
++    AddUncheckedBlock(SharedCodeBuffers, *CurrentCodeBuffer, CodeData.BlockBegin);
++  }
++#endif
++
+ #ifdef VIXL_DISASSEMBLER
+   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {
+     auto HeaderOp = IR->GetHeader();
+@@ -1297,6 +1551,12 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+   memcpy(WritableAddress(Dest), HostBytes.data(), HostBytes.size());
+   ClearICache(Dest, HostBytes.size());
+ 
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++  if (GetBlockTail(Dest)->NumberOfSuspendPatches) {
++    AddUncheckedBlock(SharedCodeBuffers, *CurrentCodeBuffer, Dest);
++  }
++#endif
++
+   CPUBackend::CompiledCode Result;
+   Result.BlockBegin = Dest;
+   Result.Size = HostBytes.size();
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 330d16e..e4f1cf7 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -79,6 +79,7 @@ private:
+       Incoming = 0,
+       EnableFarARM64Jumps = 1,
+       NeedsLargerJITSpace = 2,
++      NeedsInlineLoopChecks = 3,
+     };
+   };
+ 
+@@ -149,11 +150,41 @@ private:
+   };
+   fextl::vector<PendingCallCacheMiss> PendingCallCacheMisses;
+ 
++  // A branch back to a block that is already emitted, the end of a loop.
++  struct PendingLoop {
++    uint32_t Branch;       // offset from the block's begin
++    uint32_t ResumeOffset; // guest offset where a thread suspended in the loop goes on
++    ARMEmitter::BiDirectionalLabel* Head;
++  };
++  fextl::vector<PendingLoop> PendingLoops;
++  fextl::vector<JITSuspendPatch> SuspendPatches;
++
++  // Where a lookup of a return point goes: the call-return stack goes to the code itself.
++  struct PendingLookupEntry {
++    uint64_t RIP;
++    uint32_t GuestEntryOffset;
++    ARMEmitter::BiDirectionalLabel* Code;
++  };
++  fextl::vector<PendingLookupEntry> PendingLookupEntries;
++
++  // Guest offset of each block, or -1 for one inside of an instruction.
++  fextl::vector<int64_t> BlockGuestOffsets;
++
++  // If loops have their suspend check in line, and not patched in on demand.
++  bool InlineLoopChecks {true};
++
++  uint32_t LoopResumeOffset(const ARMEmitter::BiDirectionalLabel* Head) const;
++  void EmitLoopCheck(const ARMEmitter::BiDirectionalLabel* Head);
++  void EndLoop(ARMEmitter::BiDirectionalLabel* Head);
++  void EmitPendingBranch();
++  void EmitPendingChecks();
++
+   void EmitL1Lookup(ARMEmitter::Register RipReg);
+   void EmitReturnLookup(ARMEmitter::Register RipReg);
+   void EmitCallCacheMiss(ARMEmitter::Register RipReg, ARMEmitter::BackwardLabel* Hit);
+ 
+   static uint64_t IndirectCallLink(FEXCore::Core::CpuStateFrame* Frame, IndirectCallCacheRecord* Record);
++  static void CallCacheArmer(FEXCore::Context::ExitFunctionLinkData* Link);
+ 
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+@@ -697,6 +728,7 @@ private:
+   void EmitSuspendInterruptCheck();
+ 
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool StoreHeader);
++  void AllocateSpillSlots();
+   FEX_CONFIG_OPT(SlimReturnPoints, SLIMRETURNPOINTS);
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+@@ -716,6 +748,9 @@ private:
+ 
+ #define DEF_OP(x) void Arm64JITCore::Op_##x(IR::IROp_Header const* IROp, IR::Ref Node)
+ 
++// Gives all code made so far its suspend checks, and has what is made from now on made with them.
++void ArmSuspendChecks(SharedCodeBufferManager& SharedCodeBuffers);
++
+ [[nodiscard]]
+ fextl::unique_ptr<CPUBackend> CreateArm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread);
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 9fcaf02..7583586 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -82,7 +82,12 @@ struct GuestToHostMap {
+   //
+   // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
+   fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
+-  using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
++  struct BlockLink {
++    FEXCore::Context::BlockDelinkerFunc Delinker;
++    // Brings a link past the suspend check of its destination back to it. Null for one that doesn't go past it.
++    FEXCore::Context::BlockDelinkerFunc Armer;
++  };
++  using BlockLinksMapType = std::pmr::map<BlockLinkTag, BlockLink>;
+   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
+   BlockLinksMapType* BlockLinks;
+ 
+@@ -122,7 +127,7 @@ struct GuestToHostMap {
+     auto lower = BlockLinks->lower_bound({Address, nullptr});
+     auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
+     for (auto it = lower; it != upper; it = BlockLinks->erase(it)) {
+-      it->second(it->first.HostLink);
++      it->second.Delinker(it->first.HostLink);
+     }
+ 
+     // Remove from BlockList
+@@ -144,8 +149,18 @@ struct GuestToHostMap {
+   }
+ 
+   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
+-                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken&) {
+-    BlockLinks->insert({{GuestDestination, HostLink}, delinker});
++                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken&,
++                    const FEXCore::Context::BlockDelinkerFunc& armer = nullptr) {
++    BlockLinks->insert({{GuestDestination, HostLink}, {delinker, armer}});
++  }
++
++  void ArmBlockLinks(const LookupCacheWriteLockToken&) {
++    for (auto& [Tag, Link] : *BlockLinks) {
++      if (Link.Armer) {
++        Link.Armer(Tag.HostLink);
++        Link.Armer = nullptr;
++      }
++    }
+   }
+ 
+   bool AddBlockExecutableRange(const std::ranges::input_range auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
+@@ -382,8 +397,9 @@ public:
+   }
+ 
+   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
+-                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken& lk) {
+-    Shared->AddBlockLink(GuestDestination, HostLink, delinker, lk);
++                    const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken& lk,
++                    const FEXCore::Context::BlockDelinkerFunc& armer = nullptr) {
++    Shared->AddBlockLink(GuestDestination, HostLink, delinker, lk, armer);
+   }
+ 
+   void ClearCache(const LookupCacheWriteLockToken&);
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 4b061e5..358e42d 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -103,6 +103,8 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+ 
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, CodeCacheLimit);
++  std::erase_if(LiveBuffers, [](const auto& Live) { return Live.expired(); });
++  LiveBuffers.push_back(Buffer);
+ #else
+   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+ #endif
+@@ -114,6 +116,19 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+   return Buffer;
+ }
+ 
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
++fextl::vector<fextl::shared_ptr<CodeBuffer>> SharedCodeBufferManager::GetLiveCodeBuffers() {
++  std::scoped_lock Lock(CacheMutex);
++  fextl::vector<fextl::shared_ptr<CodeBuffer>> Buffers;
++  for (const auto& Live : LiveBuffers) {
++    if (auto Buffer = Live.lock()) {
++      Buffers.push_back(std::move(Buffer));
++    }
++  }
++  return Buffers;
++}
++#endif
++
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+   std::scoped_lock Lock(CacheMutex);
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index 3c4b033..9f13318 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -12,8 +12,12 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>
++#include <mutex>
++#include <FEXCore/fextl/vector.h>
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+ #include "code_storage.h"
+ #endif
+@@ -105,6 +109,8 @@ struct CodeBuffer {
+   void Reset() {
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+     Storage.Reset();
++    std::scoped_lock Lock(UncheckedBlocksLock);
++    UncheckedBlocks.clear();
+ #else
+     CodeBufferOffset = Ptr;
+ #endif
+@@ -116,6 +122,10 @@ struct CodeBuffer {
+   }
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+   bool Contains(uintptr_t Address) const { return Storage.Contains(Address); }
++
++  // Blocks with loops that have no suspend check yet.
++  std::mutex UncheckedBlocksLock;
++  fextl::vector<uint8_t*> UncheckedBlocks;
+ #endif
+ 
+ private:
+@@ -163,11 +173,22 @@ public:
+     std::scoped_lock Lock(CacheMutex);
+     CodeCacheLimit = Limit;
+   }
++
++  // Set by the first suspend, for good: from then on all code checks for a
++  // suspend request. Code and links made before it was set are in the lists
++  // of their CodeBuffer, and what is made after is made with its checks, both
++  // told apart under the lock of the list.
++  std::atomic<bool> SuspendChecksArmed {};
++  std::mutex ArmLock;
++
++  // Every CodeBuffer a thread can still be running code of.
++  fextl::vector<fextl::shared_ptr<CodeBuffer>> GetLiveCodeBuffers();
+ #endif
+ private:
+ #if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+   size_t CodeCacheLimit {};
+   std::mutex CacheMutex;
++  fextl::vector<std::weak_ptr<CodeBuffer>> LiveBuffers;
+ #endif
+   fextl::shared_ptr<CodeBuffer> Latest;
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 99a8b9e..3569b78 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -142,6 +142,13 @@ public:
+   virtual void FlushAndCloseCodeMap() = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
++  /**
++   * @brief Has all code, there is and there will be, check for a suspend request at every loop and block entry.
++   *
++   * To be called before the first wait for a thread to leave the JIT. It does nothing once done, or where code always
++   * has its checks.
++   */
++  FEX_DEFAULT_VISIBILITY virtual void ArmSuspendChecks() = 0;
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void
+   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) = 0;
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index c493fbd..1d87dae 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1025,6 +1025,11 @@ NTSTATUS BTCpuSuspendLocalThread(HANDLE Thread, ULONG* Count) {
+   if (TLS.ControlWord().fetch_or(ControlBits::PAUSED, std::memory_order::relaxed) & ControlBits::IN_JIT) {
+     LogMan::Msg::DFmt("Thread {:X} is in JIT, polling for interrupt", ThreadTID);
+ 
++    // Code has no checks for the page below before the first suspend. A core
++    // that is in one of the loops this changes sees it with its next
++    // interrupt, and Horizon has one every 10 ms.
++    CTX->ArmSuspendChecks();
++
+     ULONG TmpProt;
+     void* TmpAddress = &TLS.ThreadState()->InterruptFaultPage;
+     SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;

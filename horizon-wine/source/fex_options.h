@@ -42,6 +42,7 @@ enum nx_fex_option_id
     NX_FEX_JUMP_TABLES,
     NX_FEX_COMPACT_RETURNS,
     NX_FEX_SLIM_RETURN_POINTS,
+    NX_FEX_LAZY_SUSPEND_CHECKS,
     NX_FEX_OPTION_COUNT
 };
 
@@ -153,6 +154,9 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
       1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
     { NX_FEX_SLIM_RETURN_POINTS, "FEX_SLIMRETURNPOINTS",
       "The code after a call skips storing its block's header; faults and the profiler find the block themselves.",
+      1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
+    { NX_FEX_LAZY_SUSPEND_CHECKS, "FEX_LAZYSUSPENDCHECKS",
+      "Experimental FEX from 2612-5: loops and calls check for a suspend only once a thread is suspended.",
       1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
 };
 

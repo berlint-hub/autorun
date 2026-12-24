@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as temp:
     shown = lambda found: {key for key, visible, _ in found['row'] if visible == '1'}
     lit = lambda found: {key for key, _, on in found['row'] if on == '1'}
     rows = [key for key, _, _ in plain['row']]
-    assert len(rows) == len(set(rows)) == 158, len(rows)
+    assert len(rows) == len(set(rows)) == 159, len(rows)
 
     # DXVK. An option is one row; it shows while the menu's "DXVK build" is on
     # a build of which some version reads it (two builds read some options
@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as temp:
     # build" on Carafe, and that row is there while the program runs on FEX.
     only_carafe = {name for name, carafe in plain['fexcarafe'] if carafe == '1'}
     every_fex = {name for name, _ in plain['fexcarafe']}
-    assert len(only_carafe) == 12 and len(every_fex) == 31 and every_fex <= set(rows)
+    assert len(only_carafe) == 13 and len(every_fex) == 32 and every_fex <= set(rows)
     assert [text for key, text, _ in plain['value'] if key == 'fex-build'] == ['-', 'carafe', 'experimental']
     assert shown(plain) & every_fex == every_fex - only_carafe
     with_carafe = ask('set:fex-build=carafe')

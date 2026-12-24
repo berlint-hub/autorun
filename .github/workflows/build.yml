@@ -331,7 +331,7 @@ jobs:
           # runtime's thread placement, which stages 2, 4 and 6 changed.
           for check in check_thread_creation_wait check_horizon_thread_tls check_horizon_fd_owner \
                        check_shader_affinity check_futex_exit check_orchestrator_setting check_server_pool \
-                       check_horizon_suspend check_core_affinity check_sampled_turns check_yield_backoff \
+                       check_horizon_suspend check_core_affinity check_sampled_turns check_profiler_blocks check_yield_backoff \
                        check_fps_counter \
                        check_fpslocker check_wine_mono check_gl_postfx check_gl_framegen check_screen_fit \
                        check_picture_place check_own_size_windows check_text_edit check_texture_filtering \
