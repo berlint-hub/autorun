@@ -1,0 +1,132 @@
+Experimental: FISTP looks at the rounding once.
+MIT, as the files it changes.
+
+With X87ConversionRounding (Carafe's 0006) FIST and FISTP converted the value in
+all four roundings and picked the one the control word asks for: thirteen
+instructions. Now they convert it to the nearest integer, which is what the
+control word says in nearly every program, look at the two bits of it, and
+convert again only for another rounding. That is six, and none of them writes
+the flags.
+
+Checked by horizon-wine/tests/fex_x87_compare.cpp: FISTP of 32 and 64 bits under
+the four roundings.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index ba2e58c..66ff5c0 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -1709,52 +1709,35 @@ DEF_OP(Float_ToGPR_ZS) {
+   }
+ }
+ 
+-DEF_OP(Float_ToGPR_R) {
+-  auto Op = IROp->C<IR::IROp_Float_ToGPR_R>();
++DEF_OP(Float_ToGPR_X87) {
++  auto Op = IROp->C<IR::IROp_Float_ToGPR_X87>();
+ 
+   const auto Size = ConvertSize(IROp);
+-  ARMEmitter::Register Dst = GetReg(Node);
+-  ARMEmitter::VRegister Src = GetVReg(Op->Scalar);
+-  const bool Double = Op->SrcElementSize == IR::OpSize::i64Bit;
++  const ARMEmitter::Register Dst = GetReg(Node);
++
++  auto Convert = [&](auto Src) {
++    // The rounding control is nearest (0) in nearly every program, down (1), up (2) or towards zero (3).
++    ARMEmitter::ForwardLabel Done {}, Down {}, Up {};
++    ldrh(TMP1, STATE, offsetof(FEXCore::Core::CPUState, FCW));
++    fcvtns(Size, Dst, Src);
++    ubfx(ARMEmitter::Size::i32Bit, TMP1, TMP1, 10, 2);
++    (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &Done);
++    (void)tbz(TMP1, 1, &Down);
++    (void)tbz(TMP1, 0, &Up);
++    fcvtzs(Size, Dst, Src);
++    (void)b(&Done);
++    (void)Bind(&Down);
++    fcvtms(Size, Dst, Src);
++    (void)b(&Done);
++    (void)Bind(&Up);
++    fcvtps(Size, Dst, Src);
++    (void)Bind(&Done);
++  };
+ 
+-  switch (Op->Round) {
+-  case IR::RoundMode::Nearest:
+-    if (Double) {
+-      fcvtns(Size, Dst, Src.D());
+-    } else {
+-      fcvtns(Size, Dst, Src.S());
+-    }
+-    break;
+-  case IR::RoundMode::NegInfinity:
+-    if (Double) {
+-      fcvtms(Size, Dst, Src.D());
+-    } else {
+-      fcvtms(Size, Dst, Src.S());
+-    }
+-    break;
+-  case IR::RoundMode::PosInfinity:
+-    if (Double) {
+-      fcvtps(Size, Dst, Src.D());
+-    } else {
+-      fcvtps(Size, Dst, Src.S());
+-    }
+-    break;
+-  case IR::RoundMode::TowardsZero:
+-    if (Double) {
+-      fcvtzs(Size, Dst, Src.D());
+-    } else {
+-      fcvtzs(Size, Dst, Src.S());
+-    }
+-    break;
+-  case IR::RoundMode::Host:
+-    if (Double) {
+-      frinti(VTMP1.D(), Src.D());
+-      fcvtzs(Size, Dst, VTMP1.D());
+-    } else {
+-      frinti(VTMP1.S(), Src.S());
+-      fcvtzs(Size, Dst, VTMP1.S());
+-    }
+-    break;
++  if (Op->SrcElementSize == IR::OpSize::i64Bit) {
++    Convert(GetVReg(Op->Scalar).D());
++  } else {
++    Convert(GetVReg(Op->Scalar).S());
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+index d8bcc73..9d7cb6d 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+@@ -185,14 +185,7 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
+   if (!Truncate && ConversionRoundingMode) {
+     const auto IntSize = Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit;
+     const auto ValueSize = SinglePrecisionMode ? OpSize::i32Bit : OpSize::i64Bit;
+-    Ref RoundBits = _Bfe(OpSize::i32Bit, 2, 10, _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW)));
+-    Ref Result = _Float_ToGPR_R(IntSize, ValueSize, Value, RoundMode::Nearest);
+-    Ref Down = _Float_ToGPR_R(IntSize, ValueSize, Value, RoundMode::NegInfinity);
+-    Ref Up = _Float_ToGPR_R(IntSize, ValueSize, Value, RoundMode::PosInfinity);
+-    Ref Zero = _Float_ToGPR_R(IntSize, ValueSize, Value, RoundMode::TowardsZero);
+-    Result = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, RoundBits, Constant(1), Down, Result);
+-    Result = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, RoundBits, Constant(2), Up, Result);
+-    Result = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, RoundBits, Constant(3), Zero, Result);
++    Ref Result = _Float_ToGPR_X87(IntSize, ValueSize, Value);
+     StoreResultGPR_WithOpSize(Op, Op->Dest, Result, Size, OpSize::i8Bit,
+                               CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
+     if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index b3584dc..5c73ae7 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -1677,9 +1677,9 @@
+         "DestSize": "DestElementSize"
+       },
+ 
+-      "GPR = Float_ToGPR_R OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar, RoundType:$Round": {
++      "GPR = Float_ToGPR_X87 OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar": {
+         "Desc": ["Moves the scalar element to a GPR with conversion",
+-                 "Converts the 32bit or 64bit float to an signed integer in one instruction, rounding by the argument"
++                 "Converts the 32bit or 64bit float to an signed integer, rounding as the x87 control word says"
+                 ],
+         "DestSize": "DestElementSize"
+       },

@@ -1,0 +1,316 @@
+Experimental: a branch takes the compare with zero or the bit test before it.
+MIT, as the files it changes.
+
+A branch on whether a register is zero is one instruction (CBZ), and so is one
+on a single bit of it (TBZ). FEX used the first for a compare with zero directly
+in front of the jump. But compilers put other instructions in between, which
+leave the flags alone, and there are TEST BL,0x10 and AND EBX,0x10, and jumps on
+the sign. The branch is the test itself for all of them now, when nobody reads
+the flags after it.
+
+A register of the program is read again at the branch: keeping what the compare
+read would take a move. When it got another value in between, the compare stays.
+A branch on a bit reaches 32 KB, so blocks that may be longer do without; if it
+does not reach after all the block is compiled again with branches that do, as
+before.
+
+0010 now also sees that a byte was only just loaded when it was put into a
+register in between (MOV AL,[ESI]; TEST AL,AL).
+
+In a log of Doom 3 with the Phobos mod, its busiest blocks translated again, the
+game's thread runs 2.2% fewer instructions, and 5.8% fewer with 0009 to 0011.
+
+Checked by horizon-wine/tests/fex_narrow_compare.cpp: each condition by a jump
+with other instructions between, some of which change the register compared or
+read the flags too, in short and in long blocks; by fex_lazy_suspend.cpp:
+threads suspended in loops that end in such a branch; and by some 300,000 random
+pieces of integer code against a real x86 CPU.
+
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 22cca5b..7249496 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -22,6 +22,8 @@ $end_info$
+ #include <FEXCore/fextl/vector.h>
+ 
+ #include <algorithm>
++#include <bit>
++#include <optional>
+ 
+ // Flag bit flags
+ #define FLAG_V (1U << 0)
+@@ -178,9 +180,10 @@ private:
+   FlagInfo Classify(Ref CodeNode, IROp_Header* Node);
+   unsigned FlagsForCondClassType(CondClass Cond);
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+-  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
++  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op, Ref CodeNode);
+   void FoldSelectBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op, Ref CodeNode);
+-  void NarrowCompare(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t FlagsRead);
++  std::pair<Ref, bool> LastStoreTo(IRListView& CurrentIR, IROp_CodeBlock* Block, const IROp_LoadRegister* Load, Ref From, Ref To);
++  void NarrowCompare(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* IROp, uint32_t FlagsRead);
+   bool KeepsNZCV(IRListView& CurrentIR, IROp_CodeBlock* Block, Ref From, Ref To);
+   void FoldX87Jump(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op, Ref CodeNode);
+ 
+@@ -658,15 +661,60 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
+   }
+ }
+ 
+-void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
+-  // Skip past StoreRegisters at the end -- they don't touch flags.
+-  auto PrevWrap = CodeNode->Header.Previous;
+-  while (CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREREGISTER ||
+-         CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREPF || CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREAF) {
+-    PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
++// Carafe: the value last stored to the register that Load reads, looking back
++// from To as far as From, or to the start of the block without one. The second
++// is false when an op on the way may have changed the register itself.
++std::pair<Ref, bool> DeadFlagCalculationEliminination::LastStoreTo(IRListView& CurrentIR, IROp_CodeBlock* Block, const IROp_LoadRegister* Load,
++                                                                   Ref From, Ref To) {
++  if (Load->Class != RegClass::GPR) {
++    return {nullptr, false};
++  }
++
++  const auto Reg = PhysicalRegister(RegClass::GPRFixed, Load->Reg).Raw;
++  const auto Begin = CurrentIR.at(Block->Begin);
++  for (auto It = CurrentIR.at(To); !(It == Begin);) {
++    --It;
++    auto [Node, IROp] = It();
++    if (Node == From) {
++      break;
++    }
++    if (IROp->Op == OP_STOREREGISTER) {
++      if (Node->Reg == Reg) {
++        return {CurrentIR.GetNode(IROp->Args[0]), true};
++      }
++    } else if (IR::HasSideEffects(IROp->Op) && !LeavesStateAlone(IROp->Op) && FlagInfos[IROp->Op].Trivial()) {
++      return {nullptr, false};
++    }
++  }
++  return {nullptr, true};
++}
++
++void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op,
++                                                  Ref CodeNode) {
++  // Carafe: what the branch goes by is the last op that writes the flags. The
++  // compiler of the program puts other instructions in between, which don't
++  // touch the flags and so don't matter.
++  const auto Begin = CurrentIR.at(Block->Begin);
++  auto It = CurrentIR.at(CodeNode);
++  Ref PrevNode {};
++  IROp_Header* Prev {};
++  while (!PrevNode) {
++    if (It == Begin) {
++      return;
++    }
++    --It;
++    auto [Node, IROp] = It();
++    if (IROp->Op == OP_AXFLAG || IROp->Op == OP_SUBNZCV || IROp->Op == OP_TESTNZ || IROp->Op == OP_TESTZ) {
++      PrevNode = Node;
++      Prev = IROp;
++      break;
++    }
++    const auto Info = Classify(Node, IROp);
++    if (((Info.Read() | Info.Write()) & FLAG_NZCV) || ImplicitFlagClobber(IROp->Op)) {
++      return;
++    }
+   }
+ 
+-  auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
+   if (Prev->Op == OP_AXFLAG) {
+     // Pattern match a branch fed by AXFLAG.
+     CondClass ArmCond = X86ToArmFloatCond(Op->Cond);
+@@ -675,32 +723,91 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+     }
+ 
+     Op->Cond = ArmCond;
+-  } else if (Prev->Op == OP_SUBNZCV) {
+-    // Pattern match a branch fed by a compare. We could also handle bit tests
+-    // here, but tbz/tbnz has a limited offset range which we don't have a way to
+-    // deal with yet. Let's hope that's not a big deal.
+-    if (!(Op->Cond == CondClass::NEQ || Op->Cond == CondClass::EQ) || (Prev->Size < OpSize::i32Bit)) {
++  } else {
++    // Pattern match a branch fed by a compare with zero or by a test: it takes the
++    // register or one bit of it. A branch on one bit reaches less far than the
++    // others, and a block it would not do for is compiled again, so leave those
++    // that may be that long alone.
++    const bool Equality = Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ;
++    const bool Sign = Op->Cond == CondClass::MI || Op->Cond == CondClass::PL || Op->Cond == CondClass::SLT || Op->Cond == CondClass::SGE;
++    const bool ShortBlock = CurrentIR.GetSSACount() < 3000;
++    const bool Itself = Prev->Op != OP_SUBNZCV && Prev->Args[0] == Prev->Args[1];
++    const auto InlineConstant = [&](OrderedNodeWrapper Arg) -> std::optional<uint64_t> {
++      auto ArgOp = CurrentIR.GetOp<IR::IROp_Header>(Arg);
++      return ArgOp->Op == OP_INLINECONSTANT ? std::optional {ArgOp->C<IR::IROp_InlineConstant>()->Constant} : std::nullopt;
++    };
++    const auto SingleBit = [&](OrderedNodeWrapper Arg) -> std::optional<uint64_t> {
++      const auto Constant = InlineConstant(Arg);
++      return Constant && std::has_single_bit(*Constant) ? std::optional<uint64_t> {std::countr_zero(*Constant)} : std::nullopt;
++    };
++    const bool WithZero = Itself || (Prev->Op == OP_SUBNZCV && InlineConstant(Prev->Args[1]) == 0);
++
++    auto Value = Prev->Args[0];
++    const auto ValueOp = CurrentIR.GetOp<IR::IROp_Header>(Value);
++    std::optional<uint64_t> Bit;
++    if (Equality && WithZero && Prev->Size >= OpSize::i32Bit) {
++      if (ShortBlock && ValueOp->Op == OP_AND && CurrentIR.GetNode(Value)->GetUses() == 1) {
++        Bit = SingleBit(ValueOp->Args[1]);
++        if (Bit && *Bit < IR::OpSizeAsBits(Prev->Size)) {
++          Value = ValueOp->Args[0];
++        } else {
++          Bit.reset();
++        }
++      }
++    } else if (Equality && ShortBlock && Prev->Op != OP_SUBNZCV) {
++      Bit = SingleBit(Prev->Args[1]);
++      if (!Bit) {
++        return;
++      }
++    } else if (Sign && ShortBlock && WithZero) {
++      Bit = IR::OpSizeAsBits(Prev->Size) - 1;
++    } else {
+       return;
+     }
+ 
+-    auto SecondArg = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[1]);
+-    if (SecondArg->Op != OP_INLINECONSTANT || SecondArg->C<IR::IROp_InlineConstant>()->Constant != 0) {
+-      return;
++    // A register of the program is read again at the branch. To keep what was
++    // read before apart from it would take a move, and when the register has got
++    // another value since then nothing is won.
++    Ref ValueNode = CurrentIR.GetNode(Value);
++    const auto Load = CurrentIR.GetOp<IR::IROp_Header>(Value);
++    IREmit->SetWriteCursorBefore(CodeNode);
++    if (Load->Op == OP_LOADREGISTER) {
++      const auto LoadOp = Load->C<IR::IROp_LoadRegister>();
++      const auto [Stored, Known] = LastStoreTo(CurrentIR, Block, LoadOp, ValueNode, CodeNode);
++      if (Stored || !Known) {
++        return;
++      }
++      ValueNode = IREmit->_LoadRegister(LoadOp->Reg, LoadOp->Class, Load->Size);
+     }
+ 
+-    // We've matched. Fold the compare into branch.
+-    IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(Prev->Args[0]));
+-    IREmit->ReplaceNodeArgument(CodeNode, 1, CurrentIR.GetNode(Prev->Args[1]));
++    const bool Set = Op->Cond == CondClass::NEQ || Op->Cond == CondClass::MI || Op->Cond == CondClass::SLT;
++    Ref Second = IREmit->_InlineConstant(Bit.value_or(0));
++    IREmit->ReplaceNodeArgument(CodeNode, 0, ValueNode);
++    IREmit->ReplaceNodeArgument(CodeNode, 1, Second);
+     Op->FromNZCV = false;
+-    Op->CompareSize = Prev->Size;
+-  } else {
+-    return;
++    Op->CompareSize = Bit ? OpSize::iInvalid : Prev->Size;
++    if (Bit) {
++      Op->Cond = Set ? CondClass::TSTNZ : CondClass::TSTZ;
++    }
+   }
+ 
+   // The compare/test/axflag sets flags but does not write registers. Flags are
+   // dead after the jump. The jump does not read flags anymore.  There is no
+-  // intervening instruction. Therefore the compare is dead.
+-  IREmit->Remove(CurrentIR.GetNode(PrevWrap));
++  // intervening instruction that does. Therefore the compare is dead.
++  auto Compared = Prev->Args[0];
++  IREmit->Remove(PrevNode);
++
++  // Carafe: with it goes what was only made for it. A read of a register that
++  // nobody uses would cost a move at the next one.
++  while (!Compared.IsInvalid()) {
++    Ref Unused = CurrentIR.GetNode(Compared);
++    auto UnusedOp = CurrentIR.GetOp<IR::IROp_Header>(Unused);
++    if ((UnusedOp->Op != OP_AND && UnusedOp->Op != OP_LOADREGISTER) || Unused->GetUses() != 0) {
++      break;
++    }
++    Compared = UnusedOp->Op == OP_AND ? UnusedOp->Args[0] : OrderedNodeWrapper::WrapOffset(0);
++    IREmit->Remove(Unused);
++  }
+ }
+ 
+ // Whether nothing after From and before To in a block writes NZCV.
+@@ -890,32 +997,53 @@ void DeadFlagCalculationEliminination::FoldSelectBranch(IREmitter* IREmit, IRLis
+ // constant takes a register of its own. But nearly always only ZF and CF are
+ // read, or whether SF and OF differ. These are those of the values extended to a
+ // whole register, and what was loaded from memory is zero-extended as it is.
+-void DeadFlagCalculationEliminination::NarrowCompare(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
+-                                                     uint32_t FlagsRead) {
++void DeadFlagCalculationEliminination::NarrowCompare(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, Ref CodeNode,
++                                                     IROp_Header* IROp, uint32_t FlagsRead) {
+   const auto Op = IROp->C<IR::IROp_SubNZCV>();
+   const unsigned Bits = IR::OpSizeAsBits(IROp->Size);
+   const uint64_t Mask = (1ULL << Bits) - 1;
+ 
+-  // The value those bits were put into the register from, and whether it has nothing above them.
+-  auto Narrow = [&](OrderedNodeWrapper Wrap) -> std::pair<Ref, bool> {
+-    auto ValueOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap);
+-    while (ValueOp->Op == OP_BFI && ValueOp->C<IR::IROp_Bfi>()->lsb == 0 && ValueOp->C<IR::IROp_Bfi>()->Width >= Bits) {
+-      Wrap = ValueOp->C<IR::IROp_Bfi>()->Src;
+-      ValueOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap);
++  // Whether a value has nothing above the bits compared.
++  auto IsZeroExtended = [&](Ref Node) {
++    auto ValueOp = CurrentIR.GetOp<IR::IROp_Header>(Node);
++    switch (ValueOp->Op) {
++    case OP_LOADMEM:
++    case OP_LOADMEMTSO: return IR::OpSizeAsBits(ValueOp->Size) <= Bits;
++    case OP_BFE: return ValueOp->C<IR::IROp_Bfe>()->Width <= Bits;
++    default: return false;
+     }
++  };
+ 
+-    bool ZeroExtended = false;
+-    if (ValueOp->Op == OP_LOADMEM || ValueOp->Op == OP_LOADMEMTSO) {
+-      ZeroExtended = IR::OpSizeAsBits(ValueOp->Size) <= Bits;
+-    } else if (ValueOp->Op == OP_BFE) {
+-      ZeroExtended = ValueOp->C<IR::IROp_Bfe>()->Width <= Bits;
++  // The value to compare and whether it's zero-extended: the one given, or the
++  // one that was put into the low bits of the register it's read from.
++  auto Narrow = [&](OrderedNodeWrapper Wrap) -> std::pair<Ref, bool> {
++    Ref Node = CurrentIR.GetNode(Wrap);
++    Ref Value = Node;
++    if (auto Load = CurrentIR.GetOp<IR::IROp_Header>(Node); Load->Op == OP_LOADREGISTER) {
++      if (Ref Stored = LastStoreTo(CurrentIR, Block, Load->C<IR::IROp_LoadRegister>(), nullptr, Node).first) {
++        Value = Stored;
++        if (IsZeroExtended(Value)) {
++          return {Node, true};
++        }
++      }
++    }
++    for (auto Op = CurrentIR.GetOp<IR::IROp_Header>(Value); Op->Op == OP_BFI; Op = CurrentIR.GetOp<IR::IROp_Header>(Value)) {
++      const auto Bfi = Op->C<IR::IROp_Bfi>();
++      if (Bfi->lsb != 0 || Bfi->Width < Bits) {
++        break;
++      }
++      Value = CurrentIR.GetNode(Bfi->Src);
++      if (IsZeroExtended(Value)) {
++        return {Value, true};
++      }
+     }
+-    return {CurrentIR.GetNode(Wrap), ZeroExtended};
++    return {Node, IsZeroExtended(Node)};
+   };
+ 
+   auto Replace = [&](IROps NewOp, OpSize Size, Ref Src1, Ref Src2) {
+     IROp->Op = NewOp;
+     IROp->Size = Size;
++    IROp->ElementSize = Size;
+     IREmit->ReplaceNodeArgument(CodeNode, 0, Src1);
+     IREmit->ReplaceNodeArgument(CodeNode, 1, Src2);
+   };
+@@ -1141,7 +1269,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+         // optimizing AndWithFlags, and we need to converge locally in a single
+         // iteration.
+         if (!Eliminated && IROp->Size < OpSize::i32Bit && (IROp->Op == OP_TESTNZ || IROp->Op == OP_SUBNZCV)) {
+-          NarrowCompare(IREmit, CurrentIR, CodeNode, IROp, FlagsRead);
++          NarrowCompare(IREmit, CurrentIR, BlockIROp, CodeNode, IROp, FlagsRead);
+         }
+         if (IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_C))) {
+           IROp->Op = OP_TESTZ;
+@@ -1360,7 +1488,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+         FoldX87Jump(IREmit, CurrentIR, BlockIROp, Op, ExitNode);
+         X87Jumps = true;
+       } else if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
+-        FoldBranch(IREmit, CurrentIR, Op, ExitNode);
++        FoldBranch(IREmit, CurrentIR, BlockIROp, Op, ExitNode);
+       } else if (!Op->FromNZCV) {
+         FoldSelectBranch(IREmit, CurrentIR, BlockIROp, Op, ExitNode);
+       }

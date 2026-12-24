@@ -1,0 +1,237 @@
+Experimental: a compare of bytes or words is made for the flags that are read.
+MIT, as the files it changes.
+
+AArch64 compares whole registers. For all of the flags of CMP AL,0x20 both
+values have to go to the top of a register first, two shifts and a register for
+the constant, and that is how it was done whoever read them. But a program
+nearly always reads only ZF and CF of it, or a signed condition. For ZF and CF
+the values may as well have zeroes above them, and for those and the signed
+conditions (which ask whether SF and OF differ) their sign, so one instruction
+compares them. What was loaded from memory has zeroes above it as it is.
+
+The pass that drops flags nobody reads knows which are read, so it does this. It
+follows apart whether SF or OF is read by itself, where the short way is wrong.
+With all of the flags read, or a constant that does not fit, the compare stays
+what it was.
+
+In a log of Doom 3 with the Phobos mod, its busiest blocks translated again, the
+game's thread runs 0.9% fewer instructions.
+
+Checked by horizon-wine/tests/fex_narrow_compare.cpp: fourteen forms of compares
+and tests, of bytes, words and whole registers, with each condition by SETcc, by
+a jump and by both, and with PUSHFD; and by some 300,000 random pieces of
+integer code against a real x86 CPU.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index 84825b0..ba2e58c 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -257,8 +257,13 @@ DEF_OP(SubNZCV) {
+ 
+   uint64_t Const;
+   if (IsInlineConstant(Op->Src2, &Const)) {
+-    LOGMAN_THROW_A_FMT(OpSize >= IR::OpSize::i32Bit, "Constant not allowed here");
+-    cmp(EmitSize, GetReg(Op->Src1), Const);
++    LOGMAN_THROW_A_FMT(OpSize >= IR::OpSize::i32Bit || Const == 0, "Constant not allowed here");
++    auto Src1 = GetReg(Op->Src1);
++    if (OpSize < IR::OpSize::i32Bit) {
++      lsl(ARMEmitter::Size::i32Bit, TMP1, Src1, 32 - IR::OpSizeAsBits(OpSize));
++      Src1 = TMP1;
++    }
++    cmp(EmitSize, Src1, Const);
+   } else {
+     unsigned Shift = OpSize < IR::OpSize::i32Bit ? (32 - IR::OpSizeAsBits(OpSize)) : 0;
+     ARMEmitter::Register ShiftedSrc1 = GetZeroableReg(Op->Src1);
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index b9faa0d..22cca5b 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -41,8 +41,12 @@ $end_info$
+ #define FLAG_RAX_LOW (1U << 8)
+ #define FLAG_RAX_HIGH (1U << 9)
+ 
++// Carafe: goes with N or V when one of them is read by itself, not just whether
++// they differ, as signed conditions do.
++#define FLAG_NV (1U << 10)
++
+ #define FLAG_ZCV (FLAG_Z | FLAG_C | FLAG_V)
+-#define FLAG_NZCV (FLAG_N | FLAG_ZCV)
++#define FLAG_NZCV (FLAG_N | FLAG_ZCV | FLAG_NV)
+ #define FLAG_X87 (FLAG_X87_CONDITIONS | FLAG_X87_C1)
+ #define FLAG_RAX (FLAG_RAX_LOW | FLAG_RAX_HIGH)
+ #define FLAG_STATE (FLAG_X87 | FLAG_RAX)
+@@ -176,6 +180,7 @@ private:
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+   void FoldSelectBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op, Ref CodeNode);
++  void NarrowCompare(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t FlagsRead);
+   bool KeepsNZCV(IRListView& CurrentIR, IROp_CodeBlock* Block, Ref From, Ref To);
+   void FoldX87Jump(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op, Ref CodeNode);
+ 
+@@ -206,7 +211,7 @@ unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond)
+   case CondClass::AL: return 0;
+ 
+   case CondClass::MI:
+-  case CondClass::PL: return FLAG_N;
++  case CondClass::PL: return FLAG_N | FLAG_NV;
+ 
+   case CondClass::EQ:
+   case CondClass::NEQ: return FLAG_Z;
+@@ -217,7 +222,7 @@ unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond)
+   case CondClass::VS:
+   case CondClass::VC:
+   case CondClass::FU:
+-  case CondClass::FNU: return FLAG_V;
++  case CondClass::FNU: return FLAG_V | FLAG_NV;
+ 
+   case CondClass::UGT:
+   case CondClass::ULE: return FLAG_Z | FLAG_C;
+@@ -393,7 +398,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+   case OP_ROTATEFLAGS:
+     // _RotateFlags conditionally sets CV, again modeled as RMW.
+     return FlagInfo::Pack({
+-      .Read = FLAG_C | FLAG_V,
++      .Read = FLAG_C | FLAG_V | FLAG_NV,
+       .Write = FLAG_C | FLAG_V,
+       .CanEliminate = true,
+     });
+@@ -413,7 +418,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+   case OP_AXFLAG:
+     // Per the Arm spec, axflag reads Z/V/C but not N. It writes all flags.
+     return FlagInfo::Pack({
+-      .Read = FLAG_ZCV,
++      .Read = FLAG_ZCV | FLAG_NV,
+       .Write = FLAG_NZCV,
+       .CanEliminate = true,
+     });
+@@ -433,7 +438,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+ 
+   case OP_SETSMALLNZV:
+     return FlagInfo::Pack({
+-      .Write = FLAG_N | FLAG_Z | FLAG_V,
++      .Write = FLAG_N | FLAG_Z | FLAG_V | FLAG_NV,
+       .CanEliminate = true,
+     });
+ 
+@@ -698,10 +703,6 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
+ }
+ 
+-// Carafe: a branch on the outcome of an x87 compare that was made a value right
+-// after it (OpDispatchBuilder::X87CompareOutcome) is a branch on the condition
+-// itself when nothing since then has written NZCV: the flags of the TEST AH in
+-// between are gone when the program does not read them after the jump.
+ // Whether nothing after From and before To in a block writes NZCV.
+ bool DeadFlagCalculationEliminination::KeepsNZCV(IRListView& CurrentIR, IROp_CodeBlock* Block, Ref From, Ref To) {
+   auto Begin = CurrentIR.at(Block->Begin);
+@@ -845,6 +846,10 @@ void DeadFlagCalculationEliminination::PlaceX87Results(IREmitter* IREmit, IRList
+   }
+ }
+ 
++// Carafe: a branch on the outcome of an x87 compare that was made a value right
++// after it (OpDispatchBuilder::X87CompareOutcome) is a branch on the condition
++// itself when nothing since then has written NZCV: the flags of the TEST AH in
++// between are gone when the program does not read them after the jump.
+ void DeadFlagCalculationEliminination::FoldSelectBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CodeBlock* Block, IROp_CondJump* Op,
+                                                         Ref CodeNode) {
+   auto InlineConstantIs = [&](OrderedNodeWrapper Arg, uint64_t Value) {
+@@ -880,6 +885,89 @@ void DeadFlagCalculationEliminination::FoldSelectBranch(IREmitter* IREmit, IRLis
+   }
+ }
+ 
++// Carafe: a compare of bytes or words, or a test of one. For all of the flags
++// the values have to go to the top of a register, which is a shift, and a
++// constant takes a register of its own. But nearly always only ZF and CF are
++// read, or whether SF and OF differ. These are those of the values extended to a
++// whole register, and what was loaded from memory is zero-extended as it is.
++void DeadFlagCalculationEliminination::NarrowCompare(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
++                                                     uint32_t FlagsRead) {
++  const auto Op = IROp->C<IR::IROp_SubNZCV>();
++  const unsigned Bits = IR::OpSizeAsBits(IROp->Size);
++  const uint64_t Mask = (1ULL << Bits) - 1;
++
++  // The value those bits were put into the register from, and whether it has nothing above them.
++  auto Narrow = [&](OrderedNodeWrapper Wrap) -> std::pair<Ref, bool> {
++    auto ValueOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap);
++    while (ValueOp->Op == OP_BFI && ValueOp->C<IR::IROp_Bfi>()->lsb == 0 && ValueOp->C<IR::IROp_Bfi>()->Width >= Bits) {
++      Wrap = ValueOp->C<IR::IROp_Bfi>()->Src;
++      ValueOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap);
++    }
++
++    bool ZeroExtended = false;
++    if (ValueOp->Op == OP_LOADMEM || ValueOp->Op == OP_LOADMEMTSO) {
++      ZeroExtended = IR::OpSizeAsBits(ValueOp->Size) <= Bits;
++    } else if (ValueOp->Op == OP_BFE) {
++      ZeroExtended = ValueOp->C<IR::IROp_Bfe>()->Width <= Bits;
++    }
++    return {CurrentIR.GetNode(Wrap), ZeroExtended};
++  };
++
++  auto Replace = [&](IROps NewOp, OpSize Size, Ref Src1, Ref Src2) {
++    IROp->Op = NewOp;
++    IROp->Size = Size;
++    IREmit->ReplaceNodeArgument(CodeNode, 0, Src1);
++    IREmit->ReplaceNodeArgument(CodeNode, 1, Src2);
++  };
++
++  const auto [Value, ZeroExtended] = Narrow(Op->Src1);
++  const bool NoNV = !(FlagsRead & (FLAG_N | FLAG_V));
++  IREmit->SetWriteCursorBefore(CodeNode);
++
++  uint64_t Const = 0;
++  if (IROp->Op == OP_TESTNZ) {
++    // The carry is the other way round.
++    if (Op->Src1 != Op->Src2 || (FlagsRead & FLAG_C)) {
++      return;
++    }
++  } else if (!IREmit->IsValueConstant(Op->Src2, &Const)) {
++    const auto [Value2, ZeroExtended2] = Narrow(Op->Src2);
++    if (NoNV && ZeroExtended && ZeroExtended2) {
++      Replace(OP_SUBNZCV, OpSize::i32Bit, Value, Value2);
++    }
++    return;
++  }
++
++  Const &= Mask;
++  if (Const == 0) {
++    if (!(FlagsRead & FLAG_N) && ZeroExtended) {
++      Replace(OP_SUBNZCV, OpSize::i32Bit, Value, IREmit->_InlineConstant(0));
++    } else if (!(FlagsRead & FLAG_C)) {
++      Replace(OP_TESTNZ, IROp->Size, Value, Value);
++    } else {
++      Replace(OP_SUBNZCV, IROp->Size, Value, IREmit->_InlineConstant(0));
++    }
++    return;
++  }
++
++  if (NoNV) {
++    const bool Inline = ARMEmitter::IsImmAddSub(Const);
++    if (Inline || ZeroExtended) {
++      Ref Extended = ZeroExtended ? Value : IREmit->_Bfe(OpSize::i32Bit, Bits, 0, Value);
++      Replace(OP_SUBNZCV, OpSize::i32Bit, Extended, Inline ? IREmit->_InlineConstant(Const) : IREmit->_Constant(Const));
++    }
++  } else if (!(FlagsRead & FLAG_NV)) {
++    // Sign extension keeps the unsigned order too, and adding the magnitude of
++    // a negative constant sets the carry as subtracting the constant does.
++    const bool Negative = (Const >> (Bits - 1)) & 1;
++    const uint64_t Magnitude = Negative ? Mask + 1 - Const : Const;
++    if (ARMEmitter::IsImmAddSub(Magnitude)) {
++      Ref Extended = IREmit->_Sbfe(OpSize::i32Bit, Bits, 0, Value);
++      Replace(Negative ? OP_ADDNZCV : OP_SUBNZCV, OpSize::i32Bit, Extended, IREmit->_InlineConstant(Magnitude));
++    }
++  }
++}
++
+ /**
+  * @brief This pass removes dead code locally.
+  */
+@@ -1052,6 +1140,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+         // this flag is outside of the if, since the TestNZ might result from
+         // optimizing AndWithFlags, and we need to converge locally in a single
+         // iteration.
++        if (!Eliminated && IROp->Size < OpSize::i32Bit && (IROp->Op == OP_TESTNZ || IROp->Op == OP_SUBNZCV)) {
++          NarrowCompare(IREmit, CurrentIR, CodeNode, IROp, FlagsRead);
++        }
+         if (IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_C))) {
+           IROp->Op = OP_TESTZ;
+         }
