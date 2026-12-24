@@ -1,3 +1,60 @@
-/* As spread.comp, for every other patch, in place. */
-#define CHESS
-#include "spread.comp"
+/* Betters the patches that slope.comp has left to do, those of one colour of the chessboard: each tries its own motion and
+ * those of its three surest neighbours, carried on to here, and a step from each of them. The neighbours are of the other
+ * colour, so what is found goes where it was, and the round for the other colour goes by that.
+ * Where there is little to go by, the motion that fits best does so by chance: so a patch would rather go with those of its
+ * neighbours that are sure of theirs. What stands still while the rest moves has its reasons (it is overlay that was not
+ * seen as such) and pays nothing.
+ * Four threads next to each other do a patch, a motion each: what they read lies close together, and the GPU's time goes by
+ * how much of the picture four such threads touch at a time. */
+#define PATCHES 8u
+layout(local_size_x = 32) in;
+layout(binding = 0) uniform sampler2D here;
+layout(binding = 1) uniform sampler2D there;
+layout(binding = 2) uniform sampler2D motions;      /* nothing beyond the edges; and no texel is mixed with those next to it, which are being written */
+layout(binding = 3) uniform sampler2D grows;
+layout(binding = 8, rgba16f) uniform writeonly image2D result;
+layout(binding = 9, rgba16f) uniform writeonly image2D result_grow;
+#include "list.glsl"
+/* cell: what a patch is of the level; beside: from one to a neighbour, in patches, and turned by a right angle to another; which, from: slope.comp */
+PARAMS { vec2 one; vec2 to_uv; vec2 cell; vec2 beside; float scale; uint which; uint from; };
+#include "patch.glsl"
+const float ALONE = 0.05;   /* what counts against a motion for each neighbour that has another, */
+const float APART = 3.0;    /* by so many texels or more, as far as it is sure of it */
+shared vec2 tried[PATCHES * 4u]; shared uint fits[PATCHES * 4u];
+void main()
+{
+    uint count = waiting[which], first = gl_WorkGroupID.x * PATCHES, me = gl_LocalInvocationIndex, patch_ = me & ~3u; int lane = int(me & 3u);
+    if (first >= count) return;
+    /* the last group's threads without a patch of their own do the last one too */
+    uint place = work[from + min(first + (me >> 2), count - 1u)]; vec2 at = vec2(place & 0xffffu, place >> 16);
+    vec2 p = (at + 0.5) * cell, a = beside, b = vec2(-a.y, a.x); vec4 near[5];
+    near[0] = textureLod(motions, p, 0.0); near[1] = textureLod(motions, p + a * cell, 0.0); near[2] = textureLod(motions, p - a * cell, 0.0);
+    near[3] = textureLod(motions, p + b * cell, 0.0); near[4] = textureLod(motions, p - b * cell, 0.0);
+    /* how sure each neighbour is of its motion, one that is not there not at all; and the least sure of them */
+    float sure[5], least = 2.0; int out_ = 1;
+    UNROLL for (int i = 1; i < 5; i++)
+    {
+        sure[i] = near[i].w > 0.0 ? clamp(1.0 - near[i].z / UNKNOWN, 0.0, 1.0) : 0.0;
+        bool c = sure[i] < least; least = min(least, sure[i]); out_ = c ? i : out_;
+    }
+    vec3 votes = vec3(out_ > 1 ? sure[1] : sure[2], out_ > 2 ? sure[2] : sure[3], out_ > 3 ? sure[3] : sure[4]);
+    int its = lane + int(lane >= out_); vec2 o = its > 2 ? b : a; o = its == 0 ? vec2(0.0) : (its & 1) == 0 ? -o : o;
+    /* its own once more for one that is not there */
+    vec4 whose = near[0]; UNROLL for (int i = 1; i < 5; i++) whose = i == its ? near[i] : whose;
+    bool there_ = whose.w > 0.0; o = there_ ? o : vec2(0.0); motion m; m.v = there_ ? whose.xy : near[0].xy;
+    m.grow = textureLod(grows, p + o * cell, 0.0); m.v = carry(m, o * (-4.0 * scale));
+    ask(at);
+    tried[me] = m.v; barrier();
+    float alone = 0.0;
+    UNROLL for (int i = 0; i < 3; i++) { vec2 d = abs(tried[patch_ + 1u + uint(i)] - m.v); alone += votes[i] * min((d.x + d.y) / (APART * scale), 1.0); }
+    alone = dot(m.v, m.v) < 1.0 ? 0.0 : ALONE * alone;
+    load();
+    fit f = try_(m); motion n = m; n.v = step_(m.v, f.to);
+    fit g = try_(n); bool c = g.e < f.e; m.v = mix(m.v, n.v, bvec2(c)); f.e = min(f.e, g.e); f.n = mix(f.n, g.n, c);
+    /* the thread with the best of the four says so, the first of them if there are more: its number is the last two bits */
+    uint e = floatBitsToUint(f.e + alone) & ~3u | uint(lane); fits[me] = e; barrier();
+    if (e == min(min(fits[patch_], fits[patch_ + 1u]), min(fits[patch_ + 2u], fits[patch_ + 3u])))
+    {
+        imageStore(result, ivec2(at), vec4(m.v, f.e, f.n / float(SPOTS))); imageStore(result_grow, ivec2(at), m.grow);
+    }
+}

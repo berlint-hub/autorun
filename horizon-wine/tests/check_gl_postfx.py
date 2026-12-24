@@ -17,8 +17,9 @@ postfx = (wine / 'source/gl_postfx.h').read_text()
 assert 'enum gl_postfx_aa { GL_POSTFX_AA_OFF, GL_POSTFX_AA_FXAA, GL_POSTFX_AA_CMAA2, GL_POSTFX_AA_COUNT };' in postfx
 # RCAS counts sharpness as the Vulkan presentation does.
 assert 'exp2f( -2.0f * (1.0f - sharpness) )' in postfx
+assert 'exp2f( -2.0f * (1.0f - sharpness) )' in (root / 'dlls/win32u/fshack_fsr.h').read_text()
 vulkan = (root / 'dlls/win32u/vulkan.c').read_text()
-assert 'exp2f( -2.0f * (1.0f - nx_upscaling_sharpness) )' in vulkan
+assert 'fsr_set_constants( &scaler->constants.fsr, scaler->groups, image, place, screen, nx_upscaling_sharpness );' in vulkan
 # Everything set is put back: each enable it turns off is turned back on.
 for cap in ('BLEND', 'DEPTH_TEST', 'STENCIL_TEST', 'CULL_FACE', 'SCISSOR_TEST', 'RASTERIZER_DISCARD',
             'FRAMEBUFFER_SRGB', 'COLOR_LOGIC_OP'):

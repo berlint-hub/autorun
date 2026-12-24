@@ -1,5 +1,6 @@
-/* The motion of each patch of a level: the best of what is known already (one level up, the other direction, the pair
- * before, none), bettered by a step. guess.comp is this too, with guesses where none of them fits. */
+/* The motion of each patch of a level: the better of what is expected of it from one level up and of what moved there in
+ * the pair before; and a step from there. guess.comp is this too, with guesses where nothing fits. chess.comp betters what
+ * is left. */
 layout(local_size_x = 8, local_size_y = 4) in;
 layout(binding = 0) uniform sampler2D here;
 layout(binding = 1) uniform sampler2D there;
@@ -11,35 +12,53 @@ layout(binding = 8, rgba16f) uniform writeonly image2D result;
 layout(binding = 9, rgba16f) uniform writeonly image2D result_grow;
 /* one, to_uv: what a texel and what a pixel is of the level's texture; above, history: 1 if there is any; way: 1 from the earlier frame, -1 from the later; turn: another for each pair */
 PARAMS { vec2 one; vec2 to_uv; vec2 frame; vec2 cells; vec2 field; vec2 coarse_to_uv; float scale; float above; float history; float way; float turn; float pace; };
-#define AHEAD 10
 #include "patch.glsl"
-vec2 expected, other, known; vec4 expected_grow;
+/* What is on its way holds registers, and the more of them a thread has, the fewer threads the GPU runs at a time: so of
+ * the motions' spots AHEAD are on their way, and one more for each that is used. */
+#define AHEAD 10
+vec2 expected, known; vec4 expected_grow;
+motion best; fit found; float least = 1e9;          /* the best so far, how it fits, and that with what else counts */
 #ifdef GUESSES
 /* A floor, a ceiling or a wall coming nearer moves by its distance from the middle times that from the horizon (or from the
  * upright through the middle): a few speeds of it, others for each pair. */
+#define KNOWN 3
 const float STEEP = 0.9;
-bool wall; float chance, unit; vec3 side;   /* the slopes there, for a motion of one pixel for each from the middle */
+vec2 other; bool wall; float chance, unit; vec3 side;       /* the slopes there, for a motion of one pixel for each from the middle */
+#else
+#define KNOWN 2
 #endif
 motion candidate(int i)
 {
 #ifdef GUESSES
-    if (i > 3)
+    if (i >= KNOWN)
     {
-        float k = unit * (float(i - 4) + 0.2 + 0.8 * chance); motion m = motion(k * side.z * (mid - vec2(0.5, 0.42) * frame), vec4(k * side.z, 0.0, 0.0, k * side.z));
+        float k = unit * (float(i - KNOWN) + 0.2 + 0.8 * chance); motion m = motion(k * side.z * (mid - vec2(0.5, 0.42) * frame), vec4(k * side.z, 0.0, 0.0, k * side.z));
         if (wall) m.grow.xy += k * side.xy; else m.grow.zw += k * side.xy;
         if (max(length(m.grow.xy), length(m.grow.zw)) > STEEP) m.grow = vec4(0.0);
         return m;
     }
+    if (i == 2) return motion(other, expected_grow);
 #endif
-    return motion(i == 0 ? expected : i == 1 ? other : i == 2 ? known : vec2(0.0), i == 3 ? vec4(0.0) : expected_grow);
+    return motion(i == 0 ? expected : known, expected_grow);
 }
-/* one far from what is expected, or far at all, costs a little */
-float cost(int i)
+/* tries so many motions, from the first on */
+void choose(int first, int count)
 {
-    vec2 v = candidate(i).v, a = abs(v - expected), b = abs(v);
-    return (0.02 * min(a.x + a.y, 5.0 * scale) + 0.004 * min(b.x + b.y, 5.0 * scale)) / scale;
+    vec4 its[AHEAD]; sums all_ = NONE;
+    UNROLL for (int i = 0; i < AHEAD; i++) its[i] = look(candidate(first + i / SPOTS), i % SPOTS);
+    if (first == 0) load();
+    UNROLL for (int i = 0; i < count * SPOTS; i++)
+    {
+        int next = i + AHEAD; add(all_, i % SPOTS, its[i % AHEAD]);
+        if (next < count * SPOTS) its[i % AHEAD] = look(candidate(first + next / SPOTS), next % SPOTS);
+        if (i % SPOTS < SPOTS - 1) continue;
+        /* one far from what is expected, or far at all, costs a little */
+        motion m = candidate(first + i / SPOTS); fit f = measure(all_); vec2 a = abs(m.v - expected), b = abs(m.v);
+        float e = f.e + (0.02 * min(a.x + a.y, 5.0 * scale) + 0.004 * min(b.x + b.y, 5.0 * scale)) / scale;
+        bool c = e < least; all_ = NONE; least = min(least, e); best.v = mix(best.v, m.v, bvec2(c)); best.grow = mix(best.grow, m.grow, bvec4(c));
+        found.e = mix(found.e, f.e, c); found.n = mix(found.n, f.n, c); found.to = mix(found.to, f.to, bvec2(c));
+    }
 }
-void meanwhile() {}
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -47,12 +66,17 @@ void main()
     /* what is not there (above the coarsest level, before the first pair) counts as no motion */
     vec2 middle = min((vec2(at) * 4.0 + 2.0) * scale, frame), up = middle * coarse_to_uv;
     expected = textureLod(coarse, up, 0.0).rg; expected_grow = textureLod(coarse_grow, up, 0.0);
-    ask(at);
+    ask(vec2(at));
     expected *= above; expected_grow *= above;
     /* On the earlier frame it is this very place; on the later one, where this place came from. */
-    known = textureLod(before, (middle + max(-way, 0.0) * expected) * field, 0.0).rg; other = textureLod(back, (middle + expected) * coarse_to_uv, 0.0).rg;
-    known *= history * -way * pace; other *= -above; expected = mix(known, expected, above);
-    try_(0, 4);
+    known = textureLod(before, (middle + max(-way, 0.0) * expected) * field, 0.0).rg;
+#ifdef GUESSES
+    other = textureLod(back, (middle + expected) * coarse_to_uv, 0.0).rg * -above;
+#endif
+    known *= history * -way * pace; expected = mix(known, expected, above);
+    /* If that is no news, none at all: overlay that was not seen as such stands still while the rest moves. */
+    vec2 news = abs(known - expected); known = news.x + news.y < scale ? vec2(0.0) : known;
+    choose(0, KNOWN);
 #ifdef GUESSES
     if (found.e > 0.7)
     {
@@ -60,10 +84,10 @@ void main()
         chance = fract(sin(dot(vec2(at) + turn * 7.31, vec2(12.9898, 78.233))) * 43758.5453); wall = fract(chance * 7.0 + turn * 0.5) > 0.75;
         float a = wall ? r.x : r.y, len = max(length(r), 16.0); side = vec3((a < 0.0 ? -1.0 : 1.0) * r, max(abs(a), 8.0 * scale));
         unit = way / float(GUESSES) * 0.09375 * frame.x / (side.z * len);
-        try_(4, GUESSES);
+        choose(KNOWN, GUESSES);
     }
 #endif
-    better();
-    imageStore(result, at, vec4(best.v, found.e, found.n / float(SPOTS)));
+    motion m = best; m.v = step_(m.v, found.to); fit f = try_(m); bool c = f.e < found.e;
+    imageStore(result, at, vec4(mix(best.v, m.v, bvec2(c)), min(found.e, f.e), mix(found.n, f.n, c) / float(SPOTS)));
     imageStore(result_grow, at, best.grow);
 }

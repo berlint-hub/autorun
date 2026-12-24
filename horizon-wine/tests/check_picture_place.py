@@ -167,10 +167,10 @@ static void test_mode( UINT screen_w, UINT screen_h, UINT mode_w, UINT mode_h, i
     struct surface surface = { NULL };
     struct swapchain swapchain = { .surface = &surface, .nx_extent = { screen_w, screen_h }, .extents = { mode_w, mode_h } };
     const struct nx_picture *picture = &swapchain.nx_picture;
-    struct fs_hack_constants constants;
+    struct fs_hack_scaler scaler;
     double x, y, width = mode_w, height = mode_h, right, bottom;
     VkExtent2D forced;
-    float offset[2], size[2];
+    float offset[2], size[2], given[4];
     BOOL scaled, moved;
     RECT plain, on = {0};
 
@@ -241,14 +241,34 @@ static void test_mode( UINT screen_w, UINT screen_h, UINT mode_w, UINT mode_h, i
             CHECK( swapchain.fsr );
         CHECK( !!strstr( said, "FSR 1.0" ) == !!swapchain.fsr );
     }
+    /* What the shader is told is that place. */
+    get_fs_hack_scaler( &swapchain, &swapchain.nx_extent, &scaler );
+    for (int i = 0; i < 2; i++)
+    {
+        const UINT all = i ? screen_h : screen_w;
+        const struct fsr_constants *fsr = &scaler.constants.fsr;
+        const double from = i ? picture->top : picture->left, to = i ? bottom : right;
+
+        given[i] = swapchain.fsr ? fsr->centre[i] - fsr->reach[i] + 0.5f : scaler.constants.blit.offset[i];
+        given[2 + i] = swapchain.fsr ? 2 * fsr->reach[i] : scaler.constants.blit.extents[i];
+        CHECK( fabs( given[i] - (swapchain.fsr ? from : from - 0.5) ) < 0.01 && fabs( given[2 + i] - (to - from) ) < 0.01 );
+        /* The blit's run over the screen; EASU's over the picture on it, and no farther than it has to. */
+        if (!swapchain.fsr) CHECK( scaler.groups[i] == (all + 7) / 8 );
+        else
+        {
+            const double end = fsr->from[i] + 8.0 * scaler.groups[i];
+
+            CHECK( fsr->from[i] >= 0 && !(fsr->from[i] % 8) && fsr->from[i] <= max( from, 0 ) && fsr->from[i] >= from - 9 );
+            CHECK( end >= min( to, all ) && end <= min( to + 9, (all + 7) / 8 * 8 ) );
+        }
+    }
+    CHECK( scaler.size == (swapchain.fsr ? sizeof(struct fsr_constants) : sizeof(struct fs_hack_constants)) );
     /* Shown whole, the setting's default, it is where it was. */
-    get_fs_hack_constants( &swapchain, &swapchain.nx_extent, &constants );
     if (mode == 0 && scaled && swapchain.extents.width * mode_h == swapchain.extents.height * mode_w)
     {
         old_constants( &swapchain.extents, &swapchain.nx_extent, nx_upscaling_mode == 1 && screen_w >= swapchain.extents.width &&
                        screen_h >= swapchain.extents.height, offset, size );
-        for (int i = 0; i < 2; i++)
-            CHECK( fabsf( constants.offset[i] - offset[i] ) < 0.01f && fabsf( constants.extents[i] - size[i] ) < 0.01f );
+        for (int i = 0; i < 2; i++) CHECK( fabsf( given[i] - offset[i] ) < 0.01f && fabsf( given[2 + i] - size[i] ) < 0.01f );
     }
 
     /* A finger: the window's corners are the picture's, and the other way
@@ -327,10 +347,11 @@ tell = body(sysparams, 'void nx_vulkan_shows( enum nx_vulkan_picture picture, UI
 place = (lines(vulkan, 'struct nx_picture\n{', '\n};\n') +
          'struct surface { HWND hwnd; };\n'
          'struct swapchain { struct surface *surface; VkExtent2D nx_extent, extents; struct nx_picture nx_picture; BOOL fsr; };\n' +
-         lines(vulkan, 'struct fs_hack_constants\n{', '\n};\n') +
+         lines(vulkan, 'struct fs_hack_constants\n{', '\n};\n') + '#include "fshack_fsr.h"\n' +
+         lines(vulkan, 'struct fs_hack_scaler\n{', '\n};\n') +
          ''.join(body(vulkan, head) for head in ('static BOOL fs_hack_is_integer(void)\n{', 'static BOOL nx_forced_render_extent(',
                                                  'static BOOL extents_equals(', 'static void nx_place_picture(',
-                                                 'static void get_fs_hack_constants(', 'static void nx_swapchain_shows(')))
+                                                 'static void get_fs_hack_scaler(', 'static void nx_swapchain_shows(')))
 kinds = lines(private, 'enum nx_vulkan_picture', ';\n')
 
 with tempfile.TemporaryDirectory(prefix='autorun-picture-place-') as tmp:
@@ -338,7 +359,7 @@ with tempfile.TemporaryDirectory(prefix='autorun-picture-place-') as tmp:
     source.write_text(harness + kinds + mapping + shown + tell + place + main)
     binary = pathlib.Path(tmp) / 'picture_place'
     subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-address', '-Wno-sign-compare',
-                    '-Wno-unused-parameter', '-I', str(root / 'horizon-wine/source'), '-fsanitize=address,undefined',
+                    '-Wno-unused-parameter', '-I', str(root / 'horizon-wine/source'), '-I', str(root / 'dlls/win32u'), '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=undefined', str(source), '-lm', '-lpthread', '-o', str(binary)], check=True)
     print(subprocess.run([str(binary)], check=True, stdout=subprocess.PIPE, text=True).stdout.strip())
 

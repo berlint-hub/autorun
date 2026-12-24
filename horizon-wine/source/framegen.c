@@ -100,32 +100,32 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 
 enum
 {
-    PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_SPREAD,
-    PASS_CHESS, PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_COPY, PASS_CHECK, PASSES
+    PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_CHESS,
+    PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_COPY, PASS_CHECK, PASSES
 };
 
-/* The shaders, and how many rows each of their groups does (8 columns all). */
+/* The shaders, and how many rows each of their groups does (8 columns all;
+ * chess.comp eight of a list). */
 #define FG_PASS(name, rows) { framegen_##name##_spv, sizeof(framegen_##name##_spv), rows }
 static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes[PASSES] =
 {
     FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8), FG_PASS(patch, 4),
-    FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(spread, 4), FG_PASS(chess, 4), FG_PASS(judge, 4), FG_PASS(pace, 1),
-    FG_PASS(dense, 4),
+    FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(chess, 1), FG_PASS(judge, 4), FG_PASS(pace, 1), FG_PASS(dense, 4),
     FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
 };
 
 #define FG_SAMPLED    8         /* bindings 0 to 7 of a pass's set are pictures it reads, */
 #define FG_STORED     2         /* 8 and 9 ones it writes, */
-#define FG_BUFFER     10        /* and this what it counts */
+#define FG_BUFFERS    2         /* 10 what it counts, and 11 the patches that wait */
 #define FG_PUSH       80        /* bytes of parameters, at most */
-#define FG_COUNTS     512       /* bytes of counts apart */
+#define FG_COUNTS     512       /* bytes of counts apart, */
+#define FG_LIST_AT    ((FG_IMAGES + FG_JOBS) * FG_COUNTS)       /* and where they end */
 /* The passes of one real frame: marks, overlay, crowd, the levels, for each
- * level a patch, a slope and a spread both ways, the judge, the pace, and a
- * field both ways. The finest level's spread goes in rounds, all with the one
- * set. */
+ * level a patch, a slope and a chess both ways, the judge, the pace, and a
+ * field both ways. Chess goes in rounds, all with the one set. */
 #define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2)
 #define FG_JOB_SETS   4
-#define FG_ROUNDS     4         /* of the finest level's spread, on every other patch each */
+#define FG_ROUNDS(l)  ((l) == 1 ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
 #define FG_STAMPS     5         /* of the GPU's clock in the work for a frame, and for a picture */
 
 #define FG_INSTANCE_FUNCS(F) F(GetPhysicalDeviceMemoryProperties) F(GetPhysicalDeviceProperties) \
@@ -157,7 +157,7 @@ struct wine_nx_framegen_device
     pthread_mutex_t lock;           /* round the second queue */
     VkPhysicalDeviceMemoryProperties memory;
     double tick;                    /* ms of the GPU's clock's units; 0 without one */
-    VkSampler sampler, border;      /* beyond the edges: what is at them; nothing */
+    VkSampler sampler, border, exact;       /* beyond the edges: what is at them; nothing; nothing, and texels are not mixed */
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
     VkPipeline pipelines[PASSES];
@@ -187,7 +187,7 @@ struct bound
 {
     VkDescriptorSet set;
     VkImageView sampled[FG_SAMPLED], stored[FG_STORED];
-    VkDeviceSize counts;            /* where in the buffer, plus one */
+    int counts, list;               /* where in the buffer, plus one; and it has the list */
 };
 
 struct counts                       /* counts.glsl */
@@ -197,6 +197,7 @@ struct counts                       /* counts.glsl */
     uint32_t told;
     float pace;
     uint32_t ratios[64];
+    uint32_t waiting[4 * FG_LEVELS];
 };
 struct sums { uint32_t earlier, later, apart, light; };         /* check.comp */
 
@@ -263,6 +264,7 @@ struct stats
     unsigned int steps[FG_SPREAD];                  /* and of the world's from a picture shown to the next */
     double behind, latency, longest;                    /* the last two without the busy ones */
     double work[FG_STAMPS - 1], picture[FG_STAMPS - 1]; /* the GPU's ms from stamp to stamp */
+    double again;                                       /* parts of the finest level's patches done again, added up */
     unsigned long long earlier, later, apart, light;
 };
 
@@ -342,7 +344,8 @@ struct wine_nx_framegen
     uint32_t size[FG_LEVELS + 1][2], cells[FG_LEVELS + 1][2];
     struct arena arena;
     struct image state, marks[2], feature[2][FG_LEVELS + 1];    /* but the finest two levels: the slots have them */
-    struct image patch[FG_LEVELS + 1][2][2], grow[FG_LEVELS + 1][2][2];
+    struct image patch[FG_LEVELS + 1][2];       /* how each patch moved, either way; and how that changes across, */
+    struct image grow[FG_LEVELS + 1][2][2];     /* as it was taken over, and as its neighbours have it */
     struct image motion, shares;    /* what choose.comp leaves to mix.comp */
     struct image made, between;     /* a frame made, before it is scaled; between the two scalers */
     VkImageView made_linear;
@@ -487,9 +490,9 @@ struct wine_nx_framegen_device *wine_nx_framegen_device_create( const struct win
 {
     VkDescriptorSetLayoutCreateInfo sets = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-    VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO }, border;
+    VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO }, border, exact;
     VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, FG_PUSH };
-    VkDescriptorSetLayoutBinding bindings[FG_SAMPLED + FG_STORED + 1];
+    VkDescriptorSetLayoutBinding bindings[FG_SAMPLED + FG_STORED + FG_BUFFERS];
     struct wine_nx_framegen_device *device;
     VkQueueFamilyProperties families[16];
     VkPhysicalDeviceProperties properties;
@@ -529,17 +532,19 @@ struct wine_nx_framegen_device *wine_nx_framegen_device_create( const struct win
     border = sampler;
     border.addressModeU = border.addressModeV = border.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     border.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    exact = border;
+    exact.magFilter = exact.minFilter = VK_FILTER_NEAREST;
     memset( bindings, 0, sizeof(bindings) );
-    for (i = 0; i < FG_SAMPLED + FG_STORED + 1; i++)
+    for (i = 0; i < FG_SAMPLED + FG_STORED + FG_BUFFERS; i++)
     {
-        bindings[i].binding = i < FG_SAMPLED ? i : i < FG_SAMPLED + FG_STORED ? 8 + i - FG_SAMPLED : FG_BUFFER;
+        bindings[i].binding = i;
         bindings[i].descriptorType = i < FG_SAMPLED ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
                                      i < FG_SAMPLED + FG_STORED ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
                                                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    sets.bindingCount = FG_SAMPLED + FG_STORED + 1;
+    sets.bindingCount = FG_SAMPLED + FG_STORED + FG_BUFFERS;
     sets.pBindings = bindings;
     layout.setLayoutCount = 1;
     layout.pSetLayouts = &device->set_layout;
@@ -547,6 +552,7 @@ struct wine_nx_framegen_device *wine_nx_framegen_device_create( const struct win
     layout.pPushConstantRanges = &push;
     if (vk->CreateSampler( info->device, &sampler, NULL, &device->sampler ) ||
         vk->CreateSampler( info->device, &border, NULL, &device->border ) ||
+        vk->CreateSampler( info->device, &exact, NULL, &device->exact ) ||
         vk->CreateDescriptorSetLayout( info->device, &sets, NULL, &device->set_layout ) ||
         vk->CreatePipelineLayout( info->device, &layout, NULL, &device->layout ))
     {
@@ -581,6 +587,7 @@ void wine_nx_framegen_device_destroy( struct wine_nx_framegen_device *device )
     vk->DestroyDescriptorSetLayout( device->info.device, device->set_layout, NULL );
     vk->DestroySampler( device->info.device, device->sampler, NULL );
     vk->DestroySampler( device->info.device, device->border, NULL );
+    vk->DestroySampler( device->info.device, device->exact, NULL );
     pthread_mutex_destroy( &device->lock );
     free( device );
 }
@@ -780,11 +787,11 @@ static VkResult make_images( struct wine_nx_framegen *fg )
     for (l = 1; l <= FG_LEVELS; l++)
         for (k = 0; k < 2; k++)
         {
-            if (l > 2 && (res = own_make( fg, &fg->arena, &fg->feature[k][l], byte, fg->size[l][0], fg->size[l][1] )))
+            if ((l > 2 && (res = own_make( fg, &fg->arena, &fg->feature[k][l], byte, fg->size[l][0], fg->size[l][1] ))) ||
+                (res = own_make( fg, &fg->arena, &fg->patch[l][k], half, fg->cells[l][0], fg->cells[l][1] )))
                 return res;
             for (d = 0; d < 2; d++)
-                if ((res = own_make( fg, &fg->arena, &fg->patch[l][d][k], half, fg->cells[l][0], fg->cells[l][1] )) ||
-                    (res = own_make( fg, &fg->arena, &fg->grow[l][d][k], half, fg->cells[l][0], fg->cells[l][1] )))
+                if ((res = own_make( fg, &fg->arena, &fg->grow[l][d][k], half, fg->cells[l][0], fg->cells[l][1] )))
                     return res;
         }
     /* A made frame on its way to the scaler; and at the screen's size only
@@ -873,7 +880,7 @@ static VkResult make_sets( struct wine_nx_framegen *fg )
     {
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * FG_SAMPLED + FG_JOBS * 2 },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count * FG_STORED + FG_JOBS * 2 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count * FG_BUFFERS },
     };
     VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     VkDescriptorSetAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -898,6 +905,12 @@ static VkResult make_sets( struct wine_nx_framegen *fg )
     for (i = 0; i < FG_JOBS; i++)
         if ((res = vk->AllocateDescriptorSets( device, &info, &fg->jobs[i].scale ))) return res;
     return VK_SUCCESS;
+}
+
+/* A level's patches of either colour, at most. */
+static uint32_t half_of( const struct wine_nx_framegen *fg, unsigned int l )
+{
+    return (fg->cells[l][0] * fg->cells[l][1] + 1) / 2;
 }
 
 /* A buffer the processor sees too, cleared. */
@@ -928,17 +941,18 @@ static VkResult make_mapped( struct wine_nx_framegen *fg, VkDeviceSize size, VkB
     return VK_SUCCESS;
 }
 
-/* Where the shaders count, a place for each slot, then one for each job; and
- * the counter's label, whose size is right for a screen of 720 lines and goes
- * with the screen's. */
+/* Where the shaders count, a place for each slot, then one for each job, and
+ * after those the list of the patches that wait, of the finest level's size;
+ * and the counter's label, whose size is right for a screen of 720 lines and
+ * goes with the screen's. */
 static VkResult make_buffers( struct wine_nx_framegen *fg )
 {
     const uint32_t lines = fg->info.screen.height;
     void *mapped;
     VkResult res;
 
-    if ((res = make_mapped( fg, (FG_IMAGES + FG_JOBS) * FG_COUNTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &fg->counts,
-                            &fg->counts_memory, &mapped )))
+    if ((res = make_mapped( fg, FG_LIST_AT + 4 * sizeof(uint32_t) * half_of( fg, 1 ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                            &fg->counts, &fg->counts_memory, &mapped )))
         return res;
     fg->counts_mapped = mapped;
     fg->label_width = WINE_NX_FPS_W * lines / 720;
@@ -1105,8 +1119,8 @@ struct pass
 {
     unsigned int which;
     VkImageView sampled[FG_SAMPLED], stored[FG_STORED];
-    unsigned int border;        /* the bindings, as bits, that have nothing beyond the edges */
-    int counts;                 /* the place it counts in, plus one */
+    unsigned int border, exact; /* the bindings, as bits, that have nothing beyond the edges; and whose texels are not mixed */
+    int counts, list;           /* the place it counts in, plus one; and whether it has to do with the patches that wait */
     uint32_t width, height;
     const void *push;
     uint32_t push_size;
@@ -1115,9 +1129,9 @@ struct pass
 static void run( struct wine_nx_framegen *fg, VkCommandBuffer cmd, struct bound *bound, const struct pass *pass )
 {
     const struct funcs *vk = &fg->device->vk;
-    VkWriteDescriptorSet writes[FG_SAMPLED + FG_STORED + 1];
+    VkWriteDescriptorSet writes[FG_SAMPLED + FG_STORED + FG_BUFFERS];
     VkDescriptorImageInfo images[FG_SAMPLED + FG_STORED];
-    VkDescriptorBufferInfo buffer;
+    VkDescriptorBufferInfo counts, list;
     unsigned int i, count = 0;
 
     memset( writes, 0, sizeof(writes) );
@@ -1129,22 +1143,33 @@ static void run( struct wine_nx_framegen *fg, VkCommandBuffer cmd, struct bound 
 
         if (!view || view == *had) continue;
         *had = view;
-        images[i].sampler = !sampled ? VK_NULL_HANDLE : pass->border >> i & 1 ? fg->device->border : fg->device->sampler;
+        images[i].sampler = !sampled ? VK_NULL_HANDLE : pass->exact >> i & 1 ? fg->device->exact :
+                            pass->border >> i & 1 ? fg->device->border : fg->device->sampler;
         images[i].imageView = view;
         images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        writes[count].dstBinding = sampled ? i : 8 + i - FG_SAMPLED;
+        writes[count].dstBinding = i;
         writes[count].descriptorType = sampled ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         writes[count++].pImageInfo = &images[i];
     }
-    if (pass->counts && bound->counts != (VkDeviceSize)pass->counts)
+    if (pass->counts && bound->counts != pass->counts)
     {
         bound->counts = pass->counts;
-        buffer.buffer = fg->counts;
-        buffer.offset = (VkDeviceSize)(pass->counts - 1) * FG_COUNTS;
-        buffer.range = sizeof(struct counts);
-        writes[count].dstBinding = FG_BUFFER;
+        counts.buffer = fg->counts;
+        counts.offset = (VkDeviceSize)(pass->counts - 1) * FG_COUNTS;
+        counts.range = sizeof(struct counts);
+        writes[count].dstBinding = FG_SAMPLED + FG_STORED;
         writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[count++].pBufferInfo = &buffer;
+        writes[count++].pBufferInfo = &counts;
+    }
+    if (pass->list && !bound->list)
+    {
+        bound->list = 1;
+        list.buffer = fg->counts;
+        list.offset = FG_LIST_AT;
+        list.range = VK_WHOLE_SIZE;
+        writes[count].dstBinding = FG_SAMPLED + FG_STORED + 1;
+        writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[count++].pBufferInfo = &list;
     }
     for (i = 0; i < count; i++)
     {
@@ -1247,8 +1272,8 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     const float width = fg->info.extent.width, height = fg->info.extent.height;
     const unsigned int now = fg->seen & 1;
     struct { float texel[2], pixel[2], frame[2], cells[2], field[2], coarse[2], scale, above, history, way, turn, pace; } patch;
-    struct { float cells[2], scale; } slope;
-    struct { float texel[2], pixel[2], cells[2], scale, round; } spread;
+    struct { float cells[2], scale; uint32_t which, from[2]; } slope;
+    struct { float texel[2], pixel[2], cell[2], beside[2], scale; uint32_t which, from; } chess;
     struct { float size[2], cells[2], field[2], scale, history, way; } dense;
     struct { float cells[2], field[2], scale, history; } judge;
     /* Known once things went as far as in one patch of sixteen by a pixel. */
@@ -1270,53 +1295,62 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     {
         const float scale = fg->scale_down * (1 << (l - 1));
         const uint32_t *size = fg->size[l], *cells = fg->cells[l];
-        const int top = l == FG_LEVELS, finest = l == 1;
+        const uint32_t half = half_of( fg, l );
+        const int top = l == FG_LEVELS;
 
         level[0] = level_view( fg, before, !now, l );
         level[1] = level_view( fg, slot, now, l );
         /* what one of the level's, and one of the frame's, is of its width and height */
-        patch.texel[0] = spread.texel[0] = 1.0f / size[0];
-        patch.texel[1] = spread.texel[1] = 1.0f / size[1];
-        patch.pixel[0] = spread.pixel[0] = 1.0f / (size[0] * scale);
-        patch.pixel[1] = spread.pixel[1] = 1.0f / (size[1] * scale);
-        patch.cells[0] = slope.cells[0] = spread.cells[0] = cells[0];
-        patch.cells[1] = slope.cells[1] = spread.cells[1] = cells[1];
-        patch.scale = slope.scale = spread.scale = scale;
+        patch.texel[0] = chess.texel[0] = 1.0f / size[0];
+        patch.texel[1] = chess.texel[1] = 1.0f / size[1];
+        patch.pixel[0] = chess.pixel[0] = 1.0f / (size[0] * scale);
+        patch.pixel[1] = chess.pixel[1] = 1.0f / (size[1] * scale);
+        patch.cells[0] = slope.cells[0] = cells[0];
+        patch.cells[1] = slope.cells[1] = cells[1];
+        patch.scale = slope.scale = chess.scale = scale;
+        chess.cell[0] = 1.0f / cells[0];
+        chess.cell[1] = 1.0f / cells[1];
         patch.above = !top;
         patch.coarse[0] = top ? 1.0f : 1.0f / (fg->cells[l + 1][0] * 8 * scale);
         patch.coarse[1] = top ? 1.0f : 1.0f / (fg->cells[l + 1][1] * 8 * scale);
-        if (finest) stamp( fg, slot->work, query + 2 );
-        /* The patches, from the ones the level above has left in its second
-         * images, but for their growth, which is in the first. */
+        if (l == 1) stamp( fg, slot->work, query + 2 );
         for (d = 0; d < 2; d++)
         {
             patch.way = d ? -1.0f : 1.0f;
             pass = (struct pass){ .which = l == 2 || l == 3 ? PASS_GUESS : PASS_PATCH, .border = 3,
-                                  .stored = { fg->patch[l][d][0].view, fg->grow[l][d][0].view },
-                                  .sampled = { level[d], level[!d], top ? level[d] : fg->patch[l + 1][d][1].view,
-                                               top ? level[d] : fg->grow[l + 1][d][0].view,
-                                               top ? level[d] : fg->patch[l + 1][!d][1].view, before->field[1].view },
+                                  .stored = { fg->patch[l][d].view, fg->grow[l][d][0].view },
+                                  .sampled = { level[d], level[!d], top ? level[d] : fg->patch[l + 1][d].view,
+                                               top ? level[d] : fg->grow[l + 1][d][1].view,
+                                               top ? level[d] : fg->patch[l + 1][!d].view, before->field[1].view },
                                   .width = cells[0], .height = cells[1], PUSH(patch) };
             run( fg, slot->work, set++, &pass );
         }
         pass_barrier( fg, slot->work );
+        /* The lists of either way and colour, one after the other; every level's take the places of the one's above. */
         for (d = 0; d < 2; d++)
         {
-            pass = (struct pass){ .which = PASS_SLOPE, .sampled = { fg->patch[l][d][0].view, fg->grow[l][d][0].view },
-                                  .stored = { fg->grow[l][d][1].view }, .width = cells[0], .height = cells[1], PUSH(slope) };
+            slope.which = 4 * (l - 1) + 2 * d;
+            slope.from[0] = 2 * d * half;
+            slope.from[1] = (2 * d + 1) * half;
+            pass = (struct pass){ .which = PASS_SLOPE, .sampled = { fg->patch[l][d].view, fg->grow[l][d][0].view },
+                                  .stored = { fg->grow[l][d][1].view }, .counts = counts, .list = 1,
+                                  .width = cells[0], .height = cells[1], PUSH(slope) };
             run( fg, slot->work, set++, &pass );
         }
         pass_barrier( fg, slot->work );
-        for (i = 0; i < (finest ? FG_ROUNDS : 1); i++)
+        /* What is found goes where it was. As many groups as there could be work for: those without any end at once. */
+        for (i = 0; i < FG_ROUNDS(l); i++)
         {
-            spread.round = i;
+            chess.beside[0] = i < 2 ? 2.0f : 1.0f;      /* a knight's move away first, then next to each other */
+            chess.beside[1] = i < 2 ? 1.0f : 0.0f;
             for (d = 0; d < 2; d++)
             {
-                /* the finest level's stay where they are */
-                pass = (struct pass){ .which = finest ? PASS_CHESS : PASS_SPREAD, .border = 3,
-                                      .sampled = { level[d], level[!d], fg->patch[l][d][0].view, fg->grow[l][d][1].view },
-                                      .stored = { fg->patch[l][d][!finest].view, fg->grow[l][d][finest].view },
-                                      .width = finest ? (cells[0] + 1) / 2 : cells[0], .height = cells[1], PUSH(spread) };
+                chess.which = 4 * (l - 1) + 2 * d + (i & 1);
+                chess.from = (2 * d + (i & 1)) * half;
+                pass = (struct pass){ .which = PASS_CHESS, .border = 3, .exact = 12,
+                                      .sampled = { level[d], level[!d], fg->patch[l][d].view, fg->grow[l][d][1].view },
+                                      .stored = { fg->patch[l][d].view, fg->grow[l][d][1].view }, .counts = counts, .list = 1,
+                                      .width = half, .height = 1, PUSH(chess) };
                 run( fg, slot->work, set + d, &pass );
             }
             pass_barrier( fg, slot->work );
@@ -1329,7 +1363,7 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     judge.cells[0] = dense.cells[0] = fg->cells[1][0];
     judge.cells[1] = dense.cells[1] = fg->cells[1][1];
     judge.scale = dense.scale = fg->scale_down;
-    pass = (struct pass){ .which = PASS_JUDGE, .sampled = { fg->patch[1][0][0].view, before->field[1].view }, .counts = counts,
+    pass = (struct pass){ .which = PASS_JUDGE, .sampled = { fg->patch[1][0].view, before->field[1].view }, .counts = counts,
                           .width = fg->cells[1][0], .height = fg->cells[1][1], PUSH(judge) };
     run( fg, slot->work, set++, &pass );
     pass_barrier( fg, slot->work );
@@ -1340,7 +1374,7 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     {
         dense.way = d ? -1.0f : 1.0f;
         pass = (struct pass){ .which = PASS_DENSE, .stored = { slot->field[d].view }, .border = 2,
-                              .sampled = { level[d], level[!d], fg->patch[1][d][0].view, fg->grow[1][d][1].view,
+                              .sampled = { level[d], level[!d], fg->patch[1][d].view, fg->grow[1][d][1].view,
                                            before->field[1].view }, .counts = counts,
                               .width = (fg->size[1][0] + 1) / 2, .height = (fg->size[1][1] + 1) / 2, PUSH(dense) };
         run( fg, slot->work, set++, &pass );
@@ -1800,7 +1834,8 @@ static void place_frame( struct wine_nx_framegen *fg, struct frame *frame, int t
  * done ends it. */
 static unsigned int look_at_frames( struct wine_nx_framegen *fg )
 {
-    unsigned int i, all = fg->cells[1][0] * fg->cells[1][1];
+    unsigned int i, k, all = fg->cells[1][0] * fg->cells[1][1];
+    const struct counts *counted;
     struct counts counts;
     struct slot *slot;
     VkResult res;
@@ -1823,7 +1858,9 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
         told = 0;
         if (frame->motion)
         {
-            memcpy( &counts, fg->counts_mapped + frame->slot * FG_COUNTS, offsetof(struct counts, ratios) );
+            counted = (const struct counts *)(fg->counts_mapped + frame->slot * FG_COUNTS);
+            memcpy( &counts, counted, offsetof(struct counts, ratios) );
+            for (k = 0; k < 4; k++) fg->stats.again += counted->waiting[k] / (2.0 * all);
             apart = unlike( &counts, all );
             frame->cut = apart > FG_CUT;
             told = !frame->cut && counts.told && counts.apart < FG_APART;
@@ -2593,8 +2630,9 @@ int wine_nx_framegen_report( char *line, size_t size )
     making_one = stats.pictures_made ? 1.0 / stats.pictures_made : 0.0;
     if (stats.works || stats.pictures)
         add( line, size, &used, "\n[FRAMEGEN] the GPU's %.2f ms a frame (%.2f to look at it, %.2f + %.2f to search, %.2f for the "
-             "fields) and %.2f a picture (%.2f + %.2f to make one, %.2f to show it)",
+             "fields; %.0f%% of the patches done again) and %.2f a picture (%.2f + %.2f to make one, %.2f to show it)",
              work[0] + work[1] + work[2] + work[3], work[0], work[1], work[2], work[3],
+             stats.seen ? 100.0 * stats.again / stats.seen : 0.0,
              stats.pictures ? (picture[0] + picture[1] + picture[2] + picture[3]) / stats.pictures : 0.0,
              picture[0] * making_one, picture[1] * making_one, stats.pictures ? picture[3] / stats.pictures : 0.0 );
     if (stats.checks && pixels)
