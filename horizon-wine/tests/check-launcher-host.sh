@@ -194,6 +194,47 @@ if [ -f "$batcard/switch/wine/launcher-library-v2.ini" ] && grep -q '^\[game ' "
 fi
 echo "launcher host run: + Run a program once through a batch file starts its program with its arguments"
 
+# A console started without the low addresses: a game that has no relocations
+# does not start there, and one that has a few of a protection's own (DiRT) does
+# after the question alone. Both say what to do.
+# The browser opens where it was last, so each run has a card of its own.
+low="$build/low"
+mkdir -p "$low"
+python3 - "$low" <<'PY'
+import struct, sys
+def program(relocations):
+    pe = bytearray(0x1000)
+    pe[0:2] = b'MZ'
+    pe[0x3c:0x40] = struct.pack('<I', 0x80)
+    pe[0x80:0x98] = b'PE\0\0' + struct.pack('<HHIIIHH', 0x14c, 1, 0, 0, 0, 224, 0x102)
+    pe[0x98:0x9a] = struct.pack('<H', 0x10b)
+    pe[0x98 + 28:0x98 + 32] = struct.pack('<I', 0x400000)
+    pe[0x98 + 92:0x98 + 96] = struct.pack('<I', 16)
+    pe[0x98 + 96 + 44:0x98 + 96 + 48] = struct.pack('<I', relocations)
+    pe[0x178:0x1a0] = b'.text\0\0\0' + struct.pack('<IIIIIIHHI', 0x600000, 0x1000, 0x600000, 0x1000, 0, 0, 0, 0, 0x60000020)
+    return pe
+open(sys.argv[1] + '/a-fixed.exe', 'wb').write(program(0))
+open(sys.argv[1] + '/b-dirt.exe', 'wb').write(program(0x27c))
+PY
+for run in "fixed 0 a" "dirt-back 1 b" "dirt 1 a"; do
+    set -- $run
+    mkdir -p "$build/card-low-$1/sdmc:/switch/wine/drive_c/Game"
+    ln -s "$low/a-fixed.exe" "$low/b-dirt.exe" "$build/card-low-$1/sdmc:/switch/wine/drive_c/Game/"
+    {
+        printf 'wait 10\nkey plus\nwait 3\nkey down\nwait 2\nkey a\nwait 3\nkey a\nwait 3\nkey a\nwait 3\n'
+        [ "$2" = 0 ] || printf 'key down\nwait 2\n'
+        printf 'key a\nwait 12\nshot %s/low-%s.png\nkey %s\nwait 5\n' "$shots" "$1" "$3"
+    } > "$build/low-$1.txt"
+    ( cd "$build/card-low-$1" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/low-$1.txt" --stock-layout \
+        > "$build/low-$1-out.txt" 2>&1 ) || { cat "$build/low-$1-out.txt"; exit 1; }
+done
+for run in fixed dirt-back; do
+    if grep -q "launcher returned 1" "$build/low-$run-out.txt"; then cat "$build/low-$run-out.txt"; exit 1; fi
+done
+grep -q "launcher returned 1 target 'sdmc:/switch/wine/drive_c/Game/b-dirt.exe'" "$build/low-dirt-out.txt" || {
+    cat "$build/low-dirt-out.txt"; exit 1; }
+echo "launcher host run: a game of the low addresses is stopped or asked about where the boot has none"
+
 # An empty explicit catalog must stay empty even though drive_c contains several
 # executables. Add OpenTTD through the browser, verify that adding did not launch
 # it, then open its options with Y and start it from there. The browser asks

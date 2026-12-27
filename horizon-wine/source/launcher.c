@@ -380,9 +380,11 @@ static const char *launcher_graphics_note( const struct launcher *l, int driver 
 static int write_line( const char *path, const char *text )
 {
     FILE *file = fopen( path, "w" );
+    int written;
 
     if (!file) return 0;
-    return fprintf( file, "%s\n", text ) > 0 && !fclose( file );
+    written = fprintf( file, "%s\n", text ) > 0;
+    return !fclose( file ) && written;
 }
 
 static int read_line( const char *path, char *out, size_t size )
@@ -2118,14 +2120,36 @@ static int next_memory( const int *values, unsigned int count, int mb, int direc
     return values[(i + (direction < 0 ? (int)count - 1 : 1)) % (int)count];
 }
 
+/* Whether the program can run in the address space Autorun got; if it cannot,
+ * the reason has been said. */
 static int address_space_fits( struct launcher *l, struct program *p )
 {
+    static const struct ui_hint hints[] = { { UI_A, "Start anyway" }, { UI_B, "Back" } };
+    struct ui *ui = &l->ui;
+
     /* Started from a game's 32-bit forwarder, the launcher runs in a 32-bit
      * address space: a 32-bit game's image is at home there wherever it was
      * linked, and a 64-bit one has no room. */
-    if (l->options->address_space_bits == 32) return p->machine == 0x014c;
-    return l->options->address_space_bits == 39 &&
-           (l->options->low_window || launcher_program_address_space( p->path ) != LAUNCHER_ADDRESS_LOW);
+    if (l->options->address_space_bits == 32 ? p->machine == 0x014c : l->options->address_space_bits == 39)
+    {
+        if (l->options->address_space_bits == 32 || l->options->low_window) return 1;
+        switch (launcher_program_address_space( p->path ))
+        {
+        case LAUNCHER_ADDRESS_LOW:
+            ui_message( ui, "Not in this boot", "This game runs only at the low addresses it was built for, and "
+                        "the console was started without them. " LAUNCHER_LOW_ADDRESS_HELP );
+            return 0;
+        case LAUNCHER_ADDRESS_LOW_LIKELY:
+            return ui_ask( ui, "This game will most likely crash", "It seems to run only at the low addresses it was "
+                           "built for, and the console was started without them. " LAUNCHER_LOW_ADDRESS_HELP,
+                           hints, 2 ) == UI_A;
+        default:
+            return 1;
+        }
+    }
+    ui_message( ui, "Address space unavailable", "Start Autorun from its 39-bit forwarder. You can install it in "
+                "Settings > System." );
+    return 0;
 }
 
 static int prepare_program_graphics( struct launcher *l, struct program *p )
@@ -2156,13 +2180,7 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
         ui_message( ui, "Game unavailable", "The executable is missing or is not supported by this build." );
         return 0;
     }
-    if (!address_space_fits( l, p ))
-    {
-        ui_message( ui, "Address space unavailable", l->options->address_space_bits != 39
-                    ? "Start Autorun from its 39-bit forwarder. You can install it in Settings > System."
-                    : "This game requires the Atmosphere low-address patch. Restart with the patched loader and Mesosphere." );
-        return 0;
-    }
+    if (!address_space_fits( l, p )) return 0;
     /* Autorun ships no Windows DLLs: a card without them is offered them here. */
     if (!launcher_dlls_ready( l->dlls )) return 0;
     /* A game with a fix in the game fixes repository is asked about it; one

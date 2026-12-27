@@ -37,11 +37,25 @@ enum launcher_address_space
 {
     LAUNCHER_ADDRESS_ANY,   /* runs wherever it is put */
     LAUNCHER_ADDRESS_LOW,   /* requires the verified low-address window */
+    /* It has relocations, and next to none for the code it would have to move
+     * (DiRT: 636 bytes of them for 6 MB): a copy protection's own, most likely,
+     * and the program as fixed as one without any. A packer that moves what it
+     * unpacks by itself looks the same, so this one is not certain. */
+    LAUNCHER_ADDRESS_LOW_LIKELY,
     LAUNCHER_ADDRESS_UNKNOWN  /* the program could not be read */
 };
 
+/* What to do about a program of the low addresses where the boot has none. */
+#define LAUNCHER_LOW_ADDRESS_HELP \
+    "Restart the console, choose the Autorun entry in Hekate and open Autorun from the HOME menu. " \
+    "If there is no such entry, or it does not help, run Quick setup in Settings > System again. " \
+    "An update of Atmosphere can remove what it installed."
+
 /* Reads the program's own header and says which it is. */
 enum launcher_address_space launcher_program_address_space( const char *path );
+/* The same from the start of the file or of its image: size bytes, headers and
+ * section table with luck. */
+enum launcher_address_space launcher_header_address_space( const void *header, size_t size );
 
 enum launcher_catalog_result
 {

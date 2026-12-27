@@ -37,8 +37,44 @@ static void write_pe( const char *path, int plus, unsigned long long image_base,
     assert( !fclose( file ) );
 }
 
+/* The same with a section of code, and the header fields that say whether a
+ * short table of relocations is a sign of anything. */
+static void write_pe_code( const char *path, int plus, unsigned int relocations, unsigned int raw,
+                           unsigned int mapped, unsigned int flags, unsigned int managed )
+{
+    unsigned char image[0x1000] = {0};
+    unsigned char *pe = image + 0x300, *optional = pe + 24, *section, *directories;
+    unsigned int size = plus ? 240 : 224, i;
+    FILE *file;
+
+    image[0] = 'M'; image[1] = 'Z';
+    image[0x3d] = 0x03;                                  /* e_lfanew 0x300: a long DOS stub */
+    pe[0] = 'P'; pe[1] = 'E';
+    pe[4] = plus ? 0x64 : 0x4c; pe[5] = plus ? 0x86 : 0x01;
+    pe[6] = 11;                                          /* NumberOfSections */
+    pe[4 + 16] = size;
+    optional[0] = 0x0b; optional[1] = plus ? 0x02 : 0x01;
+    optional[plus ? 26 : 30] = 0x40;                     /* ImageBase 0x400000 */
+    optional[plus ? 108 : 92] = 16;
+    directories = optional + (plus ? 112 : 96);
+    section = optional + size + 10 * 40;                 /* the last, beyond the file's first KB */
+    for (i = 0; i < 4; i++)
+    {
+        directories[5 * 8 + 4 + i] = (relocations >> (8 * i)) & 0xff;
+        directories[14 * 8 + 4 + i] = (managed >> (8 * i)) & 0xff;
+        section[8 + i] = (mapped >> (8 * i)) & 0xff;     /* VirtualSize */
+        section[16 + i] = (raw >> (8 * i)) & 0xff;       /* SizeOfRawData */
+        section[36 + i] = (flags >> (8 * i)) & 0xff;     /* Characteristics */
+    }
+    file = fopen( path, "wb" );
+    assert( file );
+    assert( fwrite( image, 1, sizeof(image), file ) == sizeof(image) );
+    assert( !fclose( file ) );
+}
+
 static void check_address_space(void)
 {
+    const unsigned int code = 0x60000020, data = 0xc0000040;   /* execute and read; read and write */
     char path[] = "/tmp/wine-nx-program-XXXXXX";
     int fd = mkstemp( path );
     FILE *file;
@@ -66,6 +102,25 @@ static void check_address_space(void)
     assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
     write_pe( path, 1, 0x400000, 0, 0, 0 );
     assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_LOW );
+
+    /* DiRT's: 636 bytes of relocations for 6 MB of code, which move nothing of
+     * it. A program linked to be moved has a hundred times as many (Prey). */
+    write_pe_code( path, 0, 0x27c, 0x600000, 0x600000, code, 0 );
+    assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_LOW_LIKELY );
+    write_pe_code( path, 0, 0x399e8, 0x400000, 0x400000, code, 0 );
+    assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
+    /* It says nothing where there is little code, where the bytes are data or
+     * never loaded, of a .NET program and of a 64-bit one. */
+    write_pe_code( path, 0, 0x20, 0x8000, 0x8000, code, 0 );
+    assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
+    write_pe_code( path, 0, 0x27c, 0x600000, 0x600000, data, 0 );
+    assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
+    write_pe_code( path, 0, 0x27c, 0x600000, 0x8000, code, 0 );
+    assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
+    write_pe_code( path, 0, 0xc, 0x600000, 0x600000, code, 0x48 );
+    assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
+    write_pe_code( path, 1, 0x27c, 0x600000, 0x600000, code, 0 );
+    assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_ANY );
 
     /* Not a program at all. */
     file = fopen( path, "wb" );

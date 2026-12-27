@@ -4502,28 +4502,23 @@ static int runtime_describe_image( void *module, SIZE_T size, void **entry )
               module, (unsigned long)size,
               (unsigned long long)IMAGE_FIELD(ImageBase),
               IMAGE_FIELD(AddressOfEntryPoint), nt->FileHeader.Machine );
-    /* A program with no relocations only works at the address it was linked for. */
     {
         const IMAGE_DATA_DIRECTORY *relocs = guest32 ?
             &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] :
             &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-
-        if ((ULONG_PTR)module != (ULONG_PTR)IMAGE_FIELD(ImageBase) && !relocs->Size &&
-            !(IMAGE_FIELD(DllCharacteristics) & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
-            log_line( "[IMAGE] this program cannot be moved: no relocations, linked for 0x%llx, mapped at %p.",
-                      (unsigned long long)IMAGE_FIELD(ImageBase), module );
-    }
-    /* Fixed-address images still need their preferred guest address. */
-    {
-        const IMAGE_DATA_DIRECTORY *relocs = guest32 ?
-            &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] :
-            &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        enum launcher_address_space needs = launcher_header_address_space( module, min( size, 0x1000 ) );
 
         log_line( "[IMAGE] subsystem=%u dll_char=0x%x imports=0x%x/0x%x sections=%u relocs=0x%x/0x%x (%s)",
                   IMAGE_FIELD(Subsystem), IMAGE_FIELD(DllCharacteristics),
                   imports->VirtualAddress, imports->Size, nt->FileHeader.NumberOfSections,
                   relocs->VirtualAddress, relocs->Size,
-                  relocs->Size ? "relocatable" : "fixed-address image" );
+                  needs == LAUNCHER_ADDRESS_LOW ? "fixed-address image" :
+                  needs == LAUNCHER_ADDRESS_LOW_LIKELY ? "too few for its code: a fixed-address image" : "relocatable" );
+        /* Such a program only works at the address it was linked for. */
+        if ((ULONG_PTR)module != (ULONG_PTR)IMAGE_FIELD(ImageBase) &&
+            (needs == LAUNCHER_ADDRESS_LOW || needs == LAUNCHER_ADDRESS_LOW_LIKELY))
+            log_line( "[IMAGE] this program cannot be moved: linked for 0x%llx, mapped at %p; expect it to crash",
+                      (unsigned long long)IMAGE_FIELD(ImageBase), module );
     }
     return 1;
 #undef IMAGE_FIELD
@@ -7121,6 +7116,20 @@ int main( int argc, char **argv )
             }
         }
         game_fixes_free( &fixes );
+    }
+    /* Nor is it told there that this boot has no low addresses, without which a
+     * game linked for them falls over at its first look at its own data. */
+    if (forwarded_game > 0 && !low_window_available && runtime_address_space_bits() == 39)
+    {
+        enum launcher_address_space needs = launcher_program_address_space( target );
+
+        if (needs == LAUNCHER_ADDRESS_LOW || needs == LAUNCHER_ADDRESS_LOW_LIKELY)
+        {
+            log_line( "[TARGET] %s runs only at the low addresses it was linked for, and this boot has none", target );
+            launch_error = "This game runs only at the low addresses it was built for, and the console was started "
+                           "without them. " LAUNCHER_LOW_ADDRESS_HELP;
+            forwarded_game = -1;
+        }
     }
     if (forwarded_game > 0 || resumed_program || (!forwarded_game && argc > 1 && argv[1] && argv[1][0]))
     {
