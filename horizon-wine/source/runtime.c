@@ -6851,10 +6851,11 @@ int main( int argc, char **argv )
         log_flusher_running = !pthread_create( &log_flusher_thread, NULL, log_flusher, NULL );
         /* Above the program's threads (59) and below the audio feeder (56), so
          * it is read even when they are all busy waiting. */
-        if (R_SUCCEEDED( threadCreate( &stall_watch_thread, stall_watch, NULL, NULL, 0x8000, 0x38, -2 ) ) &&
-            R_FAILED( threadStart( &stall_watch_thread ) ))
-            threadClose( &stall_watch_thread );
-        else stall_watch_running = 1;
+        if (R_SUCCEEDED( threadCreate( &stall_watch_thread, stall_watch, NULL, NULL, 0x8000, 0x38, -2 ) ))
+        {
+            if (R_SUCCEEDED( threadStart( &stall_watch_thread ) )) stall_watch_running = 1;
+            else threadClose( &stall_watch_thread );
+        }
     }
     /* First, before anything else: which build this is and which file it was
      * started from. Without it a log from an older NRO on the card reads just
@@ -6943,6 +6944,9 @@ int main( int argc, char **argv )
 #endif
     mkdir( CONFIG_DIR, 0777 );
     wine_nx_config_load( &runtime_config, CONFIG_FILE );
+    if (runtime_config.unread)
+        log_line( "[CONFIG] %s is there but could not be read; this run has the defaults and leaves it as it is",
+                  CONFIG_FILE );
     runtime_headphone_crossfeed = config_bool( "headphone-crossfeed", 0, "headphone-crossfeed.txt", 0 );
     runtime_handheld_speaker_clarity = config_bool( "handheld-speaker-clarity", 0, "handheld-speaker-clarity.txt", 0 );
     runtime_audio_auto_profile = config_bool( "audio-auto-profile", 0, "audio-auto-profile.txt", 0 );
@@ -7131,6 +7135,17 @@ int main( int argc, char **argv )
             forwarded_game = -1;
         }
     }
+    /* And a 64-bit game has no room in the address space a 32-bit shortcut's
+     * loader makes. Such a shortcut is only made for a 32-bit game, whose
+     * Locate executable may have found a 64-bit one since. */
+    if (forwarded_game > 0 && runtime_address_space_bits() == 32 &&
+        !runtime_target_machine( target, &target_machine ) && target_machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        log_line( "[TARGET] %s is a 64-bit program, and its shortcut's address space is 32-bit", target );
+        launch_error = "This is a 64-bit game, and its shortcut starts it where only 32-bit games fit. Create the "
+                       "shortcut again from the game's Library settings.";
+        forwarded_game = -1;
+    }
     if (forwarded_game > 0 || resumed_program || (!forwarded_game && argc > 1 && argv[1] && argv[1][0]))
     {
         const char *name;
@@ -7246,7 +7261,10 @@ int main( int argc, char **argv )
                 Result rc = bpcInitialize();
                 if (R_SUCCEEDED( rc ))
                 {
+                    /* The settings saved above are still in the card's cache, which
+                     * the flusher sends within 200 ms: the console is gone sooner. */
                     fflush( NULL );
+                    wine_nx_sd_cache_flush();
                     rc = bpcRebootSystem();
                     bpcExit();
                 }
@@ -7745,7 +7763,7 @@ int main( int argc, char **argv )
         if ((ULONG_PTR)end < 0x8000000000ULL)
         {
             log_line( "[FAIL] AMD64 requires the 39-bit forwarder; current address space %p-%p", start, end );
-            park_forever();
+            return return_to_launcher();
         }
     }
 #endif

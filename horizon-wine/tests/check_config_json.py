@@ -4,7 +4,9 @@ object, read whole and written whole, where a dozen files whose names were the
 question and whose presence was the answer used to be.
 
 A key this build does not know has to survive being read and written again, or
-a card moved between builds would lose a setting every time."""
+a card moved between builds would lose a setting every time. And a save stopped
+anywhere has to leave the settings whole, the old ones or the new: a rename that
+fails here stands for the console losing its power there."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,8 +19,30 @@ fixture = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+static int renames_left = -1;  /* how many more succeed; -1 for all */
+
+static int card_rename( const char *from, const char *to )
+{
+    if (renames_left >= 0 && !renames_left--)
+    {
+        renames_left = 0;      /* and none after it: the power is gone */
+        return -1;
+    }
+    return rename( from, to );
+}
+#define rename card_rename
 
 @HEADER@
+
+static int there( const char *path, const char *ending )
+{
+    char name[1024];
+
+    snprintf( name, sizeof(name), "%s%s", path, ending );
+    return !access( name, F_OK );
+}
 
 static const char *written( const struct wine_nx_config *config, char *out, size_t size )
 {
@@ -90,6 +114,46 @@ int main( int argc, char **argv )
     assert( wine_nx_config_load( &config, path ) && config.count == 7 );
     assert( wine_nx_config_bool( &config, "windows-through-opengl", 1 ) == 0 );
 
+    assert( !there( path, ".new" ) && !there( path, ".old" ) );
+
+    /* Stopped before the old file is put aside: it is as it was. */
+    renames_left = 0;
+    assert( wine_nx_config_set_bool( &config, "windows-through-opengl", 1 ) );
+    assert( !wine_nx_config_save( &config, path ) && there( path, "" ) );
+    renames_left = -1;
+    assert( wine_nx_config_load( &config, path ) && config.count == 7 );
+    assert( wine_nx_config_bool( &config, "windows-through-opengl", 1 ) == 0 );
+    /* Stopped between the two renames, with nothing under the file's name: the
+     * settings come back from where they were put aside. */
+    renames_left = 1;
+    assert( wine_nx_config_set_bool( &config, "windows-through-opengl", 1 ) );
+    assert( !wine_nx_config_save( &config, path ) && !there( path, "" ) );
+    renames_left = -1;
+    assert( wine_nx_config_load( &config, path ) && config.count == 7 && there( path, "" ) );
+    assert( wine_nx_config_bool( &config, "windows-through-opengl", 1 ) == 0 );
+    /* And the next save goes through, over what the stopped one left. */
+    assert( wine_nx_config_set_bool( &config, "windows-through-opengl", 1 ) );
+    assert( wine_nx_config_save( &config, path ) );
+    assert( wine_nx_config_load( &config, path ) && wine_nx_config_bool( &config, "windows-through-opengl", 0 ) == 1 );
+    assert( !there( path, ".new" ) && !there( path, ".old" ) );
+    /* There, and not to be read (a folder here, which opens and gives no
+     * bytes): every setting has its default, and the defaults are not written
+     * over it. */
+    {
+        char folder[1024];
+
+        snprintf( folder, sizeof(folder), "%s.folder", path );
+        assert( !mkdir( folder, 0777 ) );
+        assert( !wine_nx_config_load( &config, folder ) && !config.count && config.unread );
+        assert( wine_nx_config_set_bool( &config, "verbose-log", 1 ) );
+        assert( !wine_nx_config_save( &config, folder ) && there( folder, "" ) && !there( folder, ".new" ) );
+        /* None at all is written the first time. */
+        snprintf( folder, sizeof(folder), "%s.first", path );
+        assert( !wine_nx_config_load( &config, folder ) && !config.unread );
+        assert( wine_nx_config_set_bool( &config, "verbose-log", 1 ) );
+        assert( wine_nx_config_save( &config, folder ) && there( folder, "" ) );
+    }
+
     /* Half a file gives up what it holds rather than everything. */
     assert( !wine_nx_config_parse( &config, "{ \"core-balancing\": true, \"verbose-log\": fal" ) );
     assert( wine_nx_config_bool( &config, "core-balancing", 0 ) == 1 );
@@ -127,7 +191,7 @@ int main( int argc, char **argv )
         assert( wine_nx_config_bool( &again, "after", 0 ) == 1 );
     }
 
-    printf( "settings: booleans, strings, defaults, a key a later build added, and a file cut short\n" );
+    printf( "settings: booleans, strings, defaults, a key a later build added, a file cut short, and a save stopped\n" );
     return 0;
 }
 '''

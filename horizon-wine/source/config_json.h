@@ -14,9 +14,11 @@
 #ifndef WINE_NX_CONFIG_JSON_H
 #define WINE_NX_CONFIG_JSON_H
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define WINE_NX_CONFIG_KEYS   64
 #define WINE_NX_CONFIG_KEY    64
@@ -30,6 +32,7 @@ struct wine_nx_config
         char value[WINE_NX_CONFIG_VALUE];  /* the value's own JSON text */
     } entries[WINE_NX_CONFIG_KEYS];
     unsigned int count;
+    int unread;  /* the file is there and could not be read: a save leaves it as it is */
 };
 
 static inline const char *wine_nx_config_space( const char *at )
@@ -106,6 +109,7 @@ static inline int wine_nx_config_parse( struct wine_nx_config *config, const cha
     const char *at = wine_nx_config_space( text );
 
     config->count = 0;
+    config->unread = 0;
     if (*at++ != '{') return 0;
     for (;;)
     {
@@ -135,19 +139,35 @@ static inline int wine_nx_config_parse( struct wine_nx_config *config, const cha
     }
 }
 
-/* A missing file is an empty object, which is every setting at its default. */
+/* A missing file is an empty object, which is every setting at its default,
+ * unless a save was stopped between its two renames: then the settings are
+ * there under the name it put them aside under, and come back. A file that is
+ * there and cannot be read is not a missing one: this run has the defaults, and
+ * they are not written over it. */
 static inline int wine_nx_config_load( struct wine_nx_config *config, const char *path )
 {
-    char text[WINE_NX_CONFIG_KEYS * (WINE_NX_CONFIG_KEY + WINE_NX_CONFIG_VALUE) + 64];
+    char text[WINE_NX_CONFIG_KEYS * (WINE_NX_CONFIG_KEY + WINE_NX_CONFIG_VALUE) + 64], aside[768];
     FILE *file = fopen( path, "rb" );
     size_t read;
+    int ret, failed;
 
     config->count = 0;
-    if (!file) return 0;
+    config->unread = 0;
+    if (!file && errno == ENOENT &&
+        (size_t)snprintf( aside, sizeof(aside), "%s.old", path ) < sizeof(aside) && !rename( aside, path ))
+        file = fopen( path, "rb" );
+    if (!file)
+    {
+        config->unread = !access( path, F_OK );
+        return 0;
+    }
     read = fread( text, 1, sizeof(text) - 1, file );
+    failed = ferror( file );
     fclose( file );
     text[read] = 0;
-    return wine_nx_config_parse( config, text );
+    ret = wine_nx_config_parse( config, text );
+    config->unread = failed != 0;
+    return ret && !failed;
 }
 
 static inline int wine_nx_config_find( const struct wine_nx_config *config, const char *key )
@@ -228,25 +248,35 @@ static inline int wine_nx_config_write( const struct wine_nx_config *config, FIL
     return fputs( "}\n", file ) >= 0;
 }
 
-/* Written through a temporary file, so a write cut short keeps the old one. */
+/* Written through a temporary file, and the old one only put aside until the
+ * new one has its name, as FAT cannot rename over an existing file: a save
+ * stopped anywhere, or a rename the card refuses, leaves one of the two whole.
+ * It was removed before the rename, which could reach the card ahead of what
+ * the cache still held of the new one. */
 static inline int wine_nx_config_save( const struct wine_nx_config *config, const char *path )
 {
-    char temp[768];
+    char temp[768], aside[768];
     FILE *file;
     int ok;
 
-    if ((size_t)snprintf( temp, sizeof(temp), "%s.new", path ) >= sizeof(temp)) return 0;
+    if (config->unread) return 0;
+    if ((size_t)snprintf( temp, sizeof(temp), "%s.new", path ) >= sizeof(temp) ||
+        (size_t)snprintf( aside, sizeof(aside), "%s.old", path ) >= sizeof(aside)) return 0;
     if (!(file = fopen( temp, "wb" ))) return 0;
     ok = wine_nx_config_write( config, file );
     ok = !fclose( file ) && ok;
-    /* FAT cannot rename over an existing file. */
-    if (ok) remove( path );
-    if (!ok || rename( temp, path ))
+    if (ok && !access( path, F_OK ))
     {
-        remove( temp );
-        return 0;
+        remove( aside );
+        ok = !rename( path, aside );
     }
-    return 1;
+    if (ok && rename( temp, path ))
+    {
+        rename( aside, path );
+        ok = 0;
+    }
+    remove( ok ? aside : temp );
+    return ok;
 }
 
 #endif /* WINE_NX_CONFIG_JSON_H */
