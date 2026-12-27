@@ -65,7 +65,7 @@ static void hung(int signal)
 /* What the run is asked to do, as check_media_decoder.py says it. */
 static struct
 {
-    unsigned int rate, channels, bits, capacity, queue, eager, wow64, adts, raw, kind, at, run, seconds, join;
+    unsigned int rate, channels, bits, capacity, queue, eager, wow64, adts, raw, kind, at, run, seconds, join, mask;
     const char *pcm;
 } want = {.bits = 32, .capacity = 65536, .queue = 1, .run = 1, .seconds = 2};
 
@@ -214,7 +214,8 @@ static void open_run(struct decoder_run *r, const AVCodecParameters *par, unsign
     }
     else
     {
-        WAVEFORMATEX *plain = take(sizeof(*plain));
+        WAVEFORMATEXTENSIBLE *extensible = take(sizeof(*extensible));
+        WAVEFORMATEX *plain = &extensible->Format;
         unsigned int size;
         r->rate = out_rate;
         r->channels = out_channels;
@@ -247,6 +248,16 @@ static void open_run(struct decoder_run *r, const AVCodecParameters *par, unsign
                                 out_rate * r->align, r->align, want.bits, 0};
         input = (struct wg_media_type){MFMediaType_Audio, size, {.audio = (void *)type}};
         output = (struct wg_media_type){MFMediaType_Audio, sizeof(*plain), {.audio = plain}};
+        if (want.mask)
+        {
+            /* The speakers named, not always as many as there are channels. */
+            extensible->SubFormat = want.bits == 16 ? MFAudioFormat_PCM : MFAudioFormat_Float;
+            extensible->Samples.wValidBitsPerSample = want.bits;
+            extensible->dwChannelMask = want.mask;
+            plain->wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            plain->cbSize = sizeof(*extensible) - sizeof(*plain);
+            output.format_size = sizeof(*extensible);
+        }
     }
     ok(!create_transform(input, output, attrs, &r->handle), "no decoder for the stream");
     r->in = take(sizeof(*r->in));
@@ -1124,6 +1135,7 @@ int main(int argc, char **argv)
 #define NUMBER(name) if (length == strlen(#name) && !strncmp(argv[i], #name, length)) { want.name = strtoul(equals + 1, NULL, 0); continue; }
         NUMBER(rate) NUMBER(channels) NUMBER(bits) NUMBER(capacity) NUMBER(queue) NUMBER(eager) NUMBER(wow64)
         NUMBER(adts) NUMBER(raw) NUMBER(kind) NUMBER(at) NUMBER(run) NUMBER(seconds) NUMBER(join)
+        NUMBER(mask)
 #undef NUMBER
         if (length == 3 && !strncmp(argv[i], "pcm", 3)) { want.pcm = equals + 1; continue; }
         ok(0, "what is %s", argv[i]);
