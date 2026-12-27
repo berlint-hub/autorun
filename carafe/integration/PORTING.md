@@ -156,7 +156,7 @@ nor a program.
 The decoder beside it. `media_unix.c` had one half before the port: the
 decoder behind Media Foundation's H.264 and AAC decoders, this fork's own
 code. Stage 1 put the parser into the same file, so that half was checked the
-same way: `tests/check_media_decoder.py`, 358 runs in the same job, with the
+same way: `tests/check_media_decoder.py`, 373 runs in the same job, with the
 same two FFmpeg builds. Five AAC files that hold a tone go through it packet
 by packet. Every sample is the one the other build decodes, as float and as
 16 bits, with the channels as they are or mixed, into buffers of any size,
@@ -238,7 +238,9 @@ What differs from Carafe:
 - `carafe_lock_boost.c` times a wait for a libnx mutex, and in Carafe also
   raises the waiting thread's priority by one. Here that second half is off
   (`carafe_lock_boost_enabled` starts at 0) unless a program's settings turn it
-  on (stage 4).
+  on (stage 4). After the wait the thread gets the priority it has where it is
+  (`wine_nx_thread_own_priority`), not always 59: one the orchestrator moved to
+  core 3 meanwhile runs at 63 there, below the system's own threads.
 - `[BUDGET]` had no `pool=` field until stage 6 brought the server thread pool.
 - The sampler gives the threads it pauses their turns on the core back
   (`horizon-wine/source/sampled_turns.h`). Horizon puts a paused thread behind
@@ -1044,7 +1046,7 @@ fork has it in its own form, which the last column names.
 | 0080 | fex options turn compact and slim returns on | 2 | 100 % | in the fork |
 | 0081 | runtime profiler turns fex gdb symbols on | 1 | 100 % | taken (stage 3); only Carafe's FEX is given the option |
 | 0082 | dxvk options carry sarek choices | 24 | 79 % | done in stage 5 for the DXVK Carafe source: the two frame limiter rows, the two compiler rows, and `dxvk.shaderCompilationMethod` as a row of its own. Sarek's row keeps its default |
-| 0085 | horizon server window hooks | 277 | 98 % | in the fork; taking a hook out of its chain is a function of its own |
+| 0085 | horizon server window hooks | 277 | 96 % | in the fork; taking a hook out of its chain is a function of its own |
 | 0087 | wow64 context of another thread waits until it stops | 8 | 37 % | in the fork; `wow64_wait_stopped` returns a status |
 | 0088 | win32u counts shown dialogs | 5 | 100 % | in the fork |
 | 0089 | raised exceptions are noted in the log | 30 | 96 % | in the fork, with the call made weak |

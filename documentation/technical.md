@@ -969,9 +969,13 @@ sh horizon-wine/check-audio.sh                # the audio driver
 sh horizon-wine/tests/check-launcher-host.sh  # the launcher, headless, with scripted input (Homebrew's sdl2, sdl3, sdl2_ttf, libpng; or Linux's SDL2, SDL2_ttf, libpng, turbojpeg, curl and OpenSSL)
 sh horizon-wine/tests/check-horizon-dlls.sh   # the DLL manager against the horizon-dlls checkout: install, resume, verify, update
 sh horizon-wine/tests/check-game-fixes.sh     # game fixes against the game-fixes checkout: match, download, apply, record, update
+bash horizon-wine/tests/check-host-units.sh   # the small C tests that build anywhere: the card's caches, heaps, pipes, registry, swap, Box64's bridge, the pad
 for t in horizon-wine/tests/check_*.py; do python3 "$t"; done  # server pieces run against real host sockets and files
 python3 horizon-wine/tests/check_server_pool.py   # Carafe's server thread pool with real threads, under the address and thread sanitizers
 python3 horizon-wine/tests/check_horizon_suspend.py  # the server's suspend, resume, thread context and terminate handlers, and where the stall report may take locks
+python3 horizon-wine/tests/check_server_card_lock.py # no request asks the card for anything while it holds the lock every wait and window call needs
+python3 horizon-wine/tests/check_window_memory.py    # windows, classes and their shared memory: what a closed one held is used again, and by nobody before that
+python3 horizon-wine/tests/check_file_sections.py    # mapped files: what a program wrote to its view reaches the file, and nothing else does
 python3 horizon-wine/tests/check_core_affinity.py    # which cores the runtime gives graphics and shader threads, and the core the orchestrator keeps
 sh horizon-wine/tools/bootstrap-wma.sh && python3 horizon-wine/tests/media_host.py --widl && python3 horizon-wine/tests/check_media_parser.py   # the media parser plays files FFmpeg wrote, against FFmpeg built with the runtime's configure lines (builds FFmpeg twice on its first run)
 python3 horizon-wine/tests/check_media_decoder.py   # the AAC and H.264 decoder of Media Foundation: AAC that FFmpeg wrote, sample for sample and at its times; damaged packets; a stream that changes (uses the builds of the line above)
@@ -985,16 +989,16 @@ python3 horizon-wine/tests/check_menu_builds.py   # which rows the settings menu
 ```
 
 CI (`.github/workflows/build.yml`) runs `check-runtime-console.sh`,
-`check-swap.sh`, `check-horizon-threads.sh`, `check-low-window.sh`, both
-`check-wow64-box64-*.sh` and every `check_*.py` that needs neither an ARM64
-host, the submodules, `vendor/` nor FFmpeg (the job runtime (host checks)), and
-`check-launcher-host.sh` with only the game fixes submodule, where a bare
-32-bit image made by the script stands in for the DLL repository's Notepad
-(launcher (host test)); the same runtime job runs `check-horizon-dlls.sh`
-against a shallow checkout of the DLL repository submodule; the media job runs
-its own and `check-audio.sh`, with COM headers its widl makes, and the Carafe
-job its own. The game fix script needs both submodules and is run by hand, on
-macOS or Linux.
+`check-host-units.sh`, `check-swap.sh`, `check-horizon-threads.sh`,
+`check-low-window.sh`, both `check-wow64-box64-*.sh` and every `check_*.py` that
+needs neither an ARM64 host, the submodules, `vendor/` nor FFmpeg (the job
+runtime (host checks)), and `check-launcher-host.sh` with only the game fixes
+submodule, where a bare 32-bit image made by the script stands in for the DLL
+repository's Notepad (launcher (host test)); the same runtime job runs
+`check-horizon-dlls.sh` against a shallow checkout of the DLL repository
+submodule; the media job runs its own and `check-audio.sh`, with COM headers its
+widl makes, and the Carafe job its own. The game fix script needs both
+submodules and is run by hand, on macOS or Linux.
 
 Box64 is pinned in `horizon-wine/vendor/box64` (fetched by
 `tools/bootstrap-box64-core.sh`) and never edited:

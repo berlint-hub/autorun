@@ -395,7 +395,7 @@ assert 'if (settings.audio_profile)' in start and 'audio_profile_environment( dr
 menu = (wine / 'tools/make-carafe-menu.py').read_text()
 assert re.search(r'emit_setting\(\s*lines, "audio-profile", "program", "audio-profile", "now"', menu)
 settings_c = (wine / 'source/carafe_settings.c').read_text()
-live = settings_c[settings_c.index('static void applyLive('):]
+live = settings_c[settings_c.index('static bool followLive('):]
 live = live[:live.index('\n}\n')]
 assert 'strcasecmp(setting->key, "audio-profile") == 0' in live and 'wine_nx_audio_profile_choose(val);' in live
 # The driver switches under its lock (tests/audio_backend.c runs it).
