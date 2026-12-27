@@ -87,7 +87,7 @@ static inline int horizon_disposition_update( unsigned int *options, unsigned in
 enum horizon_rename_action
 {
     HORIZON_RENAME_MOVE,     /* nothing is in the way */
-    HORIZON_RENAME_REPLACE,  /* remove the existing target first */
+    HORIZON_RENAME_REPLACE,  /* the existing target makes room */
     HORIZON_RENAME_NOTHING,  /* the target is this file already */
 };
 

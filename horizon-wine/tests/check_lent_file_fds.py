@@ -39,6 +39,7 @@ assert rename.index('horizon_client_forget_fd( entry->handle )') < rename.index(
 
 fixture = r'''
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -210,6 +211,41 @@ static int wine_server_receive_fd( obj_handle_t *handle )
 }
 '''
 
+# The card's rename does not replace a file, and can be refused.
+card = r'''
+static const char *refuse;
+static int fat;
+static int fat_rename( const char *from, const char *to )
+{
+    if (fat && refuse && !strcmp( from, refuse )) return errno = EACCES, -1;
+    if (fat && !access( to, F_OK )) return errno = EEXIST, -1;
+    return rename( from, to );
+}
+static void write_text( const char *path, const char *text )
+{
+    FILE *file = fopen( path, "w" );
+    assert( file && fputs( text, file ) >= 0 && !fclose( file ) );
+}
+static const char *read_text( const char *path )
+{
+    static char text[2][32];
+    static unsigned int turn;
+    FILE *file = fopen( path, "r" );
+    assert( file && fgets( text[++turn & 1], 32, file ) && !fclose( file ) );
+    return text[turn & 1];
+}
+static unsigned int count_files( const char *path )
+{
+    DIR *dir = opendir( path );
+    unsigned int count = 0;
+    assert( dir );
+    while (readdir( dir )) count++;
+    closedir( dir );
+    return count - 2;
+}
+#define rename fat_rename
+'''
+
 tests = r'''
 static struct horizon_server_handle_entry entries[16];
 static unsigned int nentries;
@@ -228,7 +264,7 @@ static ino_t inode( int fd ) { struct stat st; assert( !fstat( fd, &st ) ); retu
 
 int main( void )
 {
-    char dir[] = "/tmp/wine-nx-lent-XXXXXX", a[64], b[64], ro[64], buf[16];
+    char dir[] = "/tmp/wine-nx-lent-XXXXXX", a[64], b[64], ro[64], aside[80], buf[16];
     struct horizon_server_object file = { .type = HORIZON_SERVER_OBJECT_FILE }, other = { .type = HORIZON_SERVER_OBJECT_FILE };
     struct horizon_server_object readonly = { .type = HORIZON_SERVER_OBJECT_FILE }, mapping = { .type = HORIZON_SERVER_OBJECT_MAPPING };
     struct horizon_server_object sock = { .type = HORIZON_SERVER_OBJECT_SOCK };
@@ -345,14 +381,41 @@ int main( void )
     assert( get_cached_fd( H(0x204), &fd, NULL, NULL, NULL ) == STATUS_ACCESS_DENIED );
     assert( remove_fd_from_cache( H(0x204) ) == -1 );
 
+    /* Moved over a file that is there, which the card cannot do in one step:
+     * the old one is gone only once the new one has its name. */
+    write_text( ro, "last save" );
+    write_text( b, "new save" );
+    fat = 1;
+    assert( !horizon_server_rename_over( b, ro ) && !strcmp( read_text( ro ), "new save" ) );
+    assert( access( b, F_OK ) && count_files( dir ) == 1 );
+    write_text( b, "newer save" );
+    refuse = b;
+    assert( horizon_server_rename_over( b, ro ) == horizon_server_errno_status( EACCES ) );
+    assert( !strcmp( read_text( ro ), "new save" ) && !strcmp( read_text( b ), "newer save" ) );
+    assert( count_files( dir ) == 2 );
+    /* What an earlier one left behind when the console was switched off stays. */
+    refuse = NULL;
+    snprintf( aside, sizeof(aside), "%s.old-00", ro );
+    write_text( aside, "older save" );
+    assert( !horizon_server_rename_over( b, ro ) && !strcmp( read_text( ro ), "newer save" ) );
+    assert( !strcmp( read_text( aside ), "older save" ) && count_files( dir ) == 2 );
+    unlink( aside );
+    /* No name for the old one: it is removed first, as before. */
+    write_text( b, "newest save" );
+    refuse = ro;
+    assert( !horizon_server_rename_over( b, ro ) && !strcmp( read_text( ro ), "newest save" ) );
+    assert( count_files( dir ) == 1 );
+    fat = 0;
+
     unlink( b );
     unlink( ro );
-    rmdir( dir );
+    assert( !rmdir( dir ) );
     free( file.file_name );
     free( other.file_name );
     free( readonly.file_name );
     puts( "Lent file descriptors: one server call per handle, never closed by the client, "
-          "forgotten on rename for every handle; mapping and socket copies as before" );
+          "forgotten on rename for every handle; mapping and socket copies as before; "
+          "a file is replaced only by one that is in place" );
     return 0;
 }
 '''
@@ -365,6 +428,7 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-lent-fds-') as tmp:
                  function(horizon, 'static void horizon_server_lend_fd(') + '\n' +
                  function(horizon, 'static int horizon_server_handle_get_handle_fd(') + '\n' +
                  function(horizon, 'static unsigned int horizon_server_rename_errno_status(') + '\n' +
+                 card + function(horizon, 'static unsigned int horizon_server_rename_over(') + '\n' +
                  rename + '\n' + tests)
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-D__SWITCH__', '-fsanitize=address,undefined',
                     '-I' + str(root / 'dlls/ntdll/unix'), str(c), '-o', str(exe)], check=True)

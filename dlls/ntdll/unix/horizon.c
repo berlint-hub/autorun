@@ -14301,6 +14301,44 @@ static unsigned int horizon_server_rename_errno_status( int error )
     return horizon_server_errno_status( error );
 }
 
+/* Rename a file to the name of one that is there. The card cannot do that in
+ * one step, and removing the old file first lost it when the rename then
+ * failed: a program that saves by writing a new file and moving it over the
+ * last one had neither. The old one steps aside, and comes back. */
+static unsigned int horizon_server_rename_over( const char *path, const char *target )
+{
+    size_t size = strlen( target ) + sizeof(".old-00");
+    unsigned int status, i;
+    struct stat st;
+    char *aside;
+
+    if (!(aside = malloc( size ))) return HORIZON_STATUS_NO_MEMORY;
+    for (i = 0; i < 100; i++)
+    {
+        snprintf( aside, size, "%s.old-%02u", target, i );
+        if (stat( aside, &st ) == -1) break;
+    }
+    if (i < 100 && !rename( target, aside ))
+    {
+        if (!rename( path, target ))
+        {
+            status = HORIZON_STATUS_SUCCESS;
+            unlink( aside );
+        }
+        else
+        {
+            status = horizon_server_rename_errno_status( errno );
+            rename( aside, target );
+        }
+    }
+    /* A name too long for one more suffix. */
+    else if (unlink( target ) == -1 && errno != ENOENT) status = horizon_server_errno_status( errno );
+    else if (rename( path, target ) == -1) status = horizon_server_rename_errno_status( errno );
+    else status = HORIZON_STATUS_SUCCESS;
+    free( aside );
+    return status;
+}
+
 /* FileRenameInformation: MoveFileExW, and 7-Zip replacing an archive with its
  * temporary copy. The client resolved the target's unix name. Horizon cannot
  * rename an open file, so this handle's descriptor is released for the rename
@@ -14395,10 +14433,9 @@ static int horizon_server_handle_set_fd_name_info( struct horizon_server_connect
             close( object->file_fd );
             object->file_fd = -1;
         }
-        if (action == HORIZON_RENAME_REPLACE && unlink( target ) == -1 && errno != ENOENT)
-            status = horizon_server_errno_status( errno );
-        else if (rename( object->file_name, target ) == -1)
-            status = horizon_server_rename_errno_status( errno );
+        if (action == HORIZON_RENAME_REPLACE) status = horizon_server_rename_over( object->file_name, target );
+        else if (rename( object->file_name, target ) == -1) status = horizon_server_rename_errno_status( errno );
+        if (status) ;
         else if (!(new_name = strdup( target ))) status = HORIZON_STATUS_NO_MEMORY;
         else
         {
