@@ -1291,8 +1291,13 @@ static bool regEditable(const CarafeRegEntry* entry) {
     if (entry->key || entry->truncated) {
         return false;
     }
-    return (entry->type == CARAFE_REG_DWORD && entry->size == 4) || (entry->type == CARAFE_REG_QWORD && entry->size == 8)
-        || entry->type == CARAFE_REG_SZ || entry->type == CARAFE_REG_EXPAND_SZ;
+    if (entry->type == CARAFE_REG_SZ || entry->type == CARAFE_REG_EXPAND_SZ) {
+        /* A text longer than the editor holds would be cut as it is saved. */
+        char whole[CARAFE_REG_DATA * 2];
+        carafeRegistryFormat(entry->type, entry->data, entry->size, whole, sizeof(whole));
+        return strlen(whole) < sizeof(g_edit_text);
+    }
+    return (entry->type == CARAFE_REG_DWORD && entry->size == 4) || (entry->type == CARAFE_REG_QWORD && entry->size == 8);
 }
 
 static bool regNumber(uint32_t type) {
@@ -2028,7 +2033,7 @@ static void pressPad(unsigned int down) {
     int limit = column ? right_count : left_count;
     if (down & OSK_Y) {
         if (position >= 0 && position < limit) {
-            carafeBindingSet(g_catalog, column != 0, column ? right[position] : left[position], NULL);
+            carafeBindingSet(g_catalog, !keyboardMode(), column ? right[position] : left[position], NULL);
         }
         return;
     }
@@ -2304,7 +2309,11 @@ CarafeMenuAction carafeMenuInput(unsigned int held, int touching, int touch_x, i
         action = pressKeys(down);
         changed();
     }
-    if (touching && !g_touching) {
+    /* A touch hits the places of the last picture drawn. While that is older
+     * than what the menu is at by now (a game that loads shows no frame for
+     * seconds), it would press what is no longer there. The error screen
+     * draws every change before it asks for the next touch. */
+    if (touching && !g_touching && (g_error_mode || g_rendered == g_generation)) {
         CarafeMenuAction tapped = tap(touch_x, touch_y);
         if (tapped != CarafeMenuStay) {
             action = tapped;
@@ -2396,6 +2405,8 @@ static void drawHeader(CarafeImage* picture) {
         char title[TEXT_SIZE];
         if (g_reg) {
             snprintf(title, sizeof(title), "%s", reg()->title);
+        } else if (g_picker && g_picker_slot >= 0) {
+            snprintf(title, sizeof(title), s->shortcut_row, g_picker_slot + 1);
         } else if (g_picker) {
             snprintf(title, sizeof(title), s->button, carafe_source_names[g_picker_source]);
         } else {
