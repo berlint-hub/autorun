@@ -26,6 +26,10 @@ static const unsigned short *w( const char *s, unsigned int *len )
     return buf;
 }
 
+/* A literal's UTF-16 and its size, as two arguments: the size does not wait for
+ * w(), which a compiler may call after it has read what the size is kept in. */
+#define W( text ) w( text, &(unsigned int){ 0 } ), 2 * (unsigned int)(sizeof(text) - 1)
+
 static int same( const void *data, unsigned int size, const char *s )
 {
     unsigned int len;
@@ -142,7 +146,8 @@ static void test_key_information(void)
         unsigned int namelen;
         unsigned short name[4];
 
-        memcpy( name, w( names[i], &namelen ), namelen );
+        class = w( names[i], &namelen );
+        memcpy( name, class, namelen );
         class = w( "MyClass", &len );
         assert( horizon_reg_create( &reg, software, name, namelen, 0, 0, i ? NULL : class, i ? 0 : len, &key ) ==
                 HORIZON_REG_SUCCESS );
@@ -203,7 +208,7 @@ static void test_values(void)
     struct horizon_reg reg;
     struct horizon_reg_key *machine, *key;
     unsigned char data[64];
-    unsigned int total, size, namelen, len;
+    unsigned int total, size, namelen;
     unsigned short *long_name;
     long long modif;
     int type;
@@ -213,12 +218,12 @@ static void test_values(void)
     assert( set_sz( &reg, key, "Name", "abc" ) == HORIZON_REG_SUCCESS );
     assert( horizon_reg_set_value( &reg, key, NULL, 0, HORIZON_REG_BINARY, "\1\2", 2 ) == HORIZON_REG_SUCCESS );
 
-    assert( horizon_reg_get_value( key, w( "NAME", &len ), len, &type, &total, data, sizeof(data), &size ) ==
+    assert( horizon_reg_get_value( key, W( "NAME" ), &type, &total, data, sizeof(data), &size ) ==
             HORIZON_REG_SUCCESS );
     assert( type == HORIZON_REG_SZ && total == 6 && size == 6 && same( data, size, "abc" ) );
-    assert( horizon_reg_get_value( key, w( "Name", &len ), len, &type, &total, data, 4, &size ) ==
+    assert( horizon_reg_get_value( key, W( "Name" ), &type, &total, data, 4, &size ) ==
             HORIZON_REG_SUCCESS && total == 6 && size == 4 );
-    assert( horizon_reg_get_value( key, w( "Nope", &len ), len, &type, &total, data, 4, &size ) ==
+    assert( horizon_reg_get_value( key, W( "Nope" ), &type, &total, data, 4, &size ) ==
             HORIZON_REG_NAME_NOT_FOUND && type == -1 );
 
     /* Setting the same data leaves the key unmodified. */
@@ -246,8 +251,8 @@ static void test_values(void)
     assert( horizon_reg_enum_value( key, 0, 3, &type, &total, &namelen, data, 0, &size ) ==
             HORIZON_REG_INVALID_PARAMETER );
 
-    assert( horizon_reg_delete_value( &reg, key, w( "NAME", &len ), len ) == HORIZON_REG_SUCCESS );
-    assert( horizon_reg_delete_value( &reg, key, w( "NAME", &len ), len ) == HORIZON_REG_NAME_NOT_FOUND );
+    assert( horizon_reg_delete_value( &reg, key, W( "NAME" ) ) == HORIZON_REG_SUCCESS );
+    assert( horizon_reg_delete_value( &reg, key, W( "NAME" ) ) == HORIZON_REG_NAME_NOT_FOUND );
     assert( key->value_count == 1 );
 
     long_name = calloc( 16384, sizeof(*long_name) );
@@ -266,7 +271,7 @@ static void test_delete_and_rename(void)
     struct horizon_reg_key *machine, *parent, *child, *other, *keys[3];
     struct horizon_reg_key_info info;
     unsigned char data[64];
-    unsigned int size, len, i;
+    unsigned int size, i;
     static const char *const names[] = { "Alpha", "Beta", "Gamma" };
 
     init( &reg, &machine );
@@ -282,18 +287,18 @@ static void test_delete_and_rename(void)
     horizon_reg_release( &reg, child );
 
     for (i = 0; i < 3; i++) assert( create( &reg, parent, names[i], 0, &keys[i] ) == HORIZON_REG_SUCCESS );
-    assert( horizon_reg_rename( &reg, keys[0], w( "Zeta", &len ), len ) == HORIZON_REG_SUCCESS );
-    assert( horizon_reg_rename( &reg, keys[2], w( "Aaa", &len ), len ) == HORIZON_REG_SUCCESS );
+    assert( horizon_reg_rename( &reg, keys[0], W( "Zeta" ) ) == HORIZON_REG_SUCCESS );
+    assert( horizon_reg_rename( &reg, keys[2], W( "Aaa" ) ) == HORIZON_REG_SUCCESS );
     assert( horizon_reg_enum_key( parent, 0, HORIZON_REG_KEY_BASIC, &info, data, sizeof(data), &size ) == 0 &&
             same( data, size, "Aaa" ) );
     assert( horizon_reg_enum_key( parent, 1, HORIZON_REG_KEY_BASIC, &info, data, sizeof(data), &size ) == 0 &&
             same( data, size, "Beta" ) );
     assert( horizon_reg_enum_key( parent, 2, HORIZON_REG_KEY_BASIC, &info, data, sizeof(data), &size ) == 0 &&
             same( data, size, "Zeta" ) );
-    assert( horizon_reg_rename( &reg, keys[0], w( "beta", &len ), len ) == HORIZON_REG_CANNOT_DELETE );
-    assert( horizon_reg_rename( &reg, keys[0], w( "a\\b", &len ), len ) == HORIZON_REG_INVALID_PARAMETER );
-    assert( horizon_reg_rename( &reg, keys[0], w( "", &len ), len ) == HORIZON_REG_INVALID_PARAMETER );
-    assert( horizon_reg_rename( &reg, reg.root, w( "Other", &len ), len ) == HORIZON_REG_CANNOT_DELETE );
+    assert( horizon_reg_rename( &reg, keys[0], W( "beta" ) ) == HORIZON_REG_CANNOT_DELETE );
+    assert( horizon_reg_rename( &reg, keys[0], W( "a\\b" ) ) == HORIZON_REG_INVALID_PARAMETER );
+    assert( horizon_reg_rename( &reg, keys[0], W( "" ) ) == HORIZON_REG_INVALID_PARAMETER );
+    assert( horizon_reg_rename( &reg, reg.root, W( "Other" ) ) == HORIZON_REG_CANNOT_DELETE );
     assert( open_key( &reg, machine, "Parent\\ZETA", 0, &other ) == HORIZON_REG_SUCCESS && other == keys[0] );
     horizon_reg_release( &reg, other );
 
@@ -453,7 +458,7 @@ static void test_registry_files(void)
     assert( horizon_reg_get_value( key, NULL, 0, &type, &total, data, sizeof(data), &size ) == 0 );
     assert( type == HORIZON_REG_SZ && size == 26 && !memcmp( data, w( "mmdevapi.dll", &len ), 26 - 2 ) &&
             !data[24] && !data[25] );
-    assert( horizon_reg_get_value( key, w( "threadingmodel", &len ), len, &type, &total, data, sizeof(data), &size ) ==
+    assert( horizon_reg_get_value( key, W( "threadingmodel" ), &type, &total, data, sizeof(data), &size ) ==
             0 && size == 10 && same( data, 8, "Both" ) );
     horizon_reg_release( &reg, key );
 
@@ -461,22 +466,22 @@ static void test_registry_files(void)
     assert( key->classlen == 8 && same( key->class, 6, "Cls" ) && !key->class[3] );
     assert( horizon_reg_get_value( key, quote_name, sizeof(quote_name), &type, &total, data, sizeof(data), &size ) ==
             0 && type == HORIZON_REG_SZ && size == sizeof(quoted) && !memcmp( data, quoted, size ) );
-    assert( horizon_reg_get_value( key, w( "Utf8", &len ), len, &type, &total, data, sizeof(data), &size ) == 0 &&
+    assert( horizon_reg_get_value( key, W( "Utf8" ), &type, &total, data, sizeof(data), &size ) == 0 &&
             size == sizeof(utf8) && !memcmp( data, utf8, size ) );
-    assert( horizon_reg_get_value( key, w( "Expand", &len ), len, &type, &total, data, sizeof(data), &size ) == 0 &&
+    assert( horizon_reg_get_value( key, W( "Expand" ), &type, &total, data, sizeof(data), &size ) == 0 &&
             type == HORIZON_REG_EXPAND_SZ && size == 26 );
-    assert( horizon_reg_get_value( key, w( "Multi", &len ), len, &type, &total, data, sizeof(data), &size ) == 0 &&
+    assert( horizon_reg_get_value( key, W( "Multi" ), &type, &total, data, sizeof(data), &size ) == 0 &&
             type == HORIZON_REG_MULTI_SZ && size == 10 && !memcmp( data, "A\0\0\0B\0\0\0\0\0", 10 ) );
-    assert( horizon_reg_get_value( key, w( "Bin", &len ), len, &type, &total, data, sizeof(data), &size ) == 0 &&
+    assert( horizon_reg_get_value( key, W( "Bin" ), &type, &total, data, sizeof(data), &size ) == 0 &&
             type == HORIZON_REG_BINARY && size == 4 && !memcmp( data, "\1\2\3\xff", 4 ) );
-    assert( horizon_reg_get_value( key, w( "Dword", &len ), len, &type, &total, data, sizeof(data), &size ) == 0 &&
+    assert( horizon_reg_get_value( key, W( "Dword" ), &type, &total, data, sizeof(data), &size ) == 0 &&
             type == HORIZON_REG_DWORD && size == 4 && !memcmp( data, "\x2a\0\0\0", 4 ) );
-    assert( horizon_reg_get_value( key, w( "Bad", &len ), len, &type, &total, data, sizeof(data), &size ) == 0 &&
+    assert( horizon_reg_get_value( key, W( "Bad" ), &type, &total, data, sizeof(data), &size ) == 0 &&
             type == HORIZON_REG_NONE && size == 0 );
     horizon_reg_release( &reg, key );
 
     assert( open_key( &reg, machine, "System\\CurrentControlSet\\Control", 0, &key ) == HORIZON_REG_SUCCESS );
-    assert( horizon_reg_get_value( key, w( "Value", &len ), len, &type, &total, data, sizeof(data), &size ) == 0 &&
+    assert( horizon_reg_get_value( key, W( "Value" ), &type, &total, data, sizeof(data), &size ) == 0 &&
             type == HORIZON_REG_DWORD && !memcmp( data, "\1\0\0\0", 4 ) );
     horizon_reg_release( &reg, key );
 

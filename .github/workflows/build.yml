@@ -78,6 +78,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/shots"
           "$RUNNER_TEMP/osk" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$RUNNER_TEMP/shots"
 
+      - name: The launcher's lists and pictures
+        # How its lists scroll, long names, and a picture with rounded corners
+        # at every height (source/launcher_ui.c).
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          SDL_VIDEODRIVER: dummy
+        run: |
+          cd horizon-wine
+          cc -std=gnu11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I source $(sdl2-config --cflags) \
+            tests/launcher_scroll.c source/launcher_audio.c source/launcher_svg.c \
+            $(sdl2-config --libs) -lSDL2_ttf -lm -o "$RUNNER_TEMP/launcher_scroll"
+          "$RUNNER_TEMP/launcher_scroll" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+
       - name: What it looks like
         uses: actions/upload-artifact@v4
         with:
@@ -229,6 +243,11 @@ jobs:
           for test in launcher_settings launcher_shortcut input_profile fex_options dxvk_options dxvk_releases; do
             ./$test || { echo "::error::horizon-wine/tests/$test.c failed"; exit 1; }
           done
+
+      - name: The card's caches, registry, pipes, swap, Box64 and the pad
+        # The small tests of parts that build anywhere, each one C program over
+        # the runtime's own source.
+        run: bash horizon-wine/tests/check-host-units.sh "$RUNNER_TEMP/units"
 
       - name: Post-processing of an OpenGL frame
         # FXAA and FSR's EASU and RCAS at a program's swap (source/gl_postfx.h),

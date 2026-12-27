@@ -115,6 +115,13 @@ clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-
 # sdl2-compat looks for SDL3 next to the program, not in Homebrew's lib folder.
 ln -s /opt/homebrew/lib/libSDL3.0.dylib "$build/libSDL3.dylib"
 
+# Its lists and drawing by themselves: scrolling, long names, rounded pictures.
+clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -I "$horizon_wine/source" $(sdl2-config --cflags) -I/opt/homebrew/include \
+    "$horizon_wine/tests/launcher_scroll.c" "$horizon_wine/source/launcher_audio.c" "$horizon_wine/source/launcher_svg.c" \
+    $(sdl2-config --libs) -L/opt/homebrew/lib -lSDL2_ttf -lm -o "$build/launcher_scroll"
+SDL_VIDEODRIVER=dummy ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}" "$build/launcher_scroll" "$font"
+
 # The floating keyboard: what its buttons and taps send, and its picture.
 clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
     -I "$horizon_wine/source" $(sdl2-config --cflags) -I/opt/homebrew/include \
