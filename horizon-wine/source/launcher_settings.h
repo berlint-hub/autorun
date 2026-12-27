@@ -11,10 +11,12 @@
 #define WINE_NX_LAUNCHER_SETTINGS_H
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include "console_language.h"
 #include "dxvk_releases.h"
 #include "touch_loupe.h"
@@ -27,17 +29,20 @@ struct launcher_kv
     size_t size;
 };
 
-/* A missing file reads as empty. Returns 0 when the file is too large to keep whole. */
+/* A missing file reads as empty. Returns 0 when the file is too large to keep
+ * whole, and when it is there and could not be read: saved from what this has
+ * then, it would lose the rest. */
 static inline int launcher_kv_load( struct launcher_kv *kv, const char *path )
 {
     FILE *file = fopen( path, "rb" );
+    struct stat st;
     int ok = 1;
 
     kv->size = 0;
     kv->text[0] = 0;
-    if (!file) return 1;
+    if (!file) return errno == ENOENT || stat( path, &st );
     kv->size = fread( kv->text, 1, sizeof(kv->text) - 1, file );
-    if (kv->size == sizeof(kv->text) - 1 && fgetc( file ) != EOF) ok = 0;
+    if (ferror( file ) || (kv->size == sizeof(kv->text) - 1 && fgetc( file ) != EOF)) ok = 0;
     fclose( file );
     kv->text[kv->size] = 0;
     return ok;
@@ -95,27 +100,31 @@ static inline int launcher_kv_get_int( const struct launcher_kv *kv, const char 
     return *end ? fallback : (int)n;
 }
 
-/* Set key to value in place, add it at the end, or remove its line when value is NULL.
+/* Set key to value in place, add it at the end, or remove its line when value is NULL
+ * (all of them, for a key written twice: the next would take effect instead).
  * Returns 0 when the result would not fit. */
 static inline int launcher_kv_set( struct launcher_kv *kv, const char *key, const char *value )
 {
     char line[1024];
-    size_t start, end, len = 0;
+    size_t start, end, len;
+    int n;
 
-    if (value)
+    if (!value)
     {
-        int n = snprintf( line, sizeof(line), "%s=%s", key, value );
-
-        if (n < 0 || (size_t)n >= sizeof(line) || strpbrk( value, "\r\n" )) return 0;
-        len = n;
+        while (launcher_kv_find( kv, key, &start, &end ))
+        {
+            if (end < kv->size) end++;  /* the newline goes too */
+            memmove( kv->text + start, kv->text + end, kv->size - end );
+            kv->size -= end - start;
+            kv->text[kv->size] = 0;
+        }
+        return 1;
     }
-    if (launcher_kv_find( kv, key, &start, &end ))
+    n = snprintf( line, sizeof(line), "%s=%s", key, value );
+    if (n < 0 || (size_t)n >= sizeof(line) || strpbrk( value, "\r\n" )) return 0;
+    len = n;
+    if (!launcher_kv_find( kv, key, &start, &end ))
     {
-        if (!value && end < kv->size) end++;  /* the newline goes too */
-    }
-    else
-    {
-        if (!value) return 1;
         start = end = kv->size;
         if (kv->size && kv->text[kv->size - 1] != '\n')
         {

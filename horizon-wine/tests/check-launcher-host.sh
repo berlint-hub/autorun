@@ -235,6 +235,38 @@ grep -q "launcher returned 1 target 'sdmc:/switch/wine/drive_c/Game/b-dirt.exe'"
     cat "$build/low-dirt-out.txt"; exit 1; }
 echo "launcher host run: a game of the low addresses is stopped or asked about where the boot has none"
 
+# A game whose program is gone (deleted, or on a drive that is not connected):
+# its menu shows the settings it has, and changing its name keeps the others.
+gonecard="$build/card-gone/sdmc:"
+mkdir -p "$gonecard/switch/wine/drive_c/Game"
+cat > "$gonecard/switch/wine/launcher-library-v2.ini" <<LIBRARY
+version=3
+next-id=2
+
+[game 1]
+path=sdmc:/switch/wine/drive_c/Game/gone.exe
+title=The game that is gone
+added-order=1
+launched-order=1
+favorite=0
+LIBRARY
+printf '# by hand\nverbose=1\nwindows=framebuffer\nd3d=wine\nframe-limit=30\nvsync=0\ncpu=box64\nlow-latency=0\n' \
+    > "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt"
+cp "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt" "$build/gone-before.txt"
+{
+    printf 'wait 20\nkey y\nwait 8\nshot %s/gone-options.png\nkey right\nwait 3\n' "$shots"
+    printf 'key down\nwait 2\nkey down\nwait 2\nkey down\nwait 2\nkey down\nwait 3\n'
+    printf 'shot %s/gone-title.png\ntype Found again\nkey a\nwait 5\nkey b\nwait 3\nkey b\nwait 5\n' "$shots"
+} > "$build/gone-script.txt"
+( cd "$build/card-gone" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/gone-script.txt" \
+    > "$build/gone-out.txt" 2>&1 ) || { cat "$build/gone-out.txt"; exit 1; }
+echo "title=Found again" >> "$build/gone-before.txt"
+cmp "$build/gone-before.txt" "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt" || {
+    cat "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt" "$build/gone-out.txt"; exit 1; }
+grep -qx "title=Found again" "$gonecard/switch/wine/launcher-library-v2.ini" || {
+    cat "$gonecard/switch/wine/launcher-library-v2.ini"; exit 1; }
+echo "launcher host run: a game whose program is gone keeps its settings when one is changed"
+
 # An empty explicit catalog must stay empty even though drive_c contains several
 # executables. Add OpenTTD through the browser, verify that adding did not launch
 # it, then open its options with Y and start it from there. The browser asks

@@ -41,13 +41,14 @@ static int write_value( FILE *file, const char *key, const char *value )
 {
     const unsigned char *p = (const unsigned char *)value;
     if (fprintf( file, "%s=", key ) < 0) return 0;
-    while (*p)
+    for (; *p; p++)
     {
-        if (*p == '%' || *p == '\r' || *p == '\n' || *p == '=' || *p == '[' || *p == ']')
+        if (*p == '%' || *p == '=' || *p == '[' || *p == ']')
         {
-            if (fprintf( file, "%%%02X", *p++ ) < 0) return 0;
+            if (fprintf( file, "%%%02X", *p ) < 0) return 0;
         }
-        else if (fputc( *p++, file ) == EOF) return 0;
+        /* copy_value takes no line ends: one would make the whole library unreadable. */
+        else if (fputc( *p == '\r' || *p == '\n' ? ' ' : *p, file ) == EOF) return 0;
     }
     return fputc( '\n', file ) != EOF;
 }
@@ -105,7 +106,7 @@ enum launcher_address_space launcher_header_address_space( const void *header, s
         directory_count = (unsigned int)pe_u32( optional + 92 );
         directories = optional + 96;
     }
-    else if (magic == 0x20b)   /* PE32+ */
+    else if (magic == 0x20b && optional + 112 <= head + size)   /* PE32+ */
     {
         image_base = pe_u32( optional + 24 ) | (pe_u32( optional + 28 ) << 32);
         directory_count = (unsigned int)pe_u32( optional + 108 );
@@ -188,7 +189,7 @@ void launcher_catalog_remove( struct launcher_catalog *catalog, int index )
 
 enum launcher_catalog_result launcher_catalog_load( struct launcher_catalog *catalog, const char *path )
 {
-    char line[1200];
+    char line[1600];  /* a value of 511 characters takes three times that at most, with all of them escaped */
     struct launcher_catalog parsed;
     struct launcher_catalog_entry *entry = NULL;
     FILE *file = fopen( path, "r" );
@@ -206,7 +207,8 @@ enum launcher_catalog_result launcher_catalog_load( struct launcher_catalog *cat
         if (line[0] == '[')
         {
             char tail;
-            if (sscanf( line, "[game %u]%c", &n, &tail ) != 1 || !n || parsed.count >= LAUNCHER_MAX_ENTRIES)
+            if (sscanf( line, "[game %u]%c", &n, &tail ) != 1 || !n || n > INT_MAX ||
+                parsed.count >= LAUNCHER_MAX_ENTRIES)
             { invalid = 1; break; }
             entry = &parsed.entries[parsed.count++];
             memset( entry, 0, sizeof(*entry) );
@@ -252,6 +254,19 @@ enum launcher_catalog_result launcher_catalog_load( struct launcher_catalog *cat
     }
     if (invalid) return LAUNCHER_CATALOG_INVALID;
     *catalog = parsed;
+    return LAUNCHER_CATALOG_OK;
+}
+
+enum launcher_catalog_result launcher_catalog_open( struct launcher_catalog *catalog, const char *path, int *recovered )
+{
+    enum launcher_catalog_result result = launcher_catalog_load( catalog, path );
+    char other[600];
+
+    *recovered = 0;
+    if (result != LAUNCHER_CATALOG_MISSING && result != LAUNCHER_CATALOG_INVALID) return result;
+    if ((size_t)snprintf( other, sizeof(other), "%s%s", path, result == LAUNCHER_CATALOG_MISSING ? ".tmp" : ".bak" ) >=
+        sizeof(other) || launcher_catalog_load( catalog, other ) != LAUNCHER_CATALOG_OK) return result;
+    *recovered = 1;
     return LAUNCHER_CATALOG_OK;
 }
 

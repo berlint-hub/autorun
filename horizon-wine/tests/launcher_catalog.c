@@ -72,6 +72,31 @@ static void write_pe_code( const char *path, int plus, unsigned int relocations,
     assert( !fclose( file ) );
 }
 
+/* A header cut off anywhere is read no further than it goes (AddressSanitizer
+ * watches the copy, which is as long as what is left of it). */
+static void check_cut_header( const char *path )
+{
+    unsigned char image[0x400], *cut;
+    int plus;
+    size_t size, whole;
+    FILE *file;
+
+    for (plus = 0; plus < 2; plus++)
+    {
+        write_pe_code( path, plus, 0x27c, 0x600000, 0x600000, 0x60000020, 0 );
+        assert( (file = fopen( path, "rb" )) );
+        whole = fread( image, 1, sizeof(image), file );
+        fclose( file );
+        for (size = 0; size <= whole; size++)
+        {
+            assert( (cut = malloc( size ? size : 1 )) );
+            memcpy( cut, image, size );
+            launcher_header_address_space( cut, size );
+            free( cut );
+        }
+    }
+}
+
 static void check_address_space(void)
 {
     const unsigned int code = 0x60000020, data = 0xc0000040;   /* execute and read; read and write */
@@ -128,8 +153,53 @@ static void check_address_space(void)
     assert( fprintf( file, "this is not a program" ) > 0 );
     assert( !fclose( file ) );
     assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_UNKNOWN );
+    check_cut_header( path );
     unlink( path );
     assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_UNKNOWN );
+}
+
+static void put( const char *path, const char *suffix, const char *text )
+{
+    char name[128];
+    FILE *file;
+
+    snprintf( name, sizeof(name), "%s%s", path, suffix );
+    unlink( name );
+    if (!text) return;
+    assert( (file = fopen( name, "w" )) && fputs( text, file ) >= 0 && !fclose( file ) );
+}
+
+/* What a power cut or a damaged card leaves. */
+static void check_recovery( const char *path )
+{
+    static const char one[] = "version=3\nnext-id=9\n[game 4]\npath=sdmc:/one.exe\n",
+                      two[] = "version=3\nnext-id=9\n[game 4]\npath=sdmc:/two.exe\n",
+                      broken[] = "version=3\nnext-id=9\n[ga";
+    struct launcher_catalog catalog;
+    int recovered;
+
+    put( path, "", one ); put( path, ".tmp", two ); put( path, ".bak", two );
+    assert( launcher_catalog_open( &catalog, path, &recovered ) == LAUNCHER_CATALOG_OK && !recovered );
+    assert( catalog.count == 1 && !strcmp( catalog.entries[0].path, "sdmc:/one.exe" ) );
+    /* Between the two renames: the new file is whole. */
+    put( path, "", NULL );
+    assert( launcher_catalog_open( &catalog, path, &recovered ) == LAUNCHER_CATALOG_OK && recovered );
+    assert( catalog.count == 1 && !strcmp( catalog.entries[0].path, "sdmc:/two.exe" ) );
+    /* Deleted, or cut off in the first save of all: there is none. */
+    put( path, ".tmp", broken );
+    assert( launcher_catalog_open( &catalog, path, &recovered ) == LAUNCHER_CATALOG_MISSING && !recovered );
+    put( path, ".tmp", NULL );
+    assert( launcher_catalog_open( &catalog, path, &recovered ) == LAUNCHER_CATALOG_MISSING && !recovered );
+    /* Damaged. */
+    put( path, "", broken );
+    assert( launcher_catalog_open( &catalog, path, &recovered ) == LAUNCHER_CATALOG_OK && recovered );
+    assert( catalog.count == 1 && !strcmp( catalog.entries[0].path, "sdmc:/two.exe" ) );
+    put( path, ".bak", broken );
+    assert( launcher_catalog_open( &catalog, path, &recovered ) == LAUNCHER_CATALOG_INVALID && !recovered );
+    /* An id after which there is no next one. */
+    put( path, "", "version=3\n[game 4294967295]\npath=sdmc:/one.exe\n" );
+    assert( launcher_catalog_load( &catalog, path ) == LAUNCHER_CATALOG_INVALID );
+    put( path, "", NULL ); put( path, ".bak", NULL );
 }
 
 int main(void)
@@ -181,9 +251,14 @@ int main(void)
     assert( launcher_catalog_import_legacy( &written, legacy ) );
     assert( written.count == 2 );
     assert( !strcmp( written.entries[1].path, "sdmc:/games/missing.exe" ) );
-    unlink( path );
+    /* A title with a line end does not make the library unreadable. */
+    snprintf( written.entries[1].title, sizeof(written.entries[1].title), "Two\nlines" );
+    assert( launcher_catalog_save( &written, path ) );
+    assert( launcher_catalog_load( &read, path ) == LAUNCHER_CATALOG_OK && read.count == 2 );
+    assert( !strcmp( read.entries[1].title, "Two lines" ) );
     unlink( legacy );
+    check_recovery( path );
     check_address_space();
-    puts( "launcher catalog: entries, art, ordering, legacy import and address space passed" );
+    puts( "launcher catalog: entries, art, ordering, legacy import, recovery and address space passed" );
     return 0;
 }

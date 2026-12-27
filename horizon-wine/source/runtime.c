@@ -7332,9 +7332,14 @@ int main( int argc, char **argv )
         runtime_video_memory_mb = runtime_memory_mb = 0;
         runtime_language = 0;
         if (target[1] != ':' &&
-            launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
-            launcher_kv_load( &kv, settings_path ))
+            launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ))
         {
+            if (!launcher_kv_load( &kv, settings_path ))
+            {
+                log_line( "[INIT] %s is too large or could not be read; the program has the defaults", settings_path );
+                kv.size = 0;
+                kv.text[0] = 0;
+            }
             launcher_settings_read( &kv, &settings );
             horizon_fast_sync_enabled = settings.fast_sync;
             horizon_server_pool_wanted = settings.server_pool;
@@ -7479,7 +7484,9 @@ int main( int argc, char **argv )
                         (size_t)(slash + 1 - game_conf) + sizeof("dxvk.conf") <= sizeof(game_conf))
                     {
                         strcpy( slash + 1, "dxvk.conf" );
-                        if (launcher_kv_load( &game, game_conf ) && game.size)
+                        if (!launcher_kv_load( &game, game_conf ))
+                            log_line( "[DXVK] %s left out: too large, or it could not be read", game_conf );
+                        else if (game.size)
                             log_line( launcher_dxvk_config_add( graphics.text, sizeof(graphics.text),
                                                                 game.text, game.size )
                                       ? "[DXVK] %s read after the launcher's settings"

@@ -474,16 +474,11 @@ static void load_program_settings( struct launcher *l, struct program *p )
 
     p->own_files = 0;
     memset( &p->settings, 0, sizeof(p->settings) );
-    p->settings.verbose = p->settings.profile = p->settings.framebuffer = p->settings.picture_mode = -1;
-    p->settings.fex = p->settings.four_cores = 1;
-    p->settings.touch_magnifier_delay = TOUCH_LOUPE_DELAY_DEFAULT_MS;
-    p->settings.touch_magnifier_zoom = TOUCH_LOUPE_ZOOM_DEFAULT;
     if (launcher_program_settings_path( l->options->runtime_dir, p->path, path, sizeof(path) ) &&
         launcher_kv_load( &kv, path ))
-    {
-        launcher_settings_read( &kv, &p->settings );
         p->own_files |= kv.size && file_exists( path );
-    }
+    else kv.text[kv.size = 0] = 0;  /* the defaults */
+    launcher_settings_read( &kv, &p->settings );
     if (launcher_args_path( p->path, path, sizeof(path) )) p->own_files |= file_exists( path );
     if (launcher_keys_path( p->path, path, sizeof(path) )) p->own_files |= file_exists( path );
     if (launcher_sibling_path( p->path, ".box64.txt", path, sizeof(path) )) p->own_files |= file_exists( path );
@@ -526,20 +521,16 @@ static void describe_catalog_program( struct launcher *l, struct program *p,
     snprintf( p->hero_art, sizeof(p->hero_art), "%s", entry->hero_art );
     p->added = 1;
     if (file_exists( p->path ) && !l->options->machine_of( p->path, &p->machine ))
-    {
         launcher_pe_describe( p->path, 0, NULL, p->resource_title, sizeof(p->resource_title) );
-        load_program_settings( l, p );
-    }
-    else p->missing = 1;
-    if (!p->title[0] && entry->title[0]) snprintf( p->title, sizeof(p->title), "%s", entry->title );
-    if (!p->title[0] && folder_title( p->path, p->title, sizeof(p->title) )) return;
-    if (!p->title[0])
+    else
     {
-        size_t len;
-        snprintf( p->title, sizeof(p->title), "%s", file_name( p->path ) );
-        len = strlen( p->title );
-        if (len > 4 && !strcasecmp( p->title + len - 4, ".exe" )) p->title[len - 4] = 0;
+        /* Gone, or on a USB drive that is not connected: its name is the one the
+         * library remembers. Its settings are read all the same: its menu shows
+         * them, and saves all of them when one is changed. */
+        p->missing = 1;
+        snprintf( p->resource_title, sizeof(p->resource_title), "%s", entry->title );
     }
+    load_program_settings( l, p );
 }
 
 static int find_program( const struct launcher *l, const char *path )
@@ -615,23 +606,39 @@ static int save_library( struct launcher *l )
 
 static void load_library( struct launcher *l )
 {
-    char path[512], legacy[512];
+    char path[512], other[600];
     enum launcher_catalog_result result;
-    int i;
+    int i, recovered;
 
     draw_loading( l, 0 );
     runtime_file( l, LAUNCHER_CATALOG_FILE, path, sizeof(path) );
-    result = launcher_catalog_load( &l->catalog, path );
+    result = launcher_catalog_open( &l->catalog, path, &recovered );
     if (result == LAUNCHER_CATALOG_MISSING)
     {
         launcher_catalog_init( &l->catalog );
-        runtime_file( l, "launcher-library.txt", legacy, sizeof(legacy) );
-        if (!launcher_catalog_import_legacy( &l->catalog, legacy ) || !launcher_catalog_save( &l->catalog, path ))
+        runtime_file( l, "launcher-library.txt", other, sizeof(other) );
+        if (!launcher_catalog_import_legacy( &l->catalog, other ) || !launcher_catalog_save( &l->catalog, path ))
             ui_message( &l->ui, "Library", "The saved game library could not be migrated." );
+    }
+    else if (recovered)
+    {
+        int damaged = file_exists( path );
+
+        launcher_log( "[LAUNCHER] The library was %s: %d games from the copy beside it",
+                      damaged ? "damaged" : "not there", l->catalog.count );
+        launcher_catalog_save( &l->catalog, path );
+        if (damaged) ui_message( &l->ui, "Library", "The game library was damaged. The one from before its last change was loaded." );
     }
     else if (result != LAUNCHER_CATALOG_OK)
     {
         launcher_catalog_init( &l->catalog );
+        /* Under a name of its own: the save after the next one would delete it. */
+        snprintf( other, sizeof(other), "%s.damaged", path );
+        if (result == LAUNCHER_CATALOG_INVALID)
+        {
+            remove( other );
+            rename( path, other );
+        }
         ui_message( &l->ui, "Library", "The game library is unreadable. It was preserved and no games were loaded." );
     }
     for (i = 0; i < l->catalog.count && l->program_count < LAUNCHER_MAX_ENTRIES; i++)
@@ -5591,7 +5598,18 @@ int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target
     memset( l, 0, sizeof(*l) );
     l->options = options;
     runtime_file( l, "launcher.txt", path, sizeof(path) );
-    launcher_kv_load( &l->look, path );
+    if (!launcher_kv_load( &l->look, path ))
+    {
+        char aside[520];
+
+        /* Saved over, it would lose what could not be read, the keys of
+         * SteamGridDB and of the AI among it. */
+        snprintf( aside, sizeof(aside), "%s.damaged", path );
+        remove( aside );
+        launcher_log( "[LAUNCHER] %s is too large or could not be read; %s %s", path,
+                      rename( path, aside ) ? "it could not be kept as" : "kept as", aside );
+        l->look.text[l->look.size = 0] = 0;
+    }
     l->show_hidden = launcher_kv_get_int( &l->look, "show-hidden", 0 ) == 1;
     l->hide_missing = launcher_kv_get_int( &l->look, "hide-missing", 0 ) == 1;
     if (!launcher_kv_get( &l->look, "browse", l->browse_dir, sizeof(l->browse_dir) ) || !l->browse_dir[0])

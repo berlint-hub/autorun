@@ -67,6 +67,11 @@ enum launcher_catalog_result
 
 void launcher_catalog_init( struct launcher_catalog *catalog );
 enum launcher_catalog_result launcher_catalog_load( struct launcher_catalog *catalog, const char *path );
+/* The same, from what a save left beside path when path itself is of no use:
+ * the new file, written in full, after a power cut between the save's two
+ * renames; the file from before the last save when path is damaged. *recovered
+ * says that it came from there. A library that was deleted stays deleted. */
+enum launcher_catalog_result launcher_catalog_open( struct launcher_catalog *catalog, const char *path, int *recovered );
 int launcher_catalog_save( const struct launcher_catalog *catalog, const char *path );
 int launcher_catalog_find( const struct launcher_catalog *catalog, const char *path );
 int launcher_catalog_add( struct launcher_catalog *catalog, const char *path, const char *title );
