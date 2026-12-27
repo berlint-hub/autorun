@@ -151,6 +151,9 @@ static uint64_t cell_down_at[ROWS][ROW_CELLS], cell_repeat_at[ROWS][ROW_CELLS];
 static uint32_t *picture;
 static int opacity = 100, opaque_only;
 static int picture_screen_w, picture_screen_h, picture_w, picture_h;
+/* The size of the frame this thread was given last: a copy has room for that.
+ * The two panels are as wide as each other, and as high as their rows. */
+static __thread int given_w, given_h;
 static unsigned int picture_generation;
 static int picture_map;
 
@@ -679,7 +682,7 @@ int wine_nx_osk_next_key( uint64_t now_ns, unsigned short *vk, int *up )
 
 static TTF_Font *fonts[2];
 static int font_sizes[2], font_failed;
-static struct { char text[56]; int size; SDL_Surface *surface; } labels[256];
+static struct { char text[112]; int size; SDL_Surface *surface; } labels[256];  /* the line under a panel is the longest */
 static int label_count;
 
 static TTF_Font *font_at( int which, int size )
@@ -1045,6 +1048,8 @@ int wine_nx_osk_frame( int screen_width, int screen_height, struct wine_nx_osk_f
         }
     }
     frame->generation = generation;
+    given_w = frame->width;
+    given_h = frame->height;
     pthread_mutex_unlock( &osk_lock );
     return 1;
 }
@@ -1075,7 +1080,7 @@ unsigned int wine_nx_osk_copy( int screen_width, int screen_height, void *pixels
             copied = generation;
         }
     }
-    else if ((visible || map_visible) && stride == picture_w * 4)
+    else if ((visible || map_visible) && stride == picture_w * 4 && picture_w == given_w && picture_h <= given_h)
     {
         for (y = 0; y < picture_h; y++)
         {

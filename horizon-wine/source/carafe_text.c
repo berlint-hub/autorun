@@ -49,6 +49,7 @@ static bool g_service_tried;
 static bool g_service_ready;
 static bool g_face_tried[FaceCount];
 static PlFontData g_face_data[FaceCount];
+_Static_assert(FACE_SLOTS > FaceCount, "a text keeps a slot for every face of its size");
 static bool g_face_loaded[FaceCount];
 
 /* When the program ends, the fonts are closed and the service with them: the
@@ -105,7 +106,12 @@ static TTF_Font* faceAt(Face face, int size, bool bold) {
     if (!faceLoaded(face)) {
         return NULL;
     }
-    FaceSlot* slot = &g_slots[g_next++ % FACE_SLOTS];
+    /* Never one of this size: the runs of the text being drawn, which are all
+     * of one size, point at those. There are more slots than faces. */
+    FaceSlot* slot;
+    do {
+        slot = &g_slots[g_next++ % FACE_SLOTS];
+    } while (slot->font != NULL && slot->size == size && slot->bold == bold);
     if (slot->font != NULL) {
         TTF_CloseFont(slot->font);
     }

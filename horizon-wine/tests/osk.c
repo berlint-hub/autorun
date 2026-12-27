@@ -478,6 +478,26 @@ int main( int argc, char **argv )
                 assert( ink > 1000 );
             }
             free( pixels );
+            /* The other panel takes its place, as wide and higher, between the
+             * frame and its copy: the room is for the one the frame was of. */
+            {
+                static const struct wine_nx_osk_map_row more[10] = { { "Game.exe", "Running" } };
+                struct wine_nx_osk_frame tasks;
+
+                wine_nx_osk_map_show( 1, "Controls: the keyboard and mouse it gets", rows, 6 );
+                assert( wine_nx_osk_frame( 1280, 720, &panel ) );
+                pixels = malloc( (size_t)panel.width * panel.height * 4 );
+                wine_nx_osk_tasks_show( 1, "Tasks", more, 10 );
+                assert( pixels && !wine_nx_osk_copy( 1280, 720, pixels, panel.width * 4, 0 ) );
+                free( pixels );
+                assert( wine_nx_osk_frame( 1280, 720, &tasks ) );
+                assert( tasks.width == panel.width && tasks.height > panel.height );
+                pixels = malloc( (size_t)tasks.width * tasks.height * 4 );
+                assert( pixels && wine_nx_osk_copy( 1280, 720, pixels, tasks.width * 4, 0 ) == tasks.generation );
+                free( pixels );
+                wine_nx_osk_map_show( 1, "Controls: the keyboard and mouse it gets", rows, 6 );
+                assert( wine_nx_osk_frame( 1280, 720, &panel ) );
+            }
         }
         assert( wine_nx_osk_frame( 1920, 1080, &panel ) );
         assert( panel.x + panel.width <= 1920 && panel.y + panel.height <= 1080 );
