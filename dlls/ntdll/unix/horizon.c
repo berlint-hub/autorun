@@ -3319,6 +3319,7 @@ struct horizon_input_message
     struct horizon_raw_keyboard raw;
     int raw_mouse;                   /* WM_INPUT, carrying raw_m */
     struct horizon_raw_mouse raw_m;
+    int taken;                       /* get_message has given it out; it stays until it is accepted */
     struct horizon_input_message *next;
 };
 
@@ -7386,6 +7387,16 @@ static struct horizon_msgq *horizon_server_queue_locked( unsigned int tid )
     return queue;
 }
 
+/* As server/queue.c's get_hardware_msg_bit. Every message but a movement used
+ * to count as a mouse button, so a wait for QS_KEY slept through the keys. */
+static unsigned int horizon_server_input_bit( unsigned int msg )
+{
+    if (msg == HORIZON_WM_INPUT) return HORIZON_MSGQ_QS_RAWINPUT;
+    if (msg == HORIZON_WM_MOUSEMOVE) return HORIZON_MSGQ_QS_MOUSEMOVE;
+    if (msg >= HORIZON_KBD_WM_KEYDOWN && msg <= HORIZON_KBD_WM_SYSKEYUP) return HORIZON_MSGQ_QS_KEY;
+    return HORIZON_MSGQ_QS_MOUSEBUTTON;
+}
+
 /* Recompute the wake bits from what is pending for the thread and publish
  * them, with the wait masks, in the shared queue data. */
 static void horizon_server_refresh_queue_locked( struct horizon_msgq *queue, unsigned long long now )
@@ -7400,8 +7411,7 @@ static void horizon_server_refresh_queue_locked( struct horizon_msgq *queue, uns
     if (horizon_message_queue_find( &horizon_posted_messages, queue->tid, 0, 0, 0, NULL, NULL ))
         external |= HORIZON_MSGQ_QS_POSTMESSAGE | HORIZON_MSGQ_QS_ALLPOSTMESSAGE;
     for (input = horizon_input_messages; input; input = input->next)
-        if (input->tid == queue->tid)
-            external |= input->msg == HORIZON_WM_MOUSEMOVE ? HORIZON_MSGQ_QS_MOUSEMOVE : HORIZON_MSGQ_QS_MOUSEBUTTON;
+        if (input->tid == queue->tid) external |= horizon_server_input_bit( input->msg );
     for (window = horizon_windows; window; window = window->next)
     {
         if (window->tid != queue->tid || !(window->style & HORIZON_WS_VISIBLE)) continue;
@@ -8444,6 +8454,7 @@ static void horizon_guest_process_finalize_locked( struct horizon_server_object 
 }
 
 static void horizon_server_remove_thread_windows_locked( unsigned int tid );
+static void horizon_server_drop_thread_input_locked( unsigned int tid );
 
 /* The client's request pipe closed: it can no longer run Windows code. Mark it
  * terminated (waiters wake), abandon its mutexes and drop the connection's
@@ -8464,6 +8475,7 @@ static void horizon_server_end_thread_locked( struct horizon_server_connection *
     if (horizon_thread_mark_terminated( &thread->thread, horizon_server_now() ))
         horizon_server_running_threads--;
     horizon_server_remove_thread_windows_locked( thread->thread.tid );
+    horizon_server_drop_thread_input_locked( thread->thread.tid );
     horizon_message_queue_drop( &horizon_posted_messages, thread->thread.tid, 0 );
     horizon_win_timers_drop( &horizon_timers, thread->thread.tid, 0 );
     if (horizon_clip_thread_ended( &horizon_clipboard, thread->thread.tid )) horizon_server_clipboard_notify_locked();
@@ -11109,7 +11121,9 @@ static int horizon_server_handle_set_window_pos( struct horizon_server_connectio
     if (!(window = horizon_server_find_window_locked( request->handle )))
         reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
     /* A window placed after another must be its sibling. */
-    else if (!(request->swp_flags & HORIZON_SWP_NOZORDER) && window->parent && (int)request->previous > 1 &&
+    else if (!(request->swp_flags & HORIZON_SWP_NOZORDER) && window->parent &&
+             request->previous != HORIZON_LINK_TOP && request->previous != HORIZON_LINK_BOTTOM &&
+             request->previous != HORIZON_LINK_TOPMOST && request->previous != HORIZON_LINK_NOTOPMOST &&
              request->previous != window->handle &&
              (!(previous = horizon_server_find_window_locked( request->previous )) ||
               previous->parent != window->parent))
@@ -11421,15 +11435,36 @@ static void horizon_server_log_mouse_target_locked( const struct horizon_user_wi
     wine_nx_runtime_trace( line );
 }
 
+/* The movement still waiting for the program that a new one joins, as
+ * server/queue.c's merge_mousemove: a program that comes for its messages late
+ * finds one, to where the mouse is, and not every place it went through.
+ * Another thread that looks for messages often has the movement delivered
+ * often, and a program that takes one message a frame fell further and further
+ * behind the mouse. One that get_message has given out is left as it is. */
+static struct horizon_input_message *horizon_server_take_waiting_move_locked( const struct horizon_user_window *window )
+{
+    struct horizon_input_message **ptr, **last = NULL, *queued;
+
+    for (ptr = &horizon_input_messages; *ptr; ptr = &(*ptr)->next)
+        if ((*ptr)->tid == window->tid && (*ptr)->msg != HORIZON_WM_INPUT) last = ptr;
+    if (!last || (*last)->msg != HORIZON_WM_MOUSEMOVE || (*last)->win != window->handle || (*last)->taken) return NULL;
+    queued = *last;
+    *last = queued->next;
+    if (horizon_input_messages_tail == &queued->next) horizon_input_messages_tail = last;
+    queued->next = NULL;
+    return queued;
+}
+
 static unsigned int horizon_server_queue_mouse_locked( struct horizon_user_window *window,
                                                        unsigned int msg, unsigned long long wparam,
                                                        int x, int y, unsigned int time,
                                                        unsigned long long info )
 {
-    struct horizon_input_message *queued;
+    struct horizon_input_message *queued = NULL;
 
     if (!window) return HORIZON_STATUS_SUCCESS;
-    if (!(queued = calloc( 1, sizeof(*queued) ))) return HORIZON_STATUS_NO_MEMORY;
+    if (msg == HORIZON_WM_MOUSEMOVE) queued = horizon_server_take_waiting_move_locked( window );
+    if (!queued && !(queued = calloc( 1, sizeof(*queued) ))) return HORIZON_STATUS_NO_MEMORY;
     queued->id = horizon_next_input_message_id++;
     if (!queued->id) queued->id = horizon_next_input_message_id++;
     queued->tid = window->tid;
@@ -11550,6 +11585,23 @@ static void horizon_server_remove_input_message_locked( struct horizon_input_mes
         free( message );
         return;
     }
+}
+
+/* A thread that has ended comes for no more of them. */
+static void horizon_server_drop_thread_input_locked( unsigned int tid )
+{
+    struct horizon_input_message **ptr = &horizon_input_messages, *queued;
+
+    while ((queued = *ptr))
+    {
+        if (queued->tid == tid)
+        {
+            *ptr = queued->next;
+            free( queued );
+        }
+        else ptr = &queued->next;
+    }
+    horizon_input_messages_tail = ptr;
 }
 
 static int horizon_server_msg_in_filter( const struct horizon_get_message_request *request, unsigned int msg )
@@ -13788,6 +13840,7 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
             reply.header.reply_size = hardware.size;
             reply_data = hardware_raw;
             reply_data_size = hardware.size;
+            queued->taken = 1;
             /* No accept_hardware_message follows raw input: PM_REMOVE takes it, as in server/queue.c. */
             if ((queued->raw_keyboard || queued->raw_mouse) && (request->flags & HORIZON_PM_REMOVE))
                 horizon_server_remove_input_message_locked( queued );
