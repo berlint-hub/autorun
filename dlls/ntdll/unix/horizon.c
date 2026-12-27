@@ -3446,12 +3446,13 @@ struct horizon_sync_waiter
 #define HORIZON_USER_APC_MAX 512
 
 /* A user APC a thread has been given and has not yet waited alertably for:
- * ReadFileEx's completion routine, QueueUserAPC's function. The call is the
- * client's own apc_call, kept as it arrived and handed back untouched, so the
- * server needs to know nothing of its shape. */
+ * ReadFileEx's completion routine, QueueUserAPC's function, a waitable timer's
+ * routine. The call is the client's own apc_call, kept as it arrived and handed
+ * back untouched, so the server needs to know nothing of its shape. */
 struct horizon_user_apc
 {
     struct horizon_user_apc *next;
+    const struct horizon_server_object *owner;  /* the timer whose routine it calls, or NULL */
     unsigned int size;
     unsigned char call[1];
 };
@@ -3508,6 +3509,8 @@ struct horizon_server_object
     unsigned char *name;
     long long timer_when;
     unsigned int timer_period;
+    struct horizon_server_object *timer_thread;  /* set the timer with a routine to call; a reference */
+    unsigned long long timer_routine, timer_arg;
     int file_fd;
     int file_peer_fd;
     char *file_name;
@@ -5703,11 +5706,17 @@ static void horizon_server_unlist_file_locked( struct horizon_server_object *obj
     object->shared_file_pprev = NULL;
 }
 
+static void horizon_server_drop_timer_routine_locked( struct horizon_server_object *timer );
+
 static void horizon_server_free_object( struct horizon_server_object *object )
 {
     if (!object) return;
     horizon_server_unlist_file_locked( object );
-    if (object->type == HORIZON_SERVER_OBJECT_TIMER) horizon_server_unlink_timer_locked( object );
+    if (object->type == HORIZON_SERVER_OBJECT_TIMER)
+    {
+        horizon_server_unlink_timer_locked( object );
+        horizon_server_drop_timer_routine_locked( object );
+    }
     if (object->type == HORIZON_SERVER_OBJECT_DEVICE && carafeHidClose) carafeHidClose( object->device_file );
     if (object->type == HORIZON_SERVER_OBJECT_PROCESS && object->process.is_child)
     {
@@ -5768,6 +5777,30 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     free( object->dir_mask );
     free( object->name );
     free( object );
+}
+
+/* Forgets the completion routine a timer was set with, and the call of it its
+ * thread has not made yet (server/timer.c's cancel_timer). */
+static void horizon_server_drop_timer_routine_locked( struct horizon_server_object *timer )
+{
+    struct horizon_server_object *thread = timer->timer_thread;
+    struct horizon_user_apc **ptr, *apc;
+
+    if (!thread) return;
+    timer->timer_thread = NULL;
+    thread->apc_last = NULL;
+    for (ptr = &thread->apc_first; (apc = *ptr); )
+    {
+        if (apc->owner == timer)
+        {
+            *ptr = apc->next;
+            free( apc );
+            continue;
+        }
+        thread->apc_last = apc;
+        ptr = &apc->next;
+    }
+    if (!--thread->refs) horizon_server_free_object( thread );
 }
 
 static pthread_key_t horizon_sync_thread_key;
@@ -8354,6 +8387,52 @@ static unsigned int horizon_server_current_tid(void)
     return horizon_server_current ? horizon_server_current->tid : 0;
 }
 
+/* Windows runs a thread's user APCs when it waits alertably, oldest first, and
+ * the wait ends with STATUS_USER_APC rather than performing the wait: that is
+ * how ReadFileEx's completion routine is called and how SleepEx returns
+ * WAIT_IO_COMPLETION. The caller holds horizon_server_objects_mutex. */
+static unsigned int horizon_server_queue_user_apc_locked( struct horizon_server_object *thread,
+                                                          const unsigned char *call, unsigned int size )
+{
+    struct horizon_user_apc *apc;
+    struct horizon_sync_waiter *waiter;
+
+    if (!size || size > HORIZON_USER_APC_MAX) return HORIZON_STATUS_INVALID_PARAMETER;
+    if (!(apc = calloc( 1, offsetof( struct horizon_user_apc, call[size] ) ))) return HORIZON_STATUS_NO_MEMORY;
+    memcpy( apc->call, call, size );
+    apc->size = size;
+    if (thread->apc_last) thread->apc_last->next = apc;
+    else thread->apc_first = apc;
+    thread->apc_last = apc;
+    horizon_sync_notify_legacy_locked();
+    for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next)
+        if (waiter->connection->thread == thread && (waiter->request->flags & HORIZON_SELECT_ALERTABLE))
+            horizon_sync_notify_locked( waiter );
+    return HORIZON_STATUS_SUCCESS;
+}
+
+/* A timer set with a completion routine was due at when: the thread that set
+ * it calls the routine the next time it waits alertably. At most one call of a
+ * timer waits for that, as on Windows. */
+static void horizon_server_queue_timer_routine_locked( struct horizon_server_object *timer, long long when )
+{
+    struct horizon_server_object *thread = timer->timer_thread;
+    unsigned int type = HORIZON_APC_USER, low = (unsigned int)when, high = (unsigned int)(when >> 32);
+    unsigned char call[HORIZON_APC_CALL_SIZE];
+    struct horizon_user_apc *apc;
+
+    if (!thread || thread->thread.terminated) return;
+    for (apc = thread->apc_first; apc; apc = apc->next) if (apc->owner == timer) return;
+    /* union apc_call's user: func, then its argument and the time's halves. */
+    memset( call, 0, sizeof(call) );
+    memcpy( call, &type, sizeof(type) );
+    memcpy( call + 8, &timer->timer_routine, 8 );
+    memcpy( call + 16, &timer->timer_arg, 8 );
+    memcpy( call + 24, &low, sizeof(low) );
+    memcpy( call + 32, &high, sizeof(high) );
+    if (!horizon_server_queue_user_apc_locked( thread, call, sizeof(call) )) thread->apc_last->owner = timer;
+}
+
 /* Signal expired timers and advance periodic deadlines. */
 static void horizon_server_update_timers_locked(void)
 {
@@ -8364,6 +8443,8 @@ static void horizon_server_update_timers_locked(void)
     NtQuerySystemTime( &now );
     while ((object = *ptr))
     {
+        long long due = object->timer_when;
+
         if (object->timer_when > now.QuadPart)
         {
             ptr = &object->timer_next;
@@ -8381,8 +8462,10 @@ static void horizon_server_update_timers_locked(void)
             long long period = (long long)object->timer_period * 10000;
 
             object->timer_when += ((now.QuadPart - object->timer_when) / period + 1) * period;
+            due = object->timer_when - period;
             ptr = &object->timer_next;
         }
+        horizon_server_queue_timer_routine_locked( object, due );
         horizon_sync_notify_object_locked( object, 1 );
     }
 }
@@ -19791,10 +19874,20 @@ static int horizon_server_handle_set_timer( struct horizon_server_connection *co
             object->timer_next = horizon_server_timers;
             horizon_server_timers = object;
         }
-        object->timer_when = request->expire <= 0 ? now.QuadPart - request->expire
-                                                  : max( request->expire, now.QuadPart );
+        if (request->expire > 0) object->timer_when = max( request->expire, now.QuadPart );
+        /* A delay that ends past what a time can say never does. */
+        else if (request->expire < now.QuadPart - 0x7fffffffffffffffLL) object->timer_when = 0x7fffffffffffffffLL;
+        else object->timer_when = now.QuadPart - request->expire;
         object->timer_period = request->period > 0 ? request->period : 0;
         object->signaled = 0;
+        horizon_server_drop_timer_routine_locked( object );
+        if (request->callback && connection->thread)
+        {
+            object->timer_thread = connection->thread;
+            object->timer_thread->refs++;
+            object->timer_routine = request->callback;
+            object->timer_arg = request->arg;
+        }
         horizon_sync_notify_object_locked( object, 0 );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -19816,9 +19909,11 @@ static int horizon_server_handle_cancel_timer( struct horizon_server_connection 
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_TIMER, &object );
     if (status == HORIZON_STATUS_SUCCESS)
     {
+        /* One that expired stays signaled: cancelling only stops it, and
+         * takes back a call of its routine. */
         reply.signaled = object->signaled;
         horizon_server_unlink_timer_locked( object );
-        object->signaled = 0;
+        horizon_server_drop_timer_routine_locked( object );
         object->timer_when = 0;
         object->timer_period = 0;
         horizon_sync_notify_object_locked( object, 0 );
@@ -20365,28 +20460,21 @@ static void horizon_report_user_apc( const char *what, unsigned int tid, unsigne
     wine_nx_runtime_trace( message );
 }
 
-/* Windows runs a thread's user APCs when it waits alertably, oldest first, and
- * the wait ends with STATUS_USER_APC rather than performing the wait: that is
- * how ReadFileEx's completion routine is called and how SleepEx returns
- * WAIT_IO_COMPLETION. The caller holds horizon_server_objects_mutex. */
-static unsigned int horizon_server_queue_user_apc_locked( struct horizon_server_object *thread,
-                                                          const unsigned char *call, unsigned int size )
+/* How long a thread that waits alertably may sleep: a timer it set itself with
+ * a completion routine ends the wait. */
+static long long horizon_server_routine_timeout_locked( const struct horizon_server_object *thread, long long timeout )
 {
-    struct horizon_user_apc *apc;
-    struct horizon_sync_waiter *waiter;
+    const struct horizon_server_object *timer;
+    LARGE_INTEGER now;
 
-    if (!size || size > HORIZON_USER_APC_MAX) return HORIZON_STATUS_INVALID_PARAMETER;
-    if (!(apc = calloc( 1, offsetof( struct horizon_user_apc, call[size] ) ))) return HORIZON_STATUS_NO_MEMORY;
-    memcpy( apc->call, call, size );
-    apc->size = size;
-    if (thread->apc_last) thread->apc_last->next = apc;
-    else thread->apc_first = apc;
-    thread->apc_last = apc;
-    horizon_sync_notify_legacy_locked();
-    for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next)
-        if (waiter->connection->thread == thread && (waiter->request->flags & HORIZON_SELECT_ALERTABLE))
-            horizon_sync_notify_locked( waiter );
-    return HORIZON_STATUS_SUCCESS;
+    if (!thread) return timeout;
+    for (timer = horizon_server_timers; timer; timer = timer->timer_next)
+    {
+        if (timer->timer_thread != thread) continue;
+        NtQuerySystemTime( &now );
+        if (timeout > timer->timer_when - now.QuadPart) timeout = max( timer->timer_when - now.QuadPart, 1 );
+    }
+    return timeout;
 }
 
 static struct horizon_user_apc *horizon_server_take_user_apc_locked( struct horizon_server_object *thread )
@@ -20684,6 +20772,13 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             reply.header.error = HORIZON_STATUS_KERNEL_APC;
             break;
         }
+        /* Before the APCs: one that expired may have a routine to call. */
+        horizon_server_update_timers_locked();
+        if (waiter.completed)
+        {
+            reply.header.error = waiter.status;
+            break;
+        }
 
         /* Before the wait itself, as Windows does: an APC that arrived while
          * the thread ran is due the moment it waits alertably. */
@@ -20692,12 +20787,6 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
         {
             reply.header.error = HORIZON_STATUS_USER_APC;
             horizon_report_user_apc( "run by thread", connection->thread->thread.tid, apc->size, 0 );
-            break;
-        }
-        horizon_server_update_timers_locked();
-        if (waiter.completed)
-        {
-            reply.header.error = waiter.status;
             break;
         }
         reply.header.error = horizon_server_select_status( request, data, data_size );
@@ -20717,6 +20806,8 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
                 timeout = request->timeout - now.QuadPart;
             }
         }
+        if (request->flags & HORIZON_SELECT_ALERTABLE)
+            timeout = horizon_server_routine_timeout_locked( connection->thread, timeout );
         if (connection->direct_reply && queued < 0)
             queued = horizon_sync_queue_locked( &waiter );
         if (queued > 0)

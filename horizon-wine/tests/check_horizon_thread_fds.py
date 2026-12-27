@@ -65,6 +65,7 @@ static void (*carafeHidClose)(void *);
 static void horizon_file_locks_release_locked(struct horizon_server_object *o) { (void)o; }
 static void horizon_server_publish_hooks_locked(struct horizon_msgq *q) { (void)q; }
 static void horizon_server_unlink_timer_locked(struct horizon_server_object *o) { (void)o; assert(0); }
+static void horizon_server_drop_timer_routine_locked(struct horizon_server_object *o) { (void)o; assert(0); }
 static unsigned long long horizon_get_system_affinity_mask(void) { return 7; }
 static long long horizon_server_now(void) { return 12345; }
 static void horizon_reg_release(int *registry, void *key) { (void)registry; (void)key; assert(0); }

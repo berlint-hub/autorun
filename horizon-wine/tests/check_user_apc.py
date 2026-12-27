@@ -30,6 +30,8 @@ select = function(horizon, 'static int horizon_server_handle_select')
 assert select.index('HORIZON_SELECT_ALERTABLE') < select.index('horizon_server_select_status')
 assert select.index('horizon_server_take_user_apc_locked') < select.rindex('horizon_server_sleep_locked')
 assert 'HORIZON_STATUS_USER_APC' in select and 'apc->call' in select
+# A timer that expired gives its thread a call first (check_waitable_timer.py).
+assert select.index('horizon_server_update_timers_locked') < select.index('horizon_server_take_user_apc_locked')
 # The queue is emptied with the thread, not left behind.
 assert 'object->apc_first' in function(horizon, 'static void horizon_server_free_object')
 
