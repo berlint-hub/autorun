@@ -69,22 +69,15 @@ static long long horizon_server_now(void) { return 12345; }
 static void horizon_reg_release(int *registry, void *key) { (void)registry; (void)key; assert(0); }
 struct horizon_obj_locator { unsigned long long id, offset; };
 struct horizon_queue_shm { unsigned wake_bits, changed_bits, wake_mask, changed_mask; };
-struct horizon_shared_object { unsigned long long id; struct { struct horizon_queue_shm queue; } shm; };
 static struct horizon_msgqs horizon_msg_queues;
-static struct horizon_obj_locator horizon_free_queue_shm[32];
-static unsigned horizon_free_queue_shm_count;
 static unsigned long long horizon_session_next_id;
-static struct horizon_shared_object shared;
-static struct horizon_shared_object *horizon_server_shared_object_locked(struct horizon_obj_locator loc) {
-    assert(!loc.offset); return &shared;
-}
-static void horizon_server_flush_session_range_locked(unsigned long long offset, size_t size) {
-    assert(!offset && size == sizeof(shared));
-}
 static int horizon_server_alloc_shared_object_locked(size_t size, struct horizon_obj_locator *loc) {
     assert(size == sizeof(struct horizon_queue_shm));
     *loc = (struct horizon_obj_locator){++horizon_session_next_id, 0};
     return 0;
+}
+static void horizon_server_free_shared_object_locked(struct horizon_obj_locator loc, size_t size) {
+    (void)loc; (void)size; assert(0);
 }
 '''
 tests = r'''
@@ -125,7 +118,6 @@ int main(void) {
         }
         assert(write(pipefd[1], "q", 1) == 1);
         assert(read(0, &byte, 1) == 1 && byte == 'q');
-        horizon_free_queue_shm[horizon_free_queue_shm_count++] = (struct horizon_obj_locator){1, 0};
     }
     struct horizon_server_object *file = calloc(1, sizeof(*file));
     assert(file);

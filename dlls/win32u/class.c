@@ -49,6 +49,9 @@ typedef struct tagCLASS
     struct dce  *dce;           /* Opaque pointer to class DCE */
     HICON        icon_internal; /* internal small icon, derived from hIcon */
     const shared_object_t *shared; /* class object in session shared memory */
+#ifdef __SWITCH__
+    DWORD        pid;           /* program it belongs to, 0 for a builtin class: they all share this list */
+#endif
 } CLASS;
 
 /* Built-in class descriptor */
@@ -678,7 +681,13 @@ static CLASS *find_class( HINSTANCE module, UNICODE_STRING *name )
     user_lock();
     LIST_FOR_EACH_ENTRY( class, &class_list, CLASS, entry )
     {
-        UINT_PTR class_instance = get_class_instance( class );
+        UINT_PTR class_instance;
+
+#ifdef __SWITCH__
+        /* First: once a program has ended, nothing is behind its classes. */
+        if (class->pid && class->pid != GetCurrentProcessId()) continue;
+#endif
+        class_instance = get_class_instance( class );
         if (!class_name_matches( class, name )) continue;
         is_win16 = !(class_instance >> 16);
         if (!instance || !is_local_class( class ) || class_instance == instance ||
@@ -802,6 +811,9 @@ ATOM WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_STRING *nam
 
     class->icon_internal = icon_internal;
     class->shared        = shared;
+#ifdef __SWITCH__
+    class->pid           = fnid ? 0 : GetCurrentProcessId();
+#endif
 
     if (is_local_class( class )) list_add_head( &class_list, &class->entry );
     else list_add_tail( &class_list, &class->entry );

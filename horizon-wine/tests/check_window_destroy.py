@@ -8,9 +8,17 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 source = (root / "dlls/ntdll/unix/horizon.c").read_text()
-start = source.index("static int horizon_server_handle_destroy_window(")
-end = source.index("\nstatic void ", start)
-handler = source[start:end]
+
+
+def function(signature):
+    start = source.index(signature + "(")
+    while source.index("{", start) > source.index(";", start):
+        start = source.index(signature + "(", start + 1)
+    return source[start:source.index("\n}\n", start) + 3] + "\n"
+
+
+handler = (function("static void horizon_server_remove_window_locked") +
+           function("static int horizon_server_handle_destroy_window"))
 
 fixture = r'''
 #include <assert.h>
@@ -19,11 +27,16 @@ fixture = r'''
 #include <pthread.h>
 #define HORIZON_STATUS_SUCCESS 0
 #define HORIZON_STATUS_INVALID_HANDLE 6
+#define HORIZON_NTUSER_OBJ_WINDOW 1
 struct horizon_server_connection { unsigned int pid, tid; int reply_fd; };
 struct horizon_destroy_window_request { unsigned int handle; };
 struct horizon_window_property { struct horizon_window_property *next; };
+struct horizon_window_shm { unsigned int extra_size; char extra[4]; };
+struct horizon_shared_object { union { struct horizon_window_shm window; } shm; };
+struct horizon_obj_locator { unsigned long long id, offset; };
 struct horizon_user_window {
     unsigned int handle, pid, tid;
+    struct horizon_obj_locator locator;
     struct horizon_window_property *properties;
     void *text, *win_region;
     struct horizon_user_window *next;
@@ -60,6 +73,18 @@ static unsigned int parents_detached;
 static void horizon_server_attach_parent_thread_locked(const struct horizon_user_window *window, int attach)
 { (void)window; if (!attach) parents_detached++; }
 static int horizon_server_write_status(int fd, unsigned int status) { (void)fd; return status; }
+/* The handle and the shared memory of each window are given back, once and with its size. */
+static struct horizon_shared_object shared;
+static unsigned int handles_freed, objects_freed;
+static unsigned int horizon_server_free_user_handle_locked(unsigned int handle, unsigned short type)
+{ assert(type == HORIZON_NTUSER_OBJ_WINDOW && handle == dropped[ndropped - 1]); handles_freed++; return 0; }
+static struct horizon_shared_object *horizon_server_shared_object_locked(struct horizon_obj_locator locator)
+{ shared.shm.window.extra_size = locator.offset; return &shared; }
+static void horizon_server_free_shared_object_locked(struct horizon_obj_locator locator, unsigned long long size)
+{
+    assert(locator.id == dropped[ndropped - 1] && size == sizeof(struct horizon_window_shm) + locator.id % 7);
+    objects_freed++;
+}
 '''
 
 tests = r'''
@@ -70,6 +95,8 @@ static void add(unsigned int handle, unsigned int pid, unsigned int tid)
     window->handle = handle;
     window->pid = pid;
     window->tid = tid;
+    window->locator.id = handle;
+    window->locator.offset = handle % 7;
     window->text = malloc(16);
     window->win_region = malloc(16);
     window->properties = calloc(1, sizeof(*window->properties));
@@ -85,6 +112,7 @@ static int destroy(unsigned int pid, unsigned int tid, unsigned int handle)
     unsigned int before = refreshed;
     int result = horizon_server_handle_destroy_window(&connection, (const unsigned char *)&request);
     assert(refreshed == before + 1);
+    assert(handles_freed == parents_detached && objects_freed == parents_detached);
     assert(!pthread_mutex_trylock(&horizon_server_objects_mutex));
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     return result;
@@ -134,6 +162,7 @@ int main(void)
     assert(destroy(1, 4, 105) == HORIZON_STATUS_INVALID_HANDLE);
     assert(!destroy(0, 0, 100));
     assert(!horizon_windows);
+    assert(handles_freed == 36 + 7);
     puts("PASS: thread cleanup preserves other owners and visits every removed window");
     return 0;
 }

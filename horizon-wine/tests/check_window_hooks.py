@@ -130,7 +130,8 @@ static unsigned int refresh_calls;
 
 static void horizon_trace( const char *fmt, ... ) { (void)fmt; }
 static unsigned long long horizon_server_timer_clock( void ) { return 1000ull; }
-static void horizon_server_flush_session_range_locked( unsigned long long off, unsigned long long size ) { (void)off; (void)size; }
+static unsigned int horizon_server_flush_session_range_locked( unsigned long long off, unsigned long long size )
+{ (void)off; (void)size; return HORIZON_STATUS_SUCCESS; }
 
 static struct horizon_shared_object *horizon_server_shared_object_locked( struct horizon_obj_locator loc )
 {
@@ -194,7 +195,7 @@ static int horizon_server_write_reply( int fd, const void *reply, size_t size, c
     return 0;
 }
 
-''' + hook_block + '\n\n' + ll_defs + '\n' + ll_helpers + r'''
+''' + extract_function(horizon, 'horizon_server_free_user_handle_locked') + '\n\n' + hook_block + '\n\n' + ll_defs + '\n' + ll_helpers + r'''
 
 static struct horizon_server_object t1, t2, t3;
 

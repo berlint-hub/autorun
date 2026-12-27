@@ -3088,6 +3088,15 @@ struct horizon_destroy_class_request
     unsigned long long instance;
 };
 
+struct horizon_destroy_class_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned long long client_ptr;
+    unsigned int background;
+    char __pad_20[4];
+    unsigned long long menu_name;
+};
+
 struct horizon_set_class_info_request
 {
     struct horizon_server_request_header header;
@@ -3267,6 +3276,7 @@ struct horizon_atom_entry
 
 struct horizon_user_class
 {
+    unsigned int pid;               /* the program it belongs to; 0 for a builtin class, which all have */
     int local;
     unsigned int fnid;
     unsigned int ansi;
@@ -6953,29 +6963,86 @@ static unsigned int horizon_server_flush_session_range_locked( unsigned long lon
     return HORIZON_STATUS_SUCCESS;
 }
 
+static unsigned long long horizon_server_shared_object_size( unsigned long long shm_size )
+{
+    unsigned long long size = offsetof( struct horizon_shared_object, shm ) +
+                              max( shm_size, sizeof(union horizon_object_shm) );
+
+    return (size + 7) & ~7ull;
+}
+
+/* The mapping has room for some 1700 shared objects, and a program may open and
+ * close more windows than that while it runs, so what a window or a class had
+ * is used again. It waits in line in its own memory, in the server's copy only,
+ * for an object of its size. */
+struct horizon_free_shared_object
+{
+    long long seq;                   /* as in struct horizon_shared_object */
+    unsigned long long id;           /* 0: a reader who still has the place finds nothing there */
+    unsigned long long next;         /* offset of the next one, or 0 */
+    unsigned long long size;
+};
+
+static unsigned long long horizon_session_free;    /* offset of the one that has waited longest, or 0 */
+static unsigned long long *horizon_session_free_tail = &horizon_session_free;
+
 static unsigned int horizon_server_alloc_shared_object_locked( unsigned long long shm_size,
                                                                struct horizon_obj_locator *locator )
 {
     struct horizon_shared_object *object;
-    unsigned long long offset, size;
+    unsigned long long offset, *link, size = horizon_server_shared_object_size( shm_size );
     unsigned int status;
+    long long seq = 0;
 
     memset( locator, 0, sizeof(*locator) );
     if ((status = horizon_server_ensure_session_locked())) return status;
+    if (!shm_size) return HORIZON_STATUS_NO_MEMORY;
 
-    offset = (horizon_session_used + 7) & ~7ull;
-    size = offsetof( struct horizon_shared_object, shm ) + max( shm_size, sizeof(union horizon_object_shm) );
-    size = (size + 7) & ~7ull;
-    if (!shm_size || offset + size > HORIZON_SESSION_MAPPING_SIZE)
-        return HORIZON_STATUS_NO_MEMORY;
+    for (link = &horizon_session_free; (offset = *link);)
+    {
+        struct horizon_free_shared_object *unused = (void *)(horizon_session_data + offset);
+
+        if (unused->size == size)
+        {
+            if (!(*link = unused->next)) horizon_session_free_tail = link;
+            seq = unused->seq;       /* goes on, so whoever still reads the old object notices */
+            break;
+        }
+        link = &unused->next;
+    }
+    if (!offset)
+    {
+        offset = (horizon_session_used + 7) & ~7ull;
+        if (offset + size > HORIZON_SESSION_MAPPING_SIZE) return HORIZON_STATUS_NO_MEMORY;
+        horizon_session_used = offset + size;
+    }
 
     object = (struct horizon_shared_object *)(horizon_session_data + offset);
     memset( object, 0, size );
+    object->seq = seq;
     object->id = ++horizon_session_next_id;
-    horizon_session_used = offset + size;
     locator->id = object->id;
     locator->offset = offset;
     return horizon_server_flush_session_range_locked( offset, size );
+}
+
+/* shm_size is what the object was allocated with. */
+static void horizon_server_free_shared_object_locked( struct horizon_obj_locator locator,
+                                                      unsigned long long shm_size )
+{
+    unsigned long long size = horizon_server_shared_object_size( shm_size );
+    struct horizon_free_shared_object *unused;
+
+    if (!locator.id || locator.offset > HORIZON_SESSION_MAPPING_SIZE ||
+        size > HORIZON_SESSION_MAPPING_SIZE - locator.offset) return;
+    unused = (void *)(horizon_session_data + locator.offset);
+    if (unused->id != locator.id) return;    /* another object has the place by now */
+    unused->id = 0;
+    horizon_server_flush_session_range_locked( locator.offset, size );
+    unused->next = 0;
+    unused->size = size;
+    *horizon_session_free_tail = locator.offset;
+    horizon_session_free_tail = &unused->next;
 }
 
 static struct horizon_shared_object *horizon_server_shared_object_locked( struct horizon_obj_locator locator )
@@ -7283,10 +7350,6 @@ static unsigned long long horizon_server_timer_clock(void)
     return armTicksToNs( armGetSystemTick() ) / 1000000ull;
 }
 
-/* Shared queue data of ended threads, for reuse. */
-static struct horizon_obj_locator horizon_free_queue_shm[32];
-static unsigned int horizon_free_queue_shm_count;
-
 static void horizon_server_publish_hooks_locked( struct horizon_msgq *queue );
 static void horizon_server_remove_thread_hooks_locked( unsigned int tid );
 
@@ -7295,30 +7358,19 @@ static void horizon_server_remove_thread_hooks_locked( unsigned int tid );
 static struct horizon_msgq *horizon_server_queue_locked( unsigned int tid )
 {
     struct horizon_obj_locator locator;
-    struct horizon_shared_object *shared;
     struct horizon_server_object *sync;
     struct horizon_msgq *queue;
     int created;
 
     if (!(queue = horizon_msgq_get( &horizon_msg_queues, tid, &created )) || !created) return queue;
-    if (horizon_free_queue_shm_count &&
-        (shared = horizon_server_shared_object_locked( horizon_free_queue_shm[horizon_free_queue_shm_count - 1] )))
-    {
-        locator = horizon_free_queue_shm[--horizon_free_queue_shm_count];
-        memset( &shared->shm.queue, 0, sizeof(shared->shm.queue) );
-        shared->id = locator.id = ++horizon_session_next_id;
-        horizon_server_flush_session_range_locked(
-            locator.offset, offsetof( struct horizon_shared_object, shm ) + sizeof(struct horizon_queue_shm) );
-    }
-    else if (horizon_server_alloc_shared_object_locked( sizeof(struct horizon_queue_shm), &locator ))
+    if (horizon_server_alloc_shared_object_locked( sizeof(struct horizon_queue_shm), &locator ))
     {
         horizon_msgq_destroy( &horizon_msg_queues, queue );
         return NULL;
     }
     if (!(sync = calloc( 1, sizeof(*sync) )))
     {
-        if (horizon_free_queue_shm_count < ARRAY_SIZE(horizon_free_queue_shm))
-            horizon_free_queue_shm[horizon_free_queue_shm_count++] = locator;
+        horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_queue_shm) );
         horizon_msgq_destroy( &horizon_msg_queues, queue );
         return NULL;
     }
@@ -7406,17 +7458,16 @@ static void horizon_server_refresh_wait_queue_locked( struct horizon_msgq *queue
 static void horizon_server_destroy_queue_locked( unsigned int tid )
 {
     struct horizon_msgq *queue = horizon_msgq_find( &horizon_msg_queues, tid );
+    struct horizon_obj_locator locator;
     struct horizon_server_object *sync;
 
     horizon_server_remove_thread_hooks_locked( tid );
     horizon_server_release_input_locked( tid );
     if (!queue) return;
     sync = queue->sync;
-    if (horizon_free_queue_shm_count < ARRAY_SIZE(horizon_free_queue_shm))
-    {
-        struct horizon_obj_locator locator = { queue->shm_id, queue->shm_offset };
-        horizon_free_queue_shm[horizon_free_queue_shm_count++] = locator;
-    }
+    locator.id = queue->shm_id;
+    locator.offset = queue->shm_offset;
+    horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_queue_shm) );
     horizon_msgq_destroy( &horizon_msg_queues, queue );
     if (sync)
     {
@@ -7531,6 +7582,28 @@ static unsigned int horizon_server_alloc_user_handle_locked( unsigned short type
     return horizon_server_flush_session_range_locked( entry_offset, sizeof(*entry) );
 }
 
+/* The slot keeps its generation: the next handle of it is another number, and
+ * this one is no handle any more. */
+static unsigned int horizon_server_free_user_handle_locked( unsigned int handle, unsigned short type )
+{
+    unsigned int low = handle & 0xffff, index;
+    struct horizon_user_entry *entry;
+
+    if (!horizon_session_data || low < HORIZON_FIRST_USER_HANDLE || ((low - HORIZON_FIRST_USER_HANDLE) & 1))
+        return HORIZON_STATUS_INVALID_HANDLE;
+    index = (low - HORIZON_FIRST_USER_HANDLE) >> 1;
+    if (index >= horizon_user_handle_count) return HORIZON_STATUS_INVALID_HANDLE;
+    entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
+    if (entry->type != type || entry->generation != (handle >> 16)) return HORIZON_STATUS_INVALID_HANDLE;
+    entry->offset = 0;
+    entry->tid = 0;
+    entry->pid = 0;
+    entry->id = 0;
+    entry->uniq = (unsigned int)entry->generation << 16;
+    return horizon_server_flush_session_range_locked(
+        offsetof( struct horizon_session_shm, user_entries ) + index * sizeof(*entry), sizeof(*entry) );
+}
+
 static int horizon_server_handle_alloc_user_handle( struct horizon_server_connection *connection,
                                                     const unsigned char *message )
 {
@@ -7554,30 +7627,10 @@ static int horizon_server_handle_free_user_handle( struct horizon_server_connect
 {
     const struct horizon_free_user_handle_request *request = (const void *)message;
     struct horizon_server_reply_header reply;
-    struct horizon_user_entry *entry = NULL;
-    unsigned int low = request->handle & 0xffff;
-    unsigned int index = HORIZON_MAX_USER_HANDLES;
-    unsigned long long entry_offset;
 
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (low >= HORIZON_FIRST_USER_HANDLE && !((low - HORIZON_FIRST_USER_HANDLE) & 1))
-        index = (low - HORIZON_FIRST_USER_HANDLE) >> 1;
-    if (index < horizon_user_handle_count && horizon_session_data)
-        entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
-    if (!entry || entry->type != request->type ||
-        entry->generation != (request->handle >> 16))
-        reply.error = HORIZON_STATUS_INVALID_HANDLE;
-    else
-    {
-        entry->offset = 0;
-        entry->tid = 0;
-        entry->pid = 0;
-        entry->id = 0;
-        entry->uniq = (unsigned int)entry->generation << 16;
-        entry_offset = offsetof( struct horizon_session_shm, user_entries ) + index * sizeof(*entry);
-        reply.error = horizon_server_flush_session_range_locked( entry_offset, sizeof(*entry) );
-    }
+    reply.error = horizon_server_free_user_handle_locked( request->handle, request->type );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZUSER] free_user_handle type=%u hwnd=%08x err=%08x\n",
                    request->type, request->handle, reply.error );
@@ -7817,25 +7870,6 @@ static void horizon_server_publish_all_hooks_locked( void )
         horizon_server_publish_hooks_locked( queue );
 }
 
-static void horizon_server_free_hook_handle_locked( unsigned int handle )
-{
-    unsigned int low = handle & 0xffff, index;
-    struct horizon_user_entry *entry;
-
-    if (!horizon_session_data || low < HORIZON_FIRST_USER_HANDLE || ((low - HORIZON_FIRST_USER_HANDLE) & 1)) return;
-    index = (low - HORIZON_FIRST_USER_HANDLE) >> 1;
-    if (index >= horizon_user_handle_count) return;
-    entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
-    if (entry->type != HORIZON_NTUSER_OBJ_HOOK || entry->generation != (handle >> 16)) return;
-    entry->offset = 0;
-    entry->tid = 0;
-    entry->pid = 0;
-    entry->id = 0;
-    entry->uniq = (unsigned int)entry->generation << 16;
-    horizon_server_flush_session_range_locked(
-        offsetof( struct horizon_session_shm, user_entries ) + index * sizeof(*entry), sizeof(*entry) );
-}
-
 static void horizon_window_hook_free_locked( struct horizon_window_hook *hook )
 {
     struct horizon_window_hook **link;
@@ -7846,7 +7880,7 @@ static void horizon_window_hook_free_locked( struct horizon_window_hook *hook )
         *link = hook->next;
         break;
     }
-    horizon_server_free_hook_handle_locked( hook->handle );
+    horizon_server_free_user_handle_locked( hook->handle, HORIZON_NTUSER_OBJ_HOOK );
     free( hook->module );
     free( hook );
 }
@@ -8353,6 +8387,8 @@ static void horizon_server_end_completion_wait_locked( struct horizon_server_con
     if (!--wait->refs) horizon_server_free_object( wait );
 }
 
+static void horizon_server_remove_process_windows_locked( unsigned int pid );
+
 static void horizon_guest_process_finalize_locked( struct horizon_server_object *proc )
 {
     struct horizon_guest_exited_thread *exited;
@@ -8395,6 +8431,7 @@ static void horizon_guest_process_finalize_locked( struct horizon_server_object 
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (wine_nx_destroy_guest_winprocs) wine_nx_destroy_guest_winprocs( child_pid );
+    horizon_server_remove_process_windows_locked( child_pid );
     horizon_server_close_all_handles_for_pid_locked( child_pid );
     if (!proc->process.terminated)
     {
@@ -8405,6 +8442,8 @@ static void horizon_guest_process_finalize_locked( struct horizon_server_object 
     }
     if (!--proc->refs) horizon_server_free_object( proc );
 }
+
+static void horizon_server_remove_thread_windows_locked( unsigned int tid );
 
 /* The client's request pipe closed: it can no longer run Windows code. Mark it
  * terminated (waiters wake), abandon its mutexes and drop the connection's
@@ -8424,6 +8463,7 @@ static void horizon_server_end_thread_locked( struct horizon_server_connection *
     connection->thread = NULL;
     if (horizon_thread_mark_terminated( &thread->thread, horizon_server_now() ))
         horizon_server_running_threads--;
+    horizon_server_remove_thread_windows_locked( thread->thread.tid );
     horizon_message_queue_drop( &horizon_posted_messages, thread->thread.tid, 0 );
     horizon_win_timers_drop( &horizon_timers, thread->thread.tid, 0 );
     if (horizon_clip_thread_ended( &horizon_clipboard, thread->thread.tid )) horizon_server_clipboard_notify_locked();
@@ -9792,17 +9832,34 @@ static int horizon_server_handle_set_user_object_info( struct horizon_server_con
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* A program sees its own classes and the builtin ones: two programs that run
+ * one after the other, or beside each other, may use the same names. */
 static struct horizon_user_class *horizon_server_find_class_locked( unsigned int atom,
-                                                                    unsigned long long instance )
+                                                                    unsigned long long instance,
+                                                                    unsigned int pid )
 {
     struct horizon_user_class *class;
 
     for (class = horizon_classes; class; class = class->next)
     {
-        if (class->atom != atom) continue;
-        if (!instance || !class->local || class->instance == instance) return class;
+        if (class->atom != atom || (class->pid && class->pid != pid)) continue;
+        if (!instance || !class->local || class->instance == instance ||
+            ((class->instance >> 16) && (class->instance & ~0xffffull) == (instance & ~0xffffull))) return class;
     }
     return NULL;
+}
+
+/* Takes a class no window has any more out of the list. */
+static void horizon_server_remove_class_locked( struct horizon_user_class *class )
+{
+    struct horizon_user_class **ptr;
+
+    for (ptr = &horizon_classes; *ptr != class; ptr = &(*ptr)->next) {}
+    *ptr = class->next;
+    horizon_server_free_shared_object_locked( class->locator,
+                                              offsetof( struct horizon_class_shm, extra ) + class->cls_extra );
+    free( class->name );
+    free( class );
 }
 
 static int horizon_server_is_desktop_class( const struct horizon_user_class *class )
@@ -9884,7 +9941,8 @@ static int horizon_server_handle_create_class( struct horizon_server_connection 
     }
     if (!reply.header.error)
     {
-        struct horizon_user_class *existing = horizon_server_find_class_locked( atom, info.instance );
+        struct horizon_user_class *existing = horizon_server_find_class_locked( atom, info.instance,
+                                                                                connection->pid );
 
         /* As Wine's server: callers such as quartz's video window check for this
          * error to reuse a class they registered before; a local and a global
@@ -9903,16 +9961,19 @@ static int horizon_server_handle_create_class( struct horizon_server_connection 
     }
     if (!reply.header.error)
     {
-        if (!(class = calloc( 1, sizeof(*class) ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
-        else if (!(class->name = malloc( name_len )))
+        if (!(class = calloc( 1, sizeof(*class) )) || !(class->name = malloc( name_len )))
         {
             free( class );
+            horizon_server_free_shared_object_locked( locator, shm_size );
             reply.header.error = HORIZON_STATUS_NO_MEMORY;
         }
         else
         {
+            struct horizon_user_class **ptr = &horizon_classes;
+
             memcpy( class->name, name, name_len );
             class->name_len = name_len;
+            class->pid = request->fnid ? 0 : connection->pid;
             class->local = local;
             class->atom = atom;
             class->base_atom = base_atom;
@@ -9924,8 +9985,10 @@ static int horizon_server_handle_create_class( struct horizon_server_connection 
             class->fnid = request->fnid;
             class->ansi = !!request->ansi;
             class->locator = locator;
-            class->next = horizon_classes;
-            horizon_classes = class;
+            /* A program's own class goes before a global one of the same name. */
+            if (!local) while (*ptr) ptr = &(*ptr)->next;
+            class->next = *ptr;
+            *ptr = class;
 
             shared = horizon_server_shared_object_locked( locator );
             info.atom = base_atom;
@@ -9953,26 +10016,32 @@ static int horizon_server_handle_destroy_class( struct horizon_server_connection
                                                 const unsigned char *data, unsigned int data_size )
 {
     const struct horizon_destroy_class_request *request = (const void *)message;
-    struct horizon_server_reply_header reply;
-    struct horizon_user_class **ptr;
+    struct horizon_destroy_class_reply reply;
+    struct horizon_user_window *window;
+    struct horizon_user_class *class;
     unsigned int atom = request->atom;
 
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!atom) horizon_server_find_atom_locked( data, data_size, &atom );
-    for (ptr = &horizon_classes; *ptr; ptr = &(*ptr)->next)
+    class = horizon_server_find_class_locked( atom, request->instance, connection->pid );
+    /* The builtin classes are there once for every program. */
+    if (class && !class->pid && connection->pid != horizon_server_root_pid) class = NULL;
+    for (window = horizon_windows; class && window; window = window->next)
+        if (window->class == class) break;
+    if (!class) reply.header.error = 0xc0010583u;  /* ERROR_CLASS_DOES_NOT_EXIST */
+    else if (window) reply.header.error = 0xc0010584u;  /* ERROR_CLASS_HAS_WINDOWS */
+    else
     {
-        struct horizon_user_class *class = *ptr;
+        const struct horizon_class_info *info = &horizon_server_shared_object_locked( class->locator )->shm.class.info;
 
-        if (class->atom != atom) continue;
-        if (request->instance && class->local && class->instance != request->instance) continue;
-        *ptr = class->next;
-        free( class->name );
-        free( class );
-        pthread_mutex_unlock( &horizon_server_objects_mutex );
-        return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+        /* What the client has of it. Without client_ptr win32u takes the class
+         * for one that is still there, and tells the program so. */
+        reply.client_ptr = class->client_ptr;
+        reply.background = info->background;
+        reply.menu_name = info->menu_name;
+        horizon_server_remove_class_locked( class );
     }
-    reply.error = HORIZON_STATUS_INVALID_HANDLE;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
@@ -10084,7 +10153,7 @@ static int horizon_server_handle_set_window_fnid( struct horizon_server_connecti
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!(window = horizon_server_find_window_locked( request->handle )) ||
-        !(class = horizon_server_find_class_locked( request->atom, 0 )))
+        !(class = horizon_server_find_class_locked( request->atom, 0, connection->pid )))
         status = HORIZON_STATUS_INVALID_HANDLE;
     else
     {
@@ -10143,7 +10212,7 @@ static unsigned int horizon_server_create_window_locked( unsigned int parent_han
     if (!desktop_handle) return HORIZON_STATUS_ACCESS_DENIED;
     if (!(desktop = horizon_server_find_handle_object_locked( desktop_handle, HORIZON_SERVER_OBJECT_DESKTOP )))
         return HORIZON_STATUS_INVALID_HANDLE;
-    if (!(class = horizon_server_find_class_locked( atom, class_instance )))
+    if (!(class = horizon_server_find_class_locked( atom, class_instance, pid )))
         return HORIZON_STATUS_INVALID_HANDLE;
     if (parent_handle && !(parent = horizon_server_find_window_locked( parent_handle )))
         return HORIZON_STATUS_INVALID_HANDLE;
@@ -10162,11 +10231,12 @@ static unsigned int horizon_server_create_window_locked( unsigned int parent_han
     if ((status = horizon_server_alloc_shared_object_locked( sizeof(struct horizon_window_shm) + class->win_extra,
                                                               &locator )))
         return status;
-    if (!(window = calloc( 1, sizeof(*window) ))) return HORIZON_STATUS_NO_MEMORY;
-    if ((status = horizon_server_alloc_user_handle_locked( HORIZON_NTUSER_OBJ_WINDOW, locator,
-                                                           pid, tid, &handle )))
+    if (!(window = calloc( 1, sizeof(*window) ))) status = HORIZON_STATUS_NO_MEMORY;
+    else status = horizon_server_alloc_user_handle_locked( HORIZON_NTUSER_OBJ_WINDOW, locator, pid, tid, &handle );
+    if (status)
     {
         free( window );
+        horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_window_shm) + class->win_extra );
         return status;
     }
 
@@ -10188,6 +10258,8 @@ static unsigned int horizon_server_create_window_locked( unsigned int parent_han
              sizeof(struct horizon_window_shm) + class->win_extra )))
     {
         free( window );
+        horizon_server_free_user_handle_locked( handle, HORIZON_NTUSER_OBJ_WINDOW );
+        horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_window_shm) + class->win_extra );
         return status;
     }
 
@@ -10268,19 +10340,101 @@ static int horizon_server_handle_create_window( struct horizon_server_connection
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* Takes the window *ptr points at out of the list and gives back what it had.
+ * Its handle is no window's from here on: IsWindow says so, and a message to
+ * it no longer reaches a window procedure that has thrown its data away. */
+static void horizon_server_remove_window_locked( struct horizon_user_window **ptr )
+{
+    struct horizon_user_window *window = *ptr;
+    struct horizon_window_property *property;
+    struct horizon_input_shm *input;
+
+    *ptr = window->next;
+    horizon_server_attach_parent_thread_locked( window, 0 );
+    horizon_message_queue_drop( &horizon_posted_messages, window->tid, window->handle );
+    horizon_win_timers_drop( &horizon_timers, window->tid, window->handle );
+    if (horizon_clip_window_destroyed( &horizon_clipboard, window->handle )) horizon_server_clipboard_notify_locked();
+    if ((input = horizon_server_input_shared_locked( window->tid )) &&
+        (input->active == window->handle || input->focus == window->handle ||
+         input->capture == window->handle || input->menu_owner == window->handle ||
+         input->move_size == window->handle || input->caret == window->handle))
+    {
+        if (input->active == window->handle) input->active = 0;
+        if (input->focus == window->handle) input->focus = 0;
+        if (input->capture == window->handle) input->capture = 0;
+        if (input->menu_owner == window->handle) input->menu_owner = 0;
+        if (input->move_size == window->handle) input->move_size = 0;
+        if (input->caret == window->handle) horizon_server_set_caret_window_locked( input, 0, 0, 0 );
+        horizon_server_flush_input_locked( input );
+    }
+    horizon_server_free_user_handle_locked( window->handle, HORIZON_NTUSER_OBJ_WINDOW );
+    /* The class's win_extra may have changed since; the window has its own. */
+    horizon_server_free_shared_object_locked( window->locator, sizeof(struct horizon_window_shm) +
+        horizon_server_shared_object_locked( window->locator )->shm.window.extra_size );
+    while ((property = window->properties))
+    {
+        window->properties = property->next;
+        free( property );
+    }
+    free( window->text );
+    free( window->win_region );
+    free( window );
+}
+
+/* A thread that ends takes its windows along. It destroys them itself when it
+ * ends in the ordinary way; one that was terminated, or whose program ended,
+ * leaves them behind. */
+static void horizon_server_remove_thread_windows_locked( unsigned int tid )
+{
+    struct horizon_user_window **ptr = &horizon_windows;
+
+    while (*ptr)
+    {
+        if ((*ptr)->tid == tid) horizon_server_remove_window_locked( ptr );
+        else ptr = &(*ptr)->next;
+    }
+}
+
+/* What a child program that has ended leaves: windows, classes, and handles of
+ * menus, icons and the like. The next one may be at its address and use its
+ * names, and must not find window procedures that are gone. */
+static void horizon_server_remove_process_windows_locked( unsigned int pid )
+{
+    struct horizon_user_window **ptr = &horizon_windows;
+    struct horizon_user_class *class, *next;
+    struct horizon_user_entry *entry;
+    unsigned int index;
+
+    while (*ptr)
+    {
+        if ((*ptr)->pid == pid) horizon_server_remove_window_locked( ptr );
+        else ptr = &(*ptr)->next;
+    }
+    for (class = horizon_classes; class; class = next)
+    {
+        next = class->next;
+        if (class->pid == pid) horizon_server_remove_class_locked( class );
+    }
+    for (index = 0; index < horizon_user_handle_count; index++)
+    {
+        entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
+        if (!entry->type || entry->type == HORIZON_NTUSER_OBJ_HOOK || entry->pid != pid) continue;
+        horizon_server_free_user_handle_locked( (index << 1) + HORIZON_FIRST_USER_HANDLE +
+                                                ((unsigned int)entry->generation << 16), entry->type );
+    }
+}
+
 static int horizon_server_handle_destroy_window( struct horizon_server_connection *connection,
                                                  const unsigned char *message )
 {
     const struct horizon_destroy_window_request *request = (const void *)message;
     struct horizon_user_window **ptr;
-    struct horizon_input_shm *input;
     unsigned int status = HORIZON_STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     for (ptr = &horizon_windows; *ptr;)
     {
         struct horizon_user_window *window = *ptr;
-        struct horizon_window_property *property;
 
         if (request->handle ? window->handle != request->handle :
             window->pid != connection->pid || window->tid != connection->tid)
@@ -10288,32 +10442,7 @@ static int horizon_server_handle_destroy_window( struct horizon_server_connectio
             ptr = &window->next;
             continue;
         }
-        *ptr = window->next;
-        horizon_server_attach_parent_thread_locked( window, 0 );
-        horizon_message_queue_drop( &horizon_posted_messages, window->tid, window->handle );
-        horizon_win_timers_drop( &horizon_timers, window->tid, window->handle );
-        if (horizon_clip_window_destroyed( &horizon_clipboard, window->handle )) horizon_server_clipboard_notify_locked();
-        if ((input = horizon_server_input_shared_locked( window->tid )) &&
-            (input->active == window->handle || input->focus == window->handle ||
-             input->capture == window->handle || input->menu_owner == window->handle ||
-             input->move_size == window->handle || input->caret == window->handle))
-        {
-            if (input->active == window->handle) input->active = 0;
-            if (input->focus == window->handle) input->focus = 0;
-            if (input->capture == window->handle) input->capture = 0;
-            if (input->menu_owner == window->handle) input->menu_owner = 0;
-            if (input->move_size == window->handle) input->move_size = 0;
-            if (input->caret == window->handle) horizon_server_set_caret_window_locked( input, 0, 0, 0 );
-            horizon_server_flush_input_locked( input );
-        }
-        while ((property = window->properties))
-        {
-            window->properties = property->next;
-            free( property );
-        }
-        free( window->text );
-        free( window->win_region );
-        free( window );
+        horizon_server_remove_window_locked( ptr );
         status = HORIZON_STATUS_SUCCESS;
         if (request->handle) break;
     }
