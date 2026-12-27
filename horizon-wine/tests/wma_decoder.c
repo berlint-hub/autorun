@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* The WMA decoder (source/wma_unix.c) on a WAV file that holds WMA, which
+ * tests/check_wma_decoder.py writes and runs this on:
+ *   wma_decoder FILE OUTPUT BLOCKS-PUSHED-AT-ONCE OUTPUT-BUFFER BITS */
 #include <assert.h>
 #include <stdio.h>
 #include "../source/wma_unix.c"
@@ -54,7 +58,7 @@ int main(int argc, char **argv)
     struct wma_create_params create = {0};
     struct wma_buffer_params invalid = {0};
     FILE *file;
-    size_t length, pos, size, data_size = 0, total;
+    size_t length, pos, size, data_size = 0, total, damaged, block;
     assert(argc == 6);
     file = fopen(argv[1], "rb");
     assert(file);
@@ -101,10 +105,18 @@ int main(int argc, char **argv)
     fclose(file);
     assert(total && decoder_flush(&create.handle) == S_OK);
     assert(run(create.handle, data, data_size, input->nBlockAlign, 1, 65536, NULL) == total);
+    /* A block in the middle that cannot be decoded: what it held is lost, and
+     * what comes after it is there. run() stands for no error. */
+    assert(decoder_flush(&create.handle) == S_OK);
+    block = data_size / input->nBlockAlign / 2 * input->nBlockAlign;
+    memset(data + block, 0xff, input->nBlockAlign);
+    damaged = run(create.handle, data, data_size, input->nBlockAlign, atoi(argv[3]), atoi(argv[4]), NULL);
+    assert(damaged < total && damaged > total - total / 8);
     assert(decoder_destroy(&create.handle) == S_OK);
     output.nChannels = 0;
     assert(decoder_create(&create) == MF_E_INVALIDMEDIATYPE && !create.handle);
     free(bytes);
-    printf("WMA: decoded %zu bytes; fragmented output, backpressure, drain and replay passed\n", total);
+    printf("WMA: decoded %zu bytes, %zu with a damaged block; fragmented output, backpressure, drain and replay passed\n",
+            total, damaged);
     return 0;
 }

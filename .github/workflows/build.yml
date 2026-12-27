@@ -452,6 +452,12 @@ jobs:
           }
           cat "$RUNNER_TEMP/check_media_decoder.log"
 
+      - name: WMA through its decoder
+        # source/wma_unix.c, behind wmadmod: WMA 1 and 2 that FFmpeg wrote
+        # come out as FFmpeg decodes them, and a block that cannot be decoded
+        # costs what it held, not the rest of the sound.
+        run: python3 horizon-wine/tests/check_wma_decoder.py
+
       - name: The audio driver
         # check-audio.sh: the registry server's wire and the audout backend's
         # playback, mixing and formats. The COM headers it needs are made here
