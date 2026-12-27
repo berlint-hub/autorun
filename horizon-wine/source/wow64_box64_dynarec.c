@@ -741,8 +741,7 @@ static void release_quarantine_locked( unsigned long long now )
 {
     const struct code_quarantine_entry *oldest;
 
-    while ((oldest = code_quarantine_oldest( &quarantine )) &&
-           now - oldest->stamp >= wine_nx_box64_quarantine_ns)
+    while ((oldest = code_quarantine_due( &quarantine, now, wine_nx_box64_quarantine_ns )))
     {
         struct code_quarantine_entry entry = *oldest;
         struct nx_arena *arena = &arenas[entry.arena];
@@ -902,7 +901,7 @@ uintptr_t AllocDynarecMap( uintptr_t x64_addr, size_t size, int is_new )
     if (!offset && purge_needed( now ))
     {
         purge_locked( now );
-        release_quarantine_locked( now );
+        release_quarantine_locked( nx_now_ns() );
         offset = alloc_locked( size, &arena );
     }
     if (!offset)
@@ -1287,6 +1286,10 @@ static uintptr_t *jump_table_entry( uintptr_t addr, int create )
 int addJumpTableIfDefault64( void *addr, void *jmp )
 {
     uintptr_t *entry = jump_table_entry( (uintptr_t)addr, 1 );
+
+    /* Every address there was no memory for a table for has this one entry: a
+     * block in it would run in place of all their code. */
+    if (entry == &jmptbl_oom_entry) return 0;
     return native_lock_storeifref( entry, jmp, native_next ) == jmp;
 }
 
