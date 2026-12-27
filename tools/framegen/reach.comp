@@ -1,0 +1,22 @@
+/* Where all that lies on a place's way goes as far as itself, blur.comp need not ask it of each pixel: that is most of a
+ * picture, and half of its reads. Asked here once for sixteen of them, at the spots blur.comp looks at. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D streak;
+layout(binding = 8, rgba16f) uniform writeonly image2D result;
+PARAMS { vec2 size; vec2 px; };     /* its own, and one of the picture's pixels */
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    vec2 uv = (vec2(at) + 0.5) / size, v = texelFetch(streak, at, 0).rg; float far = length(v), least = 1.0;
+    if (far > 0.4)
+    {
+        float n = min(ceil(0.4 * far), 5.0); vec2 way = v / far, by = v / n * px;
+        for (float i = 0.75; i < n; i += 1.0)
+        {
+            float a = abs(dot(textureLod(streak, uv + i * by, 0.0).rg, way)), b = abs(dot(textureLod(streak, uv - i * by, 0.0).rg, way));
+            least = min(least, min(a, b) - i / n * far + 1.0);
+        }
+    }
+    imageStore(result, at, vec4(v, step(0.6, least), 0.0));
+}

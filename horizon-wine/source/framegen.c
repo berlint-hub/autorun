@@ -103,7 +103,7 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 enum
 {
     PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_CHESS,
-    PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_STREAK, PASS_BLUR, PASS_COPY, PASS_CHECK, PASSES
+    PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_STREAK, PASS_REACH, PASS_BLUR, PASS_COPY, PASS_CHECK, PASSES
 };
 
 /* The shaders, and how many rows each of their groups does (8 columns all;
@@ -113,7 +113,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
 {
     FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8), FG_PASS(patch, 4),
     FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(chess, 1), FG_PASS(judge, 4), FG_PASS(pace, 1), FG_PASS(dense, 4),
-    FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(streak, 8), FG_PASS(blur, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
+    FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(streak, 8), FG_PASS(reach, 8), FG_PASS(blur, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
 };
 
 #define FG_SAMPLED    8         /* bindings 0 to 7 of a pass's set are pictures it reads, */
@@ -126,7 +126,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
  * level a patch, a slope and a chess both ways, the judge, the pace, and a
  * field both ways. Chess goes in rounds, all with the one set. */
 #define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2)
-#define FG_JOB_SETS   6
+#define FG_JOB_SETS   7
 #define FG_ROUNDS(l)  ((l) == 1 ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
 #define FG_STAMPS     5         /* of the GPU's clock in the work for a frame, and for a picture */
 
@@ -355,7 +355,8 @@ struct wine_nx_framegen
     struct image grow[FG_LEVELS + 1][2][2];     /* as it was taken over, and as its neighbours have it */
     struct image motion, shares;    /* what choose.comp leaves to mix.comp */
     struct image made, between;     /* a frame made, before it is scaled; between the two scalers */
-    struct image streak, blurred;   /* motion blur: how far each place goes; and the picture, before it is scaled */
+    struct image streak, reach;     /* motion blur: how far each place goes; and whether all on its way does */
+    struct image blurred;           /* the picture with it, before it is scaled */
     VkImageView made_linear, blurred_linear;
 
     VkCommandPool work_pool, job_pool;
@@ -792,7 +793,8 @@ static VkResult make_images( struct wine_nx_framegen *fg )
         (res = own_make( fg, &fg->arena, &fg->marks[1], byte, w, h )) ||
         (res = own_make( fg, &fg->arena, &fg->motion, half, across, down )) ||
         (res = own_make( fg, &fg->arena, &fg->shares, byte, across, down )) ||
-        (res = own_make( fg, &fg->arena, &fg->streak, half, across, down )))
+        (res = own_make( fg, &fg->arena, &fg->streak, half, across, down )) ||
+        (res = own_make( fg, &fg->arena, &fg->reach, half, across, down )))
         return res;
     for (l = 1; l <= FG_LEVELS; l++)
         for (k = 0; k < 2; k++)
@@ -2075,6 +2077,7 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
           { open[0], open[1] }, { back[0] + 0.5f * open[0], back[1] + 0.5f * open[1] }, { width, height },
           (float)choice->t, (float)choice->t - 0.5f };
     struct { float size[2], share, most, made; } streak = { { across, down }, choice->smear, FG_SMEAR * width, choice->t > 0.0 };
+    struct { float size[2], px[2]; } reach = { { across, down }, { 1.0f / width, 1.0f / height } };
     struct { float px[2]; int32_t frame[2]; } blur = { { 1.0f / width, 1.0f / height }, { width, height } };
     struct { float size[2]; } copy = { { width, height } }, check = { { width / 8, height / 8 } };
     VkImageView plain = earlier->picture.view, light = earlier->linear;
@@ -2142,10 +2145,14 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
                               .width = across, .height = down, PUSH(streak) };
         run( fg, job->cmd, &job->sets[4], &pass );
         pass_barrier( fg, job->cmd );
-        pass = (struct pass){ .which = PASS_BLUR, .sampled = { plain, fg->streak.view },
+        pass = (struct pass){ .which = PASS_REACH, .stored = { fg->reach.view }, .sampled = { fg->streak.view },
+                              .width = across, .height = down, PUSH(reach) };
+        run( fg, job->cmd, &job->sets[5], &pass );
+        pass_barrier( fg, job->cmd );
+        pass = (struct pass){ .which = PASS_BLUR, .sampled = { plain, fg->reach.view },
                               .stored = { fg->same_size ? fg->screen_view[image] : fg->blurred.view },
                               .width = width, .height = height, PUSH(blur) };
-        run( fg, job->cmd, &job->sets[5], &pass );
+        run( fg, job->cmd, &job->sets[6], &pass );
         if (!fg->same_size) pass_barrier( fg, job->cmd );
         plain = fg->blurred.view;
         light = fg->blurred_linear;

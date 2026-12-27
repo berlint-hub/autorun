@@ -502,7 +502,7 @@ are in `tools/framegen`, compiled into `framegen_spv.h` by
 `tools/make_framegen_shaders.py`.
 
 Motion blur (`motion-blur=light` or `medium`, also in Carafe's menu while the
-game runs) is two passes more for each picture, after it is made and before it is
+game runs) is three passes more for each picture, after it is made and before it is
 scaled. `streak.comp` says how far each four by four pixels go while the picture
 is looked at, half a refresh of the screen or a whole one, whatever the game's
 rate, so that a made picture and one of the game's own are blurred alike: for a
@@ -511,12 +511,14 @@ better of the motions to its two neighbours, and to the one before alone while
 there is no next. What is marked as overlay has none, a mark or two alone do not
 count, and where no motion fits, that of what is round there is taken: a sharp
 spot would stand out. A twenty-fifth of the picture's width is the most.
-`blur.comp` is the mean of up to eleven reads along that way, in light rather
+`reach.comp` finds the places on whose whole way everything goes as far as they
+do, which are most of a picture: there `blur.comp` need not ask that of each
+pixel, which is half of its reads. It is the mean of up to eleven reads along that way, in light rather
 than in the values stored, and only of what goes as far itself, so that the
 overlay, a weapon and a car the camera follows keep their edges and leave nothing
 in what goes by behind them. Where nothing moves the picture is copied as it is.
 With motion blur on, the search goes on where the game reaches the screen's rate,
-else the picture's looks would change at each switch. Off, neither pass runs. The
+else the picture's looks would change at each switch. Off, none of them runs. The
 report's line about the GPU says what it takes.
 
 The shaders are written for the console's GPU. There a texture's value comes
