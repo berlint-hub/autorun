@@ -6108,6 +6108,8 @@ static unsigned int horizon_server_errno_status( int error )
         return HORIZON_STATUS_TOO_MANY_OPENED_FILES;
     case ENOMEM:
         return HORIZON_STATUS_NO_MEMORY;
+    case ENOSPC:
+        return HORIZON_STATUS_DISK_FULL;
     default:
         return HORIZON_STATUS_INVALID_PARAMETER;
     }

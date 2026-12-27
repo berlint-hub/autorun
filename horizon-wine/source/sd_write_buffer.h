@@ -75,6 +75,7 @@ struct sd_write_buffer
     int trunc_flight;
     void *parked;
     unsigned int round;
+    int error;               /* why the card refused bytes the program was told were written: for its next call */
     struct sd_write_buffer *next;
 };
 

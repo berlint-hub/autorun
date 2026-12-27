@@ -242,6 +242,13 @@ runtime; the full package now ships the Mesa 26 one.
   file makes the file grow with zeros. Mapping a file leaves the program's
   position in it alone, since `pread` reads the card through a copy of libnx's
   per-open data (`wine_nx_sd_read_open_file`).
+- **The card.** Small reads come from chunks kept in memory, and writes are held
+  back and sent together by a thread of the runtime
+  (`horizon-wine/source/sd_cache.c`). A write that is held is told as written, so
+  nothing is held any more once the card has less than 48 MB left: a write that
+  does not fit then fails as it does on Windows (disk full). Bytes the card
+  refuses later all the same are told by the program's next write, flush or
+  close of the file, and in the log.
 - **Launcher.** An SDL2 launcher with a Home and a Library view, per-game
   options, a controls editor, SteamGridDB artwork, and forwarder installation
   (`horizon-wine/source/launcher*.c`, `forwarder.c`). Add Game begins with an
