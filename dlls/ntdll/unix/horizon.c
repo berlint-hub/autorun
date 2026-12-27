@@ -3514,6 +3514,7 @@ struct horizon_server_object
     unsigned int file_access;
     unsigned int file_options;
     int file_delete;                /* FileDispositionInformation asked for deletion at last close */
+    int file_moving;                /* being renamed: file_fd is closed, and opened again after it */
     unsigned int file_sharing;      /* FILE_SHARE_* it was opened with, when file_shared */
     int file_shared;                /* opened by create_file, whose sharing mode is known */
     unsigned int handle_count;      /* handles that are this object's */
@@ -3523,6 +3524,7 @@ struct horizon_server_object
     int file_is_dir;
     int file_is_null;
     unsigned int pipe_flags;
+    /* A directory's listing, under horizon_server_files_mutex. */
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
     /* The listing so far, kept open between queries (Carafe's 0181): the next
@@ -3609,6 +3611,15 @@ extern int wine_nx_create_guest_winprocs( unsigned int pid ) __attribute__((weak
 extern void wine_nx_destroy_guest_winprocs( unsigned int pid ) __attribute__((weak));
 static struct horizon_server_object *horizon_server_processes;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* What the card has to do for the handle of a file takes it milliseconds: a
+ * new length, the next entries of a listing, a new name, a copy. Every wait,
+ * event and window call of the program needs horizon_server_objects_mutex and
+ * stood still for them: DiRT sets the length of a file every few seconds, and
+ * the frame it did that in was the slowest of them all. They are done with
+ * this lock instead, one after another, and a reference to the file's object
+ * (horizon_server_use_file), which keeps its descriptor, name and listing where
+ * they are. Taken before horizon_server_objects_mutex, never with it held. */
+static pthread_mutex_t horizon_server_files_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Pending selects and thread start gates sleep here, releasing the object lock;
  * each change that can signal an object wakes them. */
 static pthread_cond_t horizon_server_objects_cond = PTHREAD_COND_INITIALIZER;
@@ -5682,16 +5693,20 @@ static int horizon_server_handle_unlock_file( struct horizon_server_connection *
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
+/* No other handle of the file is refused anything for this object any more. */
+static void horizon_server_unlist_file_locked( struct horizon_server_object *object )
+{
+    if (object->type == HORIZON_SERVER_OBJECT_FILE) horizon_file_locks_release_locked( object );
+    if (!object->shared_file_pprev) return;
+    if ((*object->shared_file_pprev = object->shared_file_next))
+        object->shared_file_next->shared_file_pprev = object->shared_file_pprev;
+    object->shared_file_pprev = NULL;
+}
+
 static void horizon_server_free_object( struct horizon_server_object *object )
 {
     if (!object) return;
-    if (object->type == HORIZON_SERVER_OBJECT_FILE) horizon_file_locks_release_locked( object );
-    if (object->shared_file_pprev)
-    {
-        if ((*object->shared_file_pprev = object->shared_file_next))
-            object->shared_file_next->shared_file_pprev = object->shared_file_pprev;
-        object->shared_file_pprev = NULL;
-    }
+    horizon_server_unlist_file_locked( object );
     if (object->type == HORIZON_SERVER_OBJECT_TIMER) horizon_server_unlink_timer_locked( object );
     if (object->type == HORIZON_SERVER_OBJECT_DEVICE && carafeHidClose) carafeHidClose( object->device_file );
     if (object->type == HORIZON_SERVER_OBJECT_PROCESS && object->process.is_child)
@@ -5804,11 +5819,42 @@ static int horizon_server_object_has_handles_locked( const struct horizon_server
     return 0;
 }
 
-static unsigned int horizon_server_close_handle_entry_locked( struct horizon_server_handle_entry *entry )
+/* What the card has to do for a file or a mapping nothing refers to any more:
+ * its descriptor's close, which may send what was written, and the deletion
+ * DeleteFileW (it opens the file with DELETE_ON_CLOSE, then closes it) or a
+ * disposition asked for. */
+static unsigned int horizon_server_end_file( struct horizon_server_object *object )
 {
-    struct horizon_server_object *object = entry->object;
-    unsigned int handle = entry->handle;
     unsigned int status = HORIZON_STATUS_SUCCESS;
+    int ret, error;
+
+    /* Bytes the card refused after the program was told they were written
+     * (sd_cache.c) are told here at the latest. */
+    if (object->file_fd != -1 && close( object->file_fd ) == -1 && (object->file_access & 0x0006))
+        status = horizon_server_errno_status( errno );
+    object->file_fd = -1;
+    if (object->dir_stream) closedir( object->dir_stream );
+    object->dir_stream = NULL;
+    /* Horizon's filesystem cannot delete an open file: after its close. */
+    if (object->type == HORIZON_SERVER_OBJECT_FILE &&
+        ((object->file_options & 0x00001000u) || object->file_delete) && object->file_name)
+    {
+        ret = object->file_is_dir ? rmdir( object->file_name ) : unlink( object->file_name );
+        error = ret == -1 ? errno : 0;
+        status = error && error != ENOENT ? horizon_server_errno_status( error ) : HORIZON_STATUS_SUCCESS;
+        horizon_trace( "[HZFILE] delete result=%d errno=%d", ret, error );
+        horizon_trace( "[HZFILE] delete-on-close path=%s status=%08x", object->file_name, status );
+    }
+    return status;
+}
+
+/* Closes a handle. The file or mapping whose last one it was is the caller's
+ * to end: horizon_server_end_file, best without this lock, and then
+ * horizon_server_free_object. */
+static struct horizon_server_object *horizon_server_close_handle_entry_locked( struct horizon_server_handle_entry *entry )
+{
+    struct horizon_server_object *object = entry->object, *ended = NULL;
+    unsigned int handle = entry->handle;
 
     horizon_server_unlink_handle_locked( entry );
     if (object) horizon_sync_notify_object_locked( object, 0 );
@@ -5831,31 +5877,14 @@ static unsigned int horizon_server_close_handle_entry_locked( struct horizon_ser
         horizon_reg_handle_closed( &horizon_registry, object->reg_key, handle );
     if (object && object->refs && !--object->refs)
     {
-        /* DeleteFileW opens with DELETE_ON_CLOSE, then closes. Defer until
-         * the last duplicate handle releases this file object. */
-        if (object->type == HORIZON_SERVER_OBJECT_FILE &&
-            ((object->file_options & 0x00001000u) || object->file_delete) && object->file_name)
-        {
-            int ret, error;
-            /* Horizon's filesystem cannot delete an open file. Release
-             * this object's descriptor before removing its path. */
-            if (object->file_fd != -1)
-            {
-                ret = close( object->file_fd );
-                object->file_fd = -1;
-                if (ret == -1) status = horizon_server_errno_status( errno );
-            }
-            ret = object->file_is_dir ? rmdir( object->file_name ) : unlink( object->file_name );
-            error = ret == -1 ? errno : 0;
-            if (error && error != ENOENT) status = horizon_server_errno_status( error );
-            horizon_trace( "[HZFILE] delete result=%d errno=%d", ret, error );
-            horizon_trace( "[HZFILE] delete-on-close path=%s status=%08x",
-                           object->file_name, status );
-        }
-        horizon_server_free_object( object );
+        horizon_server_unlist_file_locked( object );
+        if (object->type == HORIZON_SERVER_OBJECT_FILE || object->type == HORIZON_SERVER_OBJECT_MAPPING)
+            ended = object;
+        else
+            horizon_server_free_object( object );
     }
     free( entry );
-    return status;
+    return ended;
 }
 
 /* A guest child process that ends closes every handle it still holds, as
@@ -5867,6 +5896,7 @@ static void horizon_server_close_all_handles_for_pid_locked( unsigned int pid )
     {
         struct horizon_server_handle_entry *entry;
         struct horizon_server_handle_entry *victim = NULL;
+        struct horizon_server_object *ended;
 
         for (entry = horizon_server_handles; entry; entry = entry->next)
         {
@@ -5877,22 +5907,95 @@ static void horizon_server_close_all_handles_for_pid_locked( unsigned int pid )
             }
         }
         if (!victim) break;
-        horizon_server_close_handle_entry_locked( victim );
+        if ((ended = horizon_server_close_handle_entry_locked( victim )))
+        {
+            horizon_server_end_file( ended );
+            horizon_server_free_object( ended );
+        }
     }
 }
 
 static unsigned int horizon_server_close_object_handle( unsigned int handle )
 {
     struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *ended = NULL;
     unsigned int status = HORIZON_STATUS_INVALID_HANDLE;
 
     if (!handle) return HORIZON_STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if ((entry = horizon_server_find_handle_locked( handle )))
-        status = horizon_server_close_handle_entry_locked( entry );
+    {
+        ended = horizon_server_close_handle_entry_locked( entry );
+        status = HORIZON_STATUS_SUCCESS;
+    }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (ended)
+    {
+        status = horizon_server_end_file( ended );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_free_object( ended );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
     return status;
+}
+
+/* The file object of a handle, with a reference and horizon_server_files_mutex
+ * taken, until horizon_server_done_with_file. NULL with the reason in *status
+ * when there is none; the lock is taken all the same. */
+static struct horizon_server_object *horizon_server_use_file( unsigned int handle, unsigned int *status )
+{
+    struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *object = NULL;
+
+    pthread_mutex_lock( &horizon_server_files_mutex );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!(entry = horizon_server_find_handle_locked( handle ))) *status = HORIZON_STATUS_INVALID_HANDLE;
+    else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE) *status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    else
+    {
+        object = entry->object;
+        object->refs++;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return object;
+}
+
+static void horizon_server_done_with_file( struct horizon_server_object *object )
+{
+    int ended = 0;
+
+    if (object)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        /* Another thread closed the last handle meanwhile. */
+        if ((ended = !--object->refs)) horizon_server_unlist_file_locked( object );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    if (ended)
+    {
+        horizon_server_end_file( object );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_free_object( object );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    pthread_mutex_unlock( &horizon_server_files_mutex );
+}
+
+/* The entry of a handle, once no other request is giving its file a new name:
+ * the file has no descriptor until that is done. */
+static struct horizon_server_handle_entry *horizon_server_find_file_handle_locked( unsigned int handle )
+{
+    struct horizon_server_handle_entry *entry;
+
+    while ((entry = horizon_server_find_handle_locked( handle )) && entry->object->file_moving)
+    {
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        pthread_mutex_lock( &horizon_server_files_mutex );
+        pthread_mutex_unlock( &horizon_server_files_mutex );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+    }
+    return entry;
 }
 
 /* Generic mapping and implied rights from server/process.c. */
@@ -14033,7 +14136,7 @@ static int horizon_open_file_copy( const char *path )
     struct stat st;
 
     if (!wine_nx_sd_copy_open_file) return -1;
-    /* Held until the copy is made: no handle is closed without it. */
+    /* Copied through a descriptor of its own, which keeps the file open. */
     pthread_mutex_lock( &horizon_server_objects_mutex );
     for (other = horizon_server_handles; other && writer_fd == -1; other = other->next)
     {
@@ -14042,8 +14145,9 @@ static int horizon_open_file_copy( const char *path )
         if (object->type == HORIZON_SERVER_OBJECT_FILE && !object->file_is_dir && object->file_fd != -1 &&
             (object->file_access & 0x0006) && (object->file_access & 0x0001) &&
             object->file_name && horizon_unix_path_equal( object->file_name, path ))
-            writer_fd = object->file_fd;
+            writer_fd = dup( object->file_fd );
     }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
     if (writer_fd != -1 && !fstat( writer_fd, &st ) && st.st_size <= HORIZON_FILE_COPY_MAX_SIZE &&
         (fd = horizon_memfile_create( (st.st_size / HORIZON_MEMFILE_PAGE_SIZE + 1) * HORIZON_MEMFILE_PAGE_SIZE, 0 )) != -1)
     {
@@ -14055,7 +14159,7 @@ static int horizon_open_file_copy( const char *path )
             fd = -1;
         }
     }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (writer_fd != -1) close( writer_fd );
     if (fd != -1 && __atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) <= 64)
     {
         snprintf( message, sizeof(message), "[FS] %s is open for writing; this handle reads a copy of %llu bytes",
@@ -14130,7 +14234,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
         for (object = horizon_server_shared_files; object; object = object->shared_file_next)
         {
             if (!object->handle_count || object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||
-                object->file_fd == -1 || !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
+                (object->file_fd == -1 && !object->file_moving) || !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
                 continue;
             existing_access |= object->file_access;
             existing_sharing &= object->file_sharing;
@@ -14239,19 +14343,16 @@ static int horizon_server_handle_set_fd_eof_info( struct horizon_server_connecti
                                                   const unsigned char *message )
 {
     const struct horizon_set_fd_eof_info_request *request = (const void *)message;
-    struct horizon_server_handle_entry *entry;
     unsigned int status = HORIZON_STATUS_SUCCESS;
+    struct horizon_server_object *object = horizon_server_use_file( request->handle, &status );
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    entry = horizon_server_find_handle_locked( request->handle );
-    if (!entry) status = HORIZON_STATUS_INVALID_HANDLE;
-    else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-    else if (entry->object->file_is_dir) status = HORIZON_STATUS_FILE_IS_A_DIRECTORY;
-    else if (entry->object->file_fd == -1) status = HORIZON_STATUS_INVALID_HANDLE;
+    if (!object) ;
+    else if (object->file_is_dir) status = HORIZON_STATUS_FILE_IS_A_DIRECTORY;
+    else if (object->file_fd == -1) status = HORIZON_STATUS_INVALID_HANDLE;
     else if (request->eof > 0x7fffffffffffffffull) status = HORIZON_STATUS_INVALID_PARAMETER;
-    else if (ftruncate( entry->object->file_fd, (off_t)request->eof ) == -1)
+    else if (ftruncate( object->file_fd, (off_t)request->eof ) == -1)
         status = horizon_server_errno_status( errno );
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_server_done_with_file( object );
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
@@ -14281,15 +14382,12 @@ static int horizon_server_handle_set_fd_disp_info( struct horizon_server_connect
                                                    const unsigned char *message )
 {
     const struct horizon_set_fd_disp_info_request *request = (const void *)message;
-    struct horizon_server_handle_entry *entry;
-    struct horizon_server_object *object = NULL;
     unsigned int status = HORIZON_STATUS_SUCCESS;
+    struct horizon_server_object *object = horizon_server_use_file( request->handle, &status );
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!(entry = horizon_server_find_handle_locked( request->handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
-    else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_name)
-        status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-    else if (!((object = entry->object)->file_access & 0x00010000u)) status = HORIZON_STATUS_ACCESS_DENIED;
+    if (!object) ;
+    else if (!object->file_name) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    else if (!(object->file_access & 0x00010000u)) status = HORIZON_STATUS_ACCESS_DENIED;
     else if ((request->flags & 0x00000001u) && object->file_is_dir)
     {
         switch (horizon_server_dir_is_empty( object->file_name ))
@@ -14298,8 +14396,13 @@ static int horizon_server_handle_set_fd_disp_info( struct horizon_server_connect
         case 0: status = HORIZON_STATUS_DIRECTORY_NOT_EMPTY; break;
         }
     }
-    if (!status) object->file_delete = horizon_disposition_update( &object->file_options, request->flags );
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (!status)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        object->file_delete = horizon_disposition_update( &object->file_options, request->flags );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    horizon_server_done_with_file( object );
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
@@ -14348,21 +14451,119 @@ static unsigned int horizon_server_rename_over( const char *path, const char *ta
     return status;
 }
 
-/* FileRenameInformation: MoveFileExW, and 7-Zip replacing an archive with its
- * temporary copy. The client resolved the target's unix name. Horizon cannot
+/* The rename of a file, with horizon_server_files_mutex held. Horizon cannot
  * rename an open file, so this handle's descriptor is released for the rename
- * and reopened under the new name; another open handle makes it fail. */
+ * and opened again after it, meanwhile file_moving says so; another open handle
+ * makes it fail. *target may be replaced by the whole name. */
+static unsigned int horizon_server_rename_file( struct horizon_server_object *object,
+                                                const struct horizon_set_fd_name_info_request *request,
+                                                char **target, enum horizon_rename_action *action )
+{
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+    int exists = 0, target_is_dir = 0, target_open = 0, fd;
+    struct horizon_server_handle_entry *entry;
+    char *joined, *name;
+    off_t position = 0;
+    struct stat st;
+
+    if (!object->file_name) return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    /* A name relative to a root directory handle. */
+    if (request->rootdir && !strchr( *target, ':' ))
+    {
+        if (!(entry = horizon_server_find_handle_locked( request->rootdir )) ||
+            entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_is_dir ||
+            !entry->object->file_name)
+            status = HORIZON_STATUS_INVALID_HANDLE;
+        else if (!(joined = horizon_dir_entry_path( entry->object->file_name, *target )))
+            status = HORIZON_STATUS_NO_MEMORY;
+        else
+        {
+            free( *target );
+            *target = joined;
+        }
+    }
+    for (entry = horizon_server_handles; entry && !status; entry = entry->next)
+    {
+        const struct horizon_server_object *other = entry->object;
+
+        if (other == object || other->type != HORIZON_SERVER_OBJECT_FILE ||
+            !other->file_name || other->file_fd == -1)
+            continue;
+        if (horizon_unix_path_equal( other->file_name, object->file_name ))
+            status = HORIZON_STATUS_SHARING_VIOLATION;
+        else if (horizon_unix_path_equal( other->file_name, *target ))
+            target_open = 1;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (status) return status;
+
+    if (!stat( *target, &st ))
+    {
+        exists = 1;
+        target_is_dir = S_ISDIR( st.st_mode );
+    }
+    else if (errno == EIO) exists = target_open = 1; /* open for writing somewhere */
+    if ((status = horizon_rename_check( exists, horizon_unix_path_equal( object->file_name, *target ),
+                                        target_is_dir, target_open, request->flags, action )))
+        return status;
+    if (*action == HORIZON_RENAME_NOTHING) return HORIZON_STATUS_SUCCESS;
+    if (!(name = strdup( *target ))) return HORIZON_STATUS_NO_MEMORY;
+
+    if ((fd = object->file_fd) != -1) position = lseek( fd, 0, SEEK_CUR );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (fd != -1)
+    {
+        /* The client may hold this very descriptor for any handle of the
+         * object (get_handle_fd lends it): it forgets it first, and asks
+         * for the reopened one next time. */
+        for (entry = horizon_server_handles; entry; entry = entry->next)
+            if (entry->owner_pid == horizon_server_root_pid && entry->object == object)
+                horizon_client_forget_fd( entry->handle );
+        object->file_moving = 1;
+        object->file_fd = -1;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+
+    /* A file the card refused the end of does not take the place of a whole one. */
+    if (fd != -1 && close( fd ) == -1 && (object->file_access & 0x0006))
+        status = horizon_server_errno_status( errno );
+    else if (*action == HORIZON_RENAME_REPLACE) status = horizon_server_rename_over( object->file_name, *target );
+    else if (rename( object->file_name, *target ) == -1) status = horizon_server_rename_errno_status( errno );
+    if (fd != -1)
+    {
+        /* The same access without creation flags, at the same position. */
+        fd = open( status ? object->file_name : name, horizon_file_access_mode( object->file_access ) );
+        if (fd != -1 && position > 0) lseek( fd, position, SEEK_SET );
+    }
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!status)
+    {
+        char *old = object->file_name;
+
+        object->file_name = name;
+        name = old;
+    }
+    object->file_fd = fd;
+    object->file_moving = 0;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    free( name );
+    return status;
+}
+
+/* FileRenameInformation: MoveFileExW, and 7-Zip replacing an archive with its
+ * temporary copy. The client resolved the target's unix name. */
 static int horizon_server_handle_set_fd_name_info( struct horizon_server_connection *connection,
                                                    const unsigned char *message,
                                                    const unsigned char *data, unsigned int data_size )
 {
     const struct horizon_set_fd_name_info_request *request = (const void *)message;
     enum horizon_rename_action action = HORIZON_RENAME_MOVE;
-    struct horizon_server_handle_entry *entry;
-    struct horizon_server_object *object = NULL;
+    struct horizon_server_object *object;
     unsigned int status = HORIZON_STATUS_SUCCESS, name_size = 0;
-    char *target = NULL, *joined, *new_name;
-    struct stat st;
+    char *target = NULL;
 
     if (request->namelen > data_size) status = HORIZON_STATUS_INVALID_PARAMETER;
     else if (!(name_size = data_size - request->namelen)) status = HORIZON_STATUS_OBJECT_PATH_SYNTAX_BAD;
@@ -14372,93 +14573,10 @@ static int horizon_server_handle_set_fd_name_info( struct horizon_server_connect
     {
         memcpy( target, data + request->namelen, name_size );
         target[name_size] = 0;
+        if ((object = horizon_server_use_file( request->handle, &status )))
+            status = horizon_server_rename_file( object, request, &target, &action );
+        horizon_server_done_with_file( object );
     }
-
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!status)
-    {
-        if (!(entry = horizon_server_find_handle_locked( request->handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
-        else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_name)
-            status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-        else object = entry->object;
-    }
-    /* A name relative to a root directory handle. */
-    if (!status && request->rootdir && !strchr( target, ':' ))
-    {
-        if (!(entry = horizon_server_find_handle_locked( request->rootdir )) ||
-            entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_is_dir ||
-            !entry->object->file_name)
-            status = HORIZON_STATUS_INVALID_HANDLE;
-        else if (!(joined = horizon_dir_entry_path( entry->object->file_name, target )))
-            status = HORIZON_STATUS_NO_MEMORY;
-        else
-        {
-            free( target );
-            target = joined;
-        }
-    }
-    if (!status)
-    {
-        int exists = 0, target_is_dir = 0, target_open = 0;
-
-        for (entry = horizon_server_handles; entry && !status; entry = entry->next)
-        {
-            const struct horizon_server_object *other = entry->object;
-
-            if (other == object || other->type != HORIZON_SERVER_OBJECT_FILE ||
-                !other->file_name || other->file_fd == -1)
-                continue;
-            if (horizon_unix_path_equal( other->file_name, object->file_name ))
-                status = HORIZON_STATUS_SHARING_VIOLATION;
-            else if (horizon_unix_path_equal( other->file_name, target ))
-                target_open = 1;
-        }
-        if (!status)
-        {
-            if (!stat( target, &st ))
-            {
-                exists = 1;
-                target_is_dir = S_ISDIR( st.st_mode );
-            }
-            else if (errno == EIO) exists = target_open = 1; /* open for writing somewhere */
-            status = horizon_rename_check( exists, horizon_unix_path_equal( object->file_name, target ),
-                                           target_is_dir, target_open, request->flags, &action );
-        }
-    }
-    if (!status && action != HORIZON_RENAME_NOTHING)
-    {
-        off_t position = 0;
-        int reopen = object->file_fd != -1;
-
-        if (reopen)
-        {
-            position = lseek( object->file_fd, 0, SEEK_CUR );
-            /* The client may hold this very descriptor for any handle of the
-             * object (get_handle_fd lends it): it forgets it first, and asks
-             * for the reopened one next time. */
-            for (entry = horizon_server_handles; entry; entry = entry->next)
-                if (entry->owner_pid == horizon_server_root_pid && entry->object == object)
-                    horizon_client_forget_fd( entry->handle );
-            close( object->file_fd );
-            object->file_fd = -1;
-        }
-        if (action == HORIZON_RENAME_REPLACE) status = horizon_server_rename_over( object->file_name, target );
-        else if (rename( object->file_name, target ) == -1) status = horizon_server_rename_errno_status( errno );
-        if (status) ;
-        else if (!(new_name = strdup( target ))) status = HORIZON_STATUS_NO_MEMORY;
-        else
-        {
-            free( object->file_name );
-            object->file_name = new_name;
-        }
-        if (reopen)
-        {
-            /* The same access without creation flags, at the same position. */
-            object->file_fd = open( object->file_name, horizon_file_access_mode( object->file_access ) );
-            if (object->file_fd != -1 && position > 0) lseek( object->file_fd, position, SEEK_SET );
-        }
-    }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZFILE] rename handle=%08x target=%s flags=%x action=%d status=%08x\n",
                    request->handle, target ? target : "<none>", request->flags, (int)action, status );
     free( target );
@@ -14504,7 +14622,7 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
 
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
-    entry = horizon_server_find_handle_locked( request->handle );
+    entry = horizon_server_find_file_handle_locked( request->handle );
     if (!entry) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
     else if ((entry->object->type != HORIZON_SERVER_OBJECT_FILE &&
               entry->object->type != HORIZON_SERVER_OBJECT_MAPPING &&
@@ -14616,8 +14734,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
 {
     const struct horizon_query_directory_file_request *request = (const void *)message;
     struct horizon_query_directory_file_reply reply;
-    struct horizon_server_handle_entry *entry;
-    struct horizon_server_object *object = NULL;
+    struct horizon_server_object *object;
     struct horizon_directory_file_entry dir_entry;
     unsigned int entry_size = 0, name_len = 0;
     unsigned char *out = NULL;
@@ -14626,7 +14743,8 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     char trace_mask[128] = "<all>";
     unsigned int trace_index = 0;
     WCHAR *new_mask = NULL;
-    int mask_changed = 0;
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+    int mask_changed = 0, listed;
     int ret;
 
     memset( &reply, 0, sizeof(reply) );
@@ -14640,18 +14758,14 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         else mask_changed = 1;
     }
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!reply.header.error)
+    if ((object = horizon_server_use_file( request->handle, &status )))
     {
-        entry = horizon_server_find_handle_locked( request->handle );
-        if (!entry) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
-        else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_is_dir)
-            reply.header.error = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-        else if (!entry->object->file_name) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
-        else object = entry->object;
+        if (!object->file_is_dir) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+        else if (!object->file_name) status = HORIZON_STATUS_INVALID_HANDLE;
     }
+    if (!reply.header.error) reply.header.error = status;
 
-    if (!reply.header.error)
+    if ((listed = !reply.header.error))
     {
         if (request->restart_scan)
         {
@@ -14765,7 +14879,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         break;
     }
 
-    if (object)
+    if (listed)
     {
         object->dir_queried = 1;
         trace_index = object->dir_enum_index;
@@ -14778,7 +14892,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
             trace_mask[bytes] = 0;
         }
     }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_server_done_with_file( object );
     horizon_trace( "[HZDIR] query handle=%08x restart=%u mask=%s name=%s idx=%u err=%08x\n",
                    request->handle, request->restart_scan, trace_mask, trace_name,
                    trace_index, reply.header.error );
@@ -18401,19 +18515,24 @@ void horizon_echo_std_write( HANDLE handle, const void *data, size_t size )
 int horizon_stat_open_file( const char *path, struct stat *st )
 {
     struct horizon_server_handle_entry *entry;
-    int saved_errno = errno, ret = -1;
+    int saved_errno = errno, ret = -1, fd = -1;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    for (entry = horizon_server_handles; entry && ret; entry = entry->next)
+    for (entry = horizon_server_handles; entry && fd == -1; entry = entry->next)
     {
         const struct horizon_server_object *object = entry->object;
 
         if (object->type != HORIZON_SERVER_OBJECT_FILE || object->file_is_dir ||
             object->file_fd == -1 || !object->file_name)
             continue;
-        if (horizon_unix_path_equal( object->file_name, path )) ret = fstat( object->file_fd, st );
+        if (horizon_unix_path_equal( object->file_name, path )) fd = dup( object->file_fd );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (fd != -1)
+    {
+        ret = fstat( fd, st );
+        close( fd );
+    }
     if (ret) errno = saved_errno;
     return ret;
 }
@@ -18630,7 +18749,7 @@ static int horizon_server_handle_create_mapping( struct horizon_server_connectio
     else
     {
         pthread_mutex_lock( &horizon_server_objects_mutex );
-        file_entry = horizon_server_find_handle_locked( request->file_handle );
+        file_entry = horizon_server_find_file_handle_locked( request->file_handle );
         if (!file_entry) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
         else if (file_entry->object->type != HORIZON_SERVER_OBJECT_FILE || file_entry->object->file_fd == -1)
             reply.header.error = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
@@ -18871,14 +18990,9 @@ static void horizon_server_remove_image_view_locked( unsigned int pid, unsigned 
 static int horizon_server_same_image_file_locked( const struct horizon_server_object *first,
                                                   const struct horizon_server_object *second )
 {
-    struct stat first_stat, second_stat;
-
     if (first == second) return 1;
     if (first->file_fd == -1 || second->file_fd == -1) return 0;
-    if (!fstat( first->file_fd, &first_stat ) && !fstat( second->file_fd, &second_stat ) &&
-        first_stat.st_ino && first_stat.st_dev == second_stat.st_dev &&
-        first_stat.st_ino == second_stat.st_ino)
-        return 1;
+    /* By name: files on the card have no numbers (st_ino is 0), and no second name. */
     return first->file_name && second->file_name &&
            horizon_unix_path_equal( first->file_name, second->file_name );
 }

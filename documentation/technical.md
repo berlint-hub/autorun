@@ -249,6 +249,10 @@ runtime; the full package now ships the Mesa 26 one.
   does not fit then fails as it does on Windows (disk full). Bytes the card
   refuses later all the same are told by the program's next write, flush or
   close of the file, and in the log.
+  The in-process server asks the card nothing while it holds the lock of its
+  objects (`horizon_server_objects_mutex`), which every wait, event and window
+  call takes: files have a lock of their own (`horizon_server_use_file`), and
+  `check_server_card_lock.py` looks for calls made otherwise.
 - **Launcher.** An SDL2 launcher with a Home and a Library view, per-game
   options, a controls editor, SteamGridDB artwork, and forwarder installation
   (`horizon-wine/source/launcher*.c`, `forwarder.c`). Add Game begins with an

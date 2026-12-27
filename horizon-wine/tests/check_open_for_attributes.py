@@ -77,7 +77,7 @@ enum { HORIZON_SERVER_OBJECT_FILE = 1, HORIZON_SERVER_OBJECT_MAPPING, HORIZON_SE
        HORIZON_SERVER_OBJECT_NAMED_PIPE, HORIZON_SERVER_OBJECT_DEVICE };
 struct horizon_server_object
 {
-    int type, file_fd, file_is_dir, file_is_null, file_shared;
+    int type, file_fd, file_is_dir, file_is_null, file_shared, file_moving;
     unsigned int file_access, file_options, file_sharing, handle_count;
     char *file_name;
     struct horizon_server_object *shared_file_next, **shared_file_pprev;
@@ -86,6 +86,7 @@ struct horizon_server_handle_entry { unsigned int handle; struct horizon_server_
 struct horizon_server_connection { int reply_fd; };
 
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t horizon_server_files_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct horizon_server_handle_entry *horizon_server_handles;
 static struct horizon_server_object *horizon_server_shared_files;
 static struct horizon_server_handle_entry table[32];
@@ -173,13 +174,29 @@ static int card_open( const char *path, int flags, int mode )
     return fd;
 }
 static int card_stat( const char *path, struct stat *st ) { return refused( path ) ? -1 : (stat)( path, st ); }
+/* The size comes from the card, not with the lock every wait and window call needs. */
+static int card_fstat( int fd, struct stat *st )
+{
+    assert( !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return (fstat)( fd, st );
+}
 #define open(path, flags, mode) card_open( path, flags, mode )
+#define fstat(fd, st) card_fstat( fd, st )
 
 @BODY@
 
 #undef open
+#undef fstat
 
 static struct horizon_server_connection connection;
+static unsigned int descriptors( void )
+{
+    unsigned int fd, open_ones = 0;
+
+    for (fd = 0; fd < 256; fd++) open_ones += fcntl( fd, F_GETFD ) != -1;
+    return open_ones;
+}
 
 /* The status, and the handle in *handle. */
 static unsigned int create( const char *path, unsigned int access, unsigned int sharing, int disposition, unsigned int *handle )
@@ -204,7 +221,7 @@ static unsigned int get_fd( unsigned int handle )
 
 int main( int argc, char **argv )
 {
-    unsigned int writer, info;
+    unsigned int writer, info, before;
     char file[200], other[200];
     struct stat st;
     int fd;
@@ -234,7 +251,11 @@ int main( int argc, char **argv )
     assert( get_fd( info ) == HORIZON_STATUS_BAD_DEVICE_TYPE && lent == 1 );
     /* ...and that is the size the writer has made of it. */
     memset( &st, 0, sizeof(st) );
+    before = descriptors();
     assert( !horizon_stat_open_file( file, &st ) && st.st_size == 7 && S_ISREG( st.st_mode ) );
+    errno = EIO;
+    assert( horizon_stat_open_file( "/nobody writes this", &st ) == -1 && errno == EIO );
+    assert( descriptors() == before );
     /* Setting them, and opening or creating it, are the same. */
     assert( !create( file, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, 0, FILE_OPEN_IF, NULL ) );
     /* The writer still writes. */
@@ -255,6 +276,21 @@ int main( int argc, char **argv )
     horizon_server_find_handle_locked( writer )->object->file_sharing = 7;
     assert( create( file, GENERIC_READ, 7, FILE_OPEN, NULL ) == HORIZON_STATUS_SHARING_VIOLATION && copies == 1 );
 
+    /* While another thread gives it a new name it has no descriptor, and its
+     * sharing holds all the same: the card is not even asked. */
+    {
+        struct horizon_server_object *object = horizon_server_find_handle_locked( writer )->object;
+
+        object->file_sharing = 0;
+        object->file_moving = 1;
+        object->file_fd = -1;
+        writing[0] = 0;
+        assert( create( file, GENERIC_READ, 7, FILE_OPEN, NULL ) == HORIZON_STATUS_SHARING_VIOLATION && copies == 1 );
+        object->file_moving = 0;
+        assert( !create( file, GENERIC_READ, 7, FILE_OPEN, NULL ) );
+        object->file_fd = fd;
+    }
+
     /* Written by something the server has no handle of: refused as before. */
     snprintf( writing, sizeof(writing), "%s", other );
     horizon_server_handles = NULL;
@@ -271,6 +307,7 @@ int main( int argc, char **argv )
 '''
 
 body = function(horizon, 'static unsigned int horizon_server_file_open_flags(') + \
+    function(horizon, 'static struct horizon_server_handle_entry *horizon_server_find_file_handle_locked(') + \
     function(horizon, 'int horizon_stat_open_file(') + \
     function(horizon, 'static int horizon_server_handle_create_file(') + \
     function(horizon, 'static int horizon_server_handle_get_handle_fd(')

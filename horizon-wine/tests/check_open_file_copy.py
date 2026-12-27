@@ -50,7 +50,23 @@ static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct horizon_server_handle_entry *horizon_server_handles;
 static struct horizon_memfile memfile;
 static long long card_size;
-static int creates, open_copies, copies, fail_create, fail_copy, traces;
+static int creates, open_copies, copies, fail_create, fail_copy, traces, own_descriptors;
+
+/* A descriptor of its own keeps the file open while it is copied, and the lock
+ * every wait, event and window call of the program needs is free meanwhile. */
+#define WRITER 5
+#define OWN 105
+static void card_request( void )
+{
+    assert( !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+static int test_dup( int fd )
+{
+    assert( fd == WRITER && pthread_mutex_trylock( &horizon_server_objects_mutex ) );
+    own_descriptors++;
+    return OWN;
+}
 
 static int horizon_unix_path_equal( const char *a, const char *b ) { return !strcasecmp( a, b ); }
 static void wine_nx_runtime_trace( const char *msg ) { assert( strstr( msg, "open for writing" ) ); traces++; }
@@ -65,17 +81,32 @@ static int horizon_memfile_create( unsigned long long size, int reserve )
     return 70;
 }
 static struct horizon_memfile *horizon_memfile_from_fd( int fd ) { assert( fd == 70 ); return &memfile; }
-static int test_close( int fd ) { assert( fd == 70 ); open_copies--; return 0; }
-static int test_fstat( int fd, struct stat *st ) { assert( fd == 5 ); memset( st, 0, sizeof(*st) ); st->st_size = card_size; return 0; }
+static int test_close( int fd )
+{
+    card_request();
+    assert( fd == 70 || fd == OWN );
+    if (fd == 70) open_copies--;
+    else own_descriptors--;
+    return 0;
+}
+static int test_fstat( int fd, struct stat *st )
+{
+    card_request();
+    assert( fd == OWN );
+    memset( st, 0, sizeof(*st) );
+    st->st_size = card_size;
+    return 0;
+}
 int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size )
 {
-    /* The file must not be closed meanwhile: the server's lock is held. */
-    assert( fd == 5 && size == (size_t)card_size && pthread_mutex_trylock( &horizon_server_objects_mutex ) );
+    card_request();
+    assert( fd == OWN && own_descriptors == 1 && size == (size_t)card_size );
     copies++;
     if (fail_copy) return 0;
     memset( buf, 'x', size );
     return 1;
 }
+#define dup test_dup
 #define close test_close
 #define fstat test_fstat
 
@@ -93,7 +124,7 @@ static int reader( struct horizon_server_object object )
     fd = horizon_open_file_copy( "sdmc:/SAVE.bin" );
     assert( !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
-    assert( open_copies == (fd != -1) && traces == (fd != -1) );
+    assert( open_copies == (fd != -1) && traces == (fd != -1) && !own_descriptors );
     if (fd != -1) open_copies--;
     return fd;
 }
@@ -136,7 +167,8 @@ int main( void )
     assert( reader( FILE_HANDLE( 5, 0x0003, name ) ) == -1 && copies == 1 );
 
     free( memfile.data );
-    printf( "a reader gets a copy of a file open to read and write, and of no other; failures leave nothing open\n" );
+    printf( "a reader gets a copy of a file open to read and write, and of no other, made without the lock of all objects; "
+            "failures leave nothing open\n" );
     return 0;
 }
 '''

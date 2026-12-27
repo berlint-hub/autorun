@@ -21,7 +21,8 @@ def function(signature):
 
 allocate = function('static struct horizon_server_object *horizon_server_alloc_thread_locked(')
 allocate_queue = function('static struct horizon_msgq *horizon_server_queue_locked(')
-release = function('static void horizon_server_free_object(')
+release = function('static void horizon_server_unlist_file_locked(') + '\n' + \
+    function('static void horizon_server_free_object(')
 fixture = r'''
 #include <assert.h>
 #include <errno.h>

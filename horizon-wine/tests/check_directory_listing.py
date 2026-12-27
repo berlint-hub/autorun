@@ -8,7 +8,9 @@ files read n*n/2 of them. What a program sees must not change: ".", ".." and
 every file once, in one pass; an entry that did not fit the reply comes again;
 the end is STATUS_NO_MORE_FILES (STATUS_NO_SUCH_FILE when nothing at all came);
 restart_scan starts over; and a macOS resource fork (._NAME) whose file is
-there is kept out."""
+there is kept out. The card is read without the lock every wait, event and
+window call of the program needs, and a handle closed meanwhile by another
+thread takes the directory with it only once the query is done."""
 from pathlib import Path
 import re
 import subprocess
@@ -56,6 +58,7 @@ enum { HORIZON_SERVER_OBJECT_OTHER, HORIZON_SERVER_OBJECT_FILE };
 struct horizon_server_object
 {
     int type;
+    unsigned int refs;
     int file_is_dir;
     char *file_name;
     unsigned int dir_enum_index;
@@ -69,14 +72,22 @@ struct horizon_server_object
 struct horizon_server_handle_entry { struct horizon_server_object *object; };
 struct horizon_server_connection { int reply_fd; };
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t horizon_server_files_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct horizon_server_object object;
 static struct horizon_server_handle_entry entry = { &object };
 static unsigned int opens, reported_forks;
 static unsigned int last_error, last_total;
 static char last_name[256];
 
+static int closed, unlisted, ended, freed;
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
-{ return handle == 1 ? &entry : NULL; }
+{ return handle == 1 && !closed ? &entry : NULL; }
+static void horizon_server_unlist_file_locked( struct horizon_server_object *file )
+{ assert( file == &object && !file->refs ); unlisted++; }
+static unsigned int horizon_server_end_file( struct horizon_server_object *file )
+{ assert( file == &object && unlisted == 1 ); ended++; return 0; }
+static void horizon_server_free_object( struct horizon_server_object *file )
+{ assert( file == &object && ended == 1 ); freed++; }
 static unsigned int horizon_server_errno_status( int error ) { return 0xc0010000u | error; }
 static void wine_nx_runtime_trace( const char *line ) { (void)line; }
 /* ASCII is enough for the names this makes. */
@@ -120,8 +131,27 @@ static int horizon_server_write_reply( int fd, const void *reply, unsigned int s
     }
     return 0;
 }
-#define opendir( name ) (opens++, opendir( name ))
-''' + function(access, 'static inline unsigned int horizon_dir_scan_end_status') + \
+/* Asked of the card with the lock of the files, not that of all objects. */
+static int close_meanwhile;
+static void card_request( void )
+{
+    assert( pthread_mutex_trylock( &horizon_server_files_mutex ) == EBUSY );
+    assert( !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
+    if (close_meanwhile)
+    {
+        /* Another thread closes the only handle. */
+        close_meanwhile = 0;
+        closed = 1;
+        assert( --object.refs == 1 );
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+#define opendir( name ) (card_request(), opens++, opendir( name ))
+#define readdir( dir ) (card_request(), readdir( dir ))
+#define closedir( dir ) (card_request(), closedir( dir ))
+''' + function(horizon, 'static struct horizon_server_object *horizon_server_use_file') + \
+    function(horizon, 'static void horizon_server_done_with_file') + \
+    function(access, 'static inline unsigned int horizon_dir_scan_end_status') + \
     function(access, 'static inline char *horizon_dir_entry_path') + \
     function(horizon, 'static unsigned int horizon_server_utf16_name_len') + \
     function(horizon, 'static void horizon_server_write_utf16_name') + \
@@ -130,6 +160,7 @@ static int horizon_server_write_reply( int fd, const void *reply, unsigned int s
     function(horizon, 'static void horizon_report_resource_fork').replace(
         'if (reported) return;', 'reported_forks++; if (reported) return;') + \
     function(horizon, 'static int horizon_server_handle_query_directory_file') + r'''
+#undef closedir
 #define FILES 300
 static unsigned int query( int restart, unsigned int reply_size, const char *mask )
 {
@@ -160,6 +191,7 @@ int main( int argc, char **argv )
     assert( (f = fopen( path, "w" )) );
     fclose( f );
     object.type = HORIZON_SERVER_OBJECT_FILE;
+    object.refs = 1;
     object.file_is_dir = 1;
     object.file_name = argv[1];
 
@@ -195,9 +227,26 @@ int main( int argc, char **argv )
     assert( query( 1, 512, "file01?.dat" ) == HORIZON_STATUS_SUCCESS && !strncmp( last_name, "file01", 6 ) );
     for (got = 1; !query( 0, 512, NULL ); got++) assert( !strncmp( last_name, "file01", 6 ) );
     assert( got == 10 && opens == opens_before + 1 );
+    assert( object.refs == 1 && !ended );
+
+    /* What is no directory, or no file at all, is told so; nothing stays locked. */
+    object.file_is_dir = 0;
+    assert( query( 0, 512, NULL ) == HORIZON_STATUS_OBJECT_TYPE_MISMATCH );
+    object.file_is_dir = 1;
+    object.type = HORIZON_SERVER_OBJECT_OTHER;
+    assert( query( 0, 512, NULL ) == HORIZON_STATUS_OBJECT_TYPE_MISMATCH );
+    object.type = HORIZON_SERVER_OBJECT_FILE;
+
+    /* Closed by another thread in the middle of a query: the query still gets
+     * its answer, and the directory goes with its end. */
+    close_meanwhile = 1;
+    assert( query( 1, 512, "file02?.dat" ) == HORIZON_STATUS_SUCCESS && !strncmp( last_name, "file02", 6 ) );
+    assert( ended == 1 && freed == 1 && !object.refs );
+    assert( query( 0, 512, NULL ) == HORIZON_STATUS_INVALID_HANDLE && ended == 1 );
+    assert( !pthread_mutex_trylock( &horizon_server_files_mutex ) && !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
     if (object.dir_stream) closedir( object.dir_stream );
     free( object.dir_mask );
-    printf( "%u files once each in one pass over one open directory; a held entry, the end, a restart and a mask\n",
+    printf( "%u files once each in one pass over one open directory; a held entry, the end, a restart, a mask and a handle closed meanwhile\n",
             FILES );
     return 0;
 }
