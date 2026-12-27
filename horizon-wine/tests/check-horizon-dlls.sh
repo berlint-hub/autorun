@@ -2,7 +2,8 @@
 # The launcher's DLL manager (source/horizon_dlls.c) against the DLL repository
 # checkout in horizon-dlls/, with a folder standing in for GitHub: a card
 # brought up from nothing, stopped and resumed, damaged and verified, updated
-# when the repository changes and drops files, and refusing a bad download.
+# when the repository changes and drops files, and refusing a bad download; and
+# the connections the console downloads over.
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 horizon_wine="$root/horizon-wine"
@@ -18,6 +19,15 @@ clang -std=gnu11 -Wall -Wextra -Werror -Wno-deprecated-declarations -O1 -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer -I "$horizon_wine/source" \
     -I/opt/homebrew/include "$horizon_wine/tests/horizon_dlls.c" "$horizon_wine/source/horizon_dlls.c" -L/opt/homebrew/lib -lzstd -lz $crypto \
     -o "$build/horizon_dlls"
+
+# The connections themselves (source/horizon_dlls_curl.c), with a libcurl made
+# in the test: only its headers are needed.
+clang -std=gnu11 -Wall -Wextra -Werror -Wno-deprecated-declarations -DCURL_DISABLE_TYPECHECK -O1 -g \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I "$horizon_wine/source" \
+    -I/opt/homebrew/include "$horizon_wine/tests/horizon_dlls_curl.c" "$horizon_wine/source/horizon_dlls_curl.c" \
+    "$horizon_wine/source/horizon_dlls.c" -L/opt/homebrew/lib -lzstd -lz $crypto -o "$build/horizon_dlls_curl"
+mkdir "$build/curl-card"
+"$build/horizon_dlls_curl" "$build/curl-card"
 
 # Three states of the repository: a part of it (1), then with d3d9.dll changed
 # and dsound.dll and xinput1_3.dll gone (2), then naming a hash quartz.dll does

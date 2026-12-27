@@ -872,7 +872,9 @@ static enum horizon_dlls_result download_file( const char *root, const struct ho
         free( d.out );
         if (result != HORIZON_DLLS_NETWORK) break;
     }
-    if (result == HORIZON_DLLS_OK && d.failed) result = d.failed;
+    /* What this found wrong with the bytes, which the transport knows only as
+     * a download that was not taken. */
+    if (d.failed && result != HORIZON_DLLS_CANCELLED) result = d.failed;
     if (result == HORIZON_DLLS_OK && d.packed)
     {
         hash_end( &d.packed_hash, hash );

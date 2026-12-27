@@ -30,6 +30,9 @@ struct launcher_dlls
     int after_update;
     struct horizon_dlls_plan plan;
     enum horizon_dlls_result result;
+    /* What ready() said, for the screens: -1 until one asks, and again after
+     * every job. */
+    int shown_ready;
     /* What the worker is doing, under the mutex. */
     char what[160];
     unsigned long long current, total;
@@ -107,6 +110,15 @@ static int ready( struct launcher_dlls *d, char *why, size_t size )
 
     return horizon_dlls_ready( d->root, horizon_dll_runtime_features, FEATURE_COUNT,
                                why ? why : ignored, why ? size : sizeof(ignored) );
+}
+
+/* The same for a screen, which asks every time it is drawn: the card's
+ * manifest is some 2 MB to read and take apart, a tenth of a second on the
+ * console, and only a download changes what it says. */
+static int shows_ready( struct launcher_dlls *d )
+{
+    if (d->shown_ready < 0) d->shown_ready = ready( d, NULL, 0 );
+    return d->shown_ready;
 }
 
 static void set_what( struct launcher_dlls *d, const char *what )
@@ -268,6 +280,7 @@ static int finish( struct launcher_dlls *d )
     SDL_WaitThread( d->thread, NULL );
     d->thread = NULL;
     d->job = JOB_NONE;
+    d->shown_ready = -1;
     return 1;
 }
 
@@ -299,7 +312,7 @@ void launcher_dlls_tick( struct launcher_dlls *d )
     }
     if (!d->notify || d->ui->modal_depth) return;
     d->notify = 0;
-    if (!ready( d, NULL, 0 ))
+    if (!shows_ready( d ))
         ui_notice( d->ui, "Windows DLLs needed: Settings > System > Windows DLLs" );
     else if (d->planned && d->have_remote && d->plan.pending)
         ui_notice( d->ui, "Windows DLL updates available" );
@@ -316,6 +329,7 @@ struct launcher_dlls *launcher_dlls_create( struct ui *ui, const char *root )
     /* No slash at the end: paths are joined with one. */
     while (strlen( d->root ) > 1 && d->root[strlen( d->root ) - 1] == '/') d->root[strlen( d->root ) - 1] = 0;
     d->notify = 1;
+    d->shown_ready = -1;
     d->fork = read_source( d->root );
     start( d, JOB_CHECK );
     return d;
@@ -570,7 +584,7 @@ void launcher_dlls_open( struct launcher_dlls *d )
 
 int launcher_dlls_is_ready( struct launcher_dlls *d )
 {
-    return !d || ready( d, NULL, 0 );
+    return !d || shows_ready( d );
 }
 
 /* The check and a plan, waiting for the one running in the background. */
@@ -622,7 +636,7 @@ const char *launcher_dlls_describe( struct launcher_dlls *d, char *buffer, size_
     if (d->thread) return "Checking the DLL repository...";
     if (!d->have_remote || !d->planned)
     {
-        snprintf( buffer, size, "%s%s", ready( d, NULL, 0 ) ? "The card has the Windows DLLs. " : "",
+        snprintf( buffer, size, "%s%s", shows_ready( d ) ? "The card has the Windows DLLs. " : "",
                   horizon_dlls_error( d->result ) );
         return buffer;
     }
@@ -638,7 +652,7 @@ const char *launcher_dlls_status( struct launcher_dlls *d, char *buffer, size_t 
     *tone = UI_VALUE_NORMAL;
     if (!d) return "Unavailable";
     if (d->thread) return "Checking...";
-    if (!ready( d, NULL, 0 )) { *tone = UI_VALUE_DANGER; return "Not installed"; }
+    if (!shows_ready( d )) { *tone = UI_VALUE_DANGER; return "Not installed"; }
     if (!d->have_remote || !d->planned) return "Installed";
     if (d->plan.pending)
     {
