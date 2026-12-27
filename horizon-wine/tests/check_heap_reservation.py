@@ -158,6 +158,9 @@ static void free_view( struct file_view *view ) { free( view ); }
 static struct range_entry horizon_low_regions[2];
 static unsigned int current_view_guest_ctx_id;
 static void horizon_cover_low_region( void *base, size_t size );
+/* The GPU has none of this memory (check_held_ranges.py). */
+static int horizon_range_lent( const void *base, size_t size ) { return 0; }
+static void horizon_hold_range( void *base, size_t size ) { assert( 0 ); }
 static int force_exec_prot, use_kernel_writewatch;
 static unsigned int get_horizon_page_vprot( unsigned int vprot ) { return vprot; }
 static int get_unix_prot( BYTE vprot )

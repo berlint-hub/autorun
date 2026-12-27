@@ -59,6 +59,7 @@ extern void horizon_log_low_address_space( void );
  * reservation no free range below 4 GB can hold (horizon_heap_blocks.h). From
  * then on mmap, mprotect and munmap work on it as on any other. */
 extern void *horizon_reserve_from_heap( size_t size, size_t align );
+extern int horizon_range_lent( const void *start, size_t size );
 extern BOOL horizon_get_stack_region( void **start, void **limit );
 extern BOOL horizon_is_native_stack_range( const void *address, size_t size );
 /* Around re-protecting every view: the server's session views stay writable. */

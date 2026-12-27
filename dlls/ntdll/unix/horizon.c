@@ -25599,6 +25599,23 @@ int horizon_munmap( void *start, size_t size )
     return ret;
 }
 
+/* Whether the kernel would refuse to unmap any of these pages for now: they are
+ * lent to a device, the GPU, or through IPC (result 0xd401). */
+int horizon_range_lent( const void *start, size_t size )
+{
+    u64 at = (u64)(uintptr_t)start, end = at + size;
+    MemoryInfo info;
+    u32 page_info;
+
+    while (at < end && R_SUCCEEDED( svcQueryMemory( &info, &page_info, at ) ))
+    {
+        if (info.type != MemType_Unmapped && (info.attr & (MemAttr_IsIpcMapped | MemAttr_IsDeviceMapped))) return 1;
+        if (info.addr + info.size <= at) break;
+        at = info.addr + info.size;
+    }
+    return 0;
+}
+
 int horizon_mprotect( void *start, size_t size, int prot )
 {
     int ret;

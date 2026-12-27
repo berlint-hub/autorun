@@ -2366,6 +2366,19 @@ static const struct range_entry *horizon_low_region( const void *base, size_t si
             return &horizon_low_regions[i];
     return NULL;
 }
+
+/* Memory the program gave back while the GPU still has it: a driver lets go of
+ * what a program lent it (GL_AMD_pinned_memory) once the work that uses it is
+ * done, and the kernel unmaps none of it before (result 0xd401). The range
+ * stays under a view of this kind meanwhile, as nothing can be mapped there:
+ * given out again, it failed every allocation placed on it, with gigabytes
+ * free. horizon_free_held_ranges tries again. */
+#define HORIZON_HELD_VIEW (VPROT_SYSTEM | SEC_RESERVE)
+
+static struct { char *base; size_t size; } horizon_held_ranges[64];
+static unsigned int horizon_held_range_count;
+
+static void horizon_hold_range( void *base, size_t size );
 #endif
 
 
@@ -2380,6 +2393,9 @@ static void delete_view( struct file_view *view ) /* [in] View */
     void *base = view->base;
     size_t size = view->size;
     BOOL cover = !(view->protect & VPROT_SYSTEM) && horizon_low_region( base, size );
+    BOOL lent = !(view->protect & VPROT_SYSTEM) && !cover && horizon_range_lent( base, size );
+
+    if (!lent)
 #endif
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     set_page_vprot( view->base, view->size, 0 );
@@ -2388,6 +2404,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
     free_view( view );
 #ifdef __SWITCH__
     if (cover) horizon_cover_low_region( base, size );
+    if (lent) horizon_hold_range( base, size );
 #endif
 }
 
@@ -3218,6 +3235,80 @@ static void horizon_cover_low_region( void *base, size_t size )
 
 
 /***********************************************************************
+ *           horizon_hold_range
+ *
+ * Keep a range the GPU still has from being given out, until
+ * horizon_free_held_ranges unmaps it. virtual_mutex must be held by caller.
+ */
+static void horizon_hold_range( void *base, size_t size )
+{
+    extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+    static unsigned int reported;
+    struct file_view *view;
+    char msg[160];
+
+    if (create_view( &view, base, size, HORIZON_HELD_VIEW ))
+    {
+        ERR( "could not keep Wine out of %p-%p\n", base, (char *)base + size );
+        return;
+    }
+    view->guest_ctx_id = 0;  /* outlives the child process that freed it */
+    /* Past the list's end it is never given out again. */
+    if (horizon_held_range_count < ARRAY_SIZE(horizon_held_ranges))
+    {
+        horizon_held_ranges[horizon_held_range_count].base = base;
+        horizon_held_ranges[horizon_held_range_count++].size = size;
+    }
+    if (reported++ < 8 && &wine_nx_runtime_trace)
+    {
+        snprintf( msg, sizeof(msg), "[HMAP] %p+%lx was freed while the GPU still has it; kept apart until it lets go "
+                  "(%u such ranges)", base, (unsigned long)size, horizon_held_range_count );
+        wine_nx_runtime_trace( msg );
+    }
+}
+
+
+/***********************************************************************
+ *           horizon_free_held_ranges
+ *
+ * Unmap what the GPU has let go of since the program freed it. Asks at most
+ * every 20 ms unless told to. TRUE when the program got a range back.
+ * virtual_mutex must be held by caller.
+ */
+static BOOL horizon_free_held_ranges( BOOL now )
+{
+    static unsigned long long asked;
+    unsigned long long time;
+    struct file_view *view;
+    BOOL ret = FALSE;
+    unsigned int i;
+
+    if (!horizon_held_range_count) return FALSE;
+    time = horizon_interrupt_time();
+    if (!now && time - asked < 200000) return FALSE;
+    asked = time;
+    for (i = 0; i < horizon_held_range_count;)
+    {
+        char *base = horizon_held_ranges[i].base;
+        size_t size = horizon_held_ranges[i].size;
+
+        if (horizon_range_lent( base, size ))
+        {
+            i++;
+            continue;
+        }
+        horizon_held_ranges[i] = horizon_held_ranges[--horizon_held_range_count];
+        if (!(view = find_view( base, size )) || view->base != base || view->size != size ||
+            view->protect != HORIZON_HELD_VIEW) continue;
+        unmap_area( base, size );
+        delete_view( view );
+        ret = TRUE;
+    }
+    return ret;
+}
+
+
+/***********************************************************************
  *           horizon_map_view_from_heap
  *
  * A view in the runtime's heap, for a reservation no free range is large
@@ -3348,6 +3439,13 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
     {
         set_page_vprot( base, size, 0 );
         if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( base, size );
+#ifdef __SWITCH__
+        if (!horizon_low_region( base, size ) && horizon_range_lent( base, size ))
+        {
+            horizon_hold_range( base, size );
+            return status;
+        }
+#endif
         if (host_base < host_end) unmap_area( host_base, host_end - host_base );
 #ifdef __SWITCH__
         if (horizon_low_region( base, size )) horizon_cover_low_region( base, size );
@@ -7199,6 +7297,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     /* Reserve the memory */
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+#ifdef __SWITCH__
+    horizon_free_held_ranges( FALSE );
+#endif
 
     if ((type & MEM_RESERVE) || !base)
     {
@@ -7214,6 +7315,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
                                     align ? align - 1 : granularity_mask );
 #ifdef __SWITCH__
+            /* Room the program freed may only have waited for the GPU. */
+            if ((status == STATUS_NO_MEMORY || status == STATUS_CONFLICTING_ADDRESSES) && !is_dos_memory &&
+                horizon_free_held_ranges( TRUE ))
+                status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
+                                   align ? align - 1 : granularity_mask );
             if (status == STATUS_NO_MEMORY && !base && !is_dos_memory)
                 status = horizon_map_view_from_heap( &view, size, type, vprot, limit_low, limit_high,
                                                      align ? align - 1 : granularity_mask );
@@ -7601,6 +7707,9 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         status = STATUS_INVALID_PARAMETER;
     }
     else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
+#ifdef __SWITCH__
+    else if (view->protect == HORIZON_HELD_VIEW) status = STATUS_MEMORY_NOT_ALLOCATED;  /* freed already */
+#endif
     else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
     else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))

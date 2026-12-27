@@ -1970,7 +1970,11 @@ static struct buffer *create_buffer_storage( TEB *teb, GLenum target, GLuint nam
 
     if (!vk_device && ctx->extensions[GL_AMD_pinned_memory])
     {
-        if (!buffer_vm_alloc( teb, buffer, size )) return NULL;
+        if (!buffer_vm_alloc( teb, buffer, size ))
+        {
+            free( buffer );
+            return NULL;
+        }
         if (data) memcpy( buffer->vm_ptr, data, size );
         buffer->pinned = TRUE;
 
@@ -2225,12 +2229,17 @@ void wow64_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *names, PFN_glDele
         pthread_mutex_lock( &wgl_lock );
         for (i = 0; i < n; i++) tmp[i] = names[i] ? set_buffer_storage( names[i], NULL ) : NULL;
         pthread_mutex_unlock( &wgl_lock );
+    }
 
+    /* The driver first: until it has let go of pinned pages, they cannot be
+     * unmapped on Horizon (ntdll's horizon_hold_range waits for it). */
+    p_glDeleteBuffers( n, names );
+
+    if (tmp)
+    {
         for (i = 0; i < n; i++) if (tmp[i]) free_buffer( funcs, tmp[i] );
         free( tmp );
     }
-
-    p_glDeleteBuffers( n, names );
 }
 
 void wow64_glBufferStorage( TEB *teb, GLenum target, GLsizeiptr size, const void *data,
