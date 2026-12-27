@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The small tests of parts that build anywhere: the card's caches, heaps, pipes,
-# names, swap, Box64's bridge, the pad and what recognises a game. Each is one C
-# program over the runtime's own source. Four are built and run at a time.
+# names, swap, Box64's bridge, the pad (as XInput and as a HID device) and what
+# recognises a game. Each is one C program over the runtime's own source. Four are
+# built and run at a time.
 #
 #   check-host-units.sh [build folder]
 set -eu
@@ -33,7 +34,9 @@ export -f run_one
 cd "$horizon_wine"
 wine="-DWINE_UNIX_LIB -D__WINESRC__ -I ../include -I ../include/wine"
 printf '%s\n' \
-    backing_heap box64_code_arena box64_options fallout_startup ff7remake gears_startup \
+    backing_heap box64_code_arena box64_options \
+    "carafe_hid $wine -include source/carafe_hid_kernel.h -I ../dlls/winebus.sys -I tests/xinput-shims source/carafe_hid.c ../dlls/winebus.sys/hid.c ../dlls/hidparse.sys/main.c" \
+    fallout_startup ff7remake gears_startup \
     ground_zeroes_startup gtaiv_startup horizon_file_view horizon_object_dirs horizon_pipe_messages horizon_registry \
     "horizon_virtmem -I tests/horizon_virtmem" launcher_pe registry_paths sd_read_cache sd_stat_cache \
     sd_write_buffer std_stream_lines "swap_file source/swap_file.c source/swap_pager.c source/swap_store.c" \

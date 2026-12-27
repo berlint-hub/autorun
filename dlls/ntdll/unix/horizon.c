@@ -20930,6 +20930,22 @@ int horizon_server_sync_call( unsigned int tid, const void *message, const void 
     return 1;
 }
 
+/* What came with a request there is no memory to take: read all the same, or
+ * the next request would be read from the middle of it. */
+static int horizon_server_skip_data( int fd, size_t size )
+{
+    unsigned char skipped[256];
+
+    while (size)
+    {
+        size_t part = min( size, sizeof(skipped) );
+
+        if (horizon_read_exact( fd, skipped, part ) <= 0) return 0;
+        size -= part;
+    }
+    return 1;
+}
+
 static int horizon_server_serve_one( struct horizon_server_connection *connection, void *diag_slot,
                                      unsigned int *served )
 {
@@ -20960,6 +20976,7 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
         {
             if (!(request_data = malloc( header->request_size )))
             {
+                if (!horizon_server_skip_data( connection->request_fd, header->request_size )) return 0;
                 if (connection->reply_fd != -1)
                     status = horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_NO_MEMORY );
                 return !status;
@@ -21974,14 +21991,20 @@ static BOOL horizon_redirect_user_shared_data( ThreadExceptionDump *ctx )
  * handler asks, svcQueryMemory says it is plain accessible heap again.
  *
  * Resume the instruction once the kernel agrees the page is back. An address
- * that keeps faulting is not a window closing, and still parks the thread.
+ * that keeps faulting is not a window closing, and still parks the thread:
+ * keeps, without a pause. A page the program writes all the time can meet the
+ * window hundreds of times in an evening, and is no broken one for that.
  */
+#define HORIZON_TRANSIENT_FAULTS    256
+#define HORIZON_TRANSIENT_FAULTS_NS 100000000ull  /* between two that are the same trouble */
+
 static BOOL horizon_transient_page_fault( ThreadExceptionDump *ctx, BOOL *gpu )
 {
-    static u64 last_address;
+    static u64 last_address, last_tick;
     static unsigned int repeats;
     unsigned int exception_class = ctx->esr >> 26, fault_status = ctx->esr & 0x3f, i;
     u32 needed = (ctx->esr & 0x40) ? (Perm_R | Perm_W) : Perm_R;
+    u64 tick, last;
     MemoryInfo info;
     u32 page_info;
 
@@ -21990,9 +22013,12 @@ static BOOL horizon_transient_page_fault( ThreadExceptionDump *ctx, BOOL *gpu )
     if ((fault_status & ~3u) != 0x04) return FALSE;  /* translation fault, any level */
     if (ctx->esr & (1u << 10)) return FALSE;         /* FnV: FAR means nothing */
 
-    if (__atomic_exchange_n( &last_address, ctx->far.x, __ATOMIC_RELAXED ) == ctx->far.x)
+    tick = armGetSystemTick();
+    last = __atomic_exchange_n( &last_tick, tick, __ATOMIC_RELAXED );
+    if (__atomic_exchange_n( &last_address, ctx->far.x, __ATOMIC_RELAXED ) == ctx->far.x &&
+        armTicksToNs( tick - last ) < HORIZON_TRANSIENT_FAULTS_NS)
     {
-        if (__atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > 256) return FALSE;
+        if (__atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > HORIZON_TRANSIENT_FAULTS) return FALSE;
     }
     else __atomic_store_n( &repeats, 0, __ATOMIC_RELAXED );
 

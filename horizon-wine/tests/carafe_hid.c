@@ -64,6 +64,12 @@ unsigned int wine_nx_registry_set( int hive, const unsigned short *path, unsigne
     return 0;
 }
 
+unsigned char __cdecl __wine_dbg_get_channel_flags( struct __wine_debug_channel *channel )
+{
+    (void)channel;
+    return 0;
+}
+
 int __cdecl __wine_dbg_header( enum __wine_debug_class cls, struct __wine_debug_channel *channel,
                                const char *function )
 {
