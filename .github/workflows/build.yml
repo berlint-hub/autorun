@@ -240,6 +240,16 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_postfx.c -lEGL -lm -o "$RUNNER_TEMP/gl_postfx"
           "$RUNNER_TEMP/gl_postfx"
 
+      - name: The window compositor's end
+        # Its thread ends with the program wherever it stands: one that waits
+        # for a screen it could not take back kept its stack, and the console
+        # went to the HOME menu instead of the launcher.
+        run: |
+          cd horizon-wine
+          cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -I source tests/compositor_quit.c \
+            source/compositor.c source/compositor_gl.c -lpthread -o "$RUNNER_TEMP/compositor_quit"
+          "$RUNNER_TEMP/compositor_quit"
+
       - name: OpenGL's own frame generation
         # A frame made between two of a program's from the motion between them
         # (source/gl_framegen.h), for when its frames cannot go the way below:

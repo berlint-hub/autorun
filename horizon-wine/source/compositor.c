@@ -426,9 +426,10 @@ static void *presenter_thread( void *arg )
             attach_failed = !!ret;
             if (ret)
             {
-                /* Try again on the next change. */
+                /* Try again on the next change. A program that is closing makes
+                 * none: only its wait for this thread to end. */
                 comp.frame = 0;
-                while (!comp.frame && !comp.suspend) pthread_cond_wait( &comp.wake, &comp.lock );
+                while (!comp.frame && !comp.suspend && !comp.quit) pthread_cond_wait( &comp.wake, &comp.lock );
                 continue;
             }
             attached = 1;
