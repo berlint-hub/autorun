@@ -6,7 +6,8 @@
  * cache held up to 256 KB (sd_cache.c), its queue the shaders compiled
  * last (mesa_cache_queue.c), the pipeline recorder up to a second of
  * records (nx_pipeline_record.c), every file's writes up to 200 ms, the
- * registry up to a second. The next run compiled those shaders again.
+ * registry up to a second, and what the program wrote to a file it has mapped
+ * for good. The next run compiled those shaders again.
  *
  * An application that locks its exit (ISelfController LockExit) is sent
  * AppletMessage_ExitRequest instead, and the system waits for it to unlock
@@ -19,7 +20,8 @@
  * So while a program runs a thread of this file waits for the applet's
  * messages, which nothing else reads then (the launcher's loops have ended,
  * the program's are Windows'). On the exit request a second thread writes
- * out, in this order: the recorder's pipelines, Mesa's queue (until shortly
+ * out, in this order: the program's views of files (horizon_file_view.h), the
+ * recorder's pipelines, Mesa's queue (until shortly
  * before the budget ends), the registry, and every held write, the shader
  * files before their index (sd_cache_send_locked). The first thread only
  * watches the clock: whatever the writing hangs on -- a lock a crashed thread
@@ -62,6 +64,8 @@
 /* Left of the budget for the card after Mesa's queue. */
 #define HOME_FLUSH_CARD_RESERVE_MS 700
 #endif
+/* For the lock of the program's memory, which a thread of it may hold. */
+#define HOME_FLUSH_VIEWS_WAIT_MS 300
 #ifndef HOME_FLUSH_TAIL_MS
 /* The [HOME] line and the log after it. */
 #define HOME_FLUSH_TAIL_MS 500
@@ -89,6 +93,7 @@
 extern void wine_nx_pipeline_record_flush( void ) __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms ) __attribute__((weak));
 extern int horizon_registry_flush( void ) __attribute__((weak));
+extern int horizon_write_back_views( unsigned int wait_ms ) __attribute__((weak));
 extern void wine_nx_sd_cache_flush( void ) __attribute__((weak));
 extern void wine_nx_thread_name_self( const char *name ) __attribute__((weak));
 
@@ -281,7 +286,7 @@ static struct
     unsigned long long deadline;
     const char *step;
     /* The last job's times, ms; Mesa's shaders left in its queue. */
-    unsigned int pipe_ms, mesa_ms, mesa_left, registry_ms, card_ms;
+    unsigned int views_ms, pipe_ms, mesa_ms, mesa_left, registry_ms, card_ms;
     unsigned int messages;
 } hf;
 
@@ -316,9 +321,13 @@ static void hf_run_job( int job )
 {
     unsigned long long start;
 
-    hf.pipe_ms = hf.mesa_ms = hf.mesa_left = hf.registry_ms = hf.card_ms = 0;
+    hf.views_ms = hf.pipe_ms = hf.mesa_ms = hf.mesa_left = hf.registry_ms = hf.card_ms = 0;
     if (job != HF_JOB_TAIL)
     {
+        hf_step( "mapped files" );
+        start = hf_now_ms();
+        if (&horizon_write_back_views) horizon_write_back_views( HOME_FLUSH_VIEWS_WAIT_MS );
+        hf.views_ms = hf_since( start );
         hf_step( "pipelines" );
         start = hf_now_ms();
         if (&wine_nx_pipeline_record_flush) wine_nx_pipeline_record_flush();
@@ -425,9 +434,9 @@ static void hf_exit_requested( void )
         done = hf_job_wait( hf.budget_ms - left );
     if (done)
     {
-        hf_log( "[HOME] written out in %u ms: pipelines %u ms, Mesa's queue %u ms (%u shader(s) left), registry "
-                "%u ms, card %u ms", hf_since( start ), hf.pipe_ms, hf.mesa_ms, hf.mesa_left, hf.registry_ms,
-                hf.card_ms );
+        hf_log( "[HOME] written out in %u ms: mapped files %u ms, pipelines %u ms, Mesa's queue %u ms (%u shader(s) "
+                "left), registry %u ms, card %u ms", hf_since( start ), hf.views_ms, hf.pipe_ms, hf.mesa_ms,
+                hf.mesa_left, hf.registry_ms, hf.card_ms );
         if (hf_post( HF_JOB_TAIL )) hf_job_wait( HOME_FLUSH_TAIL_MS );
     }
     else

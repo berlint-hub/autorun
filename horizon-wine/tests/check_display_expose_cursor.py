@@ -72,6 +72,7 @@ fixture = r'''
 #define HORIZON_SET_CURSOR_POS    0x04u
 #define HORIZON_SET_CURSOR_CLIP   0x08u
 #define HORIZON_SET_CURSOR_NOCLIP 0x10u
+''' + ''.join(re.findall(r'^#define HORIZON_LINK_\w+ .*\n', horizon, re.M)) + r'''
 
 struct horizon_server_request_header { int req; unsigned int request_size, reply_size; };
 struct horizon_server_reply_header { unsigned int error, reply_size; };

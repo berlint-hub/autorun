@@ -291,6 +291,11 @@ BOOL simulate_writecopy __attribute__((weak)) = FALSE;
  * Ordinary read/write on a shared descriptor still require caller coordination. */
 static pthread_mutex_t positioned_io_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* A file on the card is read without either (sd_cache.c): -2 for any other. */
+extern ssize_t wine_nx_sd_read_open_file( int fd, void *buf, size_t size, long long offset ) __attribute__((weak));
+
+/* Fewer bytes than asked for is the end of the file: when the device fails on
+ * the way there, so does the read. */
 ssize_t pread( int fd, void *buffer, size_t size, off_t offset ) __attribute__((weak));
 ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
 {
@@ -298,6 +303,9 @@ ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
     off_t saved;
     int saved_errno;
 
+    if (&wine_nx_sd_read_open_file &&
+        (total = wine_nx_sd_read_open_file( fd, buffer, size, offset )) != -2) return total;
+    total = 0;
     pthread_mutex_lock( &positioned_io_mutex );
     saved = lseek( fd, 0, SEEK_CUR );
     if (saved == (off_t)-1 || lseek( fd, offset, SEEK_SET ) == (off_t)-1)
@@ -318,7 +326,7 @@ ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
         }
         if (!ret) break;
         if (errno == EINTR) continue;
-        total = total ? total : -1;
+        total = -1;
         break;
     }
 

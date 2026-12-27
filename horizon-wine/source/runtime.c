@@ -6308,7 +6308,12 @@ static int return_to_launcher( void )
     stop_log_flusher();
     {
         extern int horizon_registry_flush( void );
+        /* What the program wrote to views of files it left mapped (dlls/ntdll/
+         * unix/horizon.c), here while the drives and its memory are still there. */
+        extern int horizon_write_back_views( unsigned int wait_ms ) __attribute__((weak));
+        int views = &horizon_write_back_views ? horizon_write_back_views( 1000 ) : 0;
 
+        if (views) log_line( "[QUIT] views of files the program could write, left mapped: %d", views );
         horizon_registry_flush();
     }
     wine_nx_sd_cache_flush();

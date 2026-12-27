@@ -33,6 +33,8 @@ static unsigned char data[15 * 1024 * 1024 + 17];
 static size_t data_size;
 static unsigned int card_reads, card_writes, card_opens, card_closes, card_fstats, card_truncates;
 static int fail_open, fail_open_kept, fail_truncate, fail_write, card_missing, card_dir, fail_stat, fail_fstat;
+static int fail_read;       /* the request with this number from now fails, from 1 */
+static size_t card_most;    /* the most one request brings, 0 for all of it */
 static unsigned int card_stats;
 static void (*during_write)(void), (*during_stat)(void), (*during_read)(void);
 struct test_file { off_t pos; int flags; };
@@ -93,8 +95,10 @@ static ssize_t card_read( struct _reent *r, void *fd, char *buf, size_t len )
         run();
     }
     if ((file->flags & O_ACCMODE) == O_WRONLY) { r->_errno = EBADF; return -1; }
+    if (fail_read && !--fail_read) { r->_errno = EIO; return -1; }
     if ((size_t)file->pos >= data_size) return 0;
     if (len > data_size - file->pos) len = data_size - file->pos;
+    if (card_most && len > card_most) len = card_most;
     memcpy( buf, data + file->pos, len );
     file->pos += len;
     return len;
@@ -232,7 +236,8 @@ static void reset(void)
     card_truncates = wine_nx_sd_closes_parked = wine_nx_sd_parked_taken = wine_nx_sd_truncs_later = 0;
     wine_nx_sd_writes_behind = 0;
     sd_cache_noted = 0;
-    fail_truncate = fail_write = card_missing = card_dir = fail_stat = fail_fstat = 0;
+    fail_truncate = fail_write = card_missing = card_dir = fail_stat = fail_fstat = fail_read = 0;
+    card_most = 0;
     card_stats = wine_nx_sd_stat_refills = wine_nx_sd_stats = wine_nx_sd_stat_hits = 0;
     during_stat = NULL;
     for (i = 0; i < SD_PARKED_MAX; i++)
@@ -418,6 +423,98 @@ static void test_copy_open_file(void)
     assert( !sd_cache_close( &test_reent, &writer ) );
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/save.bin", O_WRONLY, 0 ) );
     assert( !wine_nx_sd_copy_open_file( 5, copy, 4 ) );
+}
+
+static void read_past_during_read(void)
+{
+    char byte[3];
+
+    assert( sd_cache_read_file( &test_reent, &writer, byte, 3 ) == 3 );
+}
+
+/* pread() has the bytes at the offset, held back or not, and the program's own
+ * reads and writes go on where they were, one under way in the middle too. */
+static void test_read_open_file(void)
+{
+    static char buf[SD_CACHE_CHUNK * 3], same[sizeof(buf)];
+    const size_t whole = data_size;
+    unsigned int i, seed = 11, reads;
+    ssize_t got, want;
+    long long at;
+    size_t size;
+
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/data.bin", O_RDWR, 0 ) );
+    assert( sd_cache_seek( &test_reent, &writer, 77, SEEK_SET ) == 77 );
+    /* Small ones share the chunks that the program's own reads fill. */
+    assert( wine_nx_sd_read_open_file( 5, buf, 10, 1000 ) == 10 && !memcmp( buf, data + 1000, 10 ) );
+    assert( card_reads == 1 && !wine_nx_sd_hits );
+    assert( wine_nx_sd_read_open_file( 5, buf, 4000, 5000 ) == 4000 && !memcmp( buf, data + 5000, 4000 ) );
+    assert( sd_cache_read_file( &test_reent, &writer, buf, 5 ) == 5 && !memcmp( buf, data + 77, 5 ) );
+    assert( card_reads == 1 && wine_nx_sd_hits == 2 );
+    /* A large one goes to the card once, at the end of the file too. */
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 3 ) == sizeof(buf) && !memcmp( buf, data + 3, sizeof(buf) ) );
+    assert( card_reads == 2 );
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), whole - 70000 ) == 70000 );
+    assert( !memcmp( buf, data + whole - 70000, 70000 ) && card_reads == 3 );
+    /* One that the card answers in parts is still all of it. */
+    card_most = 50000;
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 9 ) == sizeof(buf) && !memcmp( buf, data + 9, sizeof(buf) ) );
+    card_most = 0;
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 82 );
+    /* The program reads by its position while the card answers. */
+    during_read = read_past_during_read;
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 500 ) == sizeof(buf) && !memcmp( buf, data + 500, sizeof(buf) ) );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 85 );
+
+    /* Whatever is asked for, it is what a read from there gives. */
+    for (i = 0; i < 4000; i++)
+    {
+        seed = seed * 1103515245 + 12345;
+        size = (seed >> 7) % (i % 10 ? 9000 : sizeof(buf));
+        at = (long long)(((unsigned long long)seed * 2654435761u >> 12) % (whole + 20000));
+        if (i % 7 == 3)
+        {
+            /* Written, and held back with those before it. */
+            char text[8];
+
+            snprintf( text, sizeof(text), "%u", i );
+            assert( sd_cache_seek( &test_reent, &writer, at % (long long)(whole - 8), SEEK_SET ) != -1 );
+            write_text( text );
+        }
+        want = at >= (long long)whole ? 0 : at + (long long)size > (long long)whole ? (ssize_t)(whole - at) : (ssize_t)size;
+        assert( sd_cache_seek( &test_reent, &writer, 1234, SEEK_SET ) == 1234 );
+        got = wine_nx_sd_read_open_file( 5, buf, size, at );
+        assert( got == want );
+        assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 1234 );
+        assert( sd_cache_seek( &test_reent, &writer, (off_t)at, SEEK_SET ) == (off_t)at );
+        if (size) assert( sd_cache_read_file( &test_reent, &writer, same, size ) == want );
+        assert( !memcmp( buf, same, (size_t)want ) );
+    }
+    assert( data_size == whole );
+
+    /* A failure on the way is one: fewer bytes would say the file ends there. */
+    assert( !wine_nx_sd_read_open_file( 5, buf, 0, 0 ) );
+    card_most = 60000;
+    fail_read = 2;
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 0 ) == -1 && test_reent._errno == EIO );
+    card_most = 0;
+    sd_cache_drop( sd_cache_files, &sd_cache_pool );
+    fail_read = 1;
+    assert( wine_nx_sd_read_open_file( 5, buf, 100, 0 ) == -1 );
+    assert( wine_nx_sd_read_open_file( 5, buf, 100, 0 ) == 100 && !memcmp( buf, data, 100 ) );
+
+    /* Not this device's: another's, no such descriptor, nowhere in a file. */
+    assert( wine_nx_sd_read_open_file( 6, buf, 4, 0 ) == -2 && wine_nx_sd_read_open_file( 7, buf, 4, 0 ) == -2 );
+    assert( wine_nx_sd_read_open_file( 5, buf, 4, -1 ) == -2 );
+    /* With the cache off, and for a file open only to be written. */
+    sd_cache_off = 1;
+    reads = card_reads;
+    assert( wine_nx_sd_read_open_file( 5, buf, 100, 40 ) == 100 && !memcmp( buf, data + 40, 100 ) && card_reads == reads + 1 );
+    sd_cache_off = 0;
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/data.bin", O_WRONLY, 0 ) );
+    assert( wine_nx_sd_read_open_file( 5, buf, 4, 0 ) == -1 && test_reent._errno == EBADF );
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 0 ) == -1 );
 }
 
 static void test_tiny_reads(void)
@@ -739,6 +836,10 @@ static void test_fex_code_cache(void)
                 assert( sd_cache_seek( &test_reent, &writer, stored_at[at_end], SEEK_SET ) == stored_at[at_end] );
                 assert( sd_cache_read_file( &test_reent, &writer, buf, sizeof(blob) ) == (ssize_t)sizeof(blob) );
                 assert( buf[0] == stored_byte[at_end] && buf[sizeof(blob) - 1] == stored_byte[at_end] );
+                /* And without the position, which stays where it is. */
+                assert( wine_nx_sd_read_open_file( 5, buf, 100, stored_at[at_end] + 7 ) == 100 );
+                assert( buf[0] == stored_byte[at_end] && buf[99] == stored_byte[at_end] );
+                assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == stored_at[at_end] + (off_t)sizeof(blob) );
                 assert( card_writes == writes );
             }
             stored_at[stored] = (off_t)end;
@@ -1462,7 +1563,8 @@ int main( int argc, char **argv )
         { "open-writer", test_open_writer }, { "open-failure", test_open_failure },
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
         { "held-write", test_held_write }, { "shared-write", test_shared_write },
-        { "append", test_append }, { "copy-open-file", test_copy_open_file }, { "tiny-reads", test_tiny_reads },
+        { "append", test_append }, { "copy-open-file", test_copy_open_file },
+        { "read-open-file", test_read_open_file }, { "tiny-reads", test_tiny_reads },
         { "report-files", test_report_files }, { "reopen", test_reopen },
         { "fex-code-cache", test_fex_code_cache }, { "kept-handles", test_kept_handles },
         { "fstat-known", test_fstat_known }, { "parked-closes", test_parked_closes },

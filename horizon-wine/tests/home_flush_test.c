@@ -202,6 +202,12 @@ unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *wait
     return 3;
 }
 
+int horizon_write_back_views( unsigned int wait_ms )
+{
+    record( "views %u", wait_ms );
+    return 1;
+}
+
 int horizon_registry_flush( void )
 {
     record( "registry" );
@@ -245,8 +251,8 @@ int main( void )
     post( 4 );
     CHECK( wait_for( "exit", 3000 ), "the process was not ended" );
     a = find( "pipelines" );
-    CHECK( a >= 0 && a < find( "mesa" ) && find( "mesa" ) < find( "registry" ) &&
-           find( "registry" ) < find( "card" ), "not pipelines, Mesa, registry, card in that order" );
+    CHECK( find( "views" ) >= 0 && find( "views" ) < a && a < find( "mesa" ) && find( "mesa" ) < find( "registry" ) &&
+           find( "registry" ) < find( "card" ), "not mapped files, pipelines, Mesa, registry, card in that order" );
     /* 1200 ms, 700 of them kept for the card. */
     CHECK( mesa_limit >= 300 && mesa_limit <= 2 * BUDGET - 700, "Mesa's queue given %u ms of %u", mesa_limit,
            2 * BUDGET );
@@ -310,7 +316,8 @@ int main( void )
     post( 15 );
     CHECK( wait_for( "card", 2000 ), "nothing written as the focus left" );
     usleep( 50000 );
-    CHECK( find( "pipelines" ) >= 0 && find( "registry" ) >= 0 && find( "logflush" ) >= 0 && find( "mesa" ) < 0,
+    CHECK( find( "views" ) >= 0 && find( "pipelines" ) >= 0 && find( "registry" ) >= 0 && find( "logflush" ) >= 0 &&
+           find( "mesa" ) < 0,
            "not the light write-out" );
     CHECK( find( "log [HOME] message 15 (focus changed), focus 3" ) >= 0, "the message not said" );
     focus_value = 1;

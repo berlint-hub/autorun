@@ -1379,45 +1379,53 @@ static void sd_cache_report_short_read( struct _reent *r, void *fd, long long go
  * over it on the thread that runs the game; sending the held bytes out first
  * cost a card write for each block found, 12 ms on average, and with
  * FEX_DISKCACHE Doom 3's main thread spent more time looking blocks up than
- * translating them took without. The bytes read, or SD_CACHE_BYPASS when the
- * read needs a chunk from the card that held bytes land in. Called with the
- * lock held; *fills counts the chunks read. */
-static long long sd_cache_read_kept_locked( struct _reent *r, void *fd, struct sd_cache_file *file,
-                                            char *copy, size_t len, unsigned int *fills )
+ * translating them took without. wb is what the file holds, pos where to read.
+ * The bytes read, or SD_CACHE_BYPASS when the read needs a chunk from the card
+ * that held bytes land in: then it is made the usual way. Called with the lock
+ * held; *fills counts the chunks read through ctx, whose position it moves. */
+static long long sd_cache_read_kept_locked( struct sd_cache_fill_ctx *ctx, struct sd_cache_file *file,
+                                            const struct sd_write_buffer *wb, long long pos, char *copy,
+                                            size_t len, unsigned int *fills )
 {
-    struct sd_write_buffer *wb = sd_write_find( sd_write_buffers, fd );
-    struct sd_cache_fill_ctx ctx = { r, fd };
-    long long pos, got, from = 0, to = 0;
+    long long got, from = 0, to = 0;
 
-    if (!file->keep_whole || file->shared || !file->cacheable || sd_cache_off) return SD_CACHE_BYPASS;
-    /* While bytes are held the position the program sees is kept with them,
-     * and the card's own is set before every request (sd_cache_fill,
-     * sd_cache_write_out). The flusher sends through a handle of its own,
-     * which leaves this one alone. */
-    if (sd_write_held( wb ))
-    {
-        pos = wb->pos;
-        sd_write_span( wb, &from, &to );
-    }
-    else pos = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR );
-    if (pos < 0 || !sd_cache_whole_has_outside( file, pos, len, from, to )) return SD_CACHE_BYPASS;
-    got = sd_cache_read( file, &sd_cache_pool, pos, copy, len, sd_cache_fill, &ctx, fills );
-    if (got < 0)
-    {
-        /* Read again the usual way, from where the program was. */
-        if (!sd_write_held( wb )) sd_cache_base->seek_r( r, fd, (off_t)pos, SEEK_SET );
+    if (!file->keep_whole || file->shared || !file->cacheable || sd_cache_off || pos < 0) return SD_CACHE_BYPASS;
+    if (sd_write_held( wb )) sd_write_span( wb, &from, &to );
+    if (!sd_cache_whole_has_outside( file, pos, len, from, to )) return SD_CACHE_BYPASS;
+    if ((got = sd_cache_read( file, &sd_cache_pool, pos, copy, len, sd_cache_fill, ctx, fills )) < 0)
         return SD_CACHE_BYPASS;
-    }
     /* The card ended before the held bytes start: a gap a seek past the end
-     * left, which the chunks cannot stand for. Read again the usual way. */
+     * left, which the chunks cannot stand for. */
     if (*fills && to > from && file->size_known && file->size < to)
     {
         sd_cache_drop( file, &sd_cache_pool );
         return SD_CACHE_BYPASS;
     }
     file->asked += len;
-    if (sd_write_held( wb )) sd_write_seek( wb, pos + got );
-    else sd_cache_base->seek_r( r, fd, (off_t)(pos + got), SEEK_SET );
+    return got;
+}
+
+/* The same from where the program is in the file, which moves past what was
+ * read. While bytes are held that position is kept with them, and the card's
+ * own is set before every request (sd_cache_fill, sd_cache_write_out). The
+ * flusher sends through a handle of its own, which leaves this one alone. */
+static long long sd_cache_read_kept_next_locked( struct _reent *r, void *fd, struct sd_cache_file *file,
+                                                 char *copy, size_t len, unsigned int *fills )
+{
+    struct sd_write_buffer *wb = sd_write_find( sd_write_buffers, fd );
+    struct sd_cache_fill_ctx ctx = { r, fd };
+    long long pos, got;
+
+    if (sd_write_held( wb ))
+    {
+        pos = wb->pos;
+        if ((got = sd_cache_read_kept_locked( &ctx, file, wb, pos, copy, len, fills )) >= 0)
+            sd_write_seek( wb, pos + got );
+        return got;
+    }
+    if ((pos = sd_cache_base->seek_r( r, fd, 0, SEEK_CUR )) < 0) return SD_CACHE_BYPASS;
+    got = sd_cache_read_kept_locked( &ctx, file, wb, pos, copy, len, fills );
+    sd_cache_base->seek_r( r, fd, (off_t)(got >= 0 ? pos + got : pos), SEEK_SET );
     return got;
 }
 
@@ -1441,7 +1449,7 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
             if (file->keep_whole && len && len < SD_CACHE_DIRECT && (copy = malloc( len )))
             {
                 /* Copied out of the lock: the program's buffer may fault. */
-                if ((got = sd_cache_read_kept_locked( r, fd, file, copy, len, &fills )) >= 0)
+                if ((got = sd_cache_read_kept_next_locked( r, fd, file, copy, len, &fills )) >= 0)
                 {
                     file->card += sd_cache_thread_card - card_before;
                     pthread_mutex_unlock( &sd_cache_mutex );
@@ -1693,14 +1701,94 @@ static void sd_cache_held_size_path_locked( const char *path, struct stat *st )
         if (sd_cache_same_path( park->path, path )) sd_cache_held_size( st, park->wb );
 }
 
+/* pread() for a file the program has open on the card: size bytes from offset.
+ * libnx keeps the position in its per-open data, beside the open file, and a
+ * copy of the data reads the same file from a position of its own. So the
+ * program's stays where it is, which every descriptor duplicated from its own
+ * shares: a view of a file (horizon_mmap) read through one moved it, and the
+ * program's next read went on behind the view. Nor do such reads wait for each
+ * other. Small ones come from the chunks, as sd_cache_read_file's do. The
+ * caller sees to it that the descriptor stays open. Returns the bytes read,
+ * fewer than size only at the end of the file, -1 with errno set, or -2 when
+ * fd is not a file on the card. */
+ssize_t wine_nx_sd_read_open_file( int fd, void *buf, size_t size, long long offset )
+{
+    __handle *handle = sd_cache_base ? __get_handle( fd ) : NULL;
+    unsigned long long card_before = sd_cache_thread_card;
+    struct sd_cache_fill_ctx ctx = { _REENT, NULL };
+    long long got = SD_CACHE_BYPASS;
+    struct sd_cache_file *file;
+    unsigned int fills = 0;
+    char *copy = NULL;
+    void *key;
+
+    if (!handle || offset < 0 || devoptab_list[handle->device] != &sd_cache_device) return -2;
+    if (!size) return 0;
+    if (!(ctx.fd = malloc( sd_cache_base->structSize ))) return -2;
+    key = handle->fileStruct;
+    /* Copied out of the lock: the program's buffer may fault. */
+    if (size < SD_CACHE_DIRECT && !sd_cache_off && (copy = malloc( size ))) sd_cache_resize();
+
+    pthread_mutex_lock( &sd_cache_mutex );
+    memcpy( ctx.fd, key, sd_cache_base->structSize );
+    file = sd_cache_find( sd_cache_files, key );
+    if (sd_write_buffers || __atomic_load_n( &sd_trunc_count, __ATOMIC_RELAXED ))
+    {
+        if (copy && file)
+            got = sd_cache_read_kept_locked( &ctx, file, sd_write_find( sd_write_buffers, key ), offset,
+                                             copy, size, &fills );
+        if (got < 0)
+        {
+            fills = 0;
+            if (file) sd_cache_flush_path_locked( ctx.r, file->path );
+            else sd_cache_flush_locked( ctx.r, sd_write_find( sd_write_buffers, key ) );
+            /* The lock may have been let go of. */
+            file = sd_cache_find( sd_cache_files, key );
+        }
+    }
+    if (got < 0 && copy && file && file->cacheable && !sd_cache_off &&
+        (got = sd_cache_read( file, &sd_cache_pool, offset, copy, size, sd_cache_fill, &ctx, &fills )) != SD_CACHE_BYPASS)
+        file->asked += size;
+    if (file && got != SD_CACHE_BYPASS) file->card += sd_cache_thread_card - card_before;
+    pthread_mutex_unlock( &sd_cache_mutex );
+
+    if (got >= 0)
+    {
+        memcpy( buf, copy, (size_t)got );
+        if (!fills) __atomic_add_fetch( &wine_nx_sd_hits, 1, __ATOMIC_RELAXED );
+    }
+    else if (got == SD_CACHE_BYPASS)
+    {
+        got = sd_cache_base->seek_r( ctx.r, ctx.fd, (off_t)offset, SEEK_SET ) == -1 ? -1 : 0;
+        while (got >= 0 && (size_t)got < size)
+        {
+            ssize_t ret = sd_cache_base_read( ctx.r, ctx.fd, (char *)buf + got, size - (size_t)got );
+
+            if (ret <= 0)
+            {
+                if (ret < 0) got = -1;
+                break;
+            }
+            /* Fewer than asked for is the end of the file, if that is where it
+             * is: asking for more there takes the card five requests. */
+            if ((size_t)(got += ret) < size &&
+                (sd_cache_base->seek_r( ctx.r, ctx.fd, 0, SEEK_END ) <= (off_t)(offset + got) ||
+                 sd_cache_base->seek_r( ctx.r, ctx.fd, (off_t)(offset + got), SEEK_SET ) == -1))
+                break;
+        }
+        pthread_mutex_lock( &sd_cache_mutex );
+        sd_cache_account_locked( key, size, card_before );
+        pthread_mutex_unlock( &sd_cache_mutex );
+    }
+    free( copy );
+    free( ctx.fd );
+    return (ssize_t)got;
+}
+
 /* Copies the first size bytes of a file the program has open on the card, which
- * will not open it a second time while it is open for writing. Reading through
- * the program's own descriptor, as pread() does, moves the position its next
- * write goes to, and writes reach the card outside the lock. libnx keeps that
- * position in its per-open data, beside the open file: a copy of the data reads
- * the same file from a position of its own. The caller sees to it that the
- * descriptor stays open. Returns 0 when fd is not a file on the card, is not
- * open for reading, or has fewer bytes. */
+ * will not open it a second time while it is open for writing, as above. The
+ * caller sees to it that the descriptor stays open. Returns 0 when fd is not a
+ * file on the card, is not open for reading, or has fewer bytes. */
 int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size )
 {
     __handle *handle = sd_cache_base ? __get_handle( fd ) : NULL;

@@ -233,6 +233,15 @@ runtime; the full package now ships the Mesa 26 one.
   Wine reserves the program's low address space early, keeps its allocations
   clear of the memory Horizon hands to libnx, and leaves 32-bit programs'
   Vulkan memory in the driver's own mappings.
+  Horizon maps no files: a view of one is a copy of its bytes. What a program
+  writes to a view goes to the file when the view goes, at FlushViewOfFile, when
+  the program ends and when it is closed from the HOME menu
+  (`horizon_write_back_views`), page by page where a page's sum says it changed
+  and no further than the file reaches (`dlls/ntdll/unix/horizon_file_view.h`).
+  Two views of a file do not see each other's changes. A section larger than its
+  file makes the file grow with zeros. Mapping a file leaves the program's
+  position in it alone, since `pread` reads the card through a copy of libnx's
+  per-open data (`wine_nx_sd_read_open_file`).
 - **Launcher.** An SDL2 launcher with a Home and a Library view, per-game
   options, a controls editor, SteamGridDB artwork, and forwarder installation
   (`horizon-wine/source/launcher*.c`, `forwarder.c`). Add Game begins with an

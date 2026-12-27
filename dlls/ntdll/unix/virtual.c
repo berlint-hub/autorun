@@ -140,6 +140,7 @@ static inline int horizon_munlock( const void *addr, size_t len )
 #define munmap  horizon_munmap
 #define mprotect horizon_mprotect
 #define madvise horizon_madvise
+#define msync   horizon_msync
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);

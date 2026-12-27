@@ -687,10 +687,13 @@ struct horizon_fd_queue
 #define HORIZON_STATUS_ADDRESS_ALREADY_ASSOCIATED 0xc0000238u
 #define HORIZON_STATUS_INVALID_ADDRESS_COMPONENT 0xc0000207u
 #define HORIZON_STATUS_SHARING_VIOLATION 0xc0000043u
+#define HORIZON_STATUS_DISK_FULL 0xc000007fu
 #define HORIZON_STATUS_INSTANCE_NOT_AVAILABLE 0xc00000abu
 #define HORIZON_STATUS_PIPE_NOT_AVAILABLE 0xc00000acu
 #define HORIZON_STATUS_PIPE_DISCONNECTED 0xc00000b0u
 #define HORIZON_STATUS_PIPE_BROKEN 0xc000014bu
+#define HORIZON_STATUS_SECTION_TOO_BIG 0xc0000040u
+#define HORIZON_STATUS_MAPPED_FILE_SIZE_ZERO 0xc000011eu
 #define HORIZON_STATUS_PIPE_CONNECTED 0xc00000b2u
 #define HORIZON_STATUS_NOT_IMPLEMENTED 0xc0000002u
 #define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
@@ -4143,6 +4146,8 @@ static struct horizon_fd_queue horizon_client_to_server_fds =
     NULL
 };
 
+#include "horizon_file_view.h"
+
 struct horizon_backing
 {
     void *heap_addr;
@@ -4152,7 +4157,8 @@ struct horizon_backing
     unsigned int refs;
     int fd;
     off_t file_offset;
-    BOOL write_back;
+    BOOL write_back;                 /* what a program changes goes back to fd */
+    struct horizon_file_view view;   /* and how that is told */
 #ifdef WINE_NX_SWAP_POC
     struct horizon_swap_entry swap;
     unsigned char swap_private, swap_managed, swap_excluded;
@@ -6112,16 +6118,16 @@ static unsigned int horizon_server_read_exact_at( int fd, unsigned long long off
 {
     unsigned char *ptr = buffer;
 
-    if (lseek( fd, (off_t)offset, SEEK_SET ) == (off_t)-1)
-        return horizon_server_errno_status( errno );
-
+    /* Not through the position: it is the one the program's own handle reads
+     * by, whose descriptor the mapping's was duplicated from. */
     while (size)
     {
-        ssize_t ret = read( fd, ptr, size );
+        ssize_t ret = pread( fd, ptr, size, (off_t)offset );
 
         if (ret > 0)
         {
             ptr += ret;
+            offset += ret;
             size -= ret;
             continue;
         }
@@ -18536,6 +18542,42 @@ void horizon_get_address_space_limits( void **start, void **limit )
 }
 #endif
 
+/* A section may be larger than its file when the program can write it: the file
+ * grows to it. wineserver's grow_file; what is new is zeros, as programs find it
+ * on Windows, written out because nothing says what the card has there. */
+static unsigned int horizon_server_grow_file( int fd, unsigned long long size, unsigned long long wanted )
+{
+    const size_t piece = 1024 * 1024;
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+    char *zeros;
+
+    if (ftruncate( fd, (off_t)wanted ) == -1) return horizon_server_errno_status( errno );
+    if (!(zeros = calloc( 1, min( piece, wanted - size ) ))) return HORIZON_STATUS_NO_MEMORY;
+    while (size < wanted && !status)
+    {
+        ssize_t ret = pwrite( fd, zeros, min( piece, wanted - size ), (off_t)size );
+
+        if (ret > 0) size += ret;
+        else if (!ret) status = HORIZON_STATUS_DISK_FULL;
+        else if (errno != EINTR) status = horizon_server_errno_status( errno );
+    }
+    free( zeros );
+    return status;
+}
+
+/* How large a section of a file is: what was asked for, or all of the file for
+ * 0. As wineserver's mapping_init. */
+static unsigned int horizon_server_file_section_size( int fd, unsigned int access, unsigned long long *size )
+{
+    struct stat st;
+
+    if (fstat( fd, &st ) == -1) return horizon_server_errno_status( errno );
+    if (!*size) return (*size = st.st_size) ? HORIZON_STATUS_SUCCESS : HORIZON_STATUS_MAPPED_FILE_SIZE_ZERO;
+    if (*size <= (unsigned long long)st.st_size) return HORIZON_STATUS_SUCCESS;
+    if (!(access & FILE_WRITE_DATA) || *size >> 54) return HORIZON_STATUS_SECTION_TOO_BIG;
+    return horizon_server_grow_file( fd, st.st_size, *size );
+}
+
 static int horizon_server_handle_create_mapping( struct horizon_server_connection *connection,
                                                  const unsigned char *message,
                                                  const unsigned char *data, unsigned int data_size )
@@ -18607,13 +18649,8 @@ static int horizon_server_handle_create_mapping( struct horizon_server_connectio
                        image_info.map_size, mapping_name ? mapping_name : "(null)" );
 #endif
     }
-    else if (!reply.header.error && !mapping_size)
-    {
-        struct stat st;
-
-        if (fstat( fd, &st ) == -1) reply.header.error = horizon_server_errno_status( errno );
-        else mapping_size = st.st_size;
-    }
+    else if (!reply.header.error && request->file_handle)
+        reply.header.error = horizon_server_file_section_size( fd, file_access, &mapping_size );
 
     if (!reply.header.error)
     {
@@ -18942,9 +18979,12 @@ static int horizon_server_handle_map_view( struct horizon_server_connection *con
         status = horizon_server_note_session_view_locked( request->base, request->start, request->size );
     else if (entry->object->mapping_memfile)
     {
-        const unsigned long long start = request->start, mapping_size = entry->object->mapping_size;
+        const unsigned long long start = request->start;
+        /* wineserver's map_view checks. The view is whole pages, and so is a
+         * section with no file; one of the copy of a file being written
+         * (horizon_open_file_copy) is as long as the file. */
+        const unsigned long long mapping_size = (entry->object->mapping_size + 0xfff) & ~0xfffull;
 
-        /* wineserver's map_view checks; the section's size is whole pages. */
         if (request->start < 0 || start >= mapping_size || start + request->size < start ||
             start + request->size > mapping_size)
             status = HORIZON_STATUS_INVALID_PARAMETER;
@@ -22520,106 +22560,49 @@ static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )
     return found && (char *)found->addr < end ? found : NULL;
 }
 
-static int read_fd_at( int fd, void *buffer, size_t size, off_t offset )
+/* Fills buffer with what a file has from offset on: how many bytes, fewer than
+ * size only at its end, or -1. The descriptor was duplicated from the program's
+ * and shares its position, which mapping a file does not move on Windows: a
+ * program that reads one in order and maps some of it in between goes on where
+ * it was. pread() leaves it alone. */
+static ssize_t read_fd_at( int fd, void *buffer, size_t size, off_t offset )
 {
     struct horizon_memfile *section = horizon_memfile_from_fd( fd );
-    char *ptr = buffer;
-    int work_fd;
+    ssize_t ret;
 
-    /* A section with no file: one copy under its lock, at the offset, leaving
-     * the position that duplicated descriptors share alone. */
+    if (!section) return pread( fd, buffer, size, offset );
+    /* A section with no file: one copy under its lock, at the offset. */
+    if ((ret = horizon_memfile_pread( section, buffer, size, offset )) >= 0) return ret;
+    errno = -ret;
+    return -1;
+}
+
+/* Writes what a program changed in a view: context is the view's backing. */
+static int write_backing_file( void *context, const void *data, size_t size, size_t offset )
+{
+    const struct horizon_backing *backing = context;
+    struct horizon_memfile *section = horizon_memfile_from_fd( backing->fd );
+    static unsigned int failures;
+    char message[160];
+    ssize_t ret;
+
     if (section)
     {
-        ssize_t ret = horizon_memfile_pread( section, buffer, size, offset );
-
-        if (ret >= 0) return 0;
+        if ((ret = horizon_memfile_pwrite( section, data, size, backing->file_offset + offset )) >= 0) return 0;
         errno = -ret;
-        return -1;
     }
-    if ((work_fd = dup( fd )) == -1) return -1;
-    if (lseek( work_fd, offset, SEEK_SET ) == (off_t)-1)
+    else if ((ret = pwrite( backing->fd, data, size, backing->file_offset + offset )) == (ssize_t)size) return 0;
+    if (failures++ < 16)
     {
-        int saved_errno = errno;
-
-        close( work_fd );
-        errno = saved_errno;
-        return -1;
+        snprintf( message, sizeof(message), "[HMAP] %zu bytes the program wrote to its view of a file, at %#llx of it, "
+                  "did not reach it: errno %d", size, (unsigned long long)(backing->file_offset + offset), errno );
+        wine_nx_runtime_trace( message );
     }
-
-    while (size)
-    {
-        ssize_t ret = read( work_fd, ptr, size );
-
-        if (ret > 0)
-        {
-            ptr += ret;
-            size -= ret;
-            continue;
-        }
-        if (!ret)
-        {
-            close( work_fd );
-            return 0;
-        }
-        if (errno == EINTR) continue;
-        {
-            int saved_errno = errno;
-
-            close( work_fd );
-            errno = saved_errno;
-        }
-        return -1;
-    }
-
-    close( work_fd );
-    return 0;
+    return -1;
 }
 
-static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
-{
-    struct horizon_memfile *section = horizon_memfile_from_fd( fd );
-    const char *ptr = buffer;
-    int work_fd;
-
-    if (section)
-    {
-        if (horizon_memfile_pwrite( section, buffer, size, offset ) < 0)
-            WARN( "failed to write back a view of a section at offset %#lx.\n", (unsigned long)offset );
-        return;
-    }
-    work_fd = dup( fd );
-    if (work_fd == -1)
-    {
-        WARN( "failed to duplicate Horizon file mapping fd: %s.\n", strerror(errno) );
-        return;
-    }
-    if (lseek( work_fd, offset, SEEK_SET ) == (off_t)-1)
-    {
-        WARN( "failed to seek Horizon file mapping to offset %#lx: %s.\n",
-              (unsigned long)offset, strerror(errno) );
-        close( work_fd );
-        return;
-    }
-
-    while (size)
-    {
-        ssize_t ret = write( work_fd, ptr, size );
-
-        if (ret > 0)
-        {
-            ptr += ret;
-            size -= ret;
-            continue;
-        }
-        if (ret < 0 && errno == EINTR) continue;
-        WARN( "failed to write back Horizon file mapping at offset %#lx: %s.\n",
-              (unsigned long)offset, strerror(errno) );
-        close( work_fd );
-        return;
-    }
-
-    close( work_fd );
-}
+/* Views that are written back; most programs have none. Under mapping_mutex. */
+static unsigned int written_back_views;
 
 static void remove_reservation( VirtmemReservation *reservation );
 
@@ -22641,8 +22624,14 @@ static void free_backing( struct horizon_backing *backing, BOOL write_back )
         WARN( "freeing Horizon backing %p while the kernel still aliases it.\n", backing->heap_addr );
     }
 
-    if (!aliased && write_back && backing->write_back && backing->fd != -1)
-        write_fd_at( backing->fd, backing->heap_addr, backing->size, backing->file_offset );
+    if (backing->write_back)
+    {
+        if (!aliased && write_back)
+            horizon_file_view_write( &backing->view, backing->heap_addr, 0, backing->size, NULL,
+                                     write_backing_file, backing );
+        horizon_file_view_release( &backing->view );
+        written_back_views--;
+    }
     if (backing->code_reservation) remove_reservation( backing->code_reservation );
     if (backing->fd != -1) close( backing->fd );
 #ifdef WINE_NX_SWAP_POC
@@ -23485,9 +23474,10 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
 
     if (fd != -1)
     {
+        ssize_t filled = read_fd_at( fd, backing->heap_addr, size, offset );
         int saved_errno;
 
-        if (read_fd_at( fd, backing->heap_addr, size, offset ))
+        if (filled < 0)
         {
             saved_errno = errno;
             destroy_backing( backing );
@@ -23507,6 +23497,8 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
             }
             backing->file_offset = offset;
             backing->write_back = TRUE;
+            horizon_file_view_init( &backing->view, backing->heap_addr, filled );
+            written_back_views++;
         }
     }
 
@@ -25821,6 +25813,60 @@ int horizon_munmap( void *start, size_t size )
     ret = unmap_range_locked( start, size );
     pthread_mutex_unlock( &mapping_mutex );
     return ret;
+}
+
+/* What the program has written to its views of files in [start, end) so far goes
+ * to the files. Read where the program has them: the pages behind a view cannot
+ * be read while it is mapped. One it made inaccessible is written when it goes. */
+static void write_back_range_locked( char *start, char *end )
+{
+    struct horizon_mapping *mapping;
+    char *copy = NULL;
+
+    while (written_back_views && start < end && (mapping = find_overlap_mapping( start, end - start )))
+    {
+        char *from = max( start, (char *)mapping->addr ), *stop = (char *)mapping->addr + mapping->size;
+        struct horizon_backing *backing = mapping->backing;
+
+        start = stop;
+        if (!backing || !backing->write_back || !(mapping->prot & PROT_READ)) continue;
+        if (!copy && !(copy = malloc( HORIZON_FILE_VIEW_COPY ))) break;
+        horizon_file_view_write( &backing->view, from, mapping->source_offset + (from - (char *)mapping->addr),
+                                 min( end, stop ) - from, copy, write_backing_file, backing );
+    }
+    free( copy );
+}
+
+/* FlushViewOfFile (NtFlushVirtualMemory). */
+int horizon_msync( void *start, size_t size, int flags )
+{
+    const ULONG_PTR first = (ULONG_PTR)start & ~(ULONG_PTR)0xfff;
+    const ULONG_PTR end = ((ULONG_PTR)start + size + 0xfff) & ~(ULONG_PTR)0xfff;
+
+    (void)flags;
+    pthread_mutex_lock( &mapping_mutex );
+    write_back_range_locked( (char *)first, (char *)end );
+    pthread_mutex_unlock( &mapping_mutex );
+    return 0;
+}
+
+/* The same for every view there is, when the program has ended or is about to
+ * be closed: on Windows what it wrote to them is the files' without its doing
+ * anything more. Waits for the lock no longer than it is told to, as a thread
+ * may have been stopped with it. Returns how many such views there were, or -1. */
+int horizon_write_back_views( unsigned int wait_ms )
+{
+    int count;
+
+    while (pthread_mutex_trylock( &mapping_mutex ))
+    {
+        if (!wait_ms--) return -1;
+        svcSleepThread( 1000000 );
+    }
+    count = written_back_views;
+    write_back_range_locked( (char *)0x1000, (char *)((ULONG_PTR)1 << 48) );
+    pthread_mutex_unlock( &mapping_mutex );
+    return count;
 }
 
 /* Whether the kernel would refuse to unmap any of these pages for now: they are

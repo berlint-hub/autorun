@@ -34,7 +34,7 @@ cd "$horizon_wine"
 wine="-DWINE_UNIX_LIB -D__WINESRC__ -I ../include -I ../include/wine"
 printf '%s\n' \
     backing_heap box64_code_arena box64_options fallout_startup ff7remake gears_startup \
-    ground_zeroes_startup gtaiv_startup horizon_object_dirs horizon_pipe_messages horizon_registry \
+    ground_zeroes_startup gtaiv_startup horizon_file_view horizon_object_dirs horizon_pipe_messages horizon_registry \
     "horizon_virtmem -I tests/horizon_virtmem" launcher_pe registry_paths sd_read_cache sd_stat_cache \
     sd_write_buffer std_stream_lines "swap_file source/swap_file.c source/swap_pager.c source/swap_store.c" \
     swap_index "swap_pager source/swap_pager.c" "winebox64_cpuid -I ../include" \
