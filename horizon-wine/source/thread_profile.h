@@ -37,6 +37,10 @@ static inline int nx_thread_helper_available( uint64_t cores, uint64_t prioritie
  * Wine thread's own TEB, through which the sampler finds its x86 context. */
 void wine_nx_thread_register( char kind, unsigned int tid, void *teb );
 void wine_nx_thread_unregister( void );
+/* The priority a thread of the program that raised its own for a while goes
+ * back to: 59, or 63 for one on core 3. Set it, then ask again, for another
+ * thread may be moving this one: until the answer stays the same. */
+int wine_nx_thread_own_priority( void );
 /* Starts the sampler behind the [PROF] lines. */
 void wine_nx_profile_start( void );
 /* Waits for the sampler and gives its stack back, on the way to the launcher. */

@@ -23,6 +23,7 @@ typedef u32 Result;
 extern u64 test_tick;
 extern Handle test_thread;
 extern s32 test_priority;
+extern Handle test_threads_ended;    /* threads with a handle below this one have ended */
 extern unsigned int test_priority_sets;
 
 /* 19.2 MHz, the console's counter. */
@@ -36,7 +37,7 @@ static inline void mutexUnlock( Mutex *mutex ) { (void)mutex; }
 
 static inline Result svcGetThreadPriority( s32 *priority, Handle handle )
 {
-    (void)handle;
+    if (handle < test_threads_ended) return 0xe401;    /* no such handle */
     *priority = test_priority;
     return 0;
 }

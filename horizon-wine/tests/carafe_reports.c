@@ -14,6 +14,7 @@ u64 test_tick = 1000;
 Handle test_thread = 0x51;
 s32 test_priority = 59;
 unsigned int test_priority_sets;
+Handle test_threads_ended;
 
 static char traced[8][1024];
 static unsigned int traces;
@@ -49,12 +50,34 @@ int __real_horizon_server_sync_call( unsigned int tid, const void *message, cons
     return 4;
 }
 
+/* The profiler's registry again: the priority that is the thread's own, 63
+ * once it has been moved to core 3. A thread that moves it (in the wait, or
+ * with the answer already given) changes the answer first, then the priority. */
+static s32 own_priority = 59, moved_in_wait, moved_after_answer;
+
+static void move_thread( s32 *to )
+{
+    if (!*to) return;
+    own_priority = *to;
+    svcSetThreadPriority( CUR_THREAD_HANDLE, *to );
+    *to = 0;
+}
+
+int wine_nx_thread_own_priority( void )
+{
+    s32 answer = own_priority;
+
+    move_thread( &moved_after_answer );
+    return answer;
+}
+
 Result __real_svcArbitrateLock( u32 wait_tag, u32 *tag_location, u32 self_tag )
 {
     (void)wait_tag; (void)tag_location; (void)self_tag;
     lock_calls++;
     priority_inside = test_priority;
     test_tick += wait_takes;
+    move_thread( &moved_in_wait );
     return 5;
 }
 
@@ -143,14 +166,95 @@ static void lock_boost( void )
     assert( __wrap_svcArbitrateLock( 1, &tag, 2 ) == 5 && lock_calls == 3 );
     assert( priority_inside == 44 && test_priority == 44 && test_priority_sets == 2 && carafe_lock_boosts == 1 );
     test_priority = 59;
+
+    /* Moved to core 3 while it waits, or just as it asks what its priority
+     * is: it ends with core 3's, and one moved back with the program's. */
+    wait_takes = 0;
+    moved_in_wait = 63;
+    assert( __wrap_svcArbitrateLock( 1, &tag, 2 ) == 5 && lock_calls == 4 && !moved_in_wait );
+    assert( priority_inside == 58 && test_priority == 63 && carafe_lock_boosts == 2 );
+    assert( __wrap_svcArbitrateLock( 1, &tag, 2 ) == 5 && lock_calls == 5 );
+    assert( priority_inside == 63 && test_priority == 63 && carafe_lock_boosts == 2 );
+    test_priority = own_priority = 59;
+    moved_after_answer = 63;
+    assert( __wrap_svcArbitrateLock( 1, &tag, 2 ) == 5 && lock_calls == 6 && !moved_after_answer );
+    assert( priority_inside == 58 && test_priority == 63 && carafe_lock_boosts == 3 );
+    test_priority = own_priority = 59;
+    moved_in_wait = 63;
+    moved_after_answer = 59;
+    assert( __wrap_svcArbitrateLock( 1, &tag, 2 ) == 5 && lock_calls == 7 && !moved_after_answer );
+    assert( priority_inside == 58 && test_priority == 59 && carafe_lock_boosts == 4 );
     carafe_lock_boost_enabled = 0;
 
-    /* The three waits show as lock time in the next report. */
+    /* The waits show as lock time in the next report. */
     test_tick += 880;
     carafeWaitsReport();
     assert( traces == 1 );
     assert( !strcmp( traced[0], "[WAITS] share of each thread's time blocked, by kind:"
-                                " 7w:render lock 12.0% (3);" ) );
+                                " 7w:render lock 12.0% (7);" ) );
+    traces = 0;
+}
+
+/* Threads that come and go, many times more of them than there are slots: the
+ * slots of those that ended are the next ones', and a thread that stays keeps
+ * its own, whatever comes and goes around it. */
+static void many_threads( void )
+{
+    unsigned int round, i, used;
+
+    for (round = 0; round < 40; round++)
+    {
+        Handle first = 0x1000 + round * 100;
+
+        test_threads_ended = 0;
+        test_thread = 0x51;
+        wait_takes = 10;
+        __wrap_horizon_futex_wait( NULL, 0, -1 );
+        for (i = 0; i < 100; i++)
+        {
+            test_thread = first + i;
+            __wrap_horizon_futex_wait( NULL, 0, -1 );
+            assert( slotOf( test_thread ) && slotOf( test_thread )->handle == test_thread );
+        }
+        for (i = used = 0; i < WAIT_SLOTS; i++) used += g_slots[i].handle == 0x51;
+        assert( used == 1 );
+        /* They end. The report sees it, the long-lived one's too, whose handle
+         * is below theirs: it takes a slot again with its next wait. */
+        test_threads_ended = first + 100;
+        traces = 0;
+        carafeWaitsReport();
+        for (i = used = 0; i < WAIT_SLOTS; i++) used += g_slots[i].handle && g_slots[i].handle != WAIT_SLOT_LEFT;
+        assert( !used );
+    }
+    /* A reused slot counts from its new thread's first sight. */
+    test_threads_ended = 0;
+    test_thread = 0x51;
+    wait_takes = 500;
+    __wrap_horizon_futex_wait( NULL, 0, -1 );
+    test_tick += 500;
+    traces = 0;
+    carafeWaitsReport();
+    assert( traces == 1 && !strcmp( traced[0], "[WAITS] share of each thread's time blocked, by kind:" ) );
+    wait_takes = 250;
+    __wrap_horizon_futex_wait( NULL, 0, -1 );
+    test_tick += 750;
+    carafeWaitsReport();
+    assert( traces == 2 && !strcmp( traced[1], "[WAITS] share of each thread's time blocked, by kind:"
+                                               " 7w:render sync 25.0% (1);" ) );
+    traces = 0;
+
+    /* More of them alive at once than there are slots: the rest go uncounted. */
+    for (i = 0; i < 2 * WAIT_SLOTS; i++)
+    {
+        test_thread = 0x9000 + i;
+        __wrap_horizon_futex_wait( NULL, 0, -1 );
+    }
+    assert( !slotOf( test_thread ) );
+    test_threads_ended = 0x9000 + 2 * WAIT_SLOTS;
+    carafeWaitsReport();
+    test_threads_ended = 0;
+    test_thread = 0x51;
+    assert( slotOf( test_thread ) );
     traces = 0;
 }
 
@@ -217,6 +321,7 @@ int main( void )
     waits();
     lock_boost();
     fex_stats();
+    many_threads();
     puts( "Carafe reports: waits by kind, the lock wait's priority, FEX's counters passed" );
     return 0;
 }
