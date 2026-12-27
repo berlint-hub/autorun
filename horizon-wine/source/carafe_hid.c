@@ -659,6 +659,9 @@ unsigned int carafeHidIoctl(void* opened, unsigned int code, const unsigned char
     case IOCTL_HID_SET_OUTPUT_REPORT:
         status = STATUS_INVALID_PARAMETER;
         break;
+    /* IOCTL_HID_GET_WINE_RAWINPUT_HANDLE among them: no WM_INPUT carries a
+     * gamepad's reports here, and a program that found it in raw input's list
+     * (SDL) would take it from XInput and wait for them. */
     default:
         status = STATUS_NOT_SUPPORTED;
         break;
