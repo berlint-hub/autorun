@@ -17,6 +17,18 @@ static inline unsigned int horizon_file_map_access( unsigned int access )
     return mapped;
 }
 
+/* What an open (access mapped) wants of the file's data: READ_DATA|EXECUTE,
+ * WRITE|APPEND_DATA, and DELETE, which sharing modes speak of too. */
+#define HORIZON_FILE_ACCESS_READ   0x0021u
+#define HORIZON_FILE_ACCESS_WRITE  0x0006u
+#define HORIZON_FILE_ACCESS_DELETE 0x00010000u
+
+/* Nothing: it asks for the file's size, times and attributes, or to set them. */
+static inline int horizon_file_attributes_only( unsigned int access )
+{
+    return !(access & (HORIZON_FILE_ACCESS_READ | HORIZON_FILE_ACCESS_WRITE | HORIZON_FILE_ACCESS_DELETE));
+}
+
 /* wineserver's check_sharing for a regular file: the handles the path already
  * has open allow what all their sharing modes allow and use what any of them
  * uses (access mapped, sharing as FILE_SHARE_*). A new handle may not use what
@@ -27,13 +39,14 @@ static inline unsigned int horizon_file_map_access( unsigned int access )
 static inline int horizon_file_sharing_violation( unsigned int existing_access, unsigned int existing_sharing,
                                                   unsigned int access, unsigned int sharing )
 {
-    const unsigned int read = 0x0021, write = 0x0006, del = 0x00010000; /* READ_DATA|EXECUTE, WRITE|APPEND_DATA */
+    const unsigned int read = HORIZON_FILE_ACCESS_READ, write = HORIZON_FILE_ACCESS_WRITE,
+                       del = HORIZON_FILE_ACCESS_DELETE;
 
     if (((access & read) && !(existing_sharing & 1)) ||   /* FILE_SHARE_READ */
         ((access & write) && !(existing_sharing & 2)) ||  /* FILE_SHARE_WRITE */
         ((access & del) && !(existing_sharing & 4)))      /* FILE_SHARE_DELETE */
         return 1;
-    if (!(access & (read | write | del))) return 0;
+    if (horizon_file_attributes_only( access )) return 0;
     return ((existing_access & read) && !(sharing & 1)) ||
            ((existing_access & write) && !(sharing & 2)) ||
            ((existing_access & del) && !(sharing & 4));

@@ -13975,10 +13975,22 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
              * The result is taken before opendir() above replaces it. */
             else if (open_errno == EIO && open_result == 0xe02)
             {
-                /* Only for a handle that reads: one for attributes, or to delete
-                 * or rename the file, has no use for a copy. */
-                if ((horizon_file_map_access( request->access ) & 0x0001) && (flags & O_ACCMODE) == O_RDONLY &&
-                    !(flags & O_TRUNC) && (fd = horizon_open_file_copy( filename )) != -1)
+                struct stat st;
+
+                /* A handle for attributes alone is given whatever the others
+                 * share, and needs no descriptor: like a directory's, it is
+                 * answered by name, from the handle that writes. OpenAL Soft
+                 * lists the program's folder, asks about each file in it this
+                 * way and gave up at the first the game was writing. */
+                if (horizon_file_attributes_only( horizon_file_map_access( request->access ) ) &&
+                    !(flags & O_TRUNC) && !horizon_stat_open_file( filename, &st ))
+                {
+                    if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
+                }
+                /* Only for a handle that reads: one to delete or rename the
+                 * file has no use for a copy. */
+                else if ((horizon_file_map_access( request->access ) & 0x0001) && (flags & O_ACCMODE) == O_RDONLY &&
+                         !(flags & O_TRUNC) && (fd = horizon_open_file_copy( filename )) != -1)
                 {
                     if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
                 }
@@ -14272,7 +14284,10 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
               entry->object->type != HORIZON_SERVER_OBJECT_NAMED_PIPE) ||
              entry->object->file_fd == -1)
     {
-        if ((entry->object->type == HORIZON_SERVER_OBJECT_FILE && entry->object->file_is_dir) ||
+        /* A directory, or a file opened for its attributes while another
+         * handle writes it (create_file): the client asks by name. */
+        if ((entry->object->type == HORIZON_SERVER_OBJECT_FILE &&
+             (entry->object->file_is_dir || entry->object->file_name)) ||
             entry->object->type == HORIZON_SERVER_OBJECT_DEVICE)
             reply.header.error = HORIZON_STATUS_BAD_DEVICE_TYPE;
         else
