@@ -610,6 +610,25 @@ static void test_state( struct gl_framegen *fg )
     f.Disable( GLPFX_FRAMEBUFFER_SRGB );
 }
 
+/* Fixed function's alpha test, left on by the game: the frame made is the one
+ * made without it. */
+static void test_alpha_test( struct gl_framegen *fg )
+{
+    void (*glAlphaFunc_)( unsigned int, float ) = get( "glAlphaFunc" );
+
+    cut( earlier, scene, 0, 0 );
+    cut( later, scene, 4, 2 );
+    make_between( fg, earlier, later );
+    memcpy( kept, made, sizeof(kept) );
+    glAlphaFunc_( 0x0200 /* GL_NEVER */, 0 );
+    f.Enable( GLPFX_ALPHA_TEST );
+    make_between( fg, earlier, later );
+    assert( f.IsEnabled( GLPFX_ALPHA_TEST ) );
+    f.Disable( GLPFX_ALPHA_TEST );
+    glAlphaFunc_( 0x0207 /* GL_ALWAYS */, 0 );
+    assert( !memcmp( kept, made, sizeof(kept) ) );
+}
+
 /* Names the program deleted are made again, a new size starts the frames
  * over, and a frame too small gets nothing made. */
 static void test_names_and_sizes( struct gl_framegen *fg )
@@ -685,6 +704,7 @@ int main( void )
     test_kept_only( &fg );
     test_restore( &fg );
     test_state( &fg );
+    test_alpha_test( &fg );
     test_names_and_sizes( &fg );
     glFinish_();
     if (quality_failures) printf( "gl_framegen: %d quality checks failed\n", quality_failures );
