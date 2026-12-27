@@ -690,6 +690,7 @@ struct horizon_fd_queue
 #define HORIZON_STATUS_INSTANCE_NOT_AVAILABLE 0xc00000abu
 #define HORIZON_STATUS_PIPE_NOT_AVAILABLE 0xc00000acu
 #define HORIZON_STATUS_PIPE_DISCONNECTED 0xc00000b0u
+#define HORIZON_STATUS_PIPE_BROKEN 0xc000014bu
 #define HORIZON_STATUS_PIPE_CONNECTED 0xc00000b2u
 #define HORIZON_STATUS_NOT_IMPLEMENTED 0xc0000002u
 #define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
@@ -17092,8 +17093,12 @@ static unsigned int horizon_sock_ioctl_poll( unsigned int handle, const unsigned
         int fd = -1;
 
         horizon_sock_poll_entry_read( &entry.socket, &entry.flags, &entry.status, data + 16 + i * stride, stride );
-        status = horizon_server_get_sock_fd( (unsigned int)entry.socket, &fd, NULL );
-        pfds[i].fd = status ? -1 : fd;
+        /* As Wine's server, and Windows: select() with a socket that has been
+         * closed fails at once. Waited for with the others, and with none it
+         * would have been for ever, it kept a thread that a closed socket is
+         * to stop, and the program that waits for the thread. */
+        if ((status = horizon_server_get_sock_fd( (unsigned int)entry.socket, &fd, NULL ))) return status;
+        pfds[i].fd = fd;
         pfds[i].events = 0;
         pfds[i].revents = 0;
         if (entry.flags & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT)) pfds[i].events |= POLLIN;
@@ -17123,22 +17128,18 @@ static unsigned int horizon_sock_ioctl_poll( unsigned int handle, const unsigned
         int flags = 0;
 
         horizon_sock_poll_entry_read( &entry.socket, &entry.flags, &entry.status, data + 16 + i * stride, stride );
-        if (pfds[i].fd == -1) flags = HORIZON_AFD_POLL_CLOSE;
-        else
+        if (pfds[i].revents & POLLIN) flags |= entry.flags & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT);
+        if (pfds[i].revents & POLLOUT) flags |= entry.flags & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT);
+        if (pfds[i].revents & POLLPRI) flags |= HORIZON_AFD_POLL_OOB;
+        if (pfds[i].revents & POLLHUP) flags |= HORIZON_AFD_POLL_HUP;
+        if (pfds[i].revents & POLLNVAL) flags |= HORIZON_AFD_POLL_CLOSE;
+        if (pfds[i].revents & POLLERR)
         {
-            if (pfds[i].revents & POLLIN) flags |= entry.flags & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT);
-            if (pfds[i].revents & POLLOUT) flags |= entry.flags & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT);
-            if (pfds[i].revents & POLLPRI) flags |= HORIZON_AFD_POLL_OOB;
-            if (pfds[i].revents & POLLHUP) flags |= HORIZON_AFD_POLL_HUP;
-            if (pfds[i].revents & POLLNVAL) flags |= HORIZON_AFD_POLL_CLOSE;
-            if (pfds[i].revents & POLLERR)
-            {
-                int err = 0;
-                socklen_t err_len = sizeof(err);
-                getsockopt( pfds[i].fd, SOL_SOCKET, SO_ERROR, &err, &err_len );
-                flags |= HORIZON_AFD_POLL_CONNECT_ERR;
-                entry.status = (int)horizon_sock_errno_status( err );
-            }
+            int err = 0;
+            socklen_t err_len = sizeof(err);
+            getsockopt( pfds[i].fd, SOL_SOCKET, SO_ERROR, &err, &err_len );
+            flags |= HORIZON_AFD_POLL_CONNECT_ERR;
+            entry.status = (int)horizon_sock_errno_status( err );
         }
         if (!flags) continue;
         entry.flags = flags;
@@ -17789,6 +17790,10 @@ static int horizon_server_handle_pipe_ioctl( struct horizon_server_connection *c
             {
                 pthread_mutex_lock( &end->pipe->mutex );
                 if (!end->pipe->connected) reply.header.error = HORIZON_STATUS_PIPE_DISCONNECTED;
+                /* The end of what the other side had to say. A program that
+                 * looks for output until this fails never stopped looking. */
+                else if (!(end->pipe->open & (1u << (1 - end->side))) && !ring->used && !ring->messages)
+                    reply.header.error = HORIZON_STATUS_PIPE_BROKEN;
                 else
                 {
                     info[0] = (end->pipe->open == 3) ? 3 : 4; /* connected / closing */

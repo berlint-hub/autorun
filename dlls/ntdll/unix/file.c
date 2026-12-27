@@ -6032,6 +6032,12 @@ static BOOL async_read_proc( void *user, ULONG_PTR *info, unsigned int *status )
                 if (needs_close) close( fd );
                 break;
             }
+            if (errno == EPIPE)
+            {
+                *status = fileio->already ? STATUS_SUCCESS : STATUS_PIPE_BROKEN;
+                if (needs_close) close( fd );
+                break;
+            }
         }
         else
 #endif
@@ -6093,6 +6099,10 @@ static BOOL async_write_proc( void *user, ULONG_PTR *info, unsigned int *status 
         if (result < 0)
         {
             if (errno == EAGAIN || errno == EINTR) return FALSE;
+#ifdef __SWITCH__
+            if (errno == EPIPE) *status = STATUS_PIPE_CLOSING;
+            else
+#endif
             *status = errno_to_status( errno );
         }
         else
@@ -6626,6 +6636,14 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
                 total += result;
                 goto done;
             }
+            /* The other end is closed and all it wrote has been read: a
+             * program that reads what another prints until it ends asks for
+             * this very error, and msvcrt takes it for the end of the file. */
+            if (errno == EPIPE)
+            {
+                status = STATUS_PIPE_BROKEN;
+                goto err;
+            }
         }
         else
 #endif
@@ -6992,6 +7010,9 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
             if (!total)
             {
                 if (errno == EFAULT) status = STATUS_INVALID_USER_BUFFER;
+#ifdef __SWITCH__
+                else if (errno == EPIPE && horizon_is_byte_pipe( unix_handle )) status = STATUS_PIPE_CLOSING;
+#endif
                 else status = errno_to_status( errno );
             }
             goto err;
