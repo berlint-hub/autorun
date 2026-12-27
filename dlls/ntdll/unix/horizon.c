@@ -14114,7 +14114,7 @@ static void horizon_report_missing_file( const char *path, unsigned int status,
     wine_nx_runtime_trace( message );
 }
 
-/* The server answers nothing else while it copies: 16 MB is 0.4 s of the card. */
+/* The program waits for the open while it copies: 16 MB is 0.4 s of the card. */
 #define HORIZON_FILE_COPY_MAX_SIZE (16u << 20)
 
 extern int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size ) __attribute__((weak));
