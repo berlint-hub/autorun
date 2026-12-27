@@ -7,9 +7,10 @@ submission thread, and has no VK_KHR_present_wait, so it is displaced: the
 displacement waited for the acquire to leave the screen and held the present
 back, and the picture and the compositor's cursor stopped while the sound went
 on. The acquire waits a slice at a time now. Run against the real
-nx_screen_enter, nx_screen_leave, nx_displace_swapchain,
-wine_nx_vk_displace_screen, the acquires and nx_vkQueuePresentKHR, with a
-host swapchain that hands out an image only when one is presented."""
+nx_screen_enter, nx_screen_leave, nx_displace_swapchain with
+nx_retire_swapchain, wine_nx_vk_displace_screen, the acquires and
+nx_vkQueuePresentKHR, with a host swapchain that hands out an image only when
+one is presented."""
 from pathlib import Path
 import os
 import re
@@ -37,9 +38,9 @@ state = '\n'.join(re.findall(r'^static (?:pthread_mutex_t nx_screen_lock|pthread
 assert state.count(';') == 5, state
 slice_define = re.search(r'^#define NX_ACQUIRE_SLICE_NS .*$', source, re.M).group(0)
 functions = '\n\n'.join(block(name) for name in (
-    'static BOOL nx_screen_enter(', 'static void nx_screen_leave(', 'static void nx_displace_swapchain(',
-    'void wine_nx_vk_displace_screen(', 'static void nx_note_acquired(', 'static uint64_t nx_acquire_deadline(',
-    'static uint64_t nx_acquire_slice(', 'static VkResult nx_vkAcquireNextImageKHR(',
+    'static BOOL nx_screen_enter(', 'static void nx_screen_leave(', 'static void nx_retire_swapchain(',
+    'static void nx_displace_swapchain(', 'void wine_nx_vk_displace_screen(',
+    'static uint64_t nx_acquire_deadline(', 'static uint64_t nx_acquire_slice(', 'static VkResult nx_vkAcquireNextImageKHR(',
     'static VkResult nx_vkAcquireNextImage2KHR(', 'static VkResult nx_vkQueuePresentKHR('))
 
 fixture = r'''
@@ -57,58 +58,74 @@ typedef int BOOL;
 #define FALSE 0
 typedef int VkResult;
 enum { VK_SUCCESS = 0, VK_NOT_READY = 1, VK_TIMEOUT = 2, VK_SUBOPTIMAL_KHR = 1000001003,
-       VK_ERROR_OUT_OF_DATE_KHR = -1000001004 };
-enum { VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT = 1000275005 };
+       VK_ERROR_OUT_OF_DATE_KHR = -1000001004, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2 };
+enum { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR = 1,
+       VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR = 1, VK_PRESENT_MODE_FIFO_KHR = 2, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x10 };
 typedef struct swapchain *VkSwapchainKHR;
-typedef void *VkDevice, *VkQueue, *VkSemaphore, *VkFence, *VkImageView;
+typedef void *VkDevice, *VkQueue, *VkSemaphore, *VkFence, *VkSurfaceKHR;
+typedef struct { uint32_t width, height; } VkExtent2D;
 #define VK_NULL_HANDLE NULL
 typedef struct { int sType; const void *pNext; uint32_t waitSemaphoreCount; const VkSemaphore *pWaitSemaphores;
                  uint32_t swapchainCount; const VkSwapchainKHR *pSwapchains; const uint32_t *pImageIndices;
                  VkResult *pResults; } VkPresentInfoKHR;
 typedef struct { int sType; const void *pNext; VkSwapchainKHR swapchain; uint64_t timeout; VkSemaphore semaphore;
                  VkFence fence; uint32_t deviceMask; } VkAcquireNextImageInfoKHR;
-typedef struct { int sType; const void *pNext; VkSwapchainKHR swapchain; uint32_t imageIndexCount;
-                 const uint32_t *pImageIndices; } VkReleaseSwapchainImagesInfoEXT;
+typedef struct { int sType; const void *pNext; uint32_t flags; VkSurfaceKHR surface; uint32_t minImageCount; int imageFormat,
+                 imageColorSpace; VkExtent2D imageExtent; uint32_t imageArrayLayers, imageUsage; int imageSharingMode;
+                 uint32_t queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices; int preTransform, compositeAlpha,
+                 presentMode; uint32_t clipped; VkSwapchainKHR oldSwapchain; } VkSwapchainCreateInfoKHR;
 
 struct vulkan_device
 {
     struct { BOOL has_VK_KHR_present_wait, has_VK_KHR_present_wait2; } extensions;
     struct { VkDevice device; } host;
-    void (*p_vkReleaseSwapchainImagesEXT)( VkDevice, const VkReleaseSwapchainImagesInfoEXT * );
-    void (*p_vkDestroyImageView)( VkDevice, VkImageView, const void * );
-    void (*p_vkDeviceWaitIdle)( VkDevice );
+    VkResult (*p_vkCreateSwapchainKHR)( VkDevice, const VkSwapchainCreateInfoKHR *, const void *, VkSwapchainKHR * );
     void (*p_vkDestroySwapchainKHR)( VkDevice, VkSwapchainKHR, const void * );
 };
+struct surface { struct { struct { VkSurfaceKHR surface; } host; } obj; };
 struct swapchain
 {
     struct { struct { VkSwapchainKHR swapchain; } host; } obj;
+    struct surface *surface;
     struct vulkan_device *nx_device;
-    BOOL nx_displaced;
-    uint64_t nx_acquired;
-    struct { VkImageView blit_view; } *fs_hack_images;
-    uint32_t n_images;
-    void *nx_osk, *nx_scan, *nx_aa;
+    int nx_format;
+    VkExtent2D nx_extent;
+    BOOL nx_displaced, nx_loupe_usable;
     struct wine_nx_framegen *nx_framegen;
 };
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle ) { return handle; }
 static void nx_vk_trace( const char *format, ... ) { (void)format; }
 /* Frame generation, whose own images the program holds then; what it does with
  * a present is check_vulkan_framegen.py's. */
-static unsigned halted, halted_before_destroy, destroyed, released;
+static unsigned halted, halted_before, gone;
+static int loupes = 1;
 static void wine_nx_framegen_halt( struct wine_nx_framegen *framegen ) { halted += framegen != NULL; }
 static BOOL nx_framegen_presentable( VkQueue queue, const VkPresentInfoKHR *info )
 { (void)queue; (void)info; return TRUE; }
-static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain )
-{ (void)device; (void)swapchain; }
-static void nx_osk_free( struct vulkan_device *device, void *osk ) { (void)device; (void)osk; }
-static void nx_scan_free( struct vulkan_device *device, void *scan ) { (void)device; (void)scan; }
-static void nx_aa_free( struct vulkan_device *device, void *aa ) { (void)device; (void)aa; }
-static unsigned gone;
 static void nx_swapchain_gone( void ) { gone++; }
+static void wine_nx_loupe_drawable_add( int delta ) { loupes += delta; }
+/* The driver: one that is replaced lets go of the window and keeps its images
+ * until it is destroyed itself, whatever becomes of the other. */
+static struct swapchain replacement, *retired;
+static VkSurfaceKHR window;
+static unsigned made, destroyed;
+static VkResult create_result;
+static VkResult create_swapchain( VkDevice device, const VkSwapchainCreateInfoKHR *info, const void *allocator,
+                                  VkSwapchainKHR *ret )
+{
+    (void)device; (void)allocator;
+    assert( info->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR && info->surface == window && info->oldSwapchain );
+    assert( info->minImageCount == 3 && info->imageArrayLayers == 1 && info->imageUsage && info->imageFormat == 44 );
+    assert( info->imageExtent.width == 1280 && info->imageExtent.height == 720 );
+    retired = info->oldSwapchain;
+    halted_before = halted;
+    if (create_result) return create_result;
+    made++;
+    *ret = &replacement;
+    return VK_SUCCESS;
+}
 static void destroy_swapchain( VkDevice device, VkSwapchainKHR swapchain, const void *allocator )
-{ (void)device; (void)swapchain; (void)allocator; destroyed++; halted_before_destroy = halted; }
-static void release_images( VkDevice device, const VkReleaseSwapchainImagesInfoEXT *info )
-{ (void)device; released += info->imageIndexCount; }
+{ (void)device; (void)allocator; assert( swapchain == &replacement ); destroyed++; }
 
 /* The host swapchain: an image is free only once one was presented. */
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -181,8 +198,11 @@ static VkResult nx_present_refused( VkQueue queue, const VkPresentInfoKHR *info 
 '''
 
 tests = r'''
-static struct vulkan_device device = { .p_vkDestroySwapchainKHR = destroy_swapchain };
-static struct swapchain chain = { .nx_device = &device };
+static struct vulkan_device device = { .p_vkCreateSwapchainKHR = create_swapchain,
+                                       .p_vkDestroySwapchainKHR = destroy_swapchain };
+static struct surface surface = { .obj.host.surface = &window };
+static struct swapchain chain = { .obj.host.swapchain = &chain, .surface = &surface, .nx_device = &device, .nx_format = 44,
+                                  .nx_extent = { 1280, 720 }, .nx_loupe_usable = TRUE };
 static VkResult acquired_result, presented_result;
 
 static void *acquire_thread( void *arg )
@@ -218,12 +238,13 @@ int main( void )
     uint64_t start;
     VkAcquireNextImageInfoKHR info = { .swapchain = &chain };
 
+    window = &window;
     nx_screen_swapchain = &chain;
 
-    /* An image that is there is handed out at once and noted as acquired. */
+    /* An image that is there is handed out at once. */
     free_images = 1;
     assert( nx_vkAcquireNextImageKHR( NULL, &chain, UINT64_MAX, NULL, NULL, &index ) == VK_SUCCESS );
-    assert( index == 1 && chain.nx_acquired == 2 && !nx_screen_users );
+    assert( index == 1 && !nx_screen_users );
     /* No wait asked: one try. A wait asked: VK_TIMEOUT at its end, in slices. */
     host_acquires = 0;
     assert( nx_vkAcquireNextImageKHR( NULL, &chain, 0, NULL, NULL, &index ) == VK_NOT_READY && host_acquires == 1 );
@@ -257,30 +278,33 @@ int main( void )
     pthread_join( d, NULL );
     pthread_join( p, NULL );
     assert( chain.nx_displaced && gone == 1 && !nx_screen_waiting && !nx_screen_users );
+    /* It has lost the window and the magnifier's pictures, and is there still:
+     * the driver was asked to destroy the one that replaced it alone. */
+    assert( retired == &chain && made == 1 && destroyed == 1 && !loupes && !halted );
     /* The acquire learns the swapchain is out of date, as the present did
      * (refused) unless it got in before the displacement. */
     assert( acquired_result == VK_ERROR_OUT_OF_DATE_KHR || acquired_result == VK_SUCCESS );
     assert( presented_result == VK_ERROR_OUT_OF_DATE_KHR || presented_result == VK_SUCCESS );
     assert( nx_vkAcquireNextImageKHR( NULL, &chain, UINT64_MAX, NULL, NULL, &index ) == VK_ERROR_OUT_OF_DATE_KHR );
 
-    /* What the program holds of a displaced swapchain is given back to the
-     * screen; with frame generation it holds none of the screen's images, and
-     * the thread that does ends before the swapchain goes. */
-    device.p_vkReleaseSwapchainImagesEXT = release_images;
-    chain.nx_displaced = FALSE;
-    chain.nx_acquired = 5;
-    destroyed = 0;
-    nx_screen_swapchain = &chain;
+    /* It is displaced once. */
     wine_nx_vk_displace_screen();
-    assert( chain.nx_displaced && destroyed == 1 && released == 2 && !halted );
+    assert( made == 1 && gone == 1 );
+    /* With frame generation the thread that has the screen's images ends
+     * first, and one that nothing can replace loses the window as well. */
     chain.nx_displaced = FALSE;
     chain.nx_framegen = (struct wine_nx_framegen *)&chain;
-    chain.nx_acquired = 5;
-    nx_screen_swapchain = &chain;
+    retired = NULL;
+    create_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     wine_nx_vk_displace_screen();
-    assert( chain.nx_displaced && destroyed == 2 && released == 2 && halted_before_destroy == 1 );
+    assert( chain.nx_displaced && retired == &chain && halted_before == 1 && made == 1 && destroyed == 1 && gone == 2 );
+    /* A program that waits for its presents is left alone. */
+    chain.nx_displaced = FALSE;
+    device.extensions.has_VK_KHR_present_wait2 = TRUE;
+    wine_nx_vk_displace_screen();
+    assert( !chain.nx_displaced && gone == 2 );
     puts( "Vulkan screen: acquires that wait in slices, a timeout, an acquire, a present and a GDI displacement "
-          "on three threads that all end, and what a displaced swapchain gives back passed" );
+          "on three threads that all end, and what a displaced swapchain keeps passed" );
     return 0;
 }
 '''

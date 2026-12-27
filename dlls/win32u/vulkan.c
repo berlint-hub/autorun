@@ -384,8 +384,7 @@ struct swapchain
     VkExtent2D nx_aa_extent;
     struct nx_aa *nx_aa;
     struct vulkan_device *nx_device;    /* the program's on the screen, and OpenGL's */
-    BOOL nx_displaced;
-    uint64_t nx_acquired;
+    BOOL nx_displaced;                  /* it has lost the screen, and only its images are left of it */
     BOOL nx_loupe_usable;
     struct nx_loupe_overlay *nx_loupe;
     struct nx_picture nx_picture;
@@ -3245,6 +3244,27 @@ static void destroy_fs_hack_image( struct vulkan_device *device, struct swapchai
     device->p_vkDestroySemaphore( device->host.device, hack->blit_finished, NULL );
 }
 
+/* However much of it was made. */
+static void destroy_fs_hack( struct vulkan_device *device, struct swapchain *swapchain )
+{
+    for (uint32_t i = 0; i < swapchain->n_images; ++i)
+        destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
+    for (uint32_t i = 0; swapchain->cmd_pools && i < device->queue_count; ++i)
+        if (swapchain->cmd_pools[i])
+            device->p_vkDestroyCommandPool( device->host.device, swapchain->cmd_pools[i], NULL );
+
+    device->p_vkDestroyPipeline( device->host.device, swapchain->pipeline, NULL );
+    device->p_vkDestroyPipeline( device->host.device, swapchain->rcas_pipeline, NULL );
+    device->p_vkDestroyPipelineLayout( device->host.device, swapchain->pipeline_layout, NULL );
+    device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
+    device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
+    device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
+    device->p_vkFreeMemory( device->host.device, swapchain->user_image_memory, NULL );
+    free( swapchain->cmd_pools );
+    free( swapchain->fs_hack_images );
+}
+
+/* What it made when it fails is destroy_fs_hack's to undo. */
 static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapchain *swapchain,
                                      const VkSwapchainCreateInfoKHR *createinfo )
 {
@@ -3270,12 +3290,16 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
     real_images = malloc( count * sizeof(VkImage) );
     swapchain->cmd_pools = calloc( device->queue_count, sizeof(VkCommandPool) );
     swapchain->fs_hack_images = calloc( count, sizeof(struct fs_hack_image) );
-    if (!real_images || !swapchain->cmd_pools || !swapchain->fs_hack_images) goto fail;
+    if (!real_images || !swapchain->cmd_pools || !swapchain->fs_hack_images)
+    {
+        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+        goto done;
+    }
 
     if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, real_images )))
     {
         WARN( "vkGetSwapchainImagesKHR failed, res=%d\n", res );
-        goto fail;
+        goto done;
     }
 
     /* create user images */
@@ -3284,12 +3308,13 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
         struct fs_hack_image *hack = &swapchain->fs_hack_images[i];
 
         hack->swapchain_image = real_images[i];
+        swapchain->n_images++;
 
         semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         if ((res = device->p_vkCreateSemaphore( device->host.device, &semaphoreInfo, NULL, &hack->blit_finished )))
         {
             WARN( "vkCreateSemaphore failed, res=%d\n", res );
-            goto fail;
+            goto done;
         }
 
         imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -3316,7 +3341,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
         if ((res = device->p_vkCreateImage( device->host.device, &imageInfo, NULL, &hack->user_image )))
         {
             ERR( "vkCreateImage failed: %d\n", res );
-            goto fail;
+            goto done;
         }
 
         device->p_vkGetImageMemoryRequirements( device->host.device, hack->user_image, &userMemReq );
@@ -3326,8 +3351,6 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
 
         userMemTotal += userMemReq.size;
         type_bits &= userMemReq.memoryTypeBits;
-
-        swapchain->n_images++;
 
         /* What EASU writes and RCAS reads, the size of the screen buffer: one
          * per image, so frames in flight do not share it. */
@@ -3351,7 +3374,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
             if ((res = device->p_vkCreateImage( device->host.device, &midInfo, NULL, &hack->mid_image )))
             {
                 ERR( "vkCreateImage(mid) failed: %d\n", res );
-                goto fail;
+                goto done;
             }
             device->p_vkGetImageMemoryRequirements( device->host.device, hack->mid_image, &userMemReq );
             offs = userMemTotal % userMemReq.alignment;
@@ -3381,7 +3404,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
     {
         ERR( "unable to find suitable memory type\n" );
         res = VK_ERROR_OUT_OF_HOST_MEMORY;
-        goto fail;
+        goto done;
     }
 
     allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -3391,7 +3414,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
     if ((res = device->p_vkAllocateMemory( device->host.device, &allocInfo, NULL, &swapchain->user_image_memory )))
     {
         ERR( "vkAllocateMemory: %d\n", res );
-        goto fail;
+        goto done;
     }
 
     /* bind backing memory and create imageviews */
@@ -3407,7 +3430,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
                                                 swapchain->user_image_memory, userMemTotal )))
         {
             ERR( "vkBindImageMemory: %d\n", res );
-            goto fail;
+            goto done;
         }
 
         userMemTotal += userMemReq.size;
@@ -3428,7 +3451,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
                                                 &swapchain->fs_hack_images[i].user_view )))
         {
             ERR( "vkCreateImageView(user): %d\n", res );
-            goto fail;
+            goto done;
         }
         if (!swapchain->fsr) continue;
 
@@ -3440,7 +3463,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
                                                 &swapchain->fs_hack_images[i].gamma_view )))
         {
             ERR( "vkCreateImageView(gamma): %d\n", res );
-            goto fail;
+            goto done;
         }
 
         device->p_vkGetImageMemoryRequirements( device->host.device, swapchain->fs_hack_images[i].mid_image, &userMemReq );
@@ -3450,7 +3473,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
                                                 swapchain->user_image_memory, userMemTotal )))
         {
             ERR( "vkBindImageMemory(mid): %d\n", res );
-            goto fail;
+            goto done;
         }
         userMemTotal += userMemReq.size;
 
@@ -3460,19 +3483,12 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
                                                 &swapchain->fs_hack_images[i].mid_view )))
         {
             ERR( "vkCreateImageView(mid): %d\n", res );
-            goto fail;
+            goto done;
         }
     }
 
+done:
     free( real_images );
-
-    return VK_SUCCESS;
-
-fail:
-    for (i = 0; i < swapchain->n_images; ++i) destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
-    free( real_images );
-    free( swapchain->cmd_pools );
-    free( swapchain->fs_hack_images );
     return res;
 }
 
@@ -3930,19 +3946,15 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 #else
         if ((res = init_fs_hack_images( device, swapchain, create_info )))
 #endif
-        {
             ERR( "creating fs hack images failed: %d\n", res );
-            device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
-            nx_swapchain_gone();
-            free( swapchain );
-            return res;
-        }
-
-        if ((res = init_blit_images( device, swapchain )))
-        {
+        else if ((res = init_blit_images( device, swapchain )))
             ERR( "creating blit images failed: %d\n", res );
+        if (res)
+        {
+            destroy_fs_hack( device, swapchain );
             device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
             nx_swapchain_gone();
+            instance->p_remove_object( instance, &swapchain->obj.obj );
             free( swapchain );
             return res;
         }
@@ -4006,37 +4018,13 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
 #ifdef WINE_NX_MESA_SWITCH
     nx_framegen_swapchain_gone( swapchain );
 #endif
-    if (swapchain->fshack_dpi)
-    {
-        for (uint32_t i = 0; i < swapchain->n_images; ++i)
-        {
-            destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
-        }
-        for (uint32_t i = 0; i < device->queue_count; ++i)
-        {
-            if (!swapchain->cmd_pools[i]) continue;
-            device->p_vkDestroyCommandPool( device->host.device, swapchain->cmd_pools[i], NULL );
-        }
-
-        device->p_vkDestroyPipeline( device->host.device, swapchain->pipeline, NULL );
-        device->p_vkDestroyPipeline( device->host.device, swapchain->rcas_pipeline, NULL );
-        device->p_vkDestroyPipelineLayout( device->host.device, swapchain->pipeline_layout, NULL );
-        device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
-        device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
-        device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
-        device->p_vkFreeMemory( device->host.device, swapchain->user_image_memory, NULL );
-        free( swapchain->cmd_pools );
-        free( swapchain->fs_hack_images );
-    }
+    if (swapchain->fshack_dpi) destroy_fs_hack( device, swapchain );
 
 #ifdef __SWITCH__
     nx_overlay_gone( device, swapchain );
 #endif
-    if (!nx_swapchain_displaced( swapchain ))
-    {
-        device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
-        nx_swapchain_gone();
-    }
+    device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+    if (!nx_swapchain_displaced( swapchain )) nx_swapchain_gone();
     instance->p_remove_object( instance, &swapchain->obj.obj );
 
     free( swapchain );
@@ -4346,6 +4334,7 @@ unsigned int wine_nx_vk_presents;
 static LONG nx_present_logs;
 /* The runtime's [FRAMES] line (horizon-wine/source/frame_pacing.h). */
 extern void wine_nx_frame_presented( unsigned int tid, unsigned long long present_100ns ) __attribute__((weak));
+extern int wine_nx_runtime_verbose __attribute__((weak));
 
 static unsigned long long nx_present_clock( void )
 {
@@ -4385,7 +4374,9 @@ static void nx_window_picture_submitted(void)
 
 /* Submits the scaling blit. On a few presents it also copies the scaled screen
  * buffer back and logs what reaches the screen: the centre, a bar pixel, and
- * how many samples are not black or are white (pe32-d3d9's triangle). */
+ * how many samples are not black or are white (pe32-d3d9's triangle). That
+ * waits for the GPU, which the game feels: past the first two only a verbose
+ * run does it. */
 static void nx_submit_scaled( struct vulkan_queue *queue, VkSubmitInfo *submit_info, struct swapchain *swapchain,
                               struct fs_hack_image *hack, struct mempool *pool )
 {
@@ -4410,7 +4401,8 @@ static void nx_submit_scaled( struct vulkan_queue *queue, VkSubmitInfo *submit_i
     VkResult res;
     void *map;
 
-    if (presents != 30 && presents != 90 && presents % 1800)
+    if (presents != 30 && presents != 90 &&
+        (presents % 1800 || !&wine_nx_runtime_verbose || !wine_nx_runtime_verbose))
     {
         if (!device->p_vkQueueSubmit( queue->host.queue, 1, submit_info, VK_NULL_HANDLE ))
             nx_window_picture_submitted();
@@ -7255,49 +7247,41 @@ static void nx_screen_leave( void )
     pthread_mutex_unlock( &nx_screen_lock );
 }
 
+/* Takes the window from a swapchain and leaves it its images. The program may
+ * be drawing in the one it acquired, and the GPU in those before, until it has
+ * heard that the swapchain is out of date and destroys it. The driver does that
+ * for a swapchain which is replaced, even by one that cannot be made; the one
+ * asked for here is destroyed at once and nothing ever used it. */
+static void nx_retire_swapchain( struct vulkan_device *device, struct swapchain *swapchain )
+{
+    VkSwapchainCreateInfoKHR info = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    VkSwapchainKHR next = VK_NULL_HANDLE;
+    VkResult res;
+
+    info.surface = swapchain->surface->obj.host.surface;
+    info.minImageCount = 3;     /* the window's */
+    info.imageFormat = swapchain->nx_format;
+    info.imageExtent = swapchain->nx_extent;
+    info.imageArrayLayers = 1;
+    info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    info.oldSwapchain = swapchain->obj.host.swapchain;
+    if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &info, NULL, &next )))
+        nx_vk_trace( "[NXVK] the swapchain that loses the screen was replaced by none: %d", res );
+    else device->p_vkDestroySwapchainKHR( device->host.device, next, NULL );
+}
+
 static void nx_displace_swapchain( struct swapchain *swapchain )
 {
-    struct vulkan_device *device = swapchain->nx_device;
-
-    uint64_t acquired = __atomic_load_n( &swapchain->nx_acquired, __ATOMIC_RELAXED );
-
     nx_screen_waiting = TRUE;
     while (nx_screen_users) pthread_cond_wait( &nx_screen_idle, &nx_screen_lock );
-    acquired = __atomic_load_n( &swapchain->nx_acquired, __ATOMIC_RELAXED );
-    /* With frame generation the images the program holds are not the screen's,
-     * and nothing holds one of those once its thread has ended. */
+    /* Frame generation's thread is another user of the screen's images. */
     wine_nx_framegen_halt( swapchain->nx_framegen );
-    if (acquired && !swapchain->nx_framegen && device->p_vkReleaseSwapchainImagesEXT)
-    {
-        VkReleaseSwapchainImagesInfoEXT release = { .sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT };
-        uint32_t indices[64], count = 0;
-
-        for (uint32_t i = 0; i < 64; ++i)
-            if (acquired & (1ull << i)) indices[count++] = i;
-        release.swapchain = swapchain->obj.host.swapchain;
-        release.imageIndexCount = count;
-        release.pImageIndices = indices;
-        device->p_vkReleaseSwapchainImagesEXT( device->host.device, &release );
-    }
-    if (swapchain->fs_hack_images)
-    {
-        for (uint32_t i = 0; i < swapchain->n_images; ++i)
-        {
-            device->p_vkDestroyImageView( device->host.device, swapchain->fs_hack_images[i].blit_view, NULL );
-            swapchain->fs_hack_images[i].blit_view = VK_NULL_HANDLE;
-        }
-    }
-    nx_aa_free( device, swapchain->nx_aa );
-    swapchain->nx_aa = NULL;
-    if (swapchain->nx_osk || swapchain->nx_scan)
-    {
-        nx_overlay_wait_idle( device, swapchain );
-        if (swapchain->nx_osk) nx_osk_free( device, swapchain->nx_osk );
-        if (swapchain->nx_scan) nx_scan_free( device, swapchain->nx_scan );
-        swapchain->nx_osk = NULL;
-        swapchain->nx_scan = NULL;
-    }
-    device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+    nx_retire_swapchain( swapchain->nx_device, swapchain );
+    if (swapchain->nx_loupe_usable) wine_nx_loupe_drawable_add( -1 );
+    swapchain->nx_loupe_usable = FALSE;
     swapchain->nx_displaced = TRUE;
     nx_swapchain_gone();
     nx_screen_waiting = FALSE;
@@ -7352,12 +7336,6 @@ static void nx_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR cli
     win32u_vkDestroySwapchainKHR( client_device, client_swapchain, allocator );
 }
 
-static void nx_note_acquired( struct swapchain *swapchain, VkResult res, const uint32_t *image_index )
-{
-    if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && *image_index < 64)
-        __atomic_fetch_or( &swapchain->nx_acquired, 1ull << *image_index, __ATOMIC_RELAXED );
-}
-
 /* An acquire that waits holds the screen for a slice at a time. A program
  * that acquires on one thread and presents on another (DXVK before 2.0, as
  * DXVK-Sarek) can wait in the acquire for the image a present will give back;
@@ -7408,7 +7386,6 @@ static VkResult nx_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchainKHR
         }
         res = win32u_vkAcquireNextImageKHR( client_device, client_swapchain, slice, client_semaphore, client_fence,
                                             image_index );
-        nx_note_acquired( swapchain, res, image_index );
         nx_screen_leave();
         if (res != VK_TIMEOUT || !timeout) return res;
     }
@@ -7432,7 +7409,6 @@ static VkResult nx_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcqui
             return VK_TIMEOUT;
         }
         res = win32u_vkAcquireNextImage2KHR( client_device, &info, image_index );
-        nx_note_acquired( swapchain, res, image_index );
         nx_screen_leave();
         if (res != VK_TIMEOUT || !acquire_info->timeout) return res;
     }
@@ -7519,13 +7495,7 @@ static VkResult nx_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoK
            nx_screen_enter( swapchain_from_handle( present_info->pSwapchains[entered] ) ))
         entered++;
     if (entered == present_info->swapchainCount && nx_framegen_presentable( client_queue, present_info ))
-    {
-        for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
-            if (present_info->pImageIndices[i] < 64)
-                __atomic_fetch_and( &swapchain_from_handle( present_info->pSwapchains[i] )->nx_acquired,
-                                    ~(1ull << present_info->pImageIndices[i]), __ATOMIC_RELAXED );
         res = win32u_vkQueuePresentKHR( client_queue, present_info );
-    }
     else res = nx_present_refused( client_queue, present_info );
     while (entered--) nx_screen_leave();
     return res;
