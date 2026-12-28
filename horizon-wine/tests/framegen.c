@@ -791,6 +791,7 @@ struct program
     int with_fences;
     VkImageLayout leaves;       /* what it leaves its pictures in */
     double draws;               /* ms from when it has one until it hands it over */
+    double waited, longest;     /* ms it waited for one, all and at most */
 };
 
 static void program_open( struct program *p )
@@ -840,6 +841,7 @@ static VkResult program_frame( struct program *p, struct wine_nx_framegen *fg, u
     VkBufferImageCopy copy = whole_copy( WIDTH, HEIGHT );
     VkCommandBuffer cmd = p->turns[t].cmd;
     uint32_t image;
+    double waited;
     VkResult res;
 
     if (p->turns[t].used)
@@ -851,7 +853,11 @@ static VkResult program_frame( struct program *p, struct wine_nx_framegen *fg, u
         p->turns[t].used = 0;
     }
     wine_nx_framegen_images( fg, p->images );
+    waited = wine_nx_framegen_now();
     if ((res = wine_nx_framegen_acquire( fg, UINT64_MAX, p->turns[t].acquired, VK_NULL_HANDLE, &image ))) return res;
+    waited = wine_nx_framegen_now() - waited;
+    p->waited += waited;
+    if (waited > p->longest) p->longest = waited;
     if (p->draws > 0.0) sleep_for( p->draws );
     scene_draw( scene, shift, p->turns[t].mapped );
     cmd_begin( cmd );
@@ -1370,6 +1376,18 @@ static void test_deep( void )
     expect( steps.off < 15.0, "%.0f%% of the refreshes are off 5 a refresh", steps.off );
     expect( stats.behind / (stats.refreshes ? stats.refreshes : 1) < 3.0 * PERIOD, "%.1f ms behind",
             stats.behind / (stats.refreshes ? stats.refreshes : 1) );
+    /* It hands over some at once, and as many wait as may: it goes on when the
+     * next of them is shown, not a refresh after that. */
+    gpu.takes = 0.5 * PERIOD;
+    p.draws = how.turns = 0;
+    p.longest = 0.0;
+    from = wine_nx_framegen_now();
+    CHECK( program_run( &p, fg, &how, 30 ) );
+    took = (wine_nx_framegen_now() - from) / 30.0;
+    show_report();
+    expect( p.waited > 10.0 * PERIOD, "it waits for pictures, %.0f ms in all", p.waited );
+    expect( p.longest < 1.4 * PERIOD, "for %.1f ms at most", p.longest );
+    expect( took < 1.05 * PERIOD, "a frame takes %.1f ms", took );
     gpu.takes = 0.0;
     wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_OFF );
     wine_nx_framegen_destroy( fg );
