@@ -232,11 +232,20 @@ static VkBufferImageCopy whole_copy( uint32_t width, uint32_t height )
     return copy;
 }
 
+/* A GPU that takes so many ms for what is handed to it with a fence: until then
+ * the fence is not signalled for who only looks. */
+static struct { double takes; struct { VkFence fence; double at; } handed[64]; unsigned int count; } gpu;
+
 static VkResult VKAPI_CALL hook_QueueSubmit( VkQueue to, uint32_t count, const VkSubmitInfo *infos, VkFence fence )
 {
     VkResult res;
 
     pthread_mutex_lock( &queue_lock );
+    if (gpu.takes > 0.0 && fence)
+    {
+        gpu.handed[gpu.count % 64].fence = fence;
+        gpu.handed[gpu.count++ % 64].at = wine_nx_framegen_now();
+    }
     res = real.QueueSubmit( to, count, infos, fence );
     pthread_mutex_unlock( &queue_lock );
     return res;
@@ -274,6 +283,16 @@ static unsigned int given_for( VkFence fence )
 
 static VkResult VKAPI_CALL hook_GetFenceStatus( VkDevice of, VkFence fence )
 {
+    if (gpu.takes > 0.0)
+    {
+        double at = 0.0;
+        unsigned int k;
+
+        pthread_mutex_lock( &queue_lock );
+        for (k = 0; k < 64 && k < gpu.count; k++) if (gpu.handed[k].fence == fence && gpu.handed[k].at > at) at = gpu.handed[k].at;
+        pthread_mutex_unlock( &queue_lock );
+        if (at && wine_nx_framegen_now() < at + gpu.takes) return VK_NOT_READY;
+    }
     unsigned int i;
     int kept;
 
@@ -771,6 +790,7 @@ struct program
     VkImage images[FG_IMAGES];
     int with_fences;
     VkImageLayout leaves;       /* what it leaves its pictures in */
+    double draws;               /* ms from when it has one until it hands it over */
 };
 
 static void program_open( struct program *p )
@@ -832,6 +852,7 @@ static VkResult program_frame( struct program *p, struct wine_nx_framegen *fg, u
     }
     wine_nx_framegen_images( fg, p->images );
     if ((res = wine_nx_framegen_acquire( fg, UINT64_MAX, p->turns[t].acquired, VK_NULL_HANDLE, &image ))) return res;
+    if (p->draws > 0.0) sleep_for( p->draws );
     scene_draw( scene, shift, p->turns[t].mapped );
     cmd_begin( cmd );
     layout_change( cmd, p->images[image], p->shown_before[image] ? p->leaves : VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1307,6 +1328,50 @@ static void test_fast( void )
     expect( steps.off < 15.0, "%.0f%% of the refreshes are off that", steps.off );
     expect( !steps.back, "none goes back" );
     expect( steps.apart < 3.0, "pictures are the scene's, %.1f of 255 off at most", steps.apart );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* One that could keep to the screen's rate, with a GPU that has each frame only
+ * most of a refresh after it is handed over. Two of them are not shown yet then
+ * when the next is begun: that must not hold it back, or it never gets there. */
+static void test_deep( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct steps steps;
+    struct stats stats;
+    struct run how = { .speed = 5.0, .turns = 1 };
+    double from, took;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_LIGHT );
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_OFF );
+    p.draws = 0.55 * PERIOD;
+    gpu.takes = 0.9 * PERIOD;
+    CHECK( program_run( &p, fg, &how, 20 ) );
+    show_report();
+    from = wine_nx_framegen_now();
+    record_shots( 1 );
+    CHECK( program_run( &p, fg, &how, 50 ) );
+    took = (wine_nx_framegen_now() - from) / 50.0;
+    record_shots( 0 );
+    stats = stats_of( fg );
+    show_report();
+    steps = measure( 50.0, how.shift, 5.0 );
+    expect( took < 1.05 * PERIOD, "a frame takes %.1f ms, a refresh %.1f", took, PERIOD );
+    expect( steps.off < 15.0, "%.0f%% of the refreshes are off 5 a refresh", steps.off );
+    expect( stats.behind / (stats.refreshes ? stats.refreshes : 1) < 3.0 * PERIOD, "%.1f ms behind",
+            stats.behind / (stats.refreshes ? stats.refreshes : 1) );
+    gpu.takes = 0.0;
+    wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_OFF );
     wine_nx_framegen_destroy( fg );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
@@ -2635,7 +2700,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
         { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
-        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
+        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "deep", test_deep }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
         { "late", test_late }, { "load", test_load }, { "fsr", test_scaled_fsr },
         { "blur", test_blur }, { "blurfsr", test_blur_fsr },
 #ifdef HAVE_BLIT
