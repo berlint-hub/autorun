@@ -42,15 +42,21 @@ void main()
         vec2 v = sum.xy, f = way * v, b = -textureLod(before, (way < 0.0 ? p + v : p) * field, 0.0).rg, d = f - pace * b, m = f + b; float mm = dot(m, m);
         if (mm > 4.0) curve = clamp(dot(d, m) / mm, -0.4, 0.4) * (1.0 - smoothstep(0.25, 0.5, length(d) / sqrt(mm)));
     }
+    bool as_camera = false;
     if (depth > 0.5 && sure > 0.5)
     {
-        /* What stands still in the game's world goes as the camera says, if the texel is about as like the one there as the
-         * one the patches say: they are only as sharp as they are large, and depth is as sharp as the picture. Not what is as
-         * near as the player's hands, nor what keeps its place on the screen. */
+        /* What stands still in the game's world goes as the camera says, and that is as sharp as the picture where patches
+         * are only as sharp as they are large. A texel is believed to when it is about as like the one there as the one the
+         * patches say, if those say much the same; and if they say otherwise, only when it is as like or nearly so: the
+         * player's own car, dials and words keep their places while the road goes by. Not what is as near as the player's
+         * hands, nor what is known to lie over the picture. */
         float n = texelFetch(near, at, 0).r; vec3 c = camera_moves((vec2(first) + 0.5) * scale, size * scale, n, way > 0.0 ? 0 : 3);
         vec4 o = textureLod(there, uv + sum.xy * to_uv, 0.0), m = textureLod(there, uv + c.xy * to_uv, 0.0);
         float ds = dot(abs(o.rgb - a.rgb * o.a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, o.a)), dc = dot(abs(m.rgb - a.rgb * m.a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, m.a));
-        if (c.z > 0.0 && n * unit < 12.0 && a.a > 0.5 && dc < 1.5 * ds + 0.03) { sum = vec3(c.xy, min(sum.z, 0.3)); curve = clamp(way > 0.0 ? 1.0 - c.z : 1.0 - 1.0 / c.z, -0.4, 0.4); }
+        bool alike = distance(c.xy, sum.xy) < 4.0 + 0.1 * length(sum.xy);
+        if (c.z > 0.0 && n * unit < 12.0 && a.a > 0.5 && dc < (alike ? 1.5 * ds + 0.03 : 1.1 * ds)) { as_camera = true; sum = vec3(c.xy, min(sum.z, 0.3)); curve = clamp(way > 0.0 ? 1.0 - c.z : 1.0 - 1.0 / c.z, -0.4, 0.4); }
     }
+    /* The last bit of the third says which it was, for who wants to see it (view.comp). */
+    uint z = packHalf2x16(vec2(sum.z, 0.0)); sum.z = unpackHalf2x16(as_camera ? z | 1u : z & ~1u).x;
     imageStore(result, at, vec4(sum, curve));
 }

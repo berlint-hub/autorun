@@ -6,7 +6,8 @@ layout(std430, binding = 12) buffer camera
     vec4 its[6];        /* a, b, c; and those of the way back */
     float sure;         /* 1 when it is known */
     float unit;         /* how near things are on the whole, which n is counted in; 0 when the last search came to nothing */
-    uint fit; uint all; /* patches that go as it says, of so many looked at */
+    uint fit; uint all; /* patches that go as it says, of so many looked at, those that keep their places a twentieth each */
+    float moves;        /* how much of what was looked at goes anywhere: there is nothing to tell a camera by without */
 };
 /* How a place goes, in pixels, and how many times as far away it is then. */
 vec3 camera_moves(vec2 p, vec2 frame, float n, int way)

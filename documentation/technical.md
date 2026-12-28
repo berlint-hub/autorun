@@ -555,8 +555,8 @@ With `framegen-depth=1` the search knows how near things are.
 layers, and Zink) and the driver at the calls that make depth buffers, begin passes
 with them, clear them and submit; the draws are not touched. A buffer is made to be
 read as well, and the one of the picture's size or shape that most of the frame's
-passes drew with is the picture's. When the camera's motion does not come out of it
-for 90 frames another has its turn. What OpenGL draws anywhere but in its window is
+passes drew with is the picture's. When things move but the camera's motion does not
+come out of it for 90 frames another has its turn. What OpenGL draws anywhere but in its window is
 upside down, which Zink's viewports tell. nvc0's frames are pictures and nothing
 else, so the swap writes it into them (`horizon-wine/source/gl_depth.h`): sixteen
 bits for each four by four pixels, the lowest bit of each one's blue, which nobody
@@ -565,14 +565,33 @@ sees and no other pass is to change after. `nearness.comp` reads either.
 A depth buffer's value goes with 1/z, so a camera that turns and moves takes every
 place `p` with nearness `n` to `(A p + e n) / (c p + 1 + e3 n)`. `camera.comp` finds
 those eleven numbers from the finest level's patches by least squares, in six rounds
-that leave out more of what does not fit, from the frame before's on, and says
-whether enough of the picture goes that way. `dense.comp` then takes that motion
-for each place where it fits the two frames about as well as the best one the search
-found, but not for what is very near, the player's hands, and not for the overlay.
-On frames of four games recorded with their depth, the made frames are 1.1 dB nearer
-to the true ones, and 1.2 dB round the edges of things. Motion blur has it from the
-same motions. A buffer that is cleared before the frame is shown, or multisampled,
+that leave out more of what does not fit, from the frame before's on. What keeps its
+place counts for a twentieth of what moves: a car the camera follows, the dials, the
+sky and all that is far away do so in every race, and would have the camera stand
+still. Each round only corrects the numbers it has (Gauss-Newton's method), which
+single precision can do where all of a picture is as near, as before a wall, and
+what that leaves open goes to a camera that neither turns nor goes ahead. The motion
+is taken when half of what was looked at goes that way. `dense.comp` then has it for
+each place where it fits the two frames as well as the motion the search found, or
+nearly so where the two say much the same, but not for what is very near, the
+player's hands, and not for the overlay. On frames recorded with their depth the made
+ones are 0.6 dB nearer to the true ones in shooters and 0.2 dB in races, where
+without the car's and the sky's lesser weight they were 0.9 dB further away. Motion
+blur has it from the same motions. A buffer that is cleared before the frame is shown, or multisampled,
 is not to be had, and the search is what it is without; the report says so.
+
+What is found out can be said by hand instead, with the keys of
+`horizon-wine/source/framegen_depth_keys.h`, as ReShade has it: which buffer
+(`framegen-depth-buffer`, in the order the game made those it draws with),
+`framegen-depth-flip` and `framegen-depth-reversed` (0 or 1), what the values are
+(`framegen-depth-values=logarithmic` or `linear`) and `framegen-depth-far`, the far
+plane in near ones, 1000 without. The motion of the camera does not depend on the far
+plane but for those two, as any part of the nearness that is the same everywhere is
+one of the eleven numbers. `framegen-depth-view=depth` shows the distance instead of
+the picture, and `use` the picture in green where the camera's motion was taken and in
+red where the search's was (`view.comp`), with a line of text about the buffer
+(`framegen_text.h`). The runtime reads them at the start, the in-game menu's rows are
+followed at the next frame.
 
 The shaders are written for the console's GPU. There a texture's value comes
 about a thousand clocks after it is asked for, so every pass asks for whatever

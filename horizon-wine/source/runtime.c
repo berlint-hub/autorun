@@ -7334,6 +7334,7 @@ int main( int argc, char **argv )
         wine_nx_framegen_configure( 0 );
         wine_nx_framegen_blur_configure( 0 );
         wine_nx_framegen_depth_configure( 0 );
+        for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) wine_nx_framegen_depth_adjust( i, 0 );
         wine_nx_scanlines_configure( 0, 0 );
         wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
@@ -7444,6 +7445,15 @@ int main( int argc, char **argv )
             wine_nx_framegen_configure( settings.gl_framegen );
             wine_nx_framegen_blur_configure( settings.motion_blur );
             wine_nx_framegen_depth_configure( settings.framegen_depth );
+            for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++)
+            {
+                const int choice = settings.framegen_depth_adjust[i];
+
+                wine_nx_framegen_depth_adjust( i, framegen_depth_keys[i].choices[choice].value );
+                if (choice && settings.framegen_depth)
+                    log_line( "[INIT] the game's depth buffer, by hand: %s=%s", framegen_depth_keys[i].key,
+                              framegen_depth_keys[i].choices[choice].text );
+            }
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
             wine_nx_vk_aa_configure( settings.anti_aliasing, launcher_aa_thresholds[settings.anti_aliasing_threshold],
                                      settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,

@@ -32,6 +32,8 @@ extern int wine_nx_framegen_blur;
 /* framegen_depth.c: frame generation looks at the program's depth buffer. */
 void wine_nx_framegen_depth_configure(int on);
 extern int wine_nx_framegen_depth;
+/* And what is said of that by hand (framegen_depth_keys.h). */
+void wine_nx_framegen_depth_adjust(int what, int value);
 /* Whether a program's frames go through it now, and how many a second it
  * showed lately, those it made among them. */
 int wine_nx_framegen_active(void);

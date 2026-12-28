@@ -19,6 +19,7 @@
 #include "../source/carafe_overlay.h"
 #include "../source/carafe_registry.h"
 #include "../source/carafe_settings.h"
+#include "../source/framegen_depth_keys.h"
 #include "../source/input_profile.h"
 #include "../source/osk.h"
 
@@ -66,6 +67,8 @@ static char g_audio[32];
 void wine_nx_scanlines_configure( int strength, int coarse ) { g_scanlines = strength; g_coarse = coarse; }
 void wine_nx_framegen_blur_configure( int strength ) { g_blur = strength; }
 void wine_nx_framegen_depth_configure( int on ) { g_depth = on; }
+static int g_adjusts[FRAMEGEN_DEPTH_KEYS];
+void wine_nx_framegen_depth_adjust( int what, int value ) { g_adjusts[what] = value; }
 void wine_nx_framegen_configure( int mode ) { g_framegen = mode; }
 void wine_nx_gl_framegen_configure( int mode ) { g_gl_framegen = mode; }
 int wine_nx_framegen_active( void ) { return 1; }
@@ -734,10 +737,26 @@ int main( int argc, char **argv )
             assert( g_blur == 1 && has_line( PROGRAM, "motion-blur=light" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "framegen-depth" ), 1 ) );
             assert( g_depth == 1 && has_line( PROGRAM, "framegen-depth=1" ) );
+            for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++)
+            {
+                char line[64];
+                int count = 0;
+
+                /* each row is followed at once, and the last one stays */
+                while (count < FRAMEGEN_DEPTH_CHOICES && framegen_depth_keys[i].choices[count].text) count++;
+                for (int k = 1; k < count; k++)
+                {
+                    assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, framegen_depth_keys[i].key ), k ) );
+                    assert( g_adjusts[i] == framegen_depth_keys[i].choices[k].value );
+                }
+                snprintf( line, sizeof(line), "%s=%s", framegen_depth_keys[i].key, framegen_depth_keys[i].choices[count - 1].text );
+                assert( has_line( PROGRAM, line ) );
+            }
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "gl-framegen" ), 1 ) );
             assert( g_framegen == 1 && g_gl_framegen == 1 && has_line( PROGRAM, "gl-framegen=1" ) );
             assert( carafeResetAll( disk_cat, true ) );
             assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_depth == 0 && g_framegen == 0 && g_gl_framegen == 0 );
+            for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) assert( !g_adjusts[i] );
             assert( wine_nx_low_latency == 1 && wine_nx_auto_refresh == 0 && !strcmp( g_audio, "-" ) );
             assert( g_gfx_limit == 0 && g_gfx_vsync == 0 );  /* VSync follows at the next start */
             assert( has_line( PROGRAM, "title=Kept" ) && has_line( PROGRAM, "vsync=0" ) );

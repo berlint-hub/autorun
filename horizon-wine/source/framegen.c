@@ -58,6 +58,7 @@
 #include "framegen_pace.h"
 #include "framegen_world.h"
 #include "framegen_depth.h"
+#include "framegen_text.h"
 #include "framegen_spv.h"
 #include "../../dlls/win32u/winnx_fps.h"
 #include "../../dlls/win32u/winnx_egl_presenter.h"
@@ -98,6 +99,7 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 #define FG_EVEN       0.12      /* two frames are whole refreshes apart, give or take this part */
 #define FG_SMEAR      0.04f     /* motion blur: a picture is smeared by at most this part of its width */
 #define FG_KNOWN      6         /* frames looked at before what keeps its place on the screen is told apart */
+#define FG_MOVES      0.1f      /* of the picture, for there to be anything to tell the camera's motion by */
 #define FG_LATELY     48        /* frames the log has the times of, */
 #define FG_LINE       24        /* on a line, which has a thousand characters at most */
 
@@ -105,7 +107,7 @@ enum
 {
     PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_CHESS,
     PASS_JUDGE, PASS_PACE, PASS_NEARNESS, PASS_CAMERA, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_STREAK, PASS_REACH, PASS_BLUR, PASS_COPY,
-    PASS_CHECK, PASSES
+    PASS_CHECK, PASS_VIEW, PASSES
 };
 
 /* The shaders, and how many rows each of their groups does (8 columns all;
@@ -117,6 +119,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
     FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(chess, 1), FG_PASS(judge, 4), FG_PASS(pace, 1), FG_PASS(nearness, 8),
     FG_PASS(camera, 1), FG_PASS(dense, 4),
     FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(streak, 8), FG_PASS(reach, 8), FG_PASS(blur, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
+    FG_PASS(view, 8),
 };
 
 #define FG_SAMPLED    8         /* bindings 0 to 7 of a pass's set are pictures it reads, */
@@ -129,7 +132,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
  * level a patch, a slope and a chess both ways, the judge, the pace, how near
  * things are, the camera's motion, and a field both ways. Chess goes in rounds, all with the one set. */
 #define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2 + 2)
-#define FG_JOB_SETS   7
+#define FG_JOB_SETS   8
 #define FG_ROUNDS(l)  ((l) == 1 ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
 #define FG_STAMPS     5         /* of the GPU's clock in the work for a frame, and for a picture */
 
@@ -204,7 +207,7 @@ struct counts                       /* counts.glsl */
     uint32_t ratios[64];
     uint32_t waiting[4 * FG_LEVELS];
 };
-struct camera { float its[24], sure, unit; uint32_t fit, all; };       /* camera.glsl */
+struct camera { float its[24], sure, unit; uint32_t fit, all; float moves; };       /* camera.glsl */
 struct sums { uint32_t earlier, later, apart, light; };         /* check.comp */
 
 /* One of the program's images, and what is known of the picture in it. */
@@ -382,6 +385,10 @@ struct wine_nx_framegen
     uint32_t label_width, label_height;
     uint32_t label_across;          /* how much of it is in use, 0 while there is nothing to say */
     unsigned int label_rate, label_shown;
+    VkBuffer note;                  /* and the line over the view of the depth buffer */
+    VkDeviceMemory note_memory;
+    uint32_t *note_mapped, note_across;
+    int viewed;                     /* what is shown instead of the pictures, WINE_NX_DEPTH_VIEW */
 };
 
 int wine_nx_framegen;
@@ -986,6 +993,10 @@ static VkResult make_buffers( struct wine_nx_framegen *fg )
         return res;
     fg->counts_mapped = mapped;
     fg->camera = (const volatile struct camera *)(fg->counts_mapped + fg->camera_at);
+    if ((res = make_mapped( fg, 4 * FRAMEGEN_TEXT_W * FRAMEGEN_TEXT_H, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &fg->note,
+                            &fg->note_memory, &mapped )))
+        return res;
+    fg->note_mapped = mapped;
     fg->label_width = WINE_NX_FPS_W * lines / 720;
     fg->label_height = WINE_NX_FPS_H * lines / 720;
     if (!fg->info.counter || !fg->label_height || 2 * fg->label_width > fg->info.screen.width) return VK_SUCCESS;
@@ -1281,17 +1292,19 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
 }
 
 /* How near the things in the frame in slot are, out of the depth buffer it was
- * drawn with, or out of the frame itself (gl_depth.h). The buffer stays in the layout the program has it in, which the driver
- * makes nothing of, and the program's next frame waits until it is read. */
+ * drawn with, or out of the frame itself (gl_depth.h). The buffer stays in the
+ * layout the program has it in, which the driver makes nothing of, and the
+ * program's next frame waits until it is read. */
 static struct bound *record_nearness( struct wine_nx_framegen *fg, struct slot *slot,
                                       const struct wine_nx_framegen_depth *depth, struct bound *set )
 {
     const uint32_t across = (fg->size[1][0] + 1) / 2, down = (fg->size[1][1] + 1) / 2;
     VkMemoryBarrier drawn = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER }, read = drawn;
-    struct { float from[2], step[2], turned; } push =
+    struct { float from[2], step[2], inside, turned, values, far_plane; } push =
         { { depth->from[0], depth->from[1] }, { depth->size[0] * 2.0f * fg->scale_down / fg->info.extent.width,
-                                                depth->size[1] * 2.0f * fg->scale_down / fg->info.extent.height }, depth->turned };
-    struct pass pass = { .which = PASS_NEARNESS, .sampled = { depth->view }, .stored = { slot->near.view }, .exact = depth->turned < 2,
+                                                depth->size[1] * 2.0f * fg->scale_down / fg->info.extent.height },
+          depth->inside, depth->turned, depth->values, depth->far_plane };
+    struct pass pass = { .which = PASS_NEARNESS, .sampled = { depth->view }, .stored = { slot->near.view }, .exact = !depth->inside,
                          .width = across, .height = down, PUSH(push) };
 
     drawn.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -1752,7 +1765,7 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ), making, looking, motion, known, switched = 0;
     struct timing timing = { .pace = 1.0f };
     struct wine_nx_framegen_depth depth;
-    int near = 0, with_depth;
+    int near = 0, with_depth, viewed;
     double interval, period;
     struct slot *slot;
     struct frame *frame;
@@ -1786,7 +1799,10 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     }
     /* Motion blur goes on where the program is as fast as the screen: the
      * picture would change its looks at each switch. */
-    looking = making || (mode != WINE_NX_FRAMEGEN_OFF && __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED ));
+    viewed = mode == WINE_NX_FRAMEGEN_OFF || !__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) ? 0 :
+             __atomic_load_n( &wine_nx_framegen_depth_adjusts[WINE_NX_DEPTH_VIEW], __ATOMIC_RELAXED );
+    __atomic_store_n( &fg->viewed, viewed, __ATOMIC_RELAXED );
+    looking = making || viewed || (mode != WINE_NX_FRAMEGEN_OFF && __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED ));
     if (looking != fg->looking)
     {
         /* From here on the search has what it needs of each frame, or does
@@ -1825,11 +1841,14 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     {
         with_depth = 0;
         if ((near = wine_nx_framegen_depth_was_written()))
-            depth = (struct wine_nx_framegen_depth){ .view = slot->picture.view, .turned = 2, .size = { 1.0f, 1.0f } };
+        {
+            depth = (struct wine_nx_framegen_depth){ .view = slot->picture.view, .inside = 1, .size = { 1.0f, 1.0f } };
+            wine_nx_framegen_depth_adjusted( &depth );
+        }
     }
     else if (with_depth)
         near = wine_nx_framegen_depth_begin( fg->device->info.device, fg->info.extent.width, fg->info.extent.height,
-                                             fg->camera->sure > 0.5f, &depth );
+                                             fg->camera->moves < FG_MOVES ? -1 : fg->camera->sure > 0.5f, &depth );
     if (near && depth.another) fg->slots[fg->last].has_near = 0;    /* out of another one */
     res = record_work( fg, slot, looking, motion, &timing, near ? &depth : NULL );
     if (!res) res = vk->ResetFences( fg->device->info.device, 1, &slot->fence );
@@ -2118,26 +2137,36 @@ static void scale_picture( struct wine_nx_framegen *fg, struct job *job, VkImage
     vk->CmdDispatch( job->cmd, across, down, 1 );
 }
 
-/* The counter's label over it, in the corner that DXVK's own is not in. */
-static void put_label( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t image )
+/* A line of text over it: the counter's label in the corner that DXVK's own
+ * is not in, or the view's in that one. */
+static void put_line( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t image, VkBuffer line, uint32_t width,
+                      uint32_t height, uint32_t across, int left )
 {
     const struct funcs *vk = &fg->device->vk;
     const uint32_t margin = 8 * fg->info.screen.height / 720;
-    VkBufferImageCopy copy = { .bufferRowLength = fg->label_width };
+    VkBufferImageCopy copy = { .bufferRowLength = width };
+
+    if (across + margin > fg->info.screen.width) across = fg->info.screen.width - margin;
+    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.imageSubresource.layerCount = 1;
+    copy.imageOffset.x = left ? margin : fg->info.screen.width - margin - across;
+    copy.imageOffset.y = left ? fg->info.screen.height - margin - height : margin;
+    copy.imageExtent.width = across;
+    copy.imageExtent.height = height;
+    copy.imageExtent.depth = 1;
+    vk->CmdCopyBufferToImage( cmd, line, fg->screen[image], VK_IMAGE_LAYOUT_GENERAL, 1, &copy );
+}
+
+static void put_lines( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t image, int note )
+{
     VkImageMemoryBarrier barrier;
 
     barrier = image_barrier( fg->screen[image], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
                              VK_ACCESS_TRANSFER_WRITE_BIT );
-    vk->CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
-                            1, &barrier );
-    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy.imageSubresource.layerCount = 1;
-    copy.imageOffset.x = fg->info.screen.width - margin - fg->label_across;
-    copy.imageOffset.y = margin;
-    copy.imageExtent.width = fg->label_across;
-    copy.imageExtent.height = fg->label_height;
-    copy.imageExtent.depth = 1;
-    vk->CmdCopyBufferToImage( cmd, fg->label, fg->screen[image], VK_IMAGE_LAYOUT_GENERAL, 1, &copy );
+    fg->device->vk.CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                                       NULL, 1, &barrier );
+    if (fg->label_across) put_line( fg, cmd, image, fg->label, fg->label_width, fg->label_height, fg->label_across, 0 );
+    if (note) put_line( fg, cmd, image, fg->note, FRAMEGEN_TEXT_W, FRAMEGEN_TEXT_H, fg->note_across, 1 );
 }
 
 /* The picture for a refresh into the screen's image. */
@@ -2166,7 +2195,9 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
     struct { float px[2]; int32_t frame[2]; } blur = { { 1.0f / width, 1.0f / height }, { width, height } };
     struct { float size[2]; } copy = { { width, height } }, check = { { width / 8, height / 8 } };
     VkImageView plain = earlier->picture.view, light = earlier->linear;
-    const int label = fg->label_across != 0;
+    const int viewed = __atomic_load_n( &fg->viewed, __ATOMIC_RELAXED ), note = viewed && fg->note_across, label = fg->label_across || note;
+    struct slot *of = choice->t > 0.0 ? later : earlier;
+    struct { float size[2], mode, there, far_plane; } view = { { fg->info.screen.width, fg->info.screen.height }, viewed, 0.0f, 0.0f };
     VkMemoryBarrier seen = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     VkImageMemoryBarrier barrier;
     struct pass pass;
@@ -2252,7 +2283,19 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
     }
     else if (!fg->same_size) scale_picture( fg, job, fg->info.scale_linear ? light : plain, fg->screen_view[image] );
     stamp( fg, job->cmd, query + 4 );
-    if (label) put_label( fg, job->cmd, image );
+    if (viewed)
+    {
+        const int far_plane = __atomic_load_n( &wine_nx_framegen_depth_adjusts[WINE_NX_DEPTH_FAR], __ATOMIC_RELAXED );
+
+        view.there = of->has_near;
+        view.far_plane = far_plane > 1 ? far_plane : 1000;
+        pass_barrier( fg, job->cmd );
+        pass = (struct pass){ .which = PASS_VIEW, .sampled = { of->picture.view, of->near.view, of->field[1].view }, .exact = 6,
+                              .stored = { fg->screen_view[image] }, .width = fg->info.screen.width,
+                              .height = fg->info.screen.height, PUSH(view) };
+        run( fg, job->cmd, &job->sets[7], &pass );
+    }
+    if (label) put_lines( fg, job->cmd, image, note );
     seen.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     barrier = image_barrier( fg->screen[image], VK_IMAGE_LAYOUT_GENERAL,
                              label ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT,
@@ -2407,6 +2450,26 @@ static void draw_label( struct wine_nx_framegen *fg, unsigned int rate, unsigned
     }
 }
 
+/* And the view's line: which buffer it is, and what comes out of it. */
+static void draw_note( struct wine_nx_framegen *fg )
+{
+    char text[128];
+    size_t len;
+
+    if (!__atomic_load_n( &fg->viewed, __ATOMIC_RELAXED )) return;
+    if (!fg->from_outside) wine_nx_framegen_depth_label( text, sizeof(text) );
+    else snprintf( text, sizeof(text), "%s", fg->slots[fg->last].has_near ? "DEPTH OF THE WINDOW" : "NO DEPTH BUFFER" );
+    len = strlen( text );
+    if (fg->slots[fg->last].has_near)
+    {
+        if (fg->camera->moves < FG_MOVES) snprintf( text + len, sizeof(text) - len, ", NOTHING MOVES" );
+        else if (fg->camera->sure > 0.5f && fg->camera->all)
+            snprintf( text + len, sizeof(text) - len, ", FITS %u%%", 100 * fg->camera->fit / fg->camera->all );
+        else snprintf( text + len, sizeof(text) - len, ", DOES NOT FIT" );
+    }
+    fg->note_across = framegen_text_draw( text, fg->note_mapped );
+}
+
 /* A second is over, in which the program had so many frames. */
 static void count_rates( struct wine_nx_framegen *fg, double now, unsigned int frames )
 {
@@ -2415,6 +2478,7 @@ static void count_rates( struct wine_nx_framegen *fg, double now, unsigned int f
 
     __atomic_store_n( &shown_rate, shown, __ATOMIC_RELAXED );
     draw_label( fg, (unsigned int)(frames / seconds + 0.5), fg->second_made ? shown : 0 );
+    draw_note( fg );
     fg->second = now;
     fg->second_shown = fg->second_made = 0;
 }
@@ -2620,6 +2684,8 @@ void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
 
     vk->DestroyBuffer( device, fg->counts, NULL );
     vk->FreeMemory( device, fg->counts_memory, NULL );
+    vk->DestroyBuffer( device, fg->note, NULL );
+    vk->FreeMemory( device, fg->note_memory, NULL );
     vk->DestroyBuffer( device, fg->label, NULL );
     vk->FreeMemory( device, fg->label_memory, NULL );
     vk->DestroyQueryPool( device, fg->queries, NULL );
@@ -2737,7 +2803,7 @@ int wine_nx_framegen_report( char *line, size_t size )
     struct lately lately[FG_LATELY];
     double now = wine_nx_framegen_now(), seconds, period, *work = stats.work, *picture = stats.picture, making_one, each, off[3];
     unsigned int making, pixels, outside, at_once, late, count, kind, best = 1, i;
-    char buffer[160];
+    char buffer[600];
     int used = 0;
 
     pthread_mutex_lock( &live_lock );
@@ -2808,14 +2874,6 @@ int wine_nx_framegen_report( char *line, size_t size )
              stats.seen ? 100.0 * stats.again / stats.seen : 0.0,
              stats.pictures ? (picture[0] + picture[1] + picture[2] + picture[3]) / stats.pictures : 0.0,
              picture[0] * making_one, picture[1] * making_one, stats.pictures ? picture[3] / stats.pictures : 0.0 );
-    if (__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) && stats.seen)
-    {
-        if (outside) snprintf( buffer, sizeof(buffer), "%s", stats.near ? "OpenGL's window's" : "none that could be had" );
-        else wine_nx_framegen_depth_report( buffer, sizeof(buffer) );
-        add( line, size, &used, "; the game's depth buffer: %s; it was there for %u of %u frames, the camera's motion came out "
-             "of it for %u, and %.0f%% of the picture's parts went as that says", buffer, stats.near, stats.seen, stats.camera,
-             stats.camera ? 100.0 * stats.fit / stats.camera : 0.0 );
-    }
     if (stats.pictures_blurred)
         add( line, size, &used, ", %.2f of motion blur in %u%% of them", picture[2] / stats.pictures_blurred,
              100 * stats.pictures_blurred / stats.pictures );
@@ -2825,6 +2883,14 @@ int wine_nx_framegen_report( char *line, size_t size )
         add( line, size, &used, "%s a made one is %.1f of 255 from the one before and %.1f from the one after, they %.1f apart, "
              "brightness %.0f", stats.works || stats.pictures ? ";" : "\n[FRAMEGEN]", stats.earlier / each, stats.later / each,
              stats.apart / each, stats.light / each );
+    }
+    if (__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) && stats.seen)
+    {
+        if (outside) snprintf( buffer, sizeof(buffer), "%s", stats.near ? "OpenGL's window's" : "none that could be had" );
+        else wine_nx_framegen_depth_report( buffer, sizeof(buffer) );
+        add( line, size, &used, "\n[FRAMEGEN] the game's depth buffer: %s; it was there for %u of %u frames, the camera's motion came out "
+             "of it for %u, and %.0f%% of the picture's parts went as that says", buffer, stats.near, stats.seen, stats.camera,
+             stats.camera ? 100.0 * stats.fit / stats.camera : 0.0 );
     }
     if (stats.told)
         add( line, size, &used, "\n[FRAMEGEN] how far things went, seen in %u of %u frames, is %.2f off when they were handed "

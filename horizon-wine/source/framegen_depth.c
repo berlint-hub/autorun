@@ -6,10 +6,11 @@
  * recorded, and counts once it is submitted: Direct3D's next frame is recorded
  * while the one before it is still on its way to the screen. Of the buffers of
  * the picture's size, or shape, the one most of the frame's passes drew with is
- * it; if the camera's motion does not come out of that one for some seconds,
- * another gets its turn, or the same one upside down: what an OpenGL program
- * draws anywhere but in its window has its first row at the bottom, which the
- * viewports Zink sets tell.
+ * it; if the camera's motion does not come out of that one for some seconds
+ * though things move, another gets its turn, or for OpenGL the same one upside
+ * down: what such a program draws anywhere but in its window has its first row
+ * at the bottom, which the viewports Zink sets tell. All of it can be said by
+ * hand instead (Carafe's menu).
  */
 #ifdef __SWITCH__
 #include "vulkan/vulkan.h"
@@ -18,6 +19,7 @@
 #endif
 
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,12 +28,13 @@
 
 #define DEPTH_BUCKETS   256
 #define DEPTH_EVENTS    12          /* of a command buffer; the later ones go into the last */
-#define DEPTH_PATIENCE  90          /* frames without the camera's motion before another buffer is tried, */
+#define DEPTH_PATIENCE  90          /* frames in which things moved, without the camera's motion, before another buffer is tried, */
 #define DEPTH_TRUST     900         /* and for one it did come out of */
 #define DEPTH_LEAST_W   320
 #define DEPTH_LEAST_H   200
 
 int wine_nx_framegen_depth;
+int wine_nx_framegen_depth_adjusts[WINE_NX_DEPTH_ADJUSTS];
 
 struct image
 {
@@ -43,7 +46,9 @@ struct image
     VkImageView view;           /* ours; made when it is first used */
     int turned;                 /* it was last cleared to 0 */
     unsigned int passes;        /* drawn with it since the last frame and the last clear, */
-    unsigned int before;        /* and before that clear, in the same frame */
+    unsigned int before;        /* and before that clear, in the same frame; */
+    unsigned int last, last_before;     /* both of the frame before */
+    int drawn;                  /* it has been drawn with: it has a number (rank) */
     int refused;                /* no view of it can be had */
     int way;                    /* 1 as the picture, -1 upside down, 0 not known */
     unsigned int tried[2];      /* when it last had its turn as it is, and upside down, and was of no use */
@@ -99,7 +104,9 @@ static VkImage chosen;                  /* in use, */
 static int over;                        /* upside down, */
 static VkDevice chosen_device;
 static VkFence chosen_read;             /* and what is signalled once it is not */
-static unsigned int unsure, tries;
+static unsigned int unsure, tries, changes;
+static int flips;                       /* there is an OpenGL program, whose buffers can be upside down */
+static int taken[3];                    /* how the last one was: turned, values, far plane */
 static float part_from[2], part_size[2] = { 1.0f, 1.0f };
 static int written;
 static const char *reason = "the game has made none of the picture's shape";
@@ -107,6 +114,16 @@ static const char *reason = "the game has made none of the picture's shape";
 void wine_nx_framegen_depth_configure( int on )
 {
     __atomic_store_n( &wine_nx_framegen_depth, on, __ATOMIC_RELAXED );
+}
+
+void wine_nx_framegen_depth_adjust( int what, int value )
+{
+    __atomic_store_n( &wine_nx_framegen_depth_adjusts[what], value, __ATOMIC_RELAXED );
+}
+
+static int adjust( int what )
+{
+    return __atomic_load_n( &wine_nx_framegen_depth_adjusts[what], __ATOMIC_RELAXED );
 }
 
 /* ------------------------------------------------------------------------- */
@@ -217,6 +234,7 @@ static void submitted( VkCommandBuffer cmd )
             image->turned = event->turned;
         }
         image->passes += event->passes;
+        image->drawn |= event->passes || event->before;
         if (event->way) image->way = event->way;
     }
 }
@@ -552,7 +570,8 @@ PFN_vkVoidFunction wine_nx_framegen_depth_proc( VkDevice device, PFN_vkGetDevice
     size_t length;
 
     if (!driver || strncmp( name, "vk", 2 )) return NULL;
-    if (!zink && !strncmp( name, "vkCmdSetViewport", 16 )) return NULL;
+    if (zink) __atomic_store_n( &flips, 1, __ATOMIC_RELAXED );
+    else if (!strncmp( name, "vkCmdSetViewport", 16 )) return NULL;
     if (!vk.WaitForFences) vk.WaitForFences = (PFN_vkWaitForFences)device_proc( device, "vkWaitForFences" );
 #define F(func) \
     length = strlen( #func ); \
@@ -633,9 +652,41 @@ static unsigned int fits( const struct image *image, uint32_t width, uint32_t he
     return 1;
 }
 
+/* The number of one among those of its device that were ever drawn with, in
+ * the order they were made: the list has the latest first. */
+static unsigned int rank( const struct image *of )
+{
+    unsigned int number = 1;
+
+    for (const struct image *image = of->next; image; image = image->next) number += image->device == of->device && image->drawn;
+    return number;
+}
+
+void wine_nx_framegen_depth_adjusted( struct wine_nx_framegen_depth *depth )
+{
+    const int flip = adjust( WINE_NX_DEPTH_FLIP ), reversed = adjust( WINE_NX_DEPTH_REVERSED );
+    const int plane = adjust( WINE_NX_DEPTH_FAR ) > 0 ? adjust( WINE_NX_DEPTH_FAR ) : 1000;
+
+    if (flip && (flip == 2) != (depth->size[1] < 0.0f))
+    {
+        depth->from[1] += depth->size[1];
+        depth->size[1] = -depth->size[1];
+    }
+    if (reversed) depth->turned = reversed == 2;
+    depth->values = adjust( WINE_NX_DEPTH_VALUES );
+    depth->far_plane = plane;
+    if (taken[0] != (depth->turned | (depth->size[1] < 0.0f) << 1) || taken[1] != depth->values || (depth->values && taken[2] != plane))
+        depth->another = 1;
+    taken[0] = depth->turned | (depth->size[1] < 0.0f) << 1;
+    taken[1] = depth->values;
+    taken[2] = plane;
+}
+
 int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t height, int sure,
                                   struct wine_nx_framegen_depth *depth )
 {
+    const unsigned int wanted = adjust( WINE_NX_DEPTH_BUFFER );
+    const int upside = __atomic_load_n( &flips, __ATOMIC_RELAXED );
     struct image *image, *best = NULL;
     unsigned int points, most = 0, any = 0, cleared = 0, oldest = 0;
     int side = 0, k, tired = 0;
@@ -643,7 +694,7 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
     memset( depth, 0, sizeof(*depth) );
     pthread_mutex_lock( &read_lock );
     pthread_mutex_lock( &depth_lock );
-    unsure = sure ? 0 : unsure + 1;
+    if (sure >= 0) unsure = sure ? 0 : unsure + 1;
     for (image = images; image; image = image->next)
     {
         const unsigned int fit = image->device == device ? fits( image, width, height ) : 0;
@@ -652,7 +703,7 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
         cleared |= fit && !image->passes && image->before;
         if (image->image == chosen)
         {
-            image->good[over] += sure;
+            image->good[over] += sure > 0;
             if (unsure > (image->good[over] > DEPTH_PATIENCE ? DEPTH_TRUST : DEPTH_PATIENCE))
             {
                 image->tried[over] = ++tries;
@@ -660,8 +711,11 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
                 tired = 1;
             }
         }
-        if (!(points = fit * image->passes)) continue;
-        for (k = 0; k < 2; k++)
+        /* The one that was asked for, whatever its size, if the frame was drawn with it. */
+        if (wanted) points = image->device == device && image->drawn && rank( image ) == wanted && image->passes ? 1 : 0;
+        else points = fit * image->passes;
+        if (!points) continue;
+        for (k = 0; k < 1 + upside; k++)
         {
             /* The way up the last one had first, what was of no use last, and
              * it stays with the one it has unless another has far more. */
@@ -678,18 +732,27 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
     }
     if (tired) unsure = 0;
     for (image = images; image; image = image->next)
-        if (image->device == device) image->passes = image->before = 0;
+    {
+        if (image->device != device) continue;
+        image->last = image->passes;
+        image->last_before = image->before;
+        image->passes = image->before = 0;
+    }
     if (!best || !view_of( best ))
     {
-        reason = !any ? "the game has made none of the picture's shape" : cleared ?
-                 "the game clears it before the frame is shown" : "the frame was not drawn with one";
+        reason = wanted ? "the frame was not drawn with the one asked for" : !any ? "the game has made none of the picture's shape" :
+                 cleared ? "the game clears it before the frame is shown" : "the frame was not drawn with one";
         chosen = VK_NULL_HANDLE;
         pthread_mutex_unlock( &depth_lock );
         return 0;
     }
     depth->another = best->image != chosen || side != over;
     over = side;
-    if (depth->another) unsure = 0;
+    if (depth->another)
+    {
+        unsure = 0;
+        changes++;
+    }
     chosen = depth->image = best->image;
     chosen_device = device;
     depth->view = best->view;
@@ -705,6 +768,7 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
         memcpy( depth->from, part_from, sizeof(part_from) );
         memcpy( depth->size, part_size, sizeof(part_size) );
     }
+    wine_nx_framegen_depth_adjusted( depth );
     pthread_mutex_unlock( &depth_lock );
     return 1;
 }
@@ -740,17 +804,68 @@ void wine_nx_framegen_depth_forget( VkDevice device )
     pthread_mutex_unlock( &read_lock );
 }
 
+static const char *format_name( VkFormat format )
+{
+    switch (format)
+    {
+        case VK_FORMAT_D16_UNORM: return "D16";
+        case VK_FORMAT_D16_UNORM_S8_UINT: return "D16S8";
+        case VK_FORMAT_X8_D24_UNORM_PACK32: return "D24";
+        case VK_FORMAT_D24_UNORM_S8_UINT: return "D24S8";
+        case VK_FORMAT_D32_SFLOAT: return "D32F";
+        default: return "D32FS8";
+    }
+}
+
+static void add( char *text, size_t size, size_t *used, const char *format, ... )
+{
+    va_list args;
+    int more;
+
+    va_start( args, format );
+    more = vsnprintf( text + *used, size - *used, format, args );
+    va_end( args );
+    if (more > 0) *used += (size_t)more < size - *used ? (size_t)more : size - *used - 1;
+}
+
 void wine_nx_framegen_depth_report( char *text, size_t size )
+{
+    struct image *image, *used_one;
+    unsigned int count = 0, number;
+    size_t used = 0;
+
+    pthread_mutex_lock( &depth_lock );
+    for (image = images; image; image = image->next) count += image->drawn && (!chosen || image->device == chosen_device);
+    used_one = chosen ? image_find( chosen ) : NULL;
+    if (used_one)
+        add( text, size, &used, "number %u of %u%s%s%s, changed %u times", rank( used_one ), count, taken[0] & 1 ? ", 0 far away" : "",
+             taken[0] & 2 ? ", upside down" : "", taken[1] == 1 ? ", logarithms" : taken[1] ? ", distances" : "", changes );
+    else add( text, size, &used, "none: %s", reason );
+    for (number = 1; number <= count && number <= 8; number++)
+        for (image = images; image; image = image->next)
+            if (image->drawn && (!chosen || image->device == chosen_device) && rank( image ) == number)
+            {
+                add( text, size, &used, "%s%u is %ux%u %s, %u passes", number == 1 ? " (" : "; ", number, image->width, image->height,
+                     format_name( image->format ), image->last );
+                if (image->last_before) add( text, size, &used, " after a clear, %u before it", image->last_before );
+                break;
+            }
+    if (count) add( text, size, &used, ")" );
+    changes = 0;
+    pthread_mutex_unlock( &depth_lock );
+}
+
+void wine_nx_framegen_depth_label( char *text, size_t size )
 {
     struct image *image;
     unsigned int count = 0;
 
     pthread_mutex_lock( &depth_lock );
-    for (image = images; image; image = image->next) count++;
-    image = chosen ? image_find( chosen ) : NULL;
-    if (image)
-        snprintf( text, size, "%ux%u, format %d%s%s, one of %u", image->width, image->height, (int)image->format,
-                  image->turned ? ", 0 far away" : "", over ? ", upside down" : "", count );
-    else snprintf( text, size, "none: %s (%u known)", reason, count );
+    for (image = images; image; image = image->next) count += image->drawn && (!chosen || image->device == chosen_device);
+    if ((image = chosen ? image_find( chosen ) : NULL))
+        snprintf( text, size, "DEPTH %u OF %u: %uX%u %s%s%s%s", rank( image ), count, image->width, image->height,
+                  format_name( image->format ), taken[0] & 1 ? " REVERSED" : "", taken[0] & 2 ? " FLIPPED" : "",
+                  taken[1] == 1 ? " LOG" : taken[1] == 2 ? " LINEAR" : "" );
+    else snprintf( text, size, "NO DEPTH BUFFER, %u KNOWN", count );
     pthread_mutex_unlock( &depth_lock );
 }

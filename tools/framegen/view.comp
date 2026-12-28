@@ -1,0 +1,27 @@
+/* Not the picture, but what frame generation knows of its depth, for who sets it up: how far away things are, black where
+ * they are near and white at the far plane; or the picture, green where what is there goes as the camera's motion and the
+ * depth say, and red where it goes as the search found. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1) uniform sampler2D near;
+layout(binding = 2) uniform sampler2D field;
+layout(binding = 8) uniform writeonly image2D result;
+/* there: the frame has a depth buffer */
+PARAMS { vec2 size; float mode; float there; float far_plane; };
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy); vec3 color;
+    if (any(greaterThanEqual(at, ivec2(size)))) return;
+    vec2 uv = (vec2(at) + 0.5) / size;
+    if (mode < 1.5)
+    {
+        float n = textureLod(near, uv, 0.0).r;
+        color = there > 0.5 ? vec3(clamp((1.0 / max(n, 1e-6) - 1.0) / (far_plane - 1.0), 0.0, 1.0)) : vec3(0.0, 0.0, 0.25);
+    }
+    else
+    {
+        color = textureLod(picture, uv, 0.0).rgb; bool as_camera = (packHalf2x16(textureLod(field, uv, 0.0).zz) & 1u) != 0u;
+        color = mix(vec3(dot(color, vec3(0.3, 0.6, 0.1))), there > 0.5 && as_camera ? vec3(0.0, 0.8, 0.0) : vec3(0.8, 0.0, 0.0), 0.35);
+    }
+    imageStore(result, at, vec4(color, 1.0));
+}

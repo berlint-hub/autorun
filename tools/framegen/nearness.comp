@@ -4,15 +4,16 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D depth;
 layout(binding = 8, r32f) uniform writeonly image2D result;
-/* where the picture's top left is in the buffer, as parts of it; how far one of ours goes on; 1 where 0 is far away, 2 for
- * the frame itself */
-PARAMS { vec2 from; vec2 step_; float turned; };
+/* where the picture's top left is in the buffer, as parts of it; how far one of ours goes on; whether it is in the frame
+ * itself; whether 0 is far away; what the values are: 0 as a projection makes them, 1 the logarithms of the distances, 2 in
+ * proportion to those, which both need the far plane, in near ones */
+PARAMS { vec2 from; vec2 step_; float inside; float turned; float values; float far_plane; };
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy), whole = textureSize(depth, 0), p; float d;
     if (any(greaterThanEqual(at, imageSize(result)))) return;
     p = clamp(ivec2(floor((from + (vec2(at) + 0.25) * step_) * vec2(whole))), ivec2(0), whole - 1);
-    if (turned > 1.5)
+    if (inside > 0.5)
     {
         /* four by four pixels, a bit each: four reads of four, whose first is the lower left of them */
         vec2 corner = vec2(p / 4 * 4); const vec4 worth = vec4(16.0, 32.0, 2.0, 1.0); d = 0.0;
@@ -21,8 +22,10 @@ void main()
             ivec2 k = 2 * ivec2(i & 1, i >> 1); vec4 blue = textureGather(depth, (corner + vec2(k) + 1.0) / vec2(whole), 2);
             d += dot(mod(floor(blue * 255.0 + 0.5), 2.0), worth) * float(1 << (4 * k.y + k.x));
         }
-        d /= 65535.0; d *= d;
+        d /= 65535.0; d = turned > 0.5 ? 1.0 - d * d : d * d;
     }
-    else d = texelFetch(depth, p, 0).r;
-    imageStore(result, at, vec4(turned > 0.5 ? d : 1.0 - d));
+    else { d = texelFetch(depth, p, 0).r; if (turned < 0.5) d = 1.0 - d; }
+    if (values > 1.5) d = 1.0 / (1.0 + (1.0 - d) * far_plane);
+    else if (values > 0.5) d = exp2((d - 1.0) * log2(far_plane + 1.0));
+    imageStore(result, at, vec4(d));
 }
