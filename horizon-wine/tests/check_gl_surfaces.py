@@ -206,6 +206,9 @@ static SIZE nx_screen_size, nx_screen_refused;
 static struct { int width, height; } nx_easu_picture;
 static void nx_screen_fit(struct opengl_drawable *base) { (void)base; }
 static void nx_screen_wide(struct opengl_drawable *base) { (void)base; }
+static BOOL emulate_modeset;
+static BOOL use_default_gamma_ramp(void) { return TRUE; }
+static void wine_nx_gl_gamma_over(void) { assert(0); }
 struct nx_gl_drawable;
 static void nx_screen_first_frame(struct nx_gl_drawable *gl, int format) { (void)gl; (void)format; }
 static unsigned long long horizon_interrupt_time(void) { static unsigned int ticks; return ++ticks; }
@@ -261,7 +264,6 @@ static void use_window_client_surface(struct client_surface *client, BOOL use) {
 static struct client_surface *get_unused_client_surface(HWND hwnd, int format, BOOL raw) {
     return wine_nx_drv_CreateClientSurface(hwnd, format, raw);
 }
-static BOOL emulate_modeset;
 static struct opengl_drawable *framebuffer_surface_create(int format, struct client_surface *client, struct opengl_drawable *target) { abort(); }
 static const struct { BOOL (*p_surface_create)(struct client_surface *, int, struct opengl_drawable **); } drivers = {nx_surface_create};
 static const typeof(drivers) *driver_funcs = &drivers;

@@ -70,3 +70,9 @@ with tempfile.TemporaryDirectory() as directory:
 
 setter = body('BOOL WINAPI NtGdiSetDeviceGammaRamp( HDC hdc, void *ptr )')
 assert 'if (taken) ret = emulate_modeset' in setter and 'log_gamma_ramp( ptr, taken );' in setter
+
+# Without display mode emulation the swap itself puts it over the frame.
+gl = (root / 'dlls/win32u/winnx_opengl.c').read_text()
+assert gl.index('if (!emulate_modeset && !use_default_gamma_ramp()) wine_nx_gl_gamma_over();') < gl.index('    nx_osk_draw( base );\n    interval = ')
+plain = (root / 'dlls/win32u/sysparams.c').read_text()
+assert 'ret = gamma_plain;' in plain and '(i % GAMMA_RAMP_SIZE) * 257 ) <= 256' in plain

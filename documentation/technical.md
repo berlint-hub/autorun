@@ -475,8 +475,8 @@ whichever of its shaders writes the screen's image multiplies the lines in it
 the game's work cannot come between the two.
 
 What is done to a picture comes in this order: the game's own frame, its
-anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL with
-display mode emulation), frame generation, scanlines, then the magnifier, the
+anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
+frame generation, scanlines, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the
 frame rate it shows is over the scanlines. LSFG-VK works on the upscaled
@@ -1123,8 +1123,8 @@ changes, and fails if the pinned text moves.
   screen's own mode only, so that game shows them across 1280x720. Wine
   dropped the value in 11.18; `sysparams.c` reads it for the Switch
   (`tests/check_movie_screen.py`).
-- A program's gamma ramp goes over its OpenGL picture only with display mode
-  emulation on. win32u takes the ramps Windows does, no value more than half
+- A program's gamma ramp goes over its OpenGL picture, with display mode
+  emulation and without (Anachronox was dark without). win32u takes the ramps Windows does, no value more than half
   of the range from the plain one's (`check_gamma_ramps`): Wine also took a
   ramp of bytes where words belong, which shows black. The ramp is a last
   pass over the frame at its swap, under the overlays (`gl_postfx_gamma`).
@@ -1140,6 +1140,10 @@ changes, and fails if the pinned text moves.
   jumps to 0x745f6c69, the letters "il_t"). **Old OpenGL extension list** in
   the game's settings (`gl-old-extensions=1`) shows the program the short list
   such a driver had; `[NXGL] old extension list` in the log says how many.
+- A native thread's stack is heap memory mapped a second time, and Horizon
+  refuses a block still lent to the GPU: Mesa's thread was not made and
+  Anachronox stood still with Zink. `thread_stack.c` keeps such a block aside
+  and tries another; `[THREAD] a stack of` in the log says what it was.
 - **Widescreen 16:9 (OpenGL)** in a game's settings (`widescreen=1`) is for a
   game that only knows 4:3 (Anachronox, `gl_widescreen.h`). It goes on drawing
   its 4:3 picture, which is stretched over the screen, and whatever it loads
