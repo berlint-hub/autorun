@@ -9,7 +9,9 @@ time, sockets a cached copy that is the cache's to close. The rename and a new
 length are asked of the card without the lock every wait, event and window call
 of the program needs; a thread that wants the file's descriptor meanwhile waits
 for the new one, and a file the card refused the end of is not moved over a
-whole one. Host files."""
+whole one. A rename the card refuses because another thread is just closing the
+file, or the one it is to replace, waits for that and is made then. Host
+files."""
 from pathlib import Path
 import re
 import subprocess
@@ -169,7 +171,10 @@ static int horizon_server_write_status( int fd, unsigned int status )
     written_status = status;
     return 0;
 }
-static unsigned int fsdevGetLastResult( void ) { return 0; }
+static unsigned int card_result;
+static unsigned int fsdevGetLastResult( void ) { return card_result; }
+#define HORIZON_STATUS_ACCESS_DENIED 0xc0000022u
+@CLOSING@
 static unsigned int horizon_server_errno_status( int error ) { return 0xc0000000u | error; }
 
 /* The queue to the client: one descriptor in flight at a time. */
@@ -224,8 +229,16 @@ static int wine_server_receive_fd( obj_handle_t *handle )
 # The card's rename does not replace a file, and can be refused. It is asked
 # with the lock of the files, not with that of all objects.
 card = r'''
-static const char *refuse;
+static const char *refuse, *open_elsewhere;
 static int fat, refuse_close = -1;
+static int locked( const char *path )
+{
+    card_result = 0;
+    if (!open_elsewhere || strcmp( path, open_elsewhere )) return 0;
+    card_result = 0xe02;
+    errno = EIO;
+    return 1;
+}
 static unsigned int card_requests;
 static void (*rename_at_card)( void );   /* what another thread does meanwhile, once */
 static void card_request( void )
@@ -245,8 +258,8 @@ static int card_close( int fd )
     return ret;
 }
 static int card_open( const char *path, int flags ) { card_request(); return open( path, flags ); }
-static int card_stat( const char *path, struct stat *st ) { card_request(); return stat( path, st ); }
-static int card_unlink( const char *path ) { card_request(); return unlink( path ); }
+static int card_stat( const char *path, struct stat *st ) { card_request(); return locked( path ) ? -1 : stat( path, st ); }
+static int card_unlink( const char *path ) { card_request(); return locked( path ) ? -1 : unlink( path ); }
 static int card_ftruncate( int fd, off_t size ) { card_request(); return ftruncate( fd, size ); }
 static int fat_rename( const char *from, const char *to )
 {
@@ -255,6 +268,7 @@ static int fat_rename( const char *from, const char *to )
     card_request();
     rename_at_card = NULL;
     if (now) now();
+    if (locked( from ) || locked( to )) return -1;
     if (fat && refuse && !strcmp( from, refuse )) return errno = EACCES, -1;
     if (fat && !access( to, F_OK )) return errno = EEXIST, -1;
     return rename( from, to );
@@ -332,6 +346,34 @@ static void start_reader( void )
     while (!__atomic_load_n( &reader_waits, __ATOMIC_SEQ_CST )) usleep( 1000 );
     usleep( 30000 );
     assert( !__atomic_load_n( &reader_calls, __ATOMIC_SEQ_CST ) );
+}
+/* Another thread closes the last handle of a file, which takes the card a while:
+ * until somebody waits for it. */
+static struct horizon_closing_file last_handle;
+static void close_begins( const char *path )
+{
+    open_elsewhere = path;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_closing_file_locked( &last_handle, path );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+static void *close_ends( void *arg )
+{
+    unsigned int waiting;
+
+    (void)arg;
+    do
+    {
+        usleep( 1000 );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        waiting = horizon_server_closing_waiters;
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    } while (!waiting);
+    open_elsewhere = NULL;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_closed_file_locked( &last_handle );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return NULL;
 }
 static ino_t inode( int fd ) { struct stat st; assert( !fstat( fd, &st ) ); return st.st_ino; }
 
@@ -499,6 +541,41 @@ int main( void )
                                                      (const unsigned char *)rename_message.target, strlen( b ) ) );
     assert( !written_status && !strcmp( file.file_name, b ) && access( a, F_OK ) );
 
+    /* The file to replace, and then the file itself, is still open on the card,
+     * by a handle another thread is just closing: the rename waits for that. */
+    for (calls = 0; calls < 2; calls++)
+    {
+        const char *from = calls ? a : b, *to = calls ? b : a;
+        pthread_t closer;
+
+        if (!calls) write_text( a, "old save" );
+        close_begins( calls ? from : to );
+        strcpy( rename_message.target, to );
+        assert( !pthread_create( &closer, NULL, close_ends, NULL ) );
+        assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
+                                                         (const unsigned char *)rename_message.target, strlen( to ) ) );
+        assert( !pthread_join( closer, NULL ) && !horizon_server_closing_files && !horizon_server_closing_waiters );
+        assert( !written_status && !strcmp( file.file_name, to ) && access( from, F_OK ) && !access( to, F_OK ) );
+        assert( file.refs == 3 && file.file_fd != -1 && !file.file_moving && count_files( dir ) == 2 );
+    }
+    /* Open somewhere the server knows nothing of: refused, and asked once. */
+    write_text( a, "old save" );
+    strcpy( rename_message.target, a );
+    open_elsewhere = a;
+    card_requests = 0;
+    assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
+                                                     (const unsigned char *)rename_message.target, strlen( a ) ) );
+    assert( written_status == HORIZON_STATUS_ACCESS_DENIED && card_requests == 1 && !strcmp( read_text( a ), "old save" ) );
+    open_elsewhere = b;
+    card_requests = 0;
+    assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
+                                                     (const unsigned char *)rename_message.target, strlen( a ) ) );
+    /* The old one is back in its place: stat, close, a free name, aside, over, back, open. */
+    assert( written_status == HORIZON_STATUS_SHARING_VIOLATION && card_requests == 7 );
+    assert( !strcmp( read_text( a ), "old save" ) && !strcmp( file.file_name, b ) && count_files( dir ) == 3 );
+    open_elsewhere = NULL;
+    unlink( a );
+
     /* No request leaves the lock of the files taken. The last tests ask the
      * card themselves, as the handler does: with it. */
     assert( !pthread_mutex_trylock( &horizon_server_files_mutex ) );
@@ -535,6 +612,12 @@ int main( void )
     assert( !horizon_server_rename_over( b, ro ) && !strcmp( read_text( ro ), "newer save" ) );
     assert( !strcmp( read_text( aside ), "older save" ) && count_files( dir ) == 2 );
     unlink( aside );
+    /* One that is open somewhere steps not aside: neither is touched. */
+    write_text( b, "newest save" );
+    open_elsewhere = ro;
+    assert( horizon_server_rename_over( b, ro ) == HORIZON_STATUS_SHARING_VIOLATION );
+    open_elsewhere = NULL;
+    assert( !strcmp( read_text( ro ), "newer save" ) && !strcmp( read_text( b ), "newest save" ) && count_files( dir ) == 2 );
     /* No name for the old one: it is removed first, as before. */
     write_text( b, "newest save" );
     refuse = ro;
@@ -550,14 +633,17 @@ int main( void )
     free( readonly.file_name );
     puts( "Lent file descriptors: one server call per handle, never closed by the client, "
           "forgotten on rename for every handle; mapping and socket copies as before; "
-          "a file is replaced only by one that is in place and whole; the card asked without the lock of all objects" );
+          "a file is replaced only by one that is in place and whole, once nobody is closing either; "
+          "the card asked without the lock of all objects" );
     return 0;
 }
 '''
 
 with tempfile.TemporaryDirectory(prefix='wine-nx-lent-fds-') as tmp:
     c, exe = Path(tmp) / 'test.c', Path(tmp) / 'test'
-    c.write_text(fixture + cache + '\n' + function(server, 'int server_get_unix_fd(') + '\n' +
+    closing = horizon[horizon.index('struct horizon_closing_file\n{'):
+                      horizon.index('static unsigned int horizon_server_close_object_handle(')]
+    c.write_text(fixture.replace('@CLOSING@', closing) + cache + '\n' + function(server, 'int server_get_unix_fd(') + '\n' +
                  function(horizon, 'static void horizon_fd_queue_push_dup(') + '\n' +
                  function(horizon, 'void horizon_server_queue_fd(') + '\n' +
                  function(horizon, 'static void horizon_server_lend_fd(') + '\n' +

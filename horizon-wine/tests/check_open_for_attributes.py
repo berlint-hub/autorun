@@ -6,7 +6,9 @@ handlers of dlls/ntdll/unix/horizon.c and horizon_stat_open_file run against
 host files. Windows gives such a handle whatever the other handles share; here
 it holds nothing open and is answered by name, from the handle that writes.
 OpenAL Soft asks about every file of the program's folder this way, and gave
-the folder up at DiRT's radial.cdb."""
+the folder up at DiRT's radial.cdb. An open the card refuses because another
+thread is just closing the file waits for that and is made then, and so does a
+look at the file by its name: it is there, and has its size."""
 from pathlib import Path
 import re
 import subprocess
@@ -164,30 +166,46 @@ static int refused( const char *path )
     errno = EIO;
     return 1;
 }
+/* What another thread does right after the card has refused an open, once. */
+static void (*once_refused)( void );
+static unsigned int opens;
 static int card_open( const char *path, int flags, int mode )
 {
+    void (*now)( void ) = once_refused;
     int fd;
 
+    opens++;
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) && !access( path, F_OK )) { errno = EEXIST; return -1; }
-    if (refused( path )) return -1;
+    if (refused( path ))
+    {
+        once_refused = NULL;
+        if (now) now();
+        errno = EIO;
+        return -1;
+    }
     if ((fd = (open)( path, flags, mode )) != -1 && (flags & O_ACCMODE) != O_RDONLY) snprintf( writing, sizeof(writing), "%s", path );
     return fd;
 }
 static int card_stat( const char *path, struct stat *st ) { return refused( path ) ? -1 : (stat)( path, st ); }
 /* The size comes from the card, not with the lock every wait and window call needs. */
+static void looked_at( void );
 static int card_fstat( int fd, struct stat *st )
 {
     assert( !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
+    looked_at();
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return (fstat)( fd, st );
 }
 #define open(path, flags, mode) card_open( path, flags, mode )
 #define fstat(fd, st) card_fstat( fd, st )
+#define stat(path, st) card_stat( path, st )
 
 @BODY@
 
 #undef open
 #undef fstat
+#undef stat
+static void looked_at( void ) { assert( horizon_server_closing_files && horizon_server_closing_files->name ); }
 
 static struct horizon_server_connection connection;
 static unsigned int descriptors( void )
@@ -210,6 +228,43 @@ static unsigned int create( const char *path, unsigned int access, unsigned int 
     assert( !!last.create.handle == !last.create.header.error );
     return last.create.header.error;
 }
+/* Another thread closes the file: the handle is gone, the card not told yet. */
+static struct horizon_closing_file last_handle;
+static char closing_name[256];
+static void close_begins( const char *path )
+{
+    unsigned int i;
+
+    /* The name may be written another way: the card takes no notice of case. */
+    for (i = 0; path[i]; i++) closing_name[i] = path[i] >= 'a' && path[i] <= 'z' ? path[i] - 32 : path[i];
+    closing_name[i] = 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_closing_file_locked( &last_handle, closing_name );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+static void close_ends( void )
+{
+    writing[0] = 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_closed_file_locked( &last_handle );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+static void *slow_close( void *arg )
+{
+    (void)arg;
+    for (;;)
+    {
+        unsigned int waiting;
+
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        waiting = horizon_server_closing_waiters;
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        if (waiting) break;
+        usleep( 1000 );
+    }
+    close_ends();
+    return NULL;
+}
 static unsigned int get_fd( unsigned int handle )
 {
     struct horizon_get_handle_fd_request request = { .handle = handle };
@@ -226,7 +281,7 @@ int main( int argc, char **argv )
     struct stat st;
     int fd;
 
-    assert( argc == 2 );
+    assert( argc == 2 && !chdir( argv[1] ) );
     snprintf( file, sizeof(file), "%s/radial.cdb", argv[1] );
     snprintf( other, sizeof(other), "%s/other.bin", argv[1] );
     fd = (open)( other, O_WRONLY | O_CREAT, 0600 );
@@ -253,6 +308,8 @@ int main( int argc, char **argv )
     memset( &st, 0, sizeof(st) );
     before = descriptors();
     assert( !horizon_stat_open_file( file, &st ) && st.st_size == 7 && S_ISREG( st.st_mode ) );
+    /* The card's reason was another one: that is what the caller goes by. */
+    card_result = 0;
     errno = EIO;
     assert( horizon_stat_open_file( "/nobody writes this", &st ) == -1 && errno == EIO );
     assert( descriptors() == before );
@@ -291,6 +348,81 @@ int main( int argc, char **argv )
         object->file_fd = fd;
     }
 
+    /* Its last handle closed on another thread, which the card has not heard of
+     * yet. The open waits for that, and is made. */
+    {
+        struct horizon_server_handle_entry *all = horizon_server_handles;
+        struct horizon_server_object *shared = horizon_server_shared_files;
+        struct horizon_closing_file elsewhere;
+        pthread_t closer;
+
+        horizon_server_handles = NULL;
+        horizon_server_shared_files = NULL;
+        missing = 0;
+        snprintf( writing, sizeof(writing), "%s", file );
+        close_begins( file );
+        /* One of another file is not waited for. */
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closing_file_locked( &elsewhere, other );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        assert( !pthread_create( &closer, NULL, slow_close, NULL ) );
+        opens = 0;
+        assert( !create( file, GENERIC_READ, 7, FILE_OPEN, &info ) && opens == 2 && !missing );
+        assert( !pthread_join( closer, NULL ) && horizon_server_closing_files == &elsewhere );
+        assert( horizon_server_find_handle_locked( info )->object->file_fd != -1 );
+
+        /* It was closed before the open came to look: asked once more, too. */
+        snprintf( writing, sizeof(writing), "%s", file );
+        close_begins( file );
+        once_refused = close_ends;
+        opens = 0;
+        assert( !create( file, DELETE, 7, FILE_OPEN, NULL ) && opens == 2 );
+
+        /* The same for a look at it by name, which the card had refused. */
+        horizon_server_handles = NULL;
+        snprintf( writing, sizeof(writing), "%s", file );
+        close_begins( file );
+        assert( card_stat( file, &st ) == -1 && errno == EIO );
+        assert( !pthread_create( &closer, NULL, slow_close, NULL ) );
+        memset( &st, 0, sizeof(st) );
+        assert( !horizon_stat_open_file( file, &st ) && st.st_size == 8 );
+        assert( !pthread_join( closer, NULL ) && horizon_server_closing_files == &elsewhere );
+        snprintf( writing, sizeof(writing), "%s", file );
+        close_begins( file );
+        assert( card_stat( file, &st ) == -1 );
+        close_ends();
+        assert( !horizon_stat_open_file( file, &st ) && st.st_size == 8 );
+        /* Deleted by that close: it is not there, and the program is told so. */
+        assert( refused( file ) == 0 && !link( file, "kept" ) );
+        snprintf( writing, sizeof(writing), "%s", file );
+        assert( card_stat( file, &st ) == -1 && !unlink( file ) );
+        writing[0] = 0;
+        assert( horizon_stat_open_file( file, &st ) == -1 && errno == ENOENT );
+        assert( !rename( "kept", file ) );
+
+        /* Nothing was closed: refused, and asked once. */
+        snprintf( writing, sizeof(writing), "%s", file );
+        opens = 0;
+        assert( create( file, DELETE, 7, FILE_OPEN, NULL ) == HORIZON_STATUS_SHARING_VIOLATION && opens == 1 );
+        /* Another file was: the card still refuses, and is not asked for ever. */
+        once_refused = close_ends;
+        close_begins( other );
+        opens = 0;
+        snprintf( writing, sizeof(writing), "%s", file );
+        assert( !create( file, DELETE, 7, FILE_OPEN, NULL ) && opens == 2 );   /* close_ends lets it go */
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closed_file_locked( &elsewhere );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        assert( !horizon_server_closing_files && !horizon_server_closing_waiters );
+
+        /* A look at the file's size takes a descriptor of its own, which is
+         * among them until it is closed. */
+        horizon_server_handles = all;
+        horizon_server_shared_files = shared;
+        info = horizon_server_files_closed;
+        assert( !horizon_stat_open_file( file, &st ) && horizon_server_files_closed == info + 1 && !horizon_server_closing_files );
+    }
+
     /* Written by something the server has no handle of: refused as before. */
     snprintf( writing, sizeof(writing), "%s", other );
     horizon_server_handles = NULL;
@@ -301,12 +433,13 @@ int main( int argc, char **argv )
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     assert( get_fd( info ) == HORIZON_STATUS_OBJECT_TYPE_MISMATCH );
     printf( "a file being written can be opened for its attributes, which come from the handle that writes; "
-            "its data stays the writer's to share\n" );
+            "its data stays the writer's to share; an open or a look by name waits for a close under way\n" );
     return 0;
 }
 '''
 
-body = function(horizon, 'static unsigned int horizon_server_file_open_flags(') + \
+body = horizon[horizon.index('struct horizon_closing_file\n{'):horizon.index('static unsigned int horizon_server_close_object_handle(')] + \
+    function(horizon, 'static unsigned int horizon_server_file_open_flags(') + \
     function(horizon, 'static struct horizon_server_handle_entry *horizon_server_find_file_handle_locked(') + \
     function(horizon, 'int horizon_stat_open_file(') + \
     function(horizon, 'static int horizon_server_handle_create_file(') + \
@@ -317,7 +450,7 @@ with tempfile.TemporaryDirectory() as tmp:
     source = tmp / 'open_for_attributes.c'
     source.write_text(harness.replace('@BODY@', body))
     binary = tmp / 'open_for_attributes'
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+    subprocess.run(['cc', '-std=gnu11', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     '-pthread', '-I', str(root / 'dlls/ntdll/unix'), '-o', str(binary), str(source)], check=True)
-    out = subprocess.run([str(binary), str(tmp)], check=True, capture_output=True, text=True, env={'ASAN_OPTIONS': 'detect_leaks=0'})
+    out = subprocess.run([str(binary), str(tmp)], check=True, stdout=subprocess.PIPE, text=True, timeout=60, env={'ASAN_OPTIONS': 'detect_leaks=0'})
     print(out.stdout.strip())

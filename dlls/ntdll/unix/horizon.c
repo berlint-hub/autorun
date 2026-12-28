@@ -5948,10 +5948,67 @@ static void horizon_server_close_all_handles_for_pid_locked( unsigned int pid )
     }
 }
 
+/* The card refuses to open or to rename a file that is open, and one can be for
+ * a moment more, with no handle left that says so: another thread is closing
+ * its last one, or took a descriptor of its own to ask the card something.
+ * Windows refuses the program nothing then. Who is refused waits for those and
+ * asks the card once more (horizon_server_await_closing_file). Each is on its
+ * thread's stack, and on this list under horizon_server_objects_mutex. */
+struct horizon_closing_file
+{
+    const char *name;
+    struct horizon_closing_file *next;
+};
+static struct horizon_closing_file *horizon_server_closing_files;
+static pthread_cond_t horizon_server_closing_cond = PTHREAD_COND_INITIALIZER;
+static unsigned int horizon_server_closing_waiters;
+static unsigned int horizon_server_files_closed;  /* those that have left the list; read without the lock */
+
+static void horizon_server_closing_file_locked( struct horizon_closing_file *file, const char *name )
+{
+    file->name = name;
+    file->next = horizon_server_closing_files;
+    horizon_server_closing_files = file;
+}
+
+static void horizon_server_closed_file_locked( struct horizon_closing_file *file )
+{
+    struct horizon_closing_file **ptr = &horizon_server_closing_files;
+
+    while (*ptr != file) ptr = &(*ptr)->next;
+    *ptr = file->next;
+    __atomic_add_fetch( &horizon_server_files_closed, 1, __ATOMIC_RELEASE );
+    if (horizon_server_closing_waiters) pthread_cond_broadcast( &horizon_server_closing_cond );
+}
+
+/* The card refused path for being open. Waits for whoever is closing it. 0 when
+ * nothing was closed since horizon_server_files_closed was closed_before, which
+ * the caller read before it asked: the card would refuse it again. */
+static int horizon_server_await_closing_file( const char *path, unsigned int closed_before )
+{
+    const struct horizon_closing_file *file;
+    int closed;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (;;)
+    {
+        for (file = horizon_server_closing_files; file; file = file->next)
+            if (file->name && horizon_unix_path_equal( file->name, path )) break;
+        if (!file) break;
+        horizon_server_closing_waiters++;
+        pthread_cond_wait( &horizon_server_closing_cond, &horizon_server_objects_mutex );
+        horizon_server_closing_waiters--;
+    }
+    closed = horizon_server_files_closed != closed_before;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return closed;
+}
+
 static unsigned int horizon_server_close_object_handle( unsigned int handle )
 {
     struct horizon_server_handle_entry *entry;
     struct horizon_server_object *ended = NULL;
+    struct horizon_closing_file closing;
     unsigned int status = HORIZON_STATUS_INVALID_HANDLE;
 
     if (!handle) return HORIZON_STATUS_INVALID_HANDLE;
@@ -5959,7 +6016,8 @@ static unsigned int horizon_server_close_object_handle( unsigned int handle )
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if ((entry = horizon_server_find_handle_locked( handle )))
     {
-        ended = horizon_server_close_handle_entry_locked( entry );
+        if ((ended = horizon_server_close_handle_entry_locked( entry )))
+            horizon_server_closing_file_locked( &closing, ended->file_name );
         status = HORIZON_STATUS_SUCCESS;
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -5967,6 +6025,7 @@ static unsigned int horizon_server_close_object_handle( unsigned int handle )
     {
         status = horizon_server_end_file( ended );
         pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closed_file_locked( &closing );
         horizon_server_free_object( ended );
         pthread_mutex_unlock( &horizon_server_objects_mutex );
     }
@@ -14212,6 +14271,7 @@ extern int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size ) __attribu
 static int horizon_open_file_copy( const char *path )
 {
     const struct horizon_server_handle_entry *other;
+    struct horizon_closing_file closing;
     struct horizon_memfile *copy;
     static LONG reported;
     int writer_fd = -1, fd = -1;
@@ -14230,6 +14290,7 @@ static int horizon_open_file_copy( const char *path )
             object->file_name && horizon_unix_path_equal( object->file_name, path ))
             writer_fd = dup( object->file_fd );
     }
+    if (writer_fd != -1) horizon_server_closing_file_locked( &closing, path );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     if (writer_fd != -1 && !fstat( writer_fd, &st ) && st.st_size <= HORIZON_FILE_COPY_MAX_SIZE &&
         (fd = horizon_memfile_create( (st.st_size / HORIZON_MEMFILE_PAGE_SIZE + 1) * HORIZON_MEMFILE_PAGE_SIZE, 0 )) != -1)
@@ -14242,7 +14303,13 @@ static int horizon_open_file_copy( const char *path )
             fd = -1;
         }
     }
-    if (writer_fd != -1) close( writer_fd );
+    if (writer_fd != -1)
+    {
+        close( writer_fd );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closed_file_locked( &closing );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
     if (fd != -1 && __atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) <= 64)
     {
         snprintf( message, sizeof(message), "[FS] %s is open for writing; this handle reads a copy of %llu bytes",
@@ -14329,7 +14396,12 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
     }
     if (!reply.header.error && !is_dir)
     {
+        unsigned int closed = __atomic_load_n( &horizon_server_files_closed, __ATOMIC_ACQUIRE );
+
         fd = open( filename, flags, 0666 );
+        if (fd == -1 && errno == EIO && fsdevGetLastResult() == 0xe02 &&
+            horizon_server_await_closing_file( filename, closed ))
+            fd = open( filename, flags, 0666 );
         if (fd == -1)
         {
             int open_errno = errno;
@@ -14526,6 +14598,8 @@ static unsigned int horizon_server_rename_over( const char *path, const char *ta
             rename( aside, target );
         }
     }
+    /* Somebody has it open: it cannot be deleted either. */
+    else if (i < 100 && (status = horizon_server_rename_errno_status( errno )) == HORIZON_STATUS_SHARING_VIOLATION) ;
     /* A name too long for one more suffix. */
     else if (unlink( target ) == -1 && errno != ENOENT) status = horizon_server_errno_status( errno );
     else if (rename( path, target ) == -1) status = horizon_server_rename_errno_status( errno );
@@ -14657,7 +14731,16 @@ static int horizon_server_handle_set_fd_name_info( struct horizon_server_connect
         memcpy( target, data + request->namelen, name_size );
         target[name_size] = 0;
         if ((object = horizon_server_use_file( request->handle, &status )))
+        {
+            unsigned int closed = __atomic_load_n( &horizon_server_files_closed, __ATOMIC_ACQUIRE );
+
             status = horizon_server_rename_file( object, request, &target, &action );
+            /* For the file itself, or for the one whose name it is to have. */
+            if ((status == HORIZON_STATUS_SHARING_VIOLATION || status == HORIZON_STATUS_ACCESS_DENIED) &&
+                horizon_server_await_closing_file( object->file_name, closed ) |
+                horizon_server_await_closing_file( target, closed ))
+                status = horizon_server_rename_file( object, request, &target, &action );
+        }
         horizon_server_done_with_file( object );
     }
     horizon_trace( "[HZFILE] rename handle=%08x target=%s flags=%x action=%d status=%08x\n",
@@ -18593,11 +18676,14 @@ void horizon_echo_std_write( HANDLE handle, const void *data, size_t size )
 
 /* The SD card will not open a file a second time while it is open for
  * writing, so stat() of such a file fails with EIO (seen on hardware for the
- * runtime's stdout.txt). Answer from a descriptor this process already holds.
- * On failure errno is left as the caller's stat() set it. */
+ * runtime's stdout.txt). Answer from a descriptor this process already holds,
+ * or from the card once a close under way is done: the file is there all the
+ * time, whatever a program that asks just then is told. Otherwise errno is left
+ * as the caller's stat() set it. */
 int horizon_stat_open_file( const char *path, struct stat *st )
 {
     struct horizon_server_handle_entry *entry;
+    struct horizon_closing_file closing;
     int saved_errno = errno, ret = -1, fd = -1;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
@@ -18610,11 +18696,21 @@ int horizon_stat_open_file( const char *path, struct stat *st )
             continue;
         if (horizon_unix_path_equal( object->file_name, path )) fd = dup( object->file_fd );
     }
+    if (fd != -1) horizon_server_closing_file_locked( &closing, path );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     if (fd != -1)
     {
         ret = fstat( fd, st );
         close( fd );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closed_file_locked( &closing );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    else if (fsdevGetLastResult() == 0xe02)
+    {
+        /* Its last handle may be gone since the card refused. */
+        horizon_server_await_closing_file( path, 0 );
+        return stat( path, st );
     }
     if (ret) errno = saved_errno;
     return ret;

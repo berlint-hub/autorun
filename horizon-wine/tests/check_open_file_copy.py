@@ -51,6 +51,8 @@ static struct horizon_server_handle_entry *horizon_server_handles;
 static struct horizon_memfile memfile;
 static long long card_size;
 static int creates, open_copies, copies, fail_create, fail_copy, traces, own_descriptors;
+static int horizon_unix_path_equal( const char *a, const char *b ) { return !strcasecmp( a, b ); }
+@CLOSING@
 
 /* A descriptor of its own keeps the file open while it is copied, and the lock
  * every wait, event and window call of the program needs is free meanwhile. */
@@ -68,7 +70,6 @@ static int test_dup( int fd )
     return OWN;
 }
 
-static int horizon_unix_path_equal( const char *a, const char *b ) { return !strcasecmp( a, b ); }
 static void wine_nx_runtime_trace( const char *msg ) { assert( strstr( msg, "open for writing" ) ); traces++; }
 static int horizon_memfile_create( unsigned long long size, int reserve )
 {
@@ -86,7 +87,12 @@ static int test_close( int fd )
     card_request();
     assert( fd == 70 || fd == OWN );
     if (fd == 70) open_copies--;
-    else own_descriptors--;
+    else
+    {
+        /* Who is refused the file for this descriptor knows whom to wait for. */
+        assert( horizon_server_closing_files && !strcmp( horizon_server_closing_files->name, "sdmc:/SAVE.bin" ) );
+        own_descriptors--;
+    }
     return 0;
 }
 static int test_fstat( int fd, struct stat *st )
@@ -125,6 +131,7 @@ static int reader( struct horizon_server_object object )
     assert( !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     assert( open_copies == (fd != -1) && traces == (fd != -1) && !own_descriptors );
+    assert( !horizon_server_closing_files && !horizon_server_await_closing_file( "sdmc:/save.bin", horizon_server_files_closed ) );
     if (fd != -1) open_copies--;
     return fd;
 }
@@ -180,7 +187,9 @@ body = horizon[start:horizon.index('static int horizon_open_file_copy', start)] 
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     source = tmp / 'open_file_copy.c'
-    source.write_text(fixture.replace('@BODY@', body))
+    closing = horizon[horizon.index('struct horizon_closing_file\n{'):
+                      horizon.index('static unsigned int horizon_server_close_object_handle(')]
+    source.write_text(fixture.replace('@BODY@', body).replace('@CLOSING@', closing))
     binary = tmp / 'open_file_copy'
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-address', '-fsanitize=address,undefined',
                     '-pthread', '-o', str(binary), str(source)], check=True)

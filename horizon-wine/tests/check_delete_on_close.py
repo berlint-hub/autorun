@@ -8,7 +8,8 @@ ends closes what it holds and nothing of the root's. What the card has to do at
 a file's last close is done without the lock every wait, event and window call
 of the program needs, and a write it refused is told by that close. So is the
 look into a folder that is to be deleted (FileDispositionInformation), which
-has to be empty."""
+has to be empty. Until the card has closed the file it is on the list of those
+an open or a rename the card refuses waits for."""
 from pathlib import Path
 import re
 import subprocess
@@ -89,6 +90,7 @@ static void horizon_sync_notify_object_locked(struct horizon_server_object *o, i
     (void)o; assert(!satisfy);
 }
 static unsigned horizon_server_errno_status(int e) { return 0xc0000000u | e; }
+@CLOSING@
 static unsigned objects, unlisted;
 static void horizon_server_unlist_file_locked(struct horizon_server_object *o) { (void)o; unlisted++; }
 static void horizon_server_free_object(struct horizon_server_object *o) {
@@ -96,7 +98,8 @@ static void horizon_server_free_object(struct horizon_server_object *o) {
     assert(o->file_fd == -1 && !o->dir_stream);
     free(o->file_name); free(o); objects--;
 }
-static int expected_closed_fd = -1;
+static int expected_closed_fd = -1, object_fd = -1;
+static const char *object_path;
 /* Not with the lock, but for what a program that ended left open. */
 static int program_ended, card_requests, refuse_close;
 static void card_request(void) {
@@ -105,15 +108,23 @@ static void card_request(void) {
     assert(!pthread_mutex_trylock(&horizon_server_objects_mutex));
     pthread_mutex_unlock(&horizon_server_objects_mutex);
 }
+/* The file a close is asking the card about. */
+static void closing(const char *path) {
+    if (program_ended) return;
+    assert(horizon_server_closing_files && !horizon_server_closing_files->next);
+    if (path) assert(!strcmp(horizon_server_closing_files->name, path));
+}
 static int checked_unlink(const char *path) {
     card_request();
+    if (!strcmp(path, object_path)) closing(path);
     if (expected_closed_fd != -1) assert(fcntl(expected_closed_fd, F_GETFD) == -1 && errno == EBADF);
     return unlink(path);
 }
-static int checked_rmdir(const char *path) { card_request(); return rmdir(path); }
+static int checked_rmdir(const char *path) { card_request(); closing(path); return rmdir(path); }
 static int checked_close(int fd) {
     int ret;
     card_request();
+    if (fd == object_fd) { closing(NULL); object_fd = -1; }
     ret = close(fd);
     if (refuse_close) { errno = ENOSPC; return -1; }
     return ret;
@@ -140,7 +151,8 @@ static void setup(const char *name, unsigned options, int directory, int duplica
 {
     struct horizon_server_object *o = calloc(1, sizeof(*o));
     objects++;
-    o->file_fd = open(name, O_RDONLY); expected_closed_fd = o->file_fd; o->refs = duplicates; o->type = HORIZON_SERVER_OBJECT_FILE;
+    object_path = name;
+    o->file_fd = open(name, O_RDONLY); expected_closed_fd = object_fd = o->file_fd; o->refs = duplicates; o->type = HORIZON_SERVER_OBJECT_FILE;
     o->file_options = options; o->file_name = strdup(name); o->file_is_dir = directory;
     for (int i = 1; i <= duplicates; i++) {
         struct horizon_server_handle_entry *h = calloc(1, sizeof(*h));
@@ -333,13 +345,19 @@ int main(void)
     horizon_server_handles->object->dir_stream = opendir(path);
     assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == -1);
     assert(check_table() == 0 && !objects);
+    /* Nothing is being closed any more, and nobody is kept waiting. */
+    assert(!horizon_server_closing_files && !horizon_server_closing_waiters && horizon_server_files_closed > 5);
+    assert(!horizon_server_await_closing_file(path, horizon_server_files_closed) && horizon_server_await_closing_file(path, 1));
     puts("Horizon close: handle table under random opens and closes, handles of each guest process, normal close, final duplicate deletion, error propagation, refused writes, directory deletion and dispositions passed, the card asked without the lock of all objects");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='wine-nx-delete-test-') as tmp:
     c = Path(tmp) / 'test.c'
     exe = Path(tmp) / 'test'
-    c.write_text('#define _GNU_SOURCE\n#include <sys/stat.h>\n' + fixture + helpers + setup +
+    c.write_text('#define _GNU_SOURCE\n#include <sys/stat.h>\n' +
+                 fixture.replace('@CLOSING@', source[source.index('struct horizon_closing_file\n{'):
+                                                     source.index('static unsigned int horizon_server_close_object_handle(')]) +
+                 helpers + setup +
                  function('static unsigned int horizon_server_end_file(') + '\n' +
                  function('static struct horizon_server_object *horizon_server_close_handle_entry_locked(') + '\n' +
                  function('static void horizon_server_close_all_handles_for_pid_locked(') + '\n' +
