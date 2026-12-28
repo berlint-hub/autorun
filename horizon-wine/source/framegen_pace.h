@@ -66,6 +66,10 @@
  *   picture: for minutes. So one goes without (framegen_ahead_let_go), and the
  *   next is on time again. Where the next late one is never far, that would
  *   only be uneven, and the picture under way more keeps it even: seldom then.
+ *   Where the pictures after it are late again, though they looked early
+ *   enough, the start was too late for something not seen here: the next ones
+ *   are begun a little earlier, and it is tried again soon, until there is
+ *   nothing left to begin earlier. The extra goes again little by little.
  *
  * All times are in milliseconds.
  */
@@ -116,6 +120,8 @@
 #define FRAMEGEN_AHEAD_LASTED   300     /* it was worth it when so many in a row were free after that: */
 #define FRAMEGEN_AHEAD_SOON     2000.0  /* the next time is this long after it at least, */
 #define FRAMEGEN_AHEAD_SELDOM   32000.0 /* and up to this long when it was not: twice as long each time */
+#define FRAMEGEN_AHEAD_MORE     1.0     /* begun so much earlier each time it was not */
+#define FRAMEGEN_AHEAD_BACK     0.0001  /* and so much less a picture that had its image */
 #define FRAMEGEN_AHEAD_WATCHED  3       /* pictures after a late one that tell whether it did any harm */
 #define FRAMEGEN_AHEAD_PARTS    5       /* late by a quarter of a refresh, a half, three quarters, a whole one, more */
 
@@ -151,13 +157,15 @@ struct framegen_pace
 /* When the pictures for the screen are begun, and how they come out. */
 struct framegen_ahead
 {
-    double lead;            /* before the refresh */
+    double lead;            /* before the refresh, */
+    double more;            /* and how much of it is only as pictures were late again */
     double took[FRAMEGEN_AHEAD_TIMES][2];   /* the two longest of as many pictures each */
     unsigned int pictures;
     unsigned int stuck;     /* in a row whose image the screen still had */
     unsigned int lasted;    /* in a row whose image it had not, since a refresh went without a picture, */
     int lasting;            /* and there was no other since */
     double again, wait;     /* when one may go without again, and how long that is after the last */
+    double period;          /* the screen's, of the latest picture */
     /* For the log: the late ones that had an image, by how late they were, and
      * those of them after which the screen kept its images. */
     unsigned int late[FRAMEGEN_AHEAD_PARTS], slipped[FRAMEGEN_AHEAD_PARTS];
@@ -362,7 +370,16 @@ static inline void framegen_ahead_restart( struct framegen_ahead *a )
 static inline int framegen_ahead_let_go( struct framegen_ahead *a, double vsync )
 {
     if (a->stuck < FRAMEGEN_AHEAD_STUCK || vsync < a->again) return 0;
-    a->wait *= a->lasted < FRAMEGEN_AHEAD_LASTED ? 2.0 : 0.5;
+    if (!a->wait || a->lasted >= FRAMEGEN_AHEAD_LASTED) a->wait *= 0.5;
+    else if (a->lead < FRAMEGEN_AHEAD_MOST * a->period)
+    {
+        /* The lead follows at once: hardly any picture says what it takes. */
+        a->more += FRAMEGEN_AHEAD_MORE;
+        a->lead += FRAMEGEN_AHEAD_MORE;
+        if (a->lead > FRAMEGEN_AHEAD_MOST * a->period) a->lead = FRAMEGEN_AHEAD_MOST * a->period;
+        a->wait = FRAMEGEN_AHEAD_SOON;
+    }
+    else a->wait *= 2.0;
     if (a->wait < FRAMEGEN_AHEAD_SOON) a->wait = FRAMEGEN_AHEAD_SOON;
     if (a->wait > FRAMEGEN_AHEAD_SELDOM) a->wait = FRAMEGEN_AHEAD_SELDOM;
     a->again = vsync + a->wait;
@@ -386,6 +403,7 @@ static inline void framegen_ahead_done( struct framegen_ahead *a, double woke, d
     double lead = 0.0, longest = 0.0, time = ended - woke, *took;
     unsigned int i, part;
 
+    a->period = period;
     if (a->watched && busy)
     {
         a->slipped[a->part]++;
@@ -401,6 +419,7 @@ static inline void framegen_ahead_done( struct framegen_ahead *a, double woke, d
     }
     a->stuck = 0;
     if (a->lasting) a->lasted++;
+    a->more = a->more > FRAMEGEN_AHEAD_BACK ? a->more - FRAMEGEN_AHEAD_BACK : 0.0;
     if (ended > vsync)
     {
         part = ended - vsync < period ? (unsigned int)(4.0 * (ended - vsync) / period) : FRAMEGEN_AHEAD_PARTS - 1;
@@ -426,7 +445,7 @@ static inline void framegen_ahead_done( struct framegen_ahead *a, double woke, d
         }
         else if (time > lead) lead = time;
     }
-    lead += FRAMEGEN_AHEAD_SPARE;
+    lead += FRAMEGEN_AHEAD_SPARE + a->more;
     if (lead > FRAMEGEN_AHEAD_MOST * period) lead = FRAMEGEN_AHEAD_MOST * period;
     if (lead < FRAMEGEN_AHEAD_LEAST) lead = FRAMEGEN_AHEAD_LEAST;
     a->lead = lead < a->lead - FRAMEGEN_AHEAD_LESS ? a->lead - FRAMEGEN_AHEAD_LESS : lead;
