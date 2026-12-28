@@ -1057,6 +1057,13 @@ changes, and fails if the pinned text moves.
   `[NXGL] the screen's surface is WxH`. Whether a window covers the mode is
   asked of the mode: its size on the monitor keeps its shape, 960x720 for any
   4:3 mode, which left those in the corner (Anachronox, Kingpin).
+- The screen takes the size of a program's largest window
+  (`wine_nx_fit_screen_to_game`), unless the one in front is all of the
+  screen as it is: Warcraft III shows its movies in 800x600 over a window of
+  1280x720. `EmulateModelist` = `Y` under `X11 Driver` offers a program the
+  screen's own mode only, so that game shows them across 1280x720. Wine
+  dropped the value in 11.18; `sysparams.c` reads it for the Switch
+  (`tests/check_movie_screen.py`).
 - A program's gamma ramp goes over its OpenGL picture only with display mode
   emulation on. win32u takes the ramps Windows does, no value more than half
   of the range from the plain one's (`check_gamma_ramps`): Wine also took a

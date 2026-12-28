@@ -168,6 +168,7 @@ static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #ifdef __SWITCH__
 BOOL emulate_modeset = TRUE;
+static BOOL own_mode_only = FALSE;
 #else
 BOOL emulate_modeset = FALSE;
 #endif
@@ -182,6 +183,7 @@ extern int wine_nx_display_devices __attribute__((weak));
 extern int wine_nx_picture_mode __attribute__((weak));
 /* horizon-wine/source/runtime.c: 0 when mode-emulation is off for the program */
 extern int wine_nx_emulate_modeset __attribute__((weak));
+extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 #endif
 
 #define VIRTUAL_HMONITOR ((HMONITOR)(UINT_PTR)(0x10000 + 1))
@@ -2305,6 +2307,16 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
         {
             modes_count = virtual_count;
             modes = virtual_modes;
+#ifdef __SWITCH__
+            /* EmulateModelist=Y: a mode of its own is refused to the program,
+             * which stays in the screen's. For each movie Warcraft III takes
+             * 800x600, and shows it across the screen where there is none. */
+            if (own_mode_only)
+            {
+                modes_count = 1;
+                modes = &physical;
+            }
+#endif
             current = &virtual;
 
             write_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &physical );
@@ -6317,6 +6329,11 @@ void sysparams_init(void)
         decorated_mode = IS_OPTION_TRUE( buffer[0] );
 #ifdef __SWITCH__
     if (&wine_nx_emulate_modeset) emulate_modeset = !!wine_nx_emulate_modeset;
+    /* Wine dropped this one in 11.18; the game fixes set it (war3). */
+    if (!get_config_key( hkey, appkey, "EmulateModelist", buffer, sizeof(buffer) ))
+        own_mode_only = IS_OPTION_TRUE( buffer[0] );
+    if (own_mode_only && &wine_nx_runtime_trace)
+        wine_nx_runtime_trace( "[NXSCREEN] the program is offered the screen's own mode only (EmulateModelist)" );
 #endif
     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
         emulate_modeset = IS_OPTION_TRUE( buffer[0] );

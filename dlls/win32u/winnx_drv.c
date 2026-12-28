@@ -1237,12 +1237,17 @@ static void wine_nx_log_window( HWND hwnd, BOOL chosen )
     wine_nx_runtime_trace( line );
 }
 
+/* The largest window is the game's, unless the one in front of the others is
+ * all of the screen as it is: the program took that mode for it. Warcraft III
+ * shows its movies so, in 800x600 over a window of 1280x720, and the screen
+ * going by the larger one left them in its corner. */
 static HWND wine_nx_find_game_window( RECT *client )
 {
+    const int screen_width = get_system_metrics( SM_CXSCREEN ), screen_height = get_system_metrics( SM_CYSCREEN );
     HWND *list, game = 0;
     RECT rect;
     LONGLONG area, best = 0;
-    unsigned int i;
+    unsigned int i, in_front = 0;
 
     if (!(list = list_window_children( NtUserGetDesktopWindow() ))) return 0;
     for (i = 0; list[i]; i++)
@@ -1256,6 +1261,7 @@ static HWND wine_nx_find_game_window( RECT *client )
         best = area;
         game = list[i];
         *client = rect;
+        if (!in_front++ && !rect.left && !rect.top && rect.right == screen_width && rect.bottom == screen_height) break;
     }
     free( list );
     return game;
