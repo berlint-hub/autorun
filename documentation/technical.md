@@ -585,7 +585,9 @@ made one from the motion it was made with, for one of the game's own from the
 better of the motions to its two neighbours, and to the one before alone while
 there is no next. What is marked as overlay has none, a mark or two alone do not
 count, and where no motion fits, that of what is round there is taken: a sharp
-spot would stand out. A twenty-fifth of the picture's width is the most.
+spot would stand out. With frame generation off the game's frames go through
+`framegen.c` all the same (`wine_nx_framegen_wanted`): searched, blurred and shown as
+they come, at most as many as the screen shows, none made. The automatic refresh rate rests then too. A twenty-fifth of the picture's width is the most.
 `reach.comp` finds the places on whose whole way everything goes as far as they
 do, which are most of a picture: there `blur.comp` need not ask that of each
 pixel, which is half of its reads. It is the mean of up to eleven reads along that way, in light rather

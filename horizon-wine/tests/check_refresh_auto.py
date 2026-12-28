@@ -65,6 +65,7 @@ assert 'if (automatic_wanted && !docked && !target && !framegen)' in main
 # Frame generation on, but not for this Vulkan program's swapchain, is no reason.
 assert main.index('framegen = &wine_nx_gl_framegen ?') < \
        main.index('if (vk[slot] != vk[oldest] && !(wine_nx_framegen_active && wine_nx_framegen_active())) framegen = 0;') < \
+       main.index('if (wine_nx_framegen_active && wine_nx_framegen_active()) framegen = 1;') < \
        main.index('if (automatic_wanted && !docked && !target && !framegen)')
 on = main[main.index('if (automatic_wanted && !docked && !target && !framegen)'):]
 on = on[:on.index('\n            else\n')]

@@ -1114,6 +1114,7 @@ static void nx_depth_part( const struct nx_osk_target *target )
  * the program's thread, with the context current. */
 extern int wine_nx_ambient_occlusion __attribute__((weak));         /* runtime.c: gl_ao_mode, */
 extern int wine_nx_ambient_occlusion_view __attribute__((weak));    /* and gl_ao_show */
+extern int wine_nx_framegen_depth_view_left( void ) __attribute__((weak));  /* and that it is to be shown here */
 extern int wine_nx_framegen_depth_adjusts[] __attribute__((weak));  /* framegen_depth.c: what was said of the depth by hand */
 
 struct nx_ao
@@ -1155,7 +1156,8 @@ static BOOL nx_ao_ready( void )
 void wine_nx_gl_ao_draw( struct opengl_context *context, const struct gl_scene *scene, const GLint view[4], float wide, BOOL last )
 {
     const int mode = __atomic_load_n( &wine_nx_ambient_occlusion, __ATOMIC_RELAXED );
-    const int show = __atomic_load_n( &wine_nx_ambient_occlusion_view, __ATOMIC_RELAXED );
+    const int asked = __atomic_load_n( &wine_nx_ambient_occlusion_view, __ATOMIC_RELAXED );
+    const int show = !asked && wine_nx_framegen_depth_view_left() ? GL_AO_DISTANCE : asked;
     struct nx_ao *state = context->shade;
     struct gl_ao_lens lens;
     char error[256];

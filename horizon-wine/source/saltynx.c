@@ -319,6 +319,8 @@ static void *bridge_main( void *arg )
              * display sync sets it. */
             framegen = &wine_nx_gl_framegen ? __atomic_load_n( &wine_nx_gl_framegen, __ATOMIC_RELAXED ) : 0;
             if (vk[slot] != vk[oldest] && !(wine_nx_framegen_active && wine_nx_framegen_active())) framegen = 0;
+            /* Motion blur alone goes the same way to the screen. */
+            if (wine_nx_framegen_active && wine_nx_framegen_active()) framegen = 1;
             automatic_wanted = __atomic_load_n( &wine_nx_auto_refresh, __ATOMIC_RELAXED );
             if (automatic_wanted && !docked && !target && !framegen)
             {

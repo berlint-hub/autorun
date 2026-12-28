@@ -7689,6 +7689,10 @@ int main( int argc, char **argv )
               "game's frames, 45 or 40 to 60 Hz in steps of 5, through SaltyNX, while FPSLocker has no target"
               : ", but it goes through FPSLocker's bridge, which fpslocker=0 turns off" );
 #ifdef WINE_NX_MESA_SWITCH
+    if (!wine_nx_gl_framegen && wine_nx_framegen_blur)
+        log_line( "[INIT] motion blur %s (motion-blur) without frame generation: over the game's own frames, none made between "
+                  "them%s", wine_nx_framegen_blur == 2 ? "medium" : "light",
+                  wine_nx_framegen_depth ? "; with the game's depth buffer (framegen-depth)" : "" );
     log_line( "[INIT] frame generation %s (gl-framegen)%s%s%s",
               wine_nx_gl_framegen == 2 ? "adaptive" : wine_nx_gl_framegen ? "locked" : "off",
               wine_nx_gl_framegen == 2 ? ": frames made between a game's, OpenGL, Vulkan or Direct3D, while it is "

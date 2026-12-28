@@ -1556,7 +1556,8 @@ static int held_to( const struct wine_nx_framegen *fg )
 {
     int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED );
 
-    return mode == WINE_NX_FRAMEGEN_LOCKED ? 2 : mode == WINE_NX_FRAMEGEN_ADAPTIVE || fg->info.vsync ? 1 : 0;
+    /* Nor is there any use in motion looked for in frames that are not shown. */
+    return mode == WINE_NX_FRAMEGEN_LOCKED ? 2 : wine_nx_framegen_wanted() || fg->info.vsync ? 1 : 0;
 }
 
 /* Under fg->lock: when the program's next frame may go on, of stride refreshes
@@ -1804,11 +1805,12 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
         switched = 1;
     }
     /* Motion blur goes on where the program is as fast as the screen: the
-     * picture would change its looks at each switch. */
-    viewed = mode == WINE_NX_FRAMEGEN_OFF || !__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) ? 0 :
+     * picture would change its looks at each switch. And it does with frame
+     * generation off. */
+    viewed = !__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) ? 0 :
              __atomic_load_n( &wine_nx_framegen_depth_adjusts[WINE_NX_DEPTH_VIEW], __ATOMIC_RELAXED );
     __atomic_store_n( &fg->viewed, viewed, __ATOMIC_RELAXED );
-    looking = making || viewed || (mode != WINE_NX_FRAMEGEN_OFF && __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED ));
+    looking = making || viewed || __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED );
     if (looking != fg->looking)
     {
         /* From here on the search has what it needs of each frame, or does
@@ -2803,6 +2805,11 @@ void wine_nx_framegen_blur_configure( int strength )
 {
     __atomic_store_n( &wine_nx_framegen_blur, strength < 0 || strength > WINE_NX_FRAMEGEN_BLUR_MEDIUM ? 0 : strength,
                       __ATOMIC_RELAXED );
+}
+
+int wine_nx_framegen_wanted( void )
+{
+    return __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED );
 }
 
 int wine_nx_framegen_active( void )

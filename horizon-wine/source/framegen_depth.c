@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "framegen.h"
 #include "framegen_depth.h"
 
 #define DEPTH_BUCKETS   256
@@ -125,6 +126,12 @@ void wine_nx_framegen_depth_adjust( int what, int value )
 static int adjust( int what )
 {
     return __atomic_load_n( &wine_nx_framegen_depth_adjusts[what], __ATOMIC_RELAXED );
+}
+
+int wine_nx_framegen_depth_view_left( void )
+{
+    return adjust( WINE_NX_DEPTH_VIEW ) == 1 &&
+           !(__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) && wine_nx_framegen_active());
 }
 
 /* ------------------------------------------------------------------------- */

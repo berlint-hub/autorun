@@ -521,7 +521,7 @@ static VkResult nx_framegen_release_images( VkDevice host_device, const VkReleas
 /* Whether the device a program is about to make is to be made for it. */
 static BOOL nx_framegen_for_device( void )
 {
-    if (!wine_nx_framegen) return FALSE;
+    if (!wine_nx_framegen_wanted()) return FALSE;
 #ifdef WINE_NX_LSFG
     if (wine_nx_lsfg_wanted())
     {

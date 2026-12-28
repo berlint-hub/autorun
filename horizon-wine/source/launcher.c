@@ -2988,7 +2988,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
             ADD_ROW( ROW_AMBIENT_OCCLUSION, SECTION_GRAPHICS, "Ambient occlusion",
                      "Soft shadows in corners, under things and where they meet, which older games do not draw "
-                     "themselves (GTAO, from the game's depth buffer). For OpenGL, Vulkan and Direct3D games. An old "
+                     "themselves (GTAO, from the game's depth buffer, which it finds itself: Use the game's depth "
+                     "buffer is not for it). For OpenGL, Vulkan and Direct3D games. An old "
                      "OpenGL game gets it before its own status bar and menus; over other games' finished picture it "
                      "can show through smoke and other transparent things. Low costs the GPU less, Medium has finer "
                      "shadows; leave it off where the GPU is busy already. A game that clears its depth before it "
@@ -3145,18 +3146,20 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->kind = UI_ROW_DROPDOWN;
         snprintf( row->value, sizeof(row->value), "%s", launcher_gl_framegen_labels[p->settings.gl_framegen] );
         row->choices = LAUNCHER_GL_FRAMEGEN_COUNT;
-        if (p->settings.gl_framegen)
         {
             ADD_ROW( ROW_MOTION_BLUR, SECTION_FRAME_GENERATION, "Motion blur",
-                     "Blurs what moves along its motion, as a camera does, over the game's own frames and those made "
-                     "between them alike: hides uneven steps. Light is as if each picture were taken over half of a "
+                     "Blurs what moves along its motion, as a camera does, with Frame generation on or off, over the "
+                     "game's own frames and those made between them alike: hides uneven steps. Light is as if each picture were taken over half of a "
                      "refresh of the screen, Medium over all of it. What stays where it is on the screen stays sharp: "
-                     "text, the speedometer, your car or weapon. Costs the GPU some tenths of a millisecond a "
-                     "picture. Autorun's own frame generation only, not LSFG-VK. Carafe's menu changes it at once." );
+                     "text, the speedometer, your car or weapon. Without Frame generation the GPU also has to look for "
+                     "the motion, some milliseconds a frame. Not with LSFG-VK. Carafe's menu changes it as the game "
+                     "runs: OpenGL at once, Vulkan and Direct3D if the game was started with one of the two on." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s", launcher_motion_blur_labels[p->settings.motion_blur] );
             row->choices = LAUNCHER_MOTION_BLUR_COUNT;
-
+        }
+        if (p->settings.gl_framegen || p->settings.motion_blur)
+        {
             ADD_ROW( ROW_FRAMEGEN_DEPTH, SECTION_FRAME_GENERATION, "Use the game's depth buffer",
                      "Frame generation and Motion blur look at how far away everything in the picture is, which the "
                      "game knows as it draws, and work out the camera's own motion from it: sharper made frames and "

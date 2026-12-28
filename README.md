@@ -337,8 +337,11 @@ along its motion, as a camera does, in the game's own frames and the made ones
 alike, and so hides uneven steps. Light is as if each picture were taken over
 half of a refresh of the screen, Medium over all of it. What stays where it is on
 the screen stays sharp: text, the speedometer, the car you follow or your weapon.
-It costs the GPU a little for each picture, works only with this frame
-generation, not with LSFG-VK, and the settings menu changes it at once.
+It works with Frame generation on or off, but not with LSFG-VK. Without it no frames
+are made, but the GPU still has to look for the motion, some milliseconds a frame,
+and the game is held to the screen's rate.
+The settings menu changes it at once; a Vulkan or Direct3D game must have started
+with one of the two on.
 
 **Use the game's depth buffer** (off until you turn it on) lets both of them know
 how far away everything in the picture is, which the game knows as it draws. The
@@ -395,8 +398,10 @@ Direct3D one with MSAA, goes on without.
 Turn it on before the game starts; then the settings menu switches it at once, to
 compare. **Ambient occlusion: show it** in that menu puts the shadows alone on the
 screen, or how far away things are (near is black, far is white). If that is not what
-the game shows, the **Depth buffer** rows below it choose another buffer, turn it upside
-down or reverse it, for ambient occlusion as for frame generation.
+a Vulkan or Direct3D game shows, the **Depth buffer** rows below it choose another
+buffer, turn it upside down or reverse it, for ambient occlusion as for frame
+generation. An old OpenGL game needs none of them: its window has one depth buffer and
+the game itself says what is in it, so they change nothing there.
 
 ### FPSLocker
 
