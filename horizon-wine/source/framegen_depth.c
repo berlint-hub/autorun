@@ -109,6 +109,7 @@ static int flips;                       /* there is an OpenGL program, whose buf
 static int taken[3];                    /* how the last one was: turned, values, far plane */
 static float part_from[2], part_size[2] = { 1.0f, 1.0f };
 static int written;
+static struct { int asked, found; VkDevice device; struct wine_nx_framegen_depth depth; } early;    /* the answer for this frame */
 static const char *reason = "the game has made none of the picture's shape";
 
 void wine_nx_framegen_depth_configure( int on )
@@ -310,6 +311,7 @@ static void VKAPI_CALL depth_DestroyImage( VkDevice device, VkImage handle, cons
             for (link = &images; (image = *link) && image->image != handle; link = &image->next) {}
             if (image) *link = image->next;
             if (chosen == handle) chosen = VK_NULL_HANDLE;
+            if (early.depth.image == handle) early.asked = 0;
             pthread_mutex_unlock( &depth_lock );
             if (image && image->view)
             {
@@ -617,6 +619,7 @@ void wine_nx_framegen_depth_device_gone( VkDevice device )
             free( node );
         }
     if (chosen_device == device) chosen_read = VK_NULL_HANDLE;
+    if (early.device == device) early.asked = 0;
     pthread_mutex_unlock( &depth_lock );
     pthread_mutex_unlock( &read_lock );
 }
@@ -682,8 +685,8 @@ void wine_nx_framegen_depth_adjusted( struct wine_nx_framegen_depth *depth )
     taken[2] = plane;
 }
 
-int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t height, int sure,
-                                  struct wine_nx_framegen_depth *depth )
+/* Which one, both locks held, and the count for the next frame begins. */
+static int choose( VkDevice device, uint32_t width, uint32_t height, int sure, struct wine_nx_framegen_depth *depth )
 {
     const unsigned int wanted = adjust( WINE_NX_DEPTH_BUFFER );
     const int upside = __atomic_load_n( &flips, __ATOMIC_RELAXED );
@@ -692,8 +695,6 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
     int side = 0, k, tired = 0;
 
     memset( depth, 0, sizeof(*depth) );
-    pthread_mutex_lock( &read_lock );
-    pthread_mutex_lock( &depth_lock );
     if (sure >= 0) unsure = sure ? 0 : unsure + 1;
     for (image = images; image; image = image->next)
     {
@@ -743,7 +744,6 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
         reason = wanted ? "the frame was not drawn with the one asked for" : !any ? "the game has made none of the picture's shape" :
                  cleared ? "the game clears it before the frame is shown" : "the frame was not drawn with one";
         chosen = VK_NULL_HANDLE;
-        pthread_mutex_unlock( &depth_lock );
         return 0;
     }
     depth->another = best->image != chosen || side != over;
@@ -756,6 +756,9 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
     chosen = depth->image = best->image;
     chosen_device = device;
     depth->view = best->view;
+    depth->width = best->width;
+    depth->height = best->height;
+    depth->coarse = best->format == VK_FORMAT_D16_UNORM || best->format == VK_FORMAT_D16_UNORM_S8_UINT;
     depth->turned = best->turned;
     depth->size[0] = depth->size[1] = 1.0f;
     if (over)
@@ -769,8 +772,44 @@ int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t heig
         memcpy( depth->size, part_size, sizeof(part_size) );
     }
     wine_nx_framegen_depth_adjusted( depth );
-    pthread_mutex_unlock( &depth_lock );
     return 1;
+}
+
+int wine_nx_framegen_depth_early( VkDevice device, uint32_t width, uint32_t height, struct wine_nx_framegen_depth *depth )
+{
+    pthread_mutex_lock( &read_lock );
+    pthread_mutex_lock( &depth_lock );
+    early.found = choose( device, width, height, -1, &early.depth );
+    early.device = device;
+    early.asked = 1;
+    *depth = early.depth;
+    pthread_mutex_unlock( &depth_lock );
+    return early.found;
+}
+
+int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t height, int sure,
+                                  struct wine_nx_framegen_depth *depth )
+{
+    struct image *image;
+    int found;
+
+    pthread_mutex_lock( &read_lock );
+    pthread_mutex_lock( &depth_lock );
+    if (early.asked && early.device == device)
+    {
+        early.asked = 0;
+        found = early.found;
+        *depth = early.depth;
+        /* What is said of the last one is for the next choice, if it is still about the same. */
+        if (sure >= 0 && found && !depth->another && (image = image_find( chosen )))
+        {
+            unsure = sure ? 0 : unsure + 1;
+            image->good[over] += sure > 0;
+        }
+    }
+    else found = choose( device, width, height, sure, depth );
+    pthread_mutex_unlock( &depth_lock );
+    return found;
 }
 
 void wine_nx_framegen_depth_part( const float from[2], const float size[2] )

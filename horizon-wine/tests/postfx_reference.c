@@ -1,7 +1,9 @@
-/* A picture smoothed by OpenGL's FXAA or CMAA2 (source/gl_postfx.h) over Mesa's
- * llvmpipe, for vulkan_framegen.c to hold Vulkan's to. The lines go in and come
- * out from the top: the shaders are the same, and so is which way is down. */
+/* A picture smoothed by OpenGL's FXAA or CMAA2 (source/gl_postfx.h), or with
+ * its ambient occlusion (source/gl_ao.h), over Mesa's llvmpipe, for
+ * vulkan_framegen.c to hold Vulkan's to. The lines go in and come out from the
+ * top: the shaders are the same, and so is which way is down. */
 #include "../source/gl_postfx.h"
+#include "../source/gl_ao.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -9,21 +11,22 @@
 
 typedef void *(*get_proc)( const char *name );
 
-/* pixels: width x height of 4 bytes, blue first or red. 0 when this machine has
- * no OpenGL to ask. */
-int postfx_reference( unsigned char *pixels, int width, int height, int blue_first, int aa, float threshold,
-                      int color_edges, int sharpening, int fxaa_preset )
+struct context
+{
+    void *display, *surface, *context;
+    get_proc get;
+    struct gl_postfx_funcs funcs;
+};
+
+/* 0 when this machine has no OpenGL to ask. */
+static int context_open( struct context *c, int width, int height )
 {
     static const int config_attribs[] = { 0x3033, 1, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3040, 8, 0x3038 };
     const int surface_attribs[] = { 0x3057, width, 0x3056, height, 0x3038 };
-    const unsigned int order = blue_first ? 0x80E1 : 0x1908;
     void *egl = dlopen( "libEGL.so.1", RTLD_NOW ), *display, *config, *surface, *context;
     get_proc get = egl ? (get_proc)dlsym( egl, "eglGetProcAddress" ) : NULL;
     void *(*platform_display)( unsigned int, void *, const int * ) = get ? get( "eglGetPlatformDisplayEXT" ) : NULL;
-    struct gl_postfx_funcs funcs;
-    struct gl_postfx fx = {0};
-    char error[512];
-    int count = 0, done;
+    int count = 0;
 
     if (!platform_display || !(display = platform_display( 0x31DD, NULL, NULL )) ||
         !((unsigned int (*)( void *, int *, int * ))get( "eglInitialize" ))( display, NULL, NULL ) ||
@@ -36,8 +39,39 @@ int postfx_reference( unsigned char *pixels, int width, int height, int blue_fir
         !(context = ((void *(*)( void *, void *, void *, const int * ))get( "eglCreateContext" ))( display, config, NULL,
                                                                                                      NULL )) ||
         !((unsigned int (*)( void *, void *, void *, void * ))get( "eglMakeCurrent" ))( display, surface, surface, context ) ||
-        !gl_postfx_load( &funcs, get ))
+        !gl_postfx_load( &c->funcs, get ))
         return 0;
+    c->display = display;
+    c->surface = surface;
+    c->context = context;
+    c->get = get;
+    return 1;
+}
+
+static int context_close( struct context *c )
+{
+    const get_proc get = c->get;
+    const unsigned int error = ((unsigned int (*)( void ))get( "glGetError" ))();
+
+    ((unsigned int (*)( void *, void *, void *, void * ))get( "eglMakeCurrent" ))( c->display, NULL, NULL, NULL );
+    ((unsigned int (*)( void *, void * ))get( "eglDestroyContext" ))( c->display, c->context );
+    ((unsigned int (*)( void *, void * ))get( "eglDestroySurface" ))( c->display, c->surface );
+    return !error;
+}
+
+/* pixels: width x height of 4 bytes, blue first or red. */
+int postfx_reference( unsigned char *pixels, int width, int height, int blue_first, int aa, float threshold,
+                      int color_edges, int sharpening, int fxaa_preset )
+{
+    const unsigned int order = blue_first ? 0x80E1 : 0x1908;
+    struct context c;
+    struct gl_postfx fx = {0};
+    char error[512];
+    get_proc get;
+    int done;
+
+    if (!context_open( &c, width, height )) return 0;
+    get = c.get;
     ((void (*)( int, int, int, int ))get( "glViewport" ))( 0, 0, width, height );
     ((void (*)( float, float ))get( "glRasterPos2f" ))( -1.0f, -1.0f );
     ((void (*)( int, int, unsigned int, unsigned int, const void * ))get( "glDrawPixels" ))( width, height, order, 0x1401, pixels );
@@ -45,13 +79,42 @@ int postfx_reference( unsigned char *pixels, int width, int height, int blue_fir
     fx.aa_color_edges = color_edges;
     fx.aa_sharpening = sharpening;
     fx.fxaa_preset = fxaa_preset;
-    done = gl_postfx_apply( &funcs, &fx, width, height, aa, 0, error, sizeof(error) );
+    done = gl_postfx_apply( &c.funcs, &fx, width, height, aa, 0, error, sizeof(error) );
     if (!done || fx.aa != aa || error[0]) fprintf( stderr, "OpenGL's own: %s\n", error );
     ((void (*)( int, int, int, int, unsigned int, unsigned int, void * ))get( "glReadPixels" ))( 0, 0, width, height, order,
                                                                                                  0x1401, pixels );
-    done = done && fx.aa == aa && !((unsigned int (*)( void ))get( "glGetError" ))();
-    ((unsigned int (*)( void *, void *, void *, void * ))get( "eglMakeCurrent" ))( display, NULL, NULL, NULL );
-    ((unsigned int (*)( void *, void * ))get( "eglDestroyContext" ))( display, context );
-    ((unsigned int (*)( void *, void * ))get( "eglDestroySurface" ))( display, surface );
-    return done;
+    return context_close( &c ) && done && fx.aa == aa;
+}
+
+/* The same with ambient occlusion out of depth, a value for each pixel, seen
+ * through the lens that is taken where nothing is known of one. */
+int ao_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int mode, int show,
+                  int turned, int values, float far_plane )
+{
+    const unsigned int order = blue_first ? 0x80E1 : 0x1908;
+    unsigned int textures[2], framebuffer;
+    struct gl_ao_funcs own;
+    struct gl_ao_lens lens;
+    struct gl_ao ao = {0};
+    struct context c;
+    char error[512];
+    int done;
+
+    (void)gl_depth_write;       /* which is not for here */
+    if (!context_open( &c, width, height ) || !gl_ao_load( &own, c.get )) return 0;
+    c.funcs.GenTextures( 2, textures );
+    c.funcs.BindTexture( 0x0DE1, textures[0] );
+    c.funcs.TexImage2D( 0x0DE1, 0, 0x8058 /* RGBA8 */, width, height, 0, order, 0x1401, pixels );
+    c.funcs.BindTexture( 0x0DE1, textures[1] );
+    c.funcs.TexImage2D( 0x0DE1, 0, 0x8CAC /* DEPTH_COMPONENT32F */, width, height, 0, 0x1902, 0x1406, depth );
+    c.funcs.GenFramebuffers( 1, &framebuffer );
+    c.funcs.BindFramebuffer( 0x8D40, framebuffer );
+    c.funcs.FramebufferTexture2D( 0x8D40, 0x8CE0, 0x0DE1, textures[0], 0 );
+    c.funcs.FramebufferTexture2D( 0x8D40, 0x8D00, 0x0DE1, textures[1], 0 );
+    gl_ao_lens_guess( turned, values, far_plane, width, height, &lens );
+    done = gl_ao_draw( &c.funcs, &own, &ao, mode, show, 0, 0, 0, width, height, &lens, error, sizeof(error) );
+    if (!done) fprintf( stderr, "OpenGL's own: %s\n", error );
+    ((void (*)( int, int, int, int, unsigned int, unsigned int, void * ))c.get( "glReadPixels" ))( 0, 0, width, height, order,
+                                                                                                   0x1401, pixels );
+    return context_close( &c ) && done;
 }

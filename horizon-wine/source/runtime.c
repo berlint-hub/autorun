@@ -877,6 +877,12 @@ int wine_nx_gl_old_extensions;
  * winnx_opengl.c). Its picture is always the stretched one. */
 int wine_nx_gl_widescreen;
 
+/* ambient-occlusion=low or medium in a program's settings, 1 or 2: shadows in
+ * corners out of its depth buffer (gl_ao.h; opengl32's unix_wgl.c, win32u's
+ * winnx_opengl.c and winnx_ao.h), and what of them is shown. Read at every
+ * frame, while what they need is made only for a program that began with them. */
+int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_ambient_occlusion_began;
+
 /* render-resolution in a program's settings: the size an OpenGL program draws
  * its window's picture at, whatever its own menu says, enlarged when shown
  * (gl_render_scale.h; win32u's opengl.c and winnx_opengl.c, opengl32's
@@ -7360,6 +7366,7 @@ int main( int argc, char **argv )
         wine_nx_large_address_aware = 0;
         wine_nx_gl_old_extensions = 0;
         wine_nx_gl_widescreen = 0;
+        wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = wine_nx_ambient_occlusion_began = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_batch_off = 0;
         runtime_cs_wait_slices = 1;
@@ -7468,10 +7475,12 @@ int main( int argc, char **argv )
                 const int choice = settings.framegen_depth_adjust[i];
 
                 wine_nx_framegen_depth_adjust( i, framegen_depth_keys[i].choices[choice].value );
-                if (choice && settings.framegen_depth)
+                if (choice && (settings.framegen_depth || settings.ambient_occlusion))
                     log_line( "[INIT] the game's depth buffer, by hand: %s=%s", framegen_depth_keys[i].key,
                               framegen_depth_keys[i].choices[choice].text );
             }
+            wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_began = settings.ambient_occlusion;
+            wine_nx_ambient_occlusion_view = settings.ambient_occlusion_view;
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
             wine_nx_vk_aa_configure( settings.anti_aliasing, launcher_aa_thresholds[settings.anti_aliasing_threshold],
                                      settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,
@@ -7688,6 +7697,11 @@ int main( int argc, char **argv )
               !wine_nx_gl_framegen || !wine_nx_framegen_blur ? "" : wine_nx_framegen_blur == 2 ?
               "; motion blur medium (motion-blur)" : "; motion blur light (motion-blur)",
               wine_nx_gl_framegen && wine_nx_framegen_depth ? "; with the game's depth buffer (framegen-depth)" : "" );
+    if (wine_nx_ambient_occlusion)
+        log_line( "[INIT] ambient occlusion %s (ambient-occlusion): shadows in corners from the game's depth buffer%s",
+                  launcher_ambient_occlusion_values[wine_nx_ambient_occlusion], !wine_nx_ambient_occlusion_view ? "" :
+                  wine_nx_ambient_occlusion_view == 1 ? "; they alone are shown (ambient-occlusion-view)" :
+                  "; how far away things are is shown (ambient-occlusion-view)" );
 #endif
     log_line( "[INIT] yield backoff %s (yield-backoff)%s", wine_nx_yield_backoff ? "on" : "off",
               wine_nx_yield_backoff ? ": after 2 ms of quick Sleep(0) or SwitchToThread, each sleeps 100 us" : "" );

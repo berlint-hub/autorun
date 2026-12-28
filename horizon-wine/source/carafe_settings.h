@@ -58,6 +58,8 @@ typedef struct {
     CarafeWhenKind kind;
     int setting;
     uint32_t values;
+    int or_setting; /* and another of which either will do, or -1 */
+    uint32_t or_values;
 } CarafeWhen;
 
 typedef struct {

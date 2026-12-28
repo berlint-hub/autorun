@@ -528,6 +528,23 @@ def build_menu(horizon_wine: Path) -> str:
         unset="off",
     )
     emit_setting(
+        lines, "ambient-occlusion", "program", "ambient-occlusion", "now", 0, "-", "-",
+        "Ambient occlusion",
+        "Soft shadows in corners and where things meet, which older games do not draw themselves. Medium has finer ones "
+        "and costs the GPU a little more; leave it off where the GPU is busy already. Takes effect immediately in a game "
+        "that was started with it on, else from its next start.",
+        [("-", "Off"), ("low", "Low"), ("medium", "Medium")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "ambient-occlusion-view", "program", "ambient-occlusion-view", "now", 0, "on:ambient-occlusion=1,2", "-",
+        "Ambient occlusion: show it",
+        "For setting it up, instead of the picture. Shadows alone: white where there are none. Distance: near is black "
+        "and far is white; if that is not the picture's, the Depth buffer settings below are for it. A picture that stays "
+        "as it is has no depth buffer to go by.",
+        [("-", "Off"), ("shade", "Shadows alone"), ("distance", "Distance")],
+    )
+    emit_setting(
         lines, "framegen-depth", "program", "framegen-depth", "now", 0, "-", "-",
         "Use the game's depth buffer",
         "Frame generation and Motion blur look at how far away everything is: sharper made frames and cleaner edges "
@@ -537,6 +554,8 @@ def build_menu(horizon_wine: Path) -> str:
         unset="0",
     )
     # What is said of it by hand, as in ReShade (framegen_depth_keys.h).
+    # Ambient occlusion goes by the same buffer.
+    DEPTH_USED = "on:framegen-depth=1|ambient-occlusion=1,2"
     emit_setting(
         lines, "framegen-depth-view", "program", "framegen-depth-view", "now", 0, "on:framegen-depth=1", "-",
         "Depth buffer: show it",
@@ -546,32 +565,32 @@ def build_menu(horizon_wine: Path) -> str:
         [("-", "Off"), ("depth", "Depth"), ("use", "Where it is used")],
     )
     emit_setting(
-        lines, "framegen-depth-buffer", "program", "framegen-depth-buffer", "now", 0, "on:framegen-depth=1", "-",
+        lines, "framegen-depth-buffer", "program", "framegen-depth-buffer", "now", 0, DEPTH_USED, "-",
         "Depth buffer: which one",
         "Automatic takes the one most of the frame is drawn with. If the picture flickers or shows the wrong depth, "
-        "try the others: the line at the bottom of Show it says how many there are.",
+        "try the others: the line at the bottom of Depth buffer: show it says how many there are.",
         [("-", "Automatic")] + [(str(number), str(number)) for number in range(1, 9)],
     )
     emit_setting(
-        lines, "framegen-depth-reversed", "program", "framegen-depth-reversed", "now", 0, "on:framegen-depth=1", "-",
+        lines, "framegen-depth-reversed", "program", "framegen-depth-reversed", "now", 0, DEPTH_USED, "-",
         "Depth buffer: reversed",
         "As ReShade's setting: choose the other one if near things are white and far ones black.",
         [("-", "Automatic"), ("0", "No"), ("1", "Yes")],
     )
     emit_setting(
-        lines, "framegen-depth-flip", "program", "framegen-depth-flip", "now", 0, "on:framegen-depth=1", "-",
+        lines, "framegen-depth-flip", "program", "framegen-depth-flip", "now", 0, DEPTH_USED, "-",
         "Depth buffer: upside down",
         "As ReShade's setting: choose the other one if the depth is upside down against the picture.",
         [("-", "Automatic"), ("0", "No"), ("1", "Yes")],
     )
     emit_setting(
-        lines, "framegen-depth-values", "program", "framegen-depth-values", "now", 0, "on:framegen-depth=1", "-",
+        lines, "framegen-depth-values", "program", "framegen-depth-values", "now", 0, DEPTH_USED, "-",
         "Depth buffer: values",
         "As ReShade's setting. Nearly every game has the usual ones; a few with very wide views store logarithms.",
         [("-", "Usual"), ("logarithmic", "Logarithmic"), ("linear", "Linear")],
     )
     emit_setting(
-        lines, "framegen-depth-far", "program", "framegen-depth-far", "now", 0, "on:framegen-depth=1", "-",
+        lines, "framegen-depth-far", "program", "framegen-depth-far", "now", 0, DEPTH_USED, "-",
         "Depth buffer: far plane",
         "As ReShade's setting: how far away white is. With the usual values it only changes what Show it looks like; "
         "logarithmic and linear ones are read by it.",

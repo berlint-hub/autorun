@@ -60,6 +60,7 @@ void wine_nx_graphics_configure( int frame_limit, int vsync )
 
 /* What follows a setting while the game runs. */
 int wine_nx_low_latency = 1, wine_nx_auto_refresh;
+int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_ambient_occlusion_began;
 unsigned int wine_nx_vk_presents;
 static int g_scanlines = -1, g_coarse = -1, g_blur = -1, g_depth = -1, g_framegen = -1, g_gl_framegen = -1;
 static char g_audio[32];
@@ -752,11 +753,32 @@ int main( int argc, char **argv )
                 snprintf( line, sizeof(line), "%s=%s", framegen_depth_keys[i].key, framegen_depth_keys[i].choices[count - 1].text );
                 assert( has_line( PROGRAM, line ) );
             }
+            /* Ambient occlusion waits for the next start in a game that began
+             * without; the depth buffer's rows are for it too. */
+            {
+                const CarafeSetting *of = &disk_cat->settings[carafeCatalogFind( disk_cat, "framegen-depth-buffer" )];
+                const CarafeSetting *view = &disk_cat->settings[carafeCatalogFind( disk_cat, "ambient-occlusion-view" )];
+
+                assert( carafeWhenHolds( disk_cat, &of->when, CarafeWhenOn ) );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "framegen-depth" ), 0 ) );
+                assert( !carafeWhenHolds( disk_cat, &of->when, CarafeWhenOn ) && !carafeWhenHolds( disk_cat, &view->when, CarafeWhenOn ) );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "ambient-occlusion" ), 1 ) );
+                assert( !wine_nx_ambient_occlusion && has_line( PROGRAM, "ambient-occlusion=low" ) );
+                assert( carafeWhenHolds( disk_cat, &of->when, CarafeWhenOn ) && carafeWhenHolds( disk_cat, &view->when, CarafeWhenOn ) );
+                wine_nx_ambient_occlusion_began = 1;
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "ambient-occlusion" ), 2 ) );
+                assert( wine_nx_ambient_occlusion == 2 && has_line( PROGRAM, "ambient-occlusion=medium" ) );
+                assert( carafeWhenHolds( disk_cat, &of->when, CarafeWhenOn ) );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "ambient-occlusion-view" ), 2 ) );
+                assert( wine_nx_ambient_occlusion_view == 2 && has_line( PROGRAM, "ambient-occlusion-view=distance" ) );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "framegen-depth" ), 1 ) );
+            }
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "gl-framegen" ), 1 ) );
             assert( g_framegen == 1 && g_gl_framegen == 1 && has_line( PROGRAM, "gl-framegen=1" ) );
             assert( carafeResetAll( disk_cat, true ) );
             assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_depth == 0 && g_framegen == 0 && g_gl_framegen == 0 );
             for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) assert( !g_adjusts[i] );
+            assert( !wine_nx_ambient_occlusion && !wine_nx_ambient_occlusion_view );
             assert( wine_nx_low_latency == 1 && wine_nx_auto_refresh == 0 && !strcmp( g_audio, "-" ) );
             assert( g_gfx_limit == 0 && g_gfx_vsync == 0 );  /* VSync follows at the next start */
             assert( has_line( PROGRAM, "title=Kept" ) && has_line( PROGRAM, "vsync=0" ) );

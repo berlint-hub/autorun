@@ -1644,6 +1644,7 @@ static BOOL egldrv_context_destroy( struct opengl_context *context )
 
     TRACE( "context %p\n", context );
     funcs->p_eglDestroyContext( egl->display, context->host_context );
+    free( context->shade );
     free( context );
 
     return TRUE;

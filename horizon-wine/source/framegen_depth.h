@@ -13,6 +13,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "framegen_depth_keys.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -22,19 +24,7 @@ extern "C" {
 extern int wine_nx_framegen_depth;
 void wine_nx_framegen_depth_configure( int on );
 
-/* What can be said of the buffer by hand, for a game where what is found out
- * here is wrong, as ReShade has it said; 0 finds it out, or is the usual.
- * Followed from the next frame on. */
-enum
-{
-    WINE_NX_DEPTH_BUFFER,       /* which one, from 1, in the order the game made them */
-    WINE_NX_DEPTH_FLIP,         /* 1 it is as the picture, 2 upside down */
-    WINE_NX_DEPTH_REVERSED,     /* 1 what is far away is 1 in it, 2 it is 0 */
-    WINE_NX_DEPTH_VALUES,       /* 0 as a projection makes them, 1 logarithms, 2 in proportion to the distance */
-    WINE_NX_DEPTH_FAR,          /* the far plane, in near ones; 0 is 1000 */
-    WINE_NX_DEPTH_VIEW,         /* shown instead of the picture: 1 how far away things are, 2 what is made of it */
-    WINE_NX_DEPTH_ADJUSTS
-};
+/* What was said of the buffer by hand (framegen_depth_keys.h). */
 extern int wine_nx_framegen_depth_adjusts[WINE_NX_DEPTH_ADJUSTS];
 void wine_nx_framegen_depth_adjust( int what, int value );
 
@@ -54,6 +44,8 @@ struct wine_nx_framegen_depth
     VkImageView view;
     int inside;                 /* it is in the lowest bits of the frame itself (gl_depth.h) */
     int turned;                 /* 0 is far away in it */
+    int coarse;                 /* its values have 16 bits */
+    uint32_t width, height;     /* of the image */
     int values;                 /* WINE_NX_DEPTH_VALUES, */
     float far_plane;            /* and how far they go */
     int another;                /* not the buffer it was the time before, or not taken as it was then */
@@ -79,6 +71,10 @@ void wine_nx_framegen_depth_adjusted( struct wine_nx_framegen_depth *depth );
 int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t height, int sure,
                                   struct wine_nx_framegen_depth *depth );
 void wine_nx_framegen_depth_end( VkFence read );
+/* The same for who has the frame before frame generation, to put ambient
+ * occlusion over it (winnx_ao.h), ended likewise: frame generation's begin
+ * then has that answer for this frame, or there is none. */
+int wine_nx_framegen_depth_early( VkDevice device, uint32_t width, uint32_t height, struct wine_nx_framegen_depth *depth );
 /* No fence of that swapchain's is there any more. */
 void wine_nx_framegen_depth_forget( VkDevice device );
 /* For the log: the buffer in use, or why there is none, and all there are. */

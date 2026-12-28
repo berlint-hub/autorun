@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory() as temp:
     settings = {(file, key): texts for (file, key, _), texts in by_kind['setting'].items()}
     ids = {(file, key): sid for (file, key, sid) in by_kind['setting']}
     values = by_kind['value']
-    assert len(settings) == 169, len(settings)
+    assert len(settings) == 171, len(settings)
     # Low latency is on with no line in the file, and followed at once.
     assert setting_modes[('program', 'low-latency')] == 'now'
     assert values[('low-latency', '-')][0][EN] == 'Enabled' and values[('low-latency', '0')][0][EN] == 'Disabled'
@@ -154,6 +154,10 @@ with tempfile.TemporaryDirectory() as temp:
     # So is motion blur.
     assert setting_modes[('program', 'motion-blur')] == 'now'
     assert values[('motion-blur', '-')][0][EN] == 'Off' and values[('motion-blur', 'medium')][0][EN] == 'Medium'
+    # And ambient occlusion, whose view follows it, as the depth buffer's rows do that are not frame generation's own.
+    assert setting_modes[('program', 'ambient-occlusion')] == setting_modes[('program', 'ambient-occlusion-view')] == 'now'
+    assert [value for (sid, value) in values if sid == 'ambient-occlusion'] == ['-', 'low', 'medium']
+    assert [value for (sid, value) in values if sid == 'ambient-occlusion-view'] == ['-', 'shade', 'distance']
     # Scanlines are off with no line in the file, and both of theirs followed at once.
     assert setting_modes[('program', 'scanlines')] == setting_modes[('program', 'scanline-spacing')] == 'now'
     assert values[('scanlines', '-')][0][EN] == 'Off' and values[('scanline-spacing', '-')][0][EN] == 'Fine'
@@ -330,5 +334,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 169 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 171 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))

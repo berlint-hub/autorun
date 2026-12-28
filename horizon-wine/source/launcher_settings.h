@@ -319,6 +319,10 @@ struct launcher_settings
     int motion_blur;    /* of its pictures: 0 off, 1 light, 2 medium */
     int framegen_depth; /* it looks at the game's depth buffer */
     int framegen_depth_adjust[FRAMEGEN_DEPTH_KEYS]; /* and what is said of that by hand (framegen_depth_keys.h) */
+    /* Ambient occlusion out of the game's depth buffer (gl_ao.h): 0 off, 1 low,
+     * 2 medium; and to look at it alone (1), or at how far away things are (2). */
+    int ambient_occlusion;
+    int ambient_occlusion_view;
     /* Scanlines over the finished picture (scanlines.h): how strong, 0 none,
      * and whether they are far apart. */
     int scanlines;
@@ -375,6 +379,7 @@ enum {
     LAUNCHER_SCANLINES_COUNT = 4,
     LAUNCHER_GL_FRAMEGEN_COUNT = 3,
     LAUNCHER_MOTION_BLUR_COUNT = 3,
+    LAUNCHER_AMBIENT_OCCLUSION_COUNT = 3,
     LAUNCHER_RENDER_RESOLUTION_COUNT = 5,
     LAUNCHER_ANISOTROPY_COUNT = 6,
     LAUNCHER_AUDIO_PROFILE_COUNT = 5,
@@ -413,6 +418,9 @@ static const char *const launcher_gl_framegen_labels[] = { "Disabled", "2x, lock
 static const char *const launcher_gl_framegen_values[] = { NULL, "1", "adaptive" };
 static const char *const launcher_motion_blur_labels[] = { "Off", "Light", "Medium" };
 static const char *const launcher_motion_blur_values[] = { NULL, "light", "medium" };
+static const char *const launcher_ambient_occlusion_labels[] = { "Off", "Low", "Medium" };
+static const char *const launcher_ambient_occlusion_values[] = { NULL, "low", "medium" };
+static const char *const launcher_ambient_occlusion_views[] = { NULL, "shade", "distance" };
 static const char *const launcher_scanlines_labels[] = { "Off", "Light", "Medium", "Strong" };
 static const char *const launcher_scanlines_values[] = { NULL, "light", "medium", "strong" };
 static const char *const launcher_scanline_spacing_labels[] = { "Fine", "Coarse" };
@@ -770,6 +778,13 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "motion-blur", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_MOTION_BLUR_COUNT; i++)
             if (!strcasecmp( value, launcher_motion_blur_values[i] )) settings->motion_blur = i;
+    settings->ambient_occlusion = settings->ambient_occlusion_view = 0;
+    if (launcher_kv_get( kv, "ambient-occlusion", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_AMBIENT_OCCLUSION_COUNT; i++)
+            if (!strcasecmp( value, launcher_ambient_occlusion_values[i] )) settings->ambient_occlusion = i;
+    if (launcher_kv_get( kv, "ambient-occlusion-view", value, sizeof(value) ))
+        for (int i = 1; i < 3; i++)
+            if (!strcasecmp( value, launcher_ambient_occlusion_views[i] )) settings->ambient_occlusion_view = i;
     settings->scanlines = 0;
     if (launcher_kv_get( kv, "scanlines", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
@@ -876,6 +891,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->fxaa_quality < 0 || settings->fxaa_quality >= LAUNCHER_FXAA_COUNT ||
         settings->gl_framegen < 0 || settings->gl_framegen >= LAUNCHER_GL_FRAMEGEN_COUNT ||
         settings->framegen_depth < 0 || settings->framegen_depth > 1 || settings->motion_blur < 0 || settings->motion_blur >= LAUNCHER_MOTION_BLUR_COUNT ||
+        settings->ambient_occlusion < 0 || settings->ambient_occlusion >= LAUNCHER_AMBIENT_OCCLUSION_COUNT ||
+        settings->ambient_occlusion_view < 0 || settings->ambient_occlusion_view > 2 ||
         settings->scanlines < 0 || settings->scanlines >= LAUNCHER_SCANLINES_COUNT ||
         settings->scanlines_coarse < 0 || settings->scanlines_coarse > 1 ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
@@ -945,6 +962,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "gl-framegen", launcher_gl_framegen_values[settings->gl_framegen] ) &&
            launcher_kv_set( kv, "motion-blur", launcher_motion_blur_values[settings->motion_blur] ) &&
            launcher_kv_set( kv, "framegen-depth", settings->framegen_depth ? "1" : NULL ) &&
+           launcher_kv_set( kv, "ambient-occlusion", launcher_ambient_occlusion_values[settings->ambient_occlusion] ) &&
+           launcher_kv_set( kv, "ambient-occlusion-view", launcher_ambient_occlusion_views[settings->ambient_occlusion_view] ) &&
            launcher_kv_set( kv, "scanlines", launcher_scanlines_values[settings->scanlines] ) &&
            launcher_kv_set( kv, "scanline-spacing", settings->scanlines_coarse ? "coarse" : NULL ) &&
            launcher_kv_set( kv, "upscaling", settings->upscaling ?
