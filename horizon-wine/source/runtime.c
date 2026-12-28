@@ -2948,6 +2948,10 @@ static int dsoal_search_path( USHORT machine, char *out, size_t size, char *conf
     }
     if ((size_t)snprintf( conf, conf_size, "C:\\" RUNTIME_OPENAL_DIR32 "\\alsoft.ini" ) >= conf_size) return 0;
     if ((size_t)snprintf( out, size, "C:\\" RUNTIME_DSOAL_DIR ";" ) >= size) return 0;
+    /* Its version data is Wine's dsound's, whose company is Microsoft, and
+     * ntdll puts the builtin in place of such a file (version_heuristics in
+     * loadorder.c). This path alone is the program's own DLL first. */
+    setenv( "WINEDLLOVERRIDES", "C:\\" RUNTIME_DSOAL_DIR "\\dsound=n,b", 1 );
     log_line( "[AUDIO] DirectSound from C:\\" RUNTIME_DSOAL_DIR " (DSOAL): 3D sound and EAX, %s",
               openal_soft_hrtf( machine ) == 2 ? "placed for headphones (full HRTF)" :
               openal_soft_hrtf( machine ) ? "placed for headphones (HRTF)" : "no HRTF" );

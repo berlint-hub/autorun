@@ -221,9 +221,12 @@ int main( void )
         assert( (file = fopen( dll, "wb" )) );
         fclose( file );
         assert( !dsoal_search_path( AMD64, path, sizeof(path), conf, sizeof(conf) ) && path[0] == 'x' );
+        assert( !getenv( "WINEDLLOVERRIDES" ) );
         conf[0] = 0;
         assert( dsoal_search_path( I386, path, sizeof(path), conf, sizeof(conf) ) );
         assert( !strcmp( path, "C:\\" RUNTIME_DSOAL_DIR ";" ) );
+        /* Or ntdll would take Wine's in its place, for the company in its version data. */
+        assert( !strcmp( getenv( "WINEDLLOVERRIDES" ), "C:\\dsoal\\dsound=n,b" ) );
         assert( !strcmp( conf, "C:\\" RUNTIME_OPENAL_DIR32 "\\alsoft.ini" ) );
         /* One alsoft.ini for both: HRTF if either asks for it. */
         assert( openal_soft_hrtf( I386 ) && !openal_soft_hrtf( AMD64 ) );

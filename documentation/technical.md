@@ -185,7 +185,12 @@ runtime; the full package now ships the Mesa 26 one.
   `directsound=dsoal`) puts DSOAL's `dsound.dll` (`C:\dsoal`) on the same path
   (`dsoal_search_path`). Wine's DirectSound offers no hardware 3D buffers and
   no EAX; DSOAL offers both and draws them through `C:\openal-soft`, which it
-  opens by path, so a game's own old `OpenAL32.dll` is not in the way. Both
+  opens by path, so a game's own old `OpenAL32.dll` is not in the way. Its
+  version data names Microsoft as the company, as Wine's does, and Wine then
+  loads its own builtin instead; a `WINEDLLOVERRIDES` entry for that one path
+  prevents it (up to `autorun-563` it did not, and the option had no effect).
+  With `verbose.txt` off, a `wine_dsound_mixer` thread in the log's `[THREADS]`
+  lines means that the game's DirectSound is Wine's. Both
   options share that build's `alsoft.ini`: HRTF is on if either asks for it.
 - **Input.** Single-finger and two-finger 40px scroll touchscreen input, docked
   USB mouse (`hidGetMouseStates` with left/right/middle buttons and wheel delta
