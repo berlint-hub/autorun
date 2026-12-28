@@ -204,6 +204,17 @@ assert 'extern "C" int wine_nx_lsfg_wanted(void)\n{\n    return enabled;\n}' in 
 device = vulkan[vulkan.index('static VkResult win32u_vkCreateDevice('):vulkan.index('static void win32u_vkDestroyDevice(')]
 assert device.index('wine_nx_lsfg_device_features(') < device.index('nx_framegen_add_queue(')
 
+# How near things are, for it: nvc0's frames say so themselves, after all else
+# that is drawn in them and only when they are its; Zink's buffers are watched.
+near = body(winnx, 'static void nx_depth_draw( struct nx_osk_gl *osk, const struct nx_osk_target *target )')
+assert near.index('gl_depth_write(') < near.index('wine_nx_framegen_depth_written();')
+assert 'BOOL depth_on = paced && nx_depth_wanted() && nx_swap_interval_kept();' in draw
+assert setup.count('nx_depth_part( &target );') == 2 and 'if (depth_on && zink) nx_depth_part( &target );' in setup
+assert draw.index('if (target->gamma) nx_gamma_draw( osk, target );') < draw.index('if (depth_on) nx_depth_draw( osk, target );') < at
+assert 'wine_nx_framegen_depth_proc( device, wine_nx_vkGetDeviceProcAddr, name, func, TRUE )' in present
+assert 'wine_nx_framegen_depth_configure( settings.framegen_depth );' in runtime
+assert 'tests/gl_depth.c -lEGL -lm -o "$RUNNER_TEMP/gl_depth"' in (root / '.github/workflows/build.yml').read_text()
+
 ci = (root / '.github/workflows/build.yml').read_text()
 assert 'tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"' in ci
 print('OpenGL frame generation: Vulkan\'s told of both drivers and before OpenGL\'s own; its passes and their state, the '

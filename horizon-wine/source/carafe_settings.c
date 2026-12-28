@@ -71,6 +71,7 @@ extern int wine_nx_auto_refresh __attribute__((weak));
 extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_framegen_blur_configure(int strength) __attribute__((weak));
+extern void wine_nx_framegen_depth_configure(int on) __attribute__((weak));
 extern void wine_nx_scanlines_configure(int strength, int coarse) __attribute__((weak));
 extern int wine_nx_framegen_active(void) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
@@ -1144,7 +1145,8 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
         return "-";
     } else if ((strcasecmp(key, "lsfg") == 0 || strcasecmp(key, "gl-framegen") == 0
                    || strcasecmp(key, "auto-refresh") == 0 || strcasecmp(key, "scanlines") == 0
-                   || strcasecmp(key, "motion-blur") == 0 || strcasecmp(key, "lazy-file-views") == 0
+                   || strcasecmp(key, "motion-blur") == 0 || strcasecmp(key, "framegen-depth") == 0
+                   || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
         && (strcmp(text, "0") == 0 || strcasecmp(text, "off") == 0)) {
         return "-";
@@ -1922,6 +1924,13 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             wine_nx_framegen_blur_configure(strength);
         }
         note("[CARAFE] settings menu: motion blur %s while the game runs", strength ? val : "off");
+    } else if (strcasecmp(setting->key, "framegen-depth") == 0) {
+        /* The game's next frame follows it, if its buffers have been watched from its start. */
+        int on = strcmp(val, "1") == 0;
+        if (wine_nx_framegen_depth_configure != NULL) {
+            wine_nx_framegen_depth_configure(on);
+        }
+        note("[CARAFE] settings menu: the game's depth buffer %s while the game runs", on ? "in use" : "not in use");
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
         /* The next frame of the screen follows it; "-" is off, "1" locked. A
          * Vulkan or Direct3D program that began with it off, whose device was

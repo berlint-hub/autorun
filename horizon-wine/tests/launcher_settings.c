@@ -592,6 +592,18 @@ static void test_settings( const char *dir )
     settings.motion_blur = 3;
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.motion_blur = 0;
+    /* The game's depth buffer: off without a line. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.framegen_depth );
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "framegen-depth" ) );
+    settings.framegen_depth = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "framegen-depth=1\n" ) );
+    launcher_settings_read( &kv, &back );
+    assert( back.framegen_depth == 1 );
+    settings.framegen_depth = 2;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.framegen_depth = 0;
     /* Scanlines, their spacing kept while they are off. */
     load_text( &kv, "scanlines=strong\nscanline-spacing=coarse\n" );
     launcher_settings_read( &kv, &settings );

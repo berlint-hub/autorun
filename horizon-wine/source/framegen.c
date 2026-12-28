@@ -57,6 +57,7 @@
 #include "framegen.h"
 #include "framegen_pace.h"
 #include "framegen_world.h"
+#include "framegen_depth.h"
 #include "framegen_spv.h"
 #include "../../dlls/win32u/winnx_fps.h"
 #include "../../dlls/win32u/winnx_egl_presenter.h"
@@ -103,7 +104,8 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 enum
 {
     PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_CHESS,
-    PASS_JUDGE, PASS_PACE, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_STREAK, PASS_REACH, PASS_BLUR, PASS_COPY, PASS_CHECK, PASSES
+    PASS_JUDGE, PASS_PACE, PASS_NEARNESS, PASS_CAMERA, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_STREAK, PASS_REACH, PASS_BLUR, PASS_COPY,
+    PASS_CHECK, PASSES
 };
 
 /* The shaders, and how many rows each of their groups does (8 columns all;
@@ -112,20 +114,21 @@ enum
 static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes[PASSES] =
 {
     FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8), FG_PASS(patch, 4),
-    FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(chess, 1), FG_PASS(judge, 4), FG_PASS(pace, 1), FG_PASS(dense, 4),
+    FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(chess, 1), FG_PASS(judge, 4), FG_PASS(pace, 1), FG_PASS(nearness, 8),
+    FG_PASS(camera, 1), FG_PASS(dense, 4),
     FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(streak, 8), FG_PASS(reach, 8), FG_PASS(blur, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
 };
 
 #define FG_SAMPLED    8         /* bindings 0 to 7 of a pass's set are pictures it reads, */
 #define FG_STORED     2         /* 8 and 9 ones it writes, */
-#define FG_BUFFERS    2         /* 10 what it counts, and 11 the patches that wait */
+#define FG_BUFFERS    3         /* 10 what it counts, 11 the patches that wait, and 12 the camera's motion */
 #define FG_PUSH       80        /* bytes of parameters, at most */
 #define FG_COUNTS     512       /* bytes of counts apart, */
 #define FG_LIST_AT    ((FG_IMAGES + FG_JOBS) * FG_COUNTS)       /* and where they end */
 /* The passes of one real frame: marks, overlay, crowd, the levels, for each
- * level a patch, a slope and a chess both ways, the judge, the pace, and a
- * field both ways. Chess goes in rounds, all with the one set. */
-#define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2)
+ * level a patch, a slope and a chess both ways, the judge, the pace, how near
+ * things are, the camera's motion, and a field both ways. Chess goes in rounds, all with the one set. */
+#define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2 + 2)
 #define FG_JOB_SETS   7
 #define FG_ROUNDS(l)  ((l) == 1 ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
 #define FG_STAMPS     5         /* of the GPU's clock in the work for a frame, and for a picture */
@@ -189,7 +192,7 @@ struct bound
 {
     VkDescriptorSet set;
     VkImageView sampled[FG_SAMPLED], stored[FG_STORED];
-    int counts, list;               /* where in the buffer, plus one; and it has the list */
+    int counts, list, camera;       /* where in the buffer, plus one; and it has the list, or the camera's motion */
 };
 
 struct counts                       /* counts.glsl */
@@ -201,13 +204,14 @@ struct counts                       /* counts.glsl */
     uint32_t ratios[64];
     uint32_t waiting[4 * FG_LEVELS];
 };
+struct camera { float its[24], sure, unit; uint32_t fit, all; };       /* camera.glsl */
 struct sums { uint32_t earlier, later, apart, light; };         /* check.comp */
 
 /* One of the program's images, and what is known of the picture in it. */
 struct slot
 {
     struct arena arena;
-    struct image picture, level[2], field[2], overlay, crowd;  /* level: the finest two of the search */
+    struct image picture, level[2], field[2], overlay, crowd, near;    /* level: the finest two of the search */
     VkImageView linear;             /* the picture read as light, for the scaler */
     VkCommandBuffer work, restore;
     VkFence fence;                  /* the work's, and so the picture's */
@@ -216,6 +220,7 @@ struct slot
     uint64_t freed;                 /* counted, for the one free the longest */
     int shown_before;               /* it left the layout the program gave it back in */
     int timed;
+    int has_near;                   /* how near things are was seen */
 };
 
 /* One of the program's frames, from its present until no refresh needs it. */
@@ -269,6 +274,8 @@ struct stats
     unsigned int steps[FG_SPREAD];                  /* and of the world's from a picture shown to the next */
     double behind, latency, longest;                    /* the last two without the busy ones */
     double work[FG_STAMPS - 1], picture[FG_STAMPS - 1]; /* the GPU's ms from stamp to stamp */
+    unsigned int near, camera;              /* frames with a depth buffer; and the camera's motion came out of it; how many */
+    double fit;                             /* patches went as it says, as parts of those looked at, added up */
     double again;                                       /* parts of the finest level's patches done again, added up */
     unsigned long long earlier, later, apart, light;
 };
@@ -365,6 +372,8 @@ struct wine_nx_framegen
     VkBuffer counts;
     VkDeviceMemory counts_memory;
     unsigned char *counts_mapped;
+    VkDeviceSize camera_at;                     /* in that buffer */
+    const volatile struct camera *camera;
 
     /* the counter's label, copied into each picture: "30/60 FPS" */
     VkBuffer label;
@@ -778,6 +787,7 @@ static VkResult make_images( struct wine_nx_framegen *fg )
             (res = own_make( fg, &slot->arena, &slot->level[1], byte, across, down )) ||
             (res = own_make( fg, &slot->arena, &slot->field[0], half, across, down )) ||
             (res = own_make( fg, &slot->arena, &slot->field[1], half, across, down )) ||
+            (res = own_make( fg, &slot->arena, &slot->near, VK_FORMAT_R32_SFLOAT, across, down )) ||
             (res = own_make( fg, &slot->arena, &slot->overlay, byte, w, h )) ||
             (res = own_make( fg, &slot->arena, &slot->crowd, byte, (width + 7) / 8, (height + 7) / 8 )))
             return res;
@@ -960,8 +970,8 @@ static VkResult make_mapped( struct wine_nx_framegen *fg, VkDeviceSize size, VkB
 }
 
 /* Where the shaders count, a place for each slot, then one for each job, and
- * after those the list of the patches that wait, of the finest level's size;
- * and the counter's label, whose size is right for a screen of 720 lines and
+ * after those the list of the patches that wait, of the finest level's size,
+ * and the camera's motion; and the counter's label, whose size is right for a screen of 720 lines and
  * goes with the screen's. */
 static VkResult make_buffers( struct wine_nx_framegen *fg )
 {
@@ -969,10 +979,13 @@ static VkResult make_buffers( struct wine_nx_framegen *fg )
     void *mapped;
     VkResult res;
 
-    if ((res = make_mapped( fg, FG_LIST_AT + 4 * sizeof(uint32_t) * half_of( fg, 1 ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    /* 256 bytes: the most Vulkan lets a device want its buffers' places apart. */
+    fg->camera_at = (FG_LIST_AT + 4 * sizeof(uint32_t) * half_of( fg, 1 ) + 255) & ~(VkDeviceSize)255;
+    if ((res = make_mapped( fg, fg->camera_at + sizeof(struct camera), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                             &fg->counts, &fg->counts_memory, &mapped )))
         return res;
     fg->counts_mapped = mapped;
+    fg->camera = (const volatile struct camera *)(fg->counts_mapped + fg->camera_at);
     fg->label_width = WINE_NX_FPS_W * lines / 720;
     fg->label_height = WINE_NX_FPS_H * lines / 720;
     if (!fg->info.counter || !fg->label_height || 2 * fg->label_width > fg->info.screen.width) return VK_SUCCESS;
@@ -1138,7 +1151,8 @@ struct pass
     unsigned int which;
     VkImageView sampled[FG_SAMPLED], stored[FG_STORED];
     unsigned int border, exact; /* the bindings, as bits, that have nothing beyond the edges; and whose texels are not mixed */
-    int counts, list;           /* the place it counts in, plus one; and whether it has to do with the patches that wait */
+    int counts, list, camera;   /* the place it counts in, plus one; and whether it has to do with the patches that wait, */
+                                /* and with the camera's motion */
     uint32_t width, height;
     const void *push;
     uint32_t push_size;
@@ -1149,7 +1163,7 @@ static void run( struct wine_nx_framegen *fg, VkCommandBuffer cmd, struct bound 
     const struct funcs *vk = &fg->device->vk;
     VkWriteDescriptorSet writes[FG_SAMPLED + FG_STORED + FG_BUFFERS];
     VkDescriptorImageInfo images[FG_SAMPLED + FG_STORED];
-    VkDescriptorBufferInfo counts, list;
+    VkDescriptorBufferInfo counts, list, camera;
     unsigned int i, count = 0;
 
     memset( writes, 0, sizeof(writes) );
@@ -1188,6 +1202,16 @@ static void run( struct wine_nx_framegen *fg, VkCommandBuffer cmd, struct bound 
         writes[count].dstBinding = FG_SAMPLED + FG_STORED + 1;
         writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[count++].pBufferInfo = &list;
+    }
+    if (pass->camera && !bound->camera)
+    {
+        bound->camera = 1;
+        camera.buffer = fg->counts;
+        camera.offset = fg->camera_at;
+        camera.range = sizeof(struct camera);
+        writes[count].dstBinding = FG_SAMPLED + FG_STORED + 2;
+        writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[count++].pBufferInfo = &camera;
     }
     for (i = 0; i < count; i++)
     {
@@ -1256,6 +1280,33 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
     return set;
 }
 
+/* How near the things in the frame in slot are, out of the depth buffer it was
+ * drawn with, or out of the frame itself (gl_depth.h). The buffer stays in the layout the program has it in, which the driver
+ * makes nothing of, and the program's next frame waits until it is read. */
+static struct bound *record_nearness( struct wine_nx_framegen *fg, struct slot *slot,
+                                      const struct wine_nx_framegen_depth *depth, struct bound *set )
+{
+    const uint32_t across = (fg->size[1][0] + 1) / 2, down = (fg->size[1][1] + 1) / 2;
+    VkMemoryBarrier drawn = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER }, read = drawn;
+    struct { float from[2], step[2], turned; } push =
+        { { depth->from[0], depth->from[1] }, { depth->size[0] * 2.0f * fg->scale_down / fg->info.extent.width,
+                                                depth->size[1] * 2.0f * fg->scale_down / fg->info.extent.height }, depth->turned };
+    struct pass pass = { .which = PASS_NEARNESS, .sampled = { depth->view }, .stored = { slot->near.view }, .exact = depth->turned < 2,
+                         .width = across, .height = down, PUSH(push) };
+
+    drawn.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    drawn.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    if (depth->image) fg->device->vk.CmdPipelineBarrier( slot->work, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       0, 1, &drawn, 0, NULL, 0, NULL );
+    set->sampled[0] = VK_NULL_HANDLE;       /* another buffer's view may have the same name */
+    run( fg, slot->work, set++, &pass );
+    read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    fg->device->vk.CmdPipelineBarrier( slot->work, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                       0, 1, &read, 0, NULL, 0, NULL );
+    return set;
+}
+
 /* The GPU's clock, once it is through with what comes before. */
 static void stamp( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query )
 {
@@ -1292,7 +1343,9 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     struct { float texel[2], pixel[2], frame[2], cells[2], field[2], coarse[2], scale, above, history, way, turn, pace; } patch;
     struct { float cells[2], scale; uint32_t which, from[2]; } slope;
     struct { float texel[2], pixel[2], cell[2], beside[2], scale; uint32_t which, from; } chess;
-    struct { float size[2], cells[2], field[2], scale, history, way; } dense;
+    struct { float size[2], cells[2], field[2], scale, history, way, camera; } dense;
+    struct { float cells[2], frame[2], scale, again; } camera =
+        { { fg->cells[1][0], fg->cells[1][1] }, { width, height }, fg->scale_down, timing->history };
     struct { float cells[2], field[2], scale, history; } judge;
     /* Known once things went as far as in one patch of sixteen by a pixel. */
     struct { float enough, lean; } time = { fg->cells[1][0] * fg->cells[1][1] / 16, timing->lean };
@@ -1388,20 +1441,29 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     pass = (struct pass){ .which = PASS_PACE, .counts = counts, .width = 1, .height = 1, PUSH(time) };
     run( fg, slot->work, set++, &pass );
     pass_barrier( fg, slot->work );
+    dense.camera = before->has_near && slot->has_near;
+    if (dense.camera)
+    {
+        pass = (struct pass){ .which = PASS_CAMERA, .sampled = { fg->patch[1][0].view, before->near.view }, .exact = 3,
+                              .camera = 1, .width = 1, .height = 1, PUSH(camera) };
+        run( fg, slot->work, set++, &pass );
+        pass_barrier( fg, slot->work );
+    }
     for (d = 0; d < 2; d++)
     {
         dense.way = d ? -1.0f : 1.0f;
         pass = (struct pass){ .which = PASS_DENSE, .stored = { slot->field[d].view }, .border = 2,
                               .sampled = { level[d], level[!d], fg->patch[1][d].view, fg->grow[1][d][1].view,
-                                           before->field[1].view }, .counts = counts,
-                              .width = (fg->size[1][0] + 1) / 2, .height = (fg->size[1][1] + 1) / 2, PUSH(dense) };
+                                           before->field[1].view, d ? slot->near.view : before->near.view },
+                              .counts = counts, .camera = 1, .width = (fg->size[1][0] + 1) / 2, .height = (fg->size[1][1] + 1) / 2,
+                              PUSH(dense) };
         run( fg, slot->work, set++, &pass );
     }
 }
 
 /* What is done on the program's queue once it has drawn the picture in slot. */
 static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int features, int motion,
-                             const struct timing *timing )
+                             const struct timing *timing, const struct wine_nx_framegen_depth *depth )
 {
     const struct funcs *vk = &fg->device->vk;
     const uint32_t query = FG_STAMPS * (uint32_t)(slot - fg->slots);
@@ -1425,6 +1487,8 @@ static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int
     if (features)
     {
         stamp_first( fg, slot->work, query );
+        slot->has_near = depth != NULL;
+        if (depth) set = record_nearness( fg, slot, depth, set );
         /* the state and the marks of the frame before, written on this queue */
         pass_barrier( fg, slot->work );
         set = record_features( fg, slot, set );
@@ -1687,6 +1751,8 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
     double at = wine_nx_framegen_now(), stamp, apart, turn = 0.0, begun, before;
     int mode = __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ), making, looking, motion, known, switched = 0;
     struct timing timing = { .pace = 1.0f };
+    struct wine_nx_framegen_depth depth;
+    int near = 0, with_depth;
     double interval, period;
     struct slot *slot;
     struct frame *frame;
@@ -1754,9 +1820,21 @@ VkResult wine_nx_framegen_present( struct wine_nx_framegen *fg, VkQueue queue, u
         trace( "[FRAMEGEN] %s: %.1f ms a frame, %.2f ms a refresh", making ? "frames are made" : "the program's frames as they come",
                interval, period );
 
-    res = record_work( fg, slot, looking, motion, &timing );
+    with_depth = looking && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED );
+    if (with_depth && fg->from_outside)
+    {
+        with_depth = 0;
+        if ((near = wine_nx_framegen_depth_was_written()))
+            depth = (struct wine_nx_framegen_depth){ .view = slot->picture.view, .turned = 2, .size = { 1.0f, 1.0f } };
+    }
+    else if (with_depth)
+        near = wine_nx_framegen_depth_begin( fg->device->info.device, fg->info.extent.width, fg->info.extent.height,
+                                             fg->camera->sure > 0.5f, &depth );
+    if (near && depth.another) fg->slots[fg->last].has_near = 0;    /* out of another one */
+    res = record_work( fg, slot, looking, motion, &timing, near ? &depth : NULL );
     if (!res) res = vk->ResetFences( fg->device->info.device, 1, &slot->fence );
     if (!res) res = submit_waiting( fg, queue, wait_count, waits, slot->work, slot->fence );
+    if (with_depth) wine_nx_framegen_depth_end( near && !res ? slot->fence : VK_NULL_HANDLE );
     if (res)
     {
         submit_waiting( fg, queue, wait_count, waits, NULL, fence );
@@ -1897,6 +1975,13 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
             else if (apart > fg->stats.alike) fg->stats.alike = apart;
             fg->stats.seen++;
             fg->stats.told += told;
+            /* The latest there is of it, which can be of the frame after. */
+            fg->stats.near += slot->has_near;
+            if (slot->has_near && fg->camera->sure > 0.5f && fg->camera->all)
+            {
+                fg->stats.camera++;
+                fg->stats.fit += (double)fg->camera->fit / fg->camera->all;
+            }
         }
         if (fg->making) place_frame( fg, frame, told, told ? counts.further : 0.0 );
         frame->apart = frame->stamp - fg->ready_stamp;
@@ -2531,6 +2616,7 @@ void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
     /* The work on the program's own queue. */
     for (i = 0; i < fg->frame_count; i++)
         vk->WaitForFences( device, 1, &fg->slots[fg->frames[i].slot].fence, VK_TRUE, 1000000000ull );
+    wine_nx_framegen_depth_forget( device );
 
     vk->DestroyBuffer( device, fg->counts, NULL );
     vk->FreeMemory( device, fg->counts_memory, NULL );
@@ -2650,7 +2736,8 @@ int wine_nx_framegen_report( char *line, size_t size )
     struct stats stats;
     struct lately lately[FG_LATELY];
     double now = wine_nx_framegen_now(), seconds, period, *work = stats.work, *picture = stats.picture, making_one, each, off[3];
-    unsigned int making, pixels, at_once, late, count, kind, best = 1, i;
+    unsigned int making, pixels, outside, at_once, late, count, kind, best = 1, i;
+    char buffer[160];
     int used = 0;
 
     pthread_mutex_lock( &live_lock );
@@ -2676,6 +2763,7 @@ int wine_nx_framegen_report( char *line, size_t size )
     period = fg->period;
     making = fg->making;
     pixels = (fg->info.extent.width / 8) * (fg->info.extent.height / 8);
+    outside = fg->from_outside;
     pthread_mutex_unlock( &fg->lock );
     pthread_mutex_unlock( &live_lock );
     seconds = (now - stats.since) / 1000.0;
@@ -2720,6 +2808,14 @@ int wine_nx_framegen_report( char *line, size_t size )
              stats.seen ? 100.0 * stats.again / stats.seen : 0.0,
              stats.pictures ? (picture[0] + picture[1] + picture[2] + picture[3]) / stats.pictures : 0.0,
              picture[0] * making_one, picture[1] * making_one, stats.pictures ? picture[3] / stats.pictures : 0.0 );
+    if (__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) && stats.seen)
+    {
+        if (outside) snprintf( buffer, sizeof(buffer), "%s", stats.near ? "OpenGL's window's" : "none that could be had" );
+        else wine_nx_framegen_depth_report( buffer, sizeof(buffer) );
+        add( line, size, &used, "; the game's depth buffer: %s; it was there for %u of %u frames, the camera's motion came out "
+             "of it for %u, and %.0f%% of the picture's parts went as that says", buffer, stats.near, stats.seen, stats.camera,
+             stats.camera ? 100.0 * stats.fit / stats.camera : 0.0 );
+    }
     if (stats.pictures_blurred)
         add( line, size, &used, ", %.2f of motion blur in %u%% of them", picture[2] / stats.pictures_blurred,
              100 * stats.pictures_blurred / stats.pictures );

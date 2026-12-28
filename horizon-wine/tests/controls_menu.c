@@ -60,11 +60,12 @@ void wine_nx_graphics_configure( int frame_limit, int vsync )
 /* What follows a setting while the game runs. */
 int wine_nx_low_latency = 1, wine_nx_auto_refresh;
 unsigned int wine_nx_vk_presents;
-static int g_scanlines = -1, g_coarse = -1, g_blur = -1, g_framegen = -1, g_gl_framegen = -1;
+static int g_scanlines = -1, g_coarse = -1, g_blur = -1, g_depth = -1, g_framegen = -1, g_gl_framegen = -1;
 static char g_audio[32];
 
 void wine_nx_scanlines_configure( int strength, int coarse ) { g_scanlines = strength; g_coarse = coarse; }
 void wine_nx_framegen_blur_configure( int strength ) { g_blur = strength; }
+void wine_nx_framegen_depth_configure( int on ) { g_depth = on; }
 void wine_nx_framegen_configure( int mode ) { g_framegen = mode; }
 void wine_nx_gl_framegen_configure( int mode ) { g_gl_framegen = mode; }
 int wine_nx_framegen_active( void ) { return 1; }
@@ -731,10 +732,12 @@ int main( int argc, char **argv )
             assert( g_scanlines == 2 && g_coarse == 1 && has_line( PROGRAM, "scanlines=medium" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "motion-blur" ), 1 ) );
             assert( g_blur == 1 && has_line( PROGRAM, "motion-blur=light" ) );
+            assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "framegen-depth" ), 1 ) );
+            assert( g_depth == 1 && has_line( PROGRAM, "framegen-depth=1" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "gl-framegen" ), 1 ) );
             assert( g_framegen == 1 && g_gl_framegen == 1 && has_line( PROGRAM, "gl-framegen=1" ) );
             assert( carafeResetAll( disk_cat, true ) );
-            assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_framegen == 0 && g_gl_framegen == 0 );
+            assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_depth == 0 && g_framegen == 0 && g_gl_framegen == 0 );
             assert( wine_nx_low_latency == 1 && wine_nx_auto_refresh == 0 && !strcmp( g_audio, "-" ) );
             assert( g_gfx_limit == 0 && g_gfx_vsync == 0 );  /* VSync follows at the next start */
             assert( has_line( PROGRAM, "title=Kept" ) && has_line( PROGRAM, "vsync=0" ) );

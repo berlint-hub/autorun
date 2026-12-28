@@ -99,6 +99,9 @@ struct gl_postfx_funcs
                              unsigned int mask, unsigned int filter );
     void (*BindSampler)( unsigned int unit, unsigned int sampler );
     void (*ClipControl)( unsigned int origin, unsigned int depth );
+    void (*LogicOp)( unsigned int op );     /* these three for gl_depth.h */
+    void (*DrawBuffer)( unsigned int buffer );
+    void (*Uniform2fv)( int location, int count, const float *value );
     const unsigned char *(*GetString)( unsigned int name );
     void (*DispatchCompute)( unsigned int x, unsigned int y, unsigned int z );
     void (*DispatchComputeIndirect)( intptr_t indirect );
@@ -817,6 +820,7 @@ static int gl_postfx_load( struct gl_postfx_funcs *f, void *(*get)( const char *
     GLPFX_GET(Uniform1fv); GLPFX_GET(Uniform2f); GLPFX_GET(GenVertexArrays); GLPFX_GET(BindVertexArray); GLPFX_GET(IsVertexArray);
     GLPFX_GET(GenFramebuffers); GLPFX_GET(BindFramebuffer); GLPFX_GET(FramebufferTexture2D);
     GLPFX_GET(IsFramebuffer); GLPFX_GET(BlitFramebuffer); GLPFX_GET(BindSampler); GLPFX_GET(ClipControl);
+    GLPFX_GET(LogicOp); GLPFX_GET(DrawBuffer); GLPFX_GET(Uniform2fv);
     GLPFX_GET(GetString); GLPFX_GET(DispatchCompute); GLPFX_GET(DispatchComputeIndirect); GLPFX_GET(MemoryBarrier);
     GLPFX_GET(BindImageTexture); GLPFX_GET(BindBufferBase); GLPFX_GET(BindBufferRange); GLPFX_GET(GenBuffers);
     GLPFX_GET(BufferData); GLPFX_GET(IsBuffer); GLPFX_GET(DeleteTextures); GLPFX_GET(TexStorage2D);

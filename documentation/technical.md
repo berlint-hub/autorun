@@ -550,6 +550,30 @@ With motion blur on, the search goes on where the game reaches the screen's rate
 else the picture's looks would change at each switch. Off, none of them runs. The
 report's line about the GPU says what it takes.
 
+With `framegen-depth=1` the search knows how near things are.
+`horizon-wine/source/framegen_depth.c` stands between a Vulkan program (Direct3D's
+layers, and Zink) and the driver at the calls that make depth buffers, begin passes
+with them, clear them and submit; the draws are not touched. A buffer is made to be
+read as well, and the one of the picture's size or shape that most of the frame's
+passes drew with is the picture's. When the camera's motion does not come out of it
+for 90 frames another has its turn. What OpenGL draws anywhere but in its window is
+upside down, which Zink's viewports tell. nvc0's frames are pictures and nothing
+else, so the swap writes it into them (`horizon-wine/source/gl_depth.h`): sixteen
+bits for each four by four pixels, the lowest bit of each one's blue, which nobody
+sees and no other pass is to change after. `nearness.comp` reads either.
+
+A depth buffer's value goes with 1/z, so a camera that turns and moves takes every
+place `p` with nearness `n` to `(A p + e n) / (c p + 1 + e3 n)`. `camera.comp` finds
+those eleven numbers from the finest level's patches by least squares, in six rounds
+that leave out more of what does not fit, from the frame before's on, and says
+whether enough of the picture goes that way. `dense.comp` then takes that motion
+for each place where it fits the two frames about as well as the best one the search
+found, but not for what is very near, the player's hands, and not for the overlay.
+On frames of four games recorded with their depth, the made frames are 1.1 dB nearer
+to the true ones, and 1.2 dB round the edges of things. Motion blur has it from the
+same motions. A buffer that is cleared before the frame is shown, or multisampled,
+is not to be had, and the search is what it is without; the report says so.
+
 The shaders are written for the console's GPU. There a texture's value comes
 about a thousand clocks after it is asked for, so every pass asks for whatever
 it can before it uses any of it: where there are many motions to try, ten reads
@@ -682,7 +706,8 @@ a second the game has itself, `t` tics) and how many times as far things went, a
 log2.
 `tests/framegen_pace.c` holds the pacing and the frames' moments, the latter for
 games that keep their time in sixteen ways, `tests/framegen.c` the module over
-Mesa's lavapipe, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
+Mesa's lavapipe with the depth buffers, `tests/gl_depth.c` what a frame of nvc0's
+says of its own, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
 or nvc0's EGL does and a driver made to look like the console's.
 

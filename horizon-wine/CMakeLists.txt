@@ -1059,11 +1059,11 @@ if(WINE_NX_MESA_SWITCH_DIR)
         -Wl,--wrap=_mesa_glthread_finish -Wl,--wrap=_mesa_glthread_finish_before)
     # Frame generation for Vulkan and Direct3D over it (source/framegen.c), in
     # win32u's swapchains (dlls/win32u/vulkan.c).
-    target_sources(wine-nx-runtime PRIVATE source/framegen.c)
-    set_source_files_properties(source/framegen.c PROPERTIES COMPILE_OPTIONS "-std=gnu11;-O2")
+    target_sources(wine-nx-runtime PRIVATE source/framegen.c source/framegen_depth.c)
+    set_source_files_properties(source/framegen.c source/framegen_depth.c PROPERTIES COMPILE_OPTIONS "-std=gnu11;-O2")
     # Mesa's debug messages go into the runtime's log as well (carafe_mesa.c).
     target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=os_log_message)
-    set_source_files_properties(source/vulkan_probe.c source/framegen.c PROPERTIES
+    set_source_files_properties(source/vulkan_probe.c source/framegen.c source/framegen_depth.c PROPERTIES
         INCLUDE_DIRECTORIES "${WINE_NX_MESA_SWITCH_DIR}/../include")
 
     # Vulkan for Windows programs: win32u's Vulkan over NVK, the display driver's

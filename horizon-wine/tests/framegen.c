@@ -657,22 +657,34 @@ static int hud_lit( int words, unsigned int x, unsigned int y )
     return x % 6 < 5 && y % 9 < 7 && noise( 900 + (y > 8 ? 1 + words : 0), x, y ) > 0.5f;
 }
 
+static double nearer;           /* how much further on the scene is in its top third, which is nearer */
+static int told_near;           /* and the pictures say so themselves, as gl_depth.h writes it */
+
 /* The scene shift pixels on, BGRA. */
 static void scene_draw( unsigned int scene, double shift, unsigned char *pixels )
 {
-    const int whole = (int)floor( shift );
-    const float part = (float)(shift - whole);
     unsigned int x, y, c;
 
     for (y = 0; y < HEIGHT; y++)
         for (x = 0; x < WIDTH; x++)
         {
+            const double on = shift + (y < HEIGHT / 3 ? nearer : 0.0);
+            const int whole = (int)floor( on );
+            const float part = (float)(on - whole);
             const float *a = scenes[scene][y][(x + whole) % SCENE_WIDTH], *b = scenes[scene][y][(x + whole + 1) % SCENE_WIDTH];
 
             for (c = 0; c < 3; c++)
                 pixels[4 * (y * WIDTH + x) + 2 - c] = (unsigned char)(255.0f * (a[c] + (b[c] - a[c]) * part) + 0.5f);
             pixels[4 * (y * WIDTH + x) + 3] = 255;
             if (hud >= 0 && hud_lit( hud, x, y )) memset( &pixels[4 * (y * WIDTH + x)], 255, 4 );
+            if (told_near)
+            {
+                /* the square root of how near, 1/2 or 0, for each four by four pixels, a bit in each one's blue */
+                const unsigned int its = y / 4 * 4 + 2 < HEIGHT / 3 ? 46340 : 0;
+
+                pixels[4 * (y * WIDTH + x)] &= 0xfe;
+                pixels[4 * (y * WIDTH + x)] |= (its >> (y % 4 * 4 + x % 4)) & 1;
+            }
         }
 }
 
@@ -753,6 +765,7 @@ struct program
     int shown_before[FG_IMAGES];
     VkImage images[FG_IMAGES];
     int with_fences;
+    VkImageLayout leaves;       /* what it leaves its pictures in */
 };
 
 static void program_open( struct program *p )
@@ -762,6 +775,7 @@ static void program_open( struct program *p )
     memset( p, 0, sizeof(*p) );
     p->pool = pool_make();
     p->with_fences = 1;
+    p->leaves = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     for (i = 0; i < TURNS; i++)
     {
         p->turns[i].acquired = semaphore_make();
@@ -815,12 +829,12 @@ static VkResult program_frame( struct program *p, struct wine_nx_framegen *fg, u
     if ((res = wine_nx_framegen_acquire( fg, UINT64_MAX, p->turns[t].acquired, VK_NULL_HANDLE, &image ))) return res;
     scene_draw( scene, shift, p->turns[t].mapped );
     cmd_begin( cmd );
-    layout_change( cmd, p->images[image], p->shown_before[image] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
+    layout_change( cmd, p->images[image], p->shown_before[image] ? p->leaves : VK_IMAGE_LAYOUT_UNDEFINED,
                    0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT );
     test.CmdCopyBufferToImage( cmd, p->turns[t].buffer, p->images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy );
     layout_change( cmd, p->images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, p->leaves, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
     CHECK( real.EndCommandBuffer( cmd ) );
     info.waitSemaphoreCount = info.commandBufferCount = info.signalSemaphoreCount = 1;
     info.pWaitSemaphores = &p->turns[t].acquired;
@@ -2038,6 +2052,339 @@ static void test_calls( void )
     screen_close();
 }
 
+/* A program that draws with depth buffers, all of whose calls go through
+ * framegen_depth.c as Direct3D's and Zink's do. The near third of the picture
+ * goes on twice as fast as the rest, which only its depth can tell. */
+#define DEPTH_WIDTH     (2 * WIDTH)     /* of the picture's shape, and larger than what is not looked at */
+#define DEPTH_HEIGHT    (2 * HEIGHT)
+#define DEPTHS          2
+
+struct depths
+{
+#define F(name) PFN_vk##name name;
+    F(CreateImage) F(DestroyImage) F(CreateImageView) F(DestroyImageView) F(CreateRenderPass) F(DestroyRenderPass)
+    F(CreateFramebuffer) F(DestroyFramebuffer) F(BeginCommandBuffer) F(CmdBeginRenderPass) F(CmdClearAttachments)
+    F(QueueSubmit) F(CmdSetViewport) PFN_vkCmdEndRenderPass CmdEndRenderPass;
+#undef F
+    struct { VkImage color, image; VkDeviceMemory color_memory, memory; VkImageView color_view, view; VkFramebuffer framebuffer; } of[DEPTHS];
+    VkRenderPass pass;
+    VkCommandPool pool;
+    VkCommandBuffer cmd[TURNS];
+    VkFence fence[TURNS];
+    int used[TURNS];
+    unsigned int turn;
+};
+
+static VkImageView depths_image( struct depths *d, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                                 VkImage *image, VkDeviceMemory *at )
+{
+    VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
+                               .extent = { DEPTH_WIDTH, DEPTH_HEIGHT, 1 }, .mipLevels = 1, .arrayLayers = 1,
+                               .samples = VK_SAMPLE_COUNT_1_BIT, .usage = usage };
+    VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                        .format = format, .subresourceRange = { aspect, 0, 1, 0, 1 } };
+    VkMemoryRequirements need;
+    VkImageView view;
+
+    CHECK( d->CreateImage( device, &info, NULL, image ) );
+    real.GetImageMemoryRequirements( device, *image, &need );
+    *at = memory_for( need, 0 );
+    CHECK( real.BindImageMemory( device, *image, *at, 0 ) );
+    view_info.image = *image;
+    CHECK( d->CreateImageView( device, &view_info, NULL, &view ) );
+    return view;
+}
+
+static void depths_open( struct depths *d, int zink )
+{
+    const VkAttachmentDescription attachments[2] =
+    {
+        { .format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
+        { .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
+    };
+    const VkAttachmentReference color = { 0, VK_IMAGE_LAYOUT_GENERAL }, depth = { 1, VK_IMAGE_LAYOUT_GENERAL };
+    const VkSubpassDescription subpass = { .colorAttachmentCount = 1, .pColorAttachments = &color, .pDepthStencilAttachment = &depth };
+    const VkSubpassDependency after[2] =
+    {
+        { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
+        { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
+    };
+    const VkRenderPassCreateInfo pass = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2,
+                                          .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &subpass,
+                                          .dependencyCount = 2, .pDependencies = after };
+    unsigned int i;
+
+    memset( d, 0, sizeof(*d) );
+#define F(name) \
+    d->name = (PFN_vk##name)wine_nx_framegen_depth_proc( device, hook_device_proc, "vk" #name, hook_device_proc( device, "vk" #name ), zink ); \
+    if (!d->name) d->name = (PFN_vk##name)hook_device_proc( device, "vk" #name );
+    F(CreateImage) F(DestroyImage) F(CreateImageView) F(DestroyImageView) F(CreateRenderPass) F(DestroyRenderPass)
+    F(CreateFramebuffer) F(DestroyFramebuffer) F(BeginCommandBuffer) F(CmdBeginRenderPass) F(CmdClearAttachments)
+    F(QueueSubmit) F(CmdSetViewport) F(CmdEndRenderPass)
+#undef F
+    CHECK( d->CreateRenderPass( device, &pass, NULL, &d->pass ) );
+    for (i = 0; i < DEPTHS; i++)
+    {
+        VkFramebufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = d->pass,
+                                         .attachmentCount = 2, .width = DEPTH_WIDTH, .height = DEPTH_HEIGHT, .layers = 1 };
+        VkImageView views[2];
+
+        views[0] = d->of[i].color_view = depths_image( d, attachments[0].format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                                       VK_IMAGE_ASPECT_COLOR_BIT, &d->of[i].color, &d->of[i].color_memory );
+        views[1] = d->of[i].view = depths_image( d, attachments[1].format, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                                 VK_IMAGE_ASPECT_DEPTH_BIT, &d->of[i].image, &d->of[i].memory );
+        info.pAttachments = views;
+        CHECK( d->CreateFramebuffer( device, &info, NULL, &d->of[i].framebuffer ) );
+    }
+    d->pool = pool_make();
+    for (i = 0; i < TURNS; i++)
+    {
+        d->cmd[i] = cmd_make( d->pool );
+        d->fence[i] = fence_make();
+    }
+}
+
+static void depths_wait( struct depths *d )
+{
+    for (unsigned int i = 0; i < TURNS; i++)
+        if (d->used[i]) CHECK( real.WaitForFences( device, 1, &d->fence[i], VK_TRUE, UINT64_MAX ) );
+}
+
+/* The program is done with it, which is all it knows of. */
+static void depths_drop( struct depths *d, unsigned int i )
+{
+    depths_wait( d );
+    d->DestroyFramebuffer( device, d->of[i].framebuffer, NULL );
+    d->DestroyImageView( device, d->of[i].color_view, NULL );
+    d->DestroyImageView( device, d->of[i].view, NULL );
+    d->DestroyImage( device, d->of[i].color, NULL );
+    d->DestroyImage( device, d->of[i].image, NULL );
+    real.FreeMemory( device, d->of[i].color_memory, NULL );
+    real.FreeMemory( device, d->of[i].memory, NULL );
+    memset( &d->of[i], 0, sizeof(d->of[i]) );
+}
+
+static void depths_close( struct depths *d )
+{
+    unsigned int i;
+
+    for (i = 0; i < DEPTHS; i++) if (d->of[i].image) depths_drop( d, i );
+    for (i = 0; i < TURNS; i++) real.DestroyFence( device, d->fence[i], NULL );
+    d->DestroyRenderPass( device, d->pass, NULL );
+    real.DestroyCommandPool( device, d->pool, NULL );
+}
+
+/* How a frame of that program's is drawn: passes with each buffer. */
+struct drawn
+{
+    unsigned int passes[DEPTHS];
+    int flipped, turned, clear_last;
+};
+
+static void depths_frame( struct depths *d, const struct drawn *how )
+{
+    const unsigned int t = d->turn++ % TURNS;
+    const float far = how->turned ? 0.0f : 1.0f, near = 0.5f;
+    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &d->cmd[t] };
+    unsigned int i, k;
+
+    if (d->used[t])
+    {
+        CHECK( real.WaitForFences( device, 1, &d->fence[t], VK_TRUE, UINT64_MAX ) );
+        CHECK( real.ResetFences( device, 1, &d->fence[t] ) );
+    }
+    CHECK( d->BeginCommandBuffer( d->cmd[t], &begin ) );
+    for (i = 0; i < DEPTHS; i++)
+        for (k = 0; k < how->passes[i]; k++)
+        {
+            const VkClearValue values[2] = { { .depthStencil = { 0 } }, { .depthStencil = { far, 0 } } };
+            const VkRenderPassBeginInfo info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = d->pass,
+                                                 .framebuffer = d->of[i].framebuffer,
+                                                 .renderArea = { { 0, 0 }, { DEPTH_WIDTH, DEPTH_HEIGHT } },
+                                                 .clearValueCount = 2, .pClearValues = values };
+            const VkClearAttachment to = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, { .depthStencil = { near, 0 } } };
+            const VkClearAttachment away = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, { .depthStencil = { far, 0 } } };
+            const VkClearRect third = { { { 0, how->flipped ? 2 * DEPTH_HEIGHT / 3 : 0 }, { DEPTH_WIDTH, DEPTH_HEIGHT / 3 } }, 0, 1 };
+            const VkClearRect whole = { { { 0, 0 }, { DEPTH_WIDTH, DEPTH_HEIGHT } }, 0, 1 };
+            const VkViewport view = { 0.0f, how->flipped ? 0.0f : DEPTH_HEIGHT, DEPTH_WIDTH,
+                                      how->flipped ? DEPTH_HEIGHT : -(float)DEPTH_HEIGHT, 0.0f, 1.0f };
+
+            d->CmdBeginRenderPass( d->cmd[t], &info, VK_SUBPASS_CONTENTS_INLINE );
+            d->CmdSetViewport( d->cmd[t], 0, 1, &view );
+            /* the one that counts has the picture's depth, the other one nothing */
+            if (i == 1) d->CmdClearAttachments( d->cmd[t], 1, &to, 1, &third );
+            if (how->clear_last) d->CmdClearAttachments( d->cmd[t], 1, &away, 1, &whole );
+            d->CmdEndRenderPass( d->cmd[t] );
+        }
+    CHECK( real.EndCommandBuffer( d->cmd[t] ) );
+    CHECK( d->QueueSubmit( queue, 1, &submit, d->fence[t] ) );
+    d->used[t] = 1;
+}
+
+/* So many frames; how many of them had a buffer, and in how many the camera's
+ * motion came out of it. */
+static struct stats depth_run( struct program *p, struct wine_nx_framegen *fg, struct depths *d, const struct drawn *how,
+                               double *shift, unsigned int frames )
+{
+    struct stats before = stats_of( fg ), stats;
+
+    for (unsigned int i = 0; i < frames; i++, *shift += 6.0)
+    {
+        depths_frame( d, how );
+        nearer = *shift;
+        CHECK( program_frame( p, fg, 0, *shift ) );
+    }
+    stats = stats_of( fg );
+    stats.near -= before.near;
+    stats.camera -= before.camera;
+    return stats;
+}
+
+static void depth_test( int zink )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct depths d;
+    struct drawn how = { .passes = { 1, 3 } };
+    struct stats stats;
+    double shift = 0.0;
+    char text[256];
+
+    expect( !wine_nx_framegen_depth_proc( device, hook_device_proc, "vkCmdDraw", hook_device_proc( device, "vkCmdDraw" ), zink ),
+            "draws are left alone" );
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    wine_nx_framegen_depth_configure( 1 );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    depths_open( &d, zink );
+    stats = depth_run( &p, fg, &d, &how, &shift, 30 );
+    wine_nx_framegen_depth_report( text, sizeof(text) );
+    show_report();
+    expect( !strncmp( text, "640x360", 7 ) && strstr( text, "one of 2" ), "the buffer most is drawn with: %s", text );
+    expect( stats.near >= 20 && stats.camera >= stats.near - 10, "seen in %u frames, the camera's motion in %u", stats.near, stats.camera );
+    if (zink)
+    {
+        /* what is drawn into an FBO, which its viewports tell */
+        how.flipped = 1;
+        stats = depth_run( &p, fg, &d, &how, &shift, 40 );
+        wine_nx_framegen_depth_report( text, sizeof(text) );
+        expect( strstr( text, "upside down" ) != NULL, "drawn upside down: %s", text );
+        expect( stats.camera >= 25, "and right that way, in %u of %u", stats.camera, stats.near );
+        how.flipped = 0;
+    }
+    how.turned = 1;
+    stats = depth_run( &p, fg, &d, &how, &shift, 40 );
+    wine_nx_framegen_depth_report( text, sizeof(text) );
+    expect( strstr( text, "0 far away" ) && !strstr( text, "upside" ), "0 is far away: %s", text );
+    expect( stats.camera >= 25, "and right, in %u of %u", stats.camera, stats.near );
+    /* cleared before the frame is shown: nothing to be had, and it goes on without */
+    how.clear_last = 1;
+    how.passes[0] = 0;
+    how.passes[1] = 1;
+    depths_frame( &d, &how );
+    /* it goes while the last frame's work may still read it */
+    depths_drop( &d, 1 );
+    how = (struct drawn){ .passes = { 2, 0 } };
+    stats = depth_run( &p, fg, &d, &how, &shift, 10 );
+    wine_nx_framegen_depth_report( text, sizeof(text) );
+    expect( stats.near >= 6 && strstr( text, "one of 1" ), "then the one that is left, %u times: %s", stats.near, text );
+    how.passes[0] = 0;
+    stats = depth_run( &p, fg, &d, &how, &shift, 10 );
+    wine_nx_framegen_depth_report( text, sizeof(text) );
+    expect( stats.near <= 4 && !strncmp( text, "none", 4 ), "a frame drawn without: %s", text );
+    show_report();
+    depths_close( &d );
+    wine_nx_framegen_depth_report( text, sizeof(text) );
+    expect( strstr( text, "(0 known)" ) != NULL, "all of them gone: %s", text );
+    nearer = 0.0;
+    wine_nx_framegen_depth_configure( 0 );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_depth_device_gone( device );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+static void test_depth( void ) { depth_test( 0 ); }
+static void test_depth_zink( void ) { depth_test( 1 ); }
+
+/* nvc0's pictures, which are there already and say how near things are
+ * themselves; those that do not are done without it. */
+static void test_depth_gl( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    struct stats stats, before;
+    VkImage images[FG_IMAGES < 6 ? FG_IMAGES : 6];
+    VkDeviceMemory at[sizeof(images) / sizeof(images[0])];
+    const unsigned int count = sizeof(images) / sizeof(images[0]);
+    double shift = 0.0;
+    unsigned int i;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    p.leaves = VK_IMAGE_LAYOUT_GENERAL;
+    wine_nx_framegen_depth_configure( 1 );
+    dev = fg_device();
+    info = fg_info();
+    for (i = 0; i < count; i++)
+    {
+        VkImageCreateInfo image = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                    .format = info.format, .extent = { WIDTH, HEIGHT, 1 }, .mipLevels = 1, .arrayLayers = 1,
+                                    .samples = VK_SAMPLE_COUNT_1_BIT,
+                                    .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+        VkMemoryRequirements need;
+
+        CHECK( real.CreateImage( device, &image, NULL, &images[i] ) );
+        real.GetImageMemoryRequirements( device, images[i], &need );
+        at[i] = memory_for( need, 0 );
+        CHECK( real.BindImageMemory( device, images[i], at[i], 0 ) );
+    }
+    info.pictures = images;
+    info.picture_count = count;
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    told_near = 1;
+    for (i = 0; i < 40; i++, shift += 6.0)
+    {
+        nearer = shift;
+        wine_nx_framegen_depth_written();
+        CHECK( program_frame( &p, fg, 0, shift ) );
+    }
+    before = stats_of( fg );
+    expect( before.near >= 30 && before.camera >= 25, "seen in %u frames of 40, the camera's motion in %u", before.near, before.camera );
+    told_near = 0;
+    for (i = 0; i < 10; i++, shift += 6.0)
+    {
+        nearer = shift;
+        CHECK( program_frame( &p, fg, 0, shift ) );
+    }
+    stats = stats_of( fg );
+    show_report();
+    expect( stats.near - before.near <= 4, "without it none is made up, in %u of 10", stats.near - before.near );
+    nearer = 0.0;
+    wine_nx_framegen_depth_configure( 0 );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    for (i = 0; i < count; i++)
+    {
+        real.DestroyImage( device, images[i], NULL );
+        real.FreeMemory( device, at[i], NULL );
+    }
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
 /* The program's end, for good, so the last of the tests: the threads end though
  * one that is gone holds the locks, and what is called after that, by a thread
  * of Mesa's or by who takes OpenGL down, waits for none of them. */
@@ -2208,6 +2555,7 @@ int main( int argc, char **argv )
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain }, { "blurplain", test_blur_plain },
 #endif
+        { "depth", test_depth }, { "depthzink", test_depth_zink }, { "depthgl", test_depth_gl },
         { "end", test_end },
     };
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;

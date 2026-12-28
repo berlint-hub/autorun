@@ -8,8 +8,10 @@ layout(binding = 2) uniform sampler2D found;
 layout(binding = 3) uniform sampler2D found_grow;
 layout(binding = 4) uniform sampler2D before;
 layout(binding = 8, rgba16f) uniform writeonly image2D result;
+layout(binding = 5) uniform sampler2D near;
 #include "counts.glsl"
-PARAMS { vec2 size; vec2 cells; vec2 field; float scale; float history; float way; };
+#include "camera.glsl"
+PARAMS { vec2 size; vec2 cells; vec2 field; float scale; float history; float way; float depth; };
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy), first = at * 2;
@@ -39,6 +41,16 @@ void main()
     {
         vec2 v = sum.xy, f = way * v, b = -textureLod(before, (way < 0.0 ? p + v : p) * field, 0.0).rg, d = f - pace * b, m = f + b; float mm = dot(m, m);
         if (mm > 4.0) curve = clamp(dot(d, m) / mm, -0.4, 0.4) * (1.0 - smoothstep(0.25, 0.5, length(d) / sqrt(mm)));
+    }
+    if (depth > 0.5 && sure > 0.5)
+    {
+        /* What stands still in the game's world goes as the camera says, if the texel is about as like the one there as the
+         * one the patches say: they are only as sharp as they are large, and depth is as sharp as the picture. Not what is as
+         * near as the player's hands, nor what keeps its place on the screen. */
+        float n = texelFetch(near, at, 0).r; vec3 c = camera_moves((vec2(first) + 0.5) * scale, size * scale, n, way > 0.0 ? 0 : 3);
+        vec4 o = textureLod(there, uv + sum.xy * to_uv, 0.0), m = textureLod(there, uv + c.xy * to_uv, 0.0);
+        float ds = dot(abs(o.rgb - a.rgb * o.a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, o.a)), dc = dot(abs(m.rgb - a.rgb * m.a), vec3(a.a / 3.0)) + 0.1 * (1.0 - min(a.a, m.a));
+        if (c.z > 0.0 && n * unit < 12.0 && a.a > 0.5 && dc < 1.5 * ds + 0.03) { sum = vec3(c.xy, min(sum.z, 0.3)); curve = clamp(way > 0.0 ? 1.0 - c.z : 1.0 - 1.0 / c.z, -0.4, 0.4); }
     }
     imageStore(result, at, vec4(sum, curve));
 }
