@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory() as temp:
     settings = {(file, key): texts for (file, key, _), texts in by_kind['setting'].items()}
     ids = {(file, key): sid for (file, key, sid) in by_kind['setting']}
     values = by_kind['value']
-    assert len(settings) == 163, len(settings)
+    assert len(settings) == 169, len(settings)
     # Low latency is on with no line in the file, and followed at once.
     assert setting_modes[('program', 'low-latency')] == 'now'
     assert values[('low-latency', '-')][0][EN] == 'Enabled' and values[('low-latency', '0')][0][EN] == 'Disabled'
@@ -143,6 +143,14 @@ with tempfile.TemporaryDirectory() as temp:
     assert values[('gl-framegen', 'adaptive')][0][EN] == 'Adaptive'
     # So is the depth buffer.
     assert setting_modes[('program', 'framegen-depth')] == 'now'
+    # And what is said of it by hand: the rows are those the program's settings know (framegen_depth_keys.h).
+    keys = (root / 'horizon-wine/source/framegen_depth_keys.h').read_text(encoding='utf-8')
+    by_hand = {key: re.findall(r'\{ "([^"]+)", \d+ \}', choices)
+               for key, choices in re.findall(r'^    \{ "(framegen-depth-\w+)", +\{ (.*) \} \},$', keys, re.M)}
+    assert len(by_hand) == 6
+    for key, choices in by_hand.items():
+        assert setting_modes[('program', key)] == 'now'
+        assert choices[0] == '-' and [value for (sid, value) in values if sid == key] == choices, (key, choices)
     # So is motion blur.
     assert setting_modes[('program', 'motion-blur')] == 'now'
     assert values[('motion-blur', '-')][0][EN] == 'Off' and values[('motion-blur', 'medium')][0][EN] == 'Medium'
@@ -322,5 +330,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 163 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 169 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))

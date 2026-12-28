@@ -72,6 +72,7 @@ extern void wine_nx_gl_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_framegen_configure(int mode) __attribute__((weak));
 extern void wine_nx_framegen_blur_configure(int strength) __attribute__((weak));
 extern void wine_nx_framegen_depth_configure(int on) __attribute__((weak));
+extern void wine_nx_framegen_depth_adjust(int what, int value) __attribute__((weak));
 extern void wine_nx_scanlines_configure(int strength, int coarse) __attribute__((weak));
 extern int wine_nx_framegen_active(void) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
@@ -1931,6 +1932,16 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             wine_nx_framegen_depth_configure(on);
         }
         note("[CARAFE] settings menu: the game's depth buffer %s while the game runs", on ? "in use" : "not in use");
+    } else if (strncasecmp(setting->key, "framegen-depth-", 15) == 0) {
+        /* What is said of the buffer by hand: the game's next frame follows it. */
+        for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) {
+            if (strcasecmp(setting->key, framegen_depth_keys[i].key) == 0) {
+                if (wine_nx_framegen_depth_adjust != NULL) {
+                    wine_nx_framegen_depth_adjust(i, framegen_depth_keys[i].choices[framegen_depth_choice(i, val)].value);
+                }
+                note("[CARAFE] settings menu: %s %s while the game runs", framegen_depth_keys[i].key, val);
+            }
+        }
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
         /* The next frame of the screen follows it; "-" is off, "1" locked. A
          * Vulkan or Direct3D program that began with it off, whose device was

@@ -213,6 +213,7 @@ assert setup.count('nx_depth_part( &target );') == 2 and 'if (depth_on && zink) 
 assert draw.index('if (target->gamma) nx_gamma_draw( osk, target );') < draw.index('if (depth_on) nx_depth_draw( osk, target );') < at
 assert 'wine_nx_framegen_depth_proc( device, wine_nx_vkGetDeviceProcAddr, name, func, TRUE )' in present
 assert 'wine_nx_framegen_depth_configure( settings.framegen_depth );' in runtime
+assert 'wine_nx_framegen_depth_adjust( i, framegen_depth_keys[i].choices[choice].value );' in runtime
 assert 'tests/gl_depth.c -lEGL -lm -o "$RUNNER_TEMP/gl_depth"' in (root / '.github/workflows/build.yml').read_text()
 
 ci = (root / '.github/workflows/build.yml').read_text()

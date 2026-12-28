@@ -10,6 +10,11 @@
  *
  * With Khronos' validation layer installed, anything it says is a failure. */
 #include "../source/framegen.c"
+#include "../source/framegen_depth_keys.h"
+
+_Static_assert( FRAMEGEN_DEPTH_KEYS == WINE_NX_DEPTH_ADJUSTS && WINE_NX_DEPTH_BUFFER == 0 && WINE_NX_DEPTH_FLIP == 1 &&
+                WINE_NX_DEPTH_REVERSED == 2 && WINE_NX_DEPTH_VALUES == 3 && WINE_NX_DEPTH_FAR == 4 && WINE_NX_DEPTH_VIEW == 5,
+                "the settings' keys are in this order" );
 
 #include <dlfcn.h>
 
@@ -2245,6 +2250,79 @@ static struct stats depth_run( struct program *p, struct wine_nx_framegen *fg, s
     return stats;
 }
 
+/* What is shown instead of the picture with something said by hand: the
+ * colours, BGR, a sixth from its top, where the scene is near, and at half its
+ * height, where it is far away. */
+static void depth_view( struct program *p, struct wine_nx_framegen *fg, struct depths *d, const struct drawn *how, double *shift,
+                        const int adjusts[WINE_NX_DEPTH_ADJUSTS], int colours[2][3] )
+{
+    unsigned int i, x, c;
+
+    for (i = 0; i < WINE_NX_DEPTH_ADJUSTS; i++) wine_nx_framegen_depth_adjust( i, adjusts[i] );
+    depth_run( p, fg, d, how, shift, 8 );
+    record_shots( 1 );
+    depth_run( p, fg, d, how, shift, 4 );
+    record_shots( 0 );
+    memset( colours, 0, 2 * sizeof(colours[0]) );
+    if (!screen.shot_count) return;
+    for (i = 0; i < 2; i++)
+        for (c = 0; c < 3; c++)
+        {
+            const unsigned char *row = screen.shots[screen.shot_count - 1].pixels + 4 * screen.width * (screen.height * (i ? 3 : 1) / 6);
+
+            for (x = 20; x < 300; x++) colours[i][c] += row[4 * x + c];
+            colours[i][c] /= 280;
+        }
+}
+
+static int about( const int colour[3], int blue, int green, int red )
+{
+    return abs( colour[0] - blue ) < 4 && abs( colour[1] - green ) < 4 && abs( colour[2] - red ) < 4;
+}
+
+/* By hand, and seen. The buffer that counts is the second, where 0 is far
+ * away, and what is near is at 0.5. */
+static void depth_by_hand( struct program *p, struct wine_nx_framegen *fg, struct depths *d, const struct drawn *how, double *shift )
+{
+    static const struct { const char *name; int adjusts[WINE_NX_DEPTH_ADJUSTS], near[3], far[3]; const char *label; } ways[] =
+    {
+        { "how far away",            { 0, 0, 0, 0, 0, 1 },   { 0, 0, 0 },       { 255, 255, 255 }, "DEPTH 2 OF 2: 640X360 D32F REVERSED" },
+        { "a near far plane",        { 0, 0, 0, 0, 3, 1 },   { 128, 128, 128 }, { 255, 255, 255 }, "DEPTH 2 OF 2" },
+        { "upside down",             { 0, 2, 0, 0, 0, 1 },   { 255, 255, 255 }, { 255, 255, 255 }, "FLIPPED" },
+        { "1 is far away",           { 0, 1, 1, 0, 2, 1 },   { 255, 255, 255 }, { 0, 0, 0 },       "DEPTH 2 OF 2" },
+        { "logarithms",              { 2, 1, 2, 1, 3, 1 },   { 128, 128, 128 }, { 255, 255, 255 }, "LOG" },
+        { "in proportion",           { 2, 1, 2, 2, 3, 1 },   { 191, 191, 191 }, { 255, 255, 255 }, "LINEAR" },
+        { "the other one",           { 1, 0, 0, 0, 0, 1 },   { 255, 255, 255 }, { 255, 255, 255 }, "DEPTH 1 OF 2" },
+        { "one there is none of",    { 5, 0, 0, 0, 0, 1 },   { 64, 0, 0 },      { 64, 0, 0 },      "NO DEPTH BUFFER" },
+    };
+    static const int use[WINE_NX_DEPTH_ADJUSTS] = { 0, 0, 0, 0, 0, 2 }, none[WINE_NX_DEPTH_ADJUSTS];
+    int colours[2][3];
+    char text[128];
+    unsigned int i;
+
+    for (i = 0; i < sizeof(ways) / sizeof(ways[0]); i++)
+    {
+        depth_view( p, fg, d, how, shift, ways[i].adjusts, colours );
+        wine_nx_framegen_depth_label( text, sizeof(text) );
+        expect( about( colours[0], ways[i].near[0], ways[i].near[1], ways[i].near[2] ) &&
+                about( colours[1], ways[i].far[0], ways[i].far[1], ways[i].far[2] ) && strstr( text, ways[i].label ),
+                "by hand, %s: %d %d %d where it is near, %d %d %d far away; %s", ways[i].name, colours[0][0], colours[0][1],
+                colours[0][2], colours[1][0], colours[1][1], colours[1][2], text );
+    }
+    depth_view( p, fg, d, how, shift, none, colours );      /* the camera's motion is found again */
+    depth_run( p, fg, d, how, shift, 10 );
+    depth_view( p, fg, d, how, shift, use, colours );
+    expect( colours[0][1] > colours[0][0] + 40 && colours[0][1] > colours[0][2] + 40, "green where the depth is used: %d %d %d",
+            colours[0][0], colours[0][1], colours[0][2] );
+    depth_view( p, fg, d, how, shift, none, colours );
+    {
+        double apart;
+
+        scene_where( screen.shots[screen.shot_count - 1].pixels, screen.width, 0, *shift - 60.0, *shift + 6.0, &apart );
+        expect( apart < 40.0, "and the picture again, %.1f off", apart );
+    }
+}
+
 static void depth_test( int zink )
 {
     struct wine_nx_framegen_device *dev;
@@ -2255,7 +2333,7 @@ static void depth_test( int zink )
     struct drawn how = { .passes = { 1, 3 } };
     struct stats stats;
     double shift = 0.0;
-    char text[256];
+    char text[400];
 
     expect( !wine_nx_framegen_depth_proc( device, hook_device_proc, "vkCmdDraw", hook_device_proc( device, "vkCmdDraw" ), zink ),
             "draws are left alone" );
@@ -2269,7 +2347,7 @@ static void depth_test( int zink )
     stats = depth_run( &p, fg, &d, &how, &shift, 30 );
     wine_nx_framegen_depth_report( text, sizeof(text) );
     show_report();
-    expect( !strncmp( text, "640x360", 7 ) && strstr( text, "one of 2" ), "the buffer most is drawn with: %s", text );
+    expect( strstr( text, "number 2 of 2" ) && strstr( text, "; 2 is 640x360 D32F, 1 passes after a clear, 2 before it" ), "the buffer most is drawn with: %s", text );
     expect( stats.near >= 20 && stats.camera >= stats.near - 10, "seen in %u frames, the camera's motion in %u", stats.near, stats.camera );
     if (zink)
     {
@@ -2286,6 +2364,7 @@ static void depth_test( int zink )
     wine_nx_framegen_depth_report( text, sizeof(text) );
     expect( strstr( text, "0 far away" ) && !strstr( text, "upside" ), "0 is far away: %s", text );
     expect( stats.camera >= 25, "and right, in %u of %u", stats.camera, stats.near );
+    depth_by_hand( &p, fg, &d, &how, &shift );
     /* cleared before the frame is shown: nothing to be had, and it goes on without */
     how.clear_last = 1;
     how.passes[0] = 0;
@@ -2296,7 +2375,7 @@ static void depth_test( int zink )
     how = (struct drawn){ .passes = { 2, 0 } };
     stats = depth_run( &p, fg, &d, &how, &shift, 10 );
     wine_nx_framegen_depth_report( text, sizeof(text) );
-    expect( stats.near >= 6 && strstr( text, "one of 1" ), "then the one that is left, %u times: %s", stats.near, text );
+    expect( stats.near >= 6 && strstr( text, "number 1 of 1" ), "then the one that is left, %u times: %s", stats.near, text );
     how.passes[0] = 0;
     stats = depth_run( &p, fg, &d, &how, &shift, 10 );
     wine_nx_framegen_depth_report( text, sizeof(text) );
@@ -2304,7 +2383,7 @@ static void depth_test( int zink )
     show_report();
     depths_close( &d );
     wine_nx_framegen_depth_report( text, sizeof(text) );
-    expect( strstr( text, "(0 known)" ) != NULL, "all of them gone: %s", text );
+    expect( !strncmp( text, "none", 4 ) && !strchr( text, '(' ), "all of them gone: %s", text );
     nearer = 0.0;
     wine_nx_framegen_depth_configure( 0 );
     wine_nx_framegen_destroy( fg );

@@ -604,6 +604,24 @@ static void test_settings( const char *dir )
     settings.framegen_depth = 2;
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.framegen_depth = 0;
+    /* What is said of it by hand: nothing without lines, and kept while it is off. */
+    load_text( &kv, "framegen-depth-buffer=2\nframegen-depth-flip=0\nframegen-depth-reversed=1\nframegen-depth-values=Logarithmic\n"
+                    "framegen-depth-far=300\nframegen-depth-view=nothing\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.framegen_depth_adjust[0] == 2 && settings.framegen_depth_adjust[1] == 1 && settings.framegen_depth_adjust[2] == 2 );
+    assert( settings.framegen_depth_adjust[3] == 1 && settings.framegen_depth_adjust[4] == 2 && !settings.framegen_depth_adjust[5] );
+    assert( framegen_depth_keys[2].choices[2].value == 2 && framegen_depth_keys[4].choices[2].value == 300 );
+    settings.framegen_depth_adjust[0] = 0;
+    settings.framegen_depth_adjust[5] = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "framegen-depth-buffer" ) );
+    assert( strstr( kv.text, "framegen-depth-flip=0\n" ) && strstr( kv.text, "framegen-depth-values=logarithmic\n" ) &&
+            strstr( kv.text, "framegen-depth-view=depth\n" ) );
+    settings.framegen_depth_adjust[1] = 3;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.framegen_depth_adjust[1] = -1;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "framegen-depth" ) );
+    launcher_settings_read( &kv, &settings );
     /* Scanlines, their spacing kept while they are off. */
     load_text( &kv, "scanlines=strong\nscanline-spacing=coarse\n" );
     launcher_settings_read( &kv, &settings );

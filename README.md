@@ -348,6 +348,14 @@ MSAA or without depth goes on as it does without. The `[FRAMEGEN]` lines in the 
 say which buffer it is, or why there is none. Turn it on before the game starts;
 then the settings menu switches it at once, to compare.
 
+If the picture flickers or tears with it, the settings menu in the game has the rest,
+much as ReShade does. **Depth buffer: show it** puts the depth on the screen (near is
+black, far is white, dark blue if there is none), or the picture in green where the
+depth is used and in red where it is not, with a line at the bottom that says which
+buffer it is. The rows after it choose another buffer, turn it upside down or
+reverse it, and set logarithmic or linear values and the far plane. Leave them on
+Automatic if the depth looks right.
+
 The picture is up to one of the game's frames later while frames are made, and
 the GPU works more: at 1280x720 one to two milliseconds for each of the game's
 frames and about half a one for each picture, and at 960x540 half as much for a

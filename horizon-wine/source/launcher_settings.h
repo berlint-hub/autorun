@@ -18,6 +18,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include "console_language.h"
+#include "framegen_depth_keys.h"
 #include "dxvk_releases.h"
 #include "touch_loupe.h"
 
@@ -314,6 +315,7 @@ struct launcher_settings
     int gl_framegen;
     int motion_blur;    /* of its pictures: 0 off, 1 light, 2 medium */
     int framegen_depth; /* it looks at the game's depth buffer */
+    int framegen_depth_adjust[FRAMEGEN_DEPTH_KEYS]; /* and what is said of that by hand (framegen_depth_keys.h) */
     /* Scanlines over the finished picture (scanlines.h): how strong, 0 none,
      * and whether they are far apart. */
     int scanlines;
@@ -757,6 +759,9 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "gl-framegen", value, sizeof(value) ))
         settings->gl_framegen = !strcasecmp( value, "adaptive" ) ? 2 : launcher_setting_state( kv, "gl-framegen" ) == 1;
     settings->framegen_depth = launcher_kv_get( kv, "framegen-depth", value, sizeof(value) ) && !strcmp( value, "1" );
+    for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++)
+        settings->framegen_depth_adjust[i] = launcher_kv_get( kv, framegen_depth_keys[i].key, value, sizeof(value) ) ?
+                                             framegen_depth_choice( i, value ) : 0;
     settings->motion_blur = 0;
     if (launcher_kv_get( kv, "motion-blur", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_MOTION_BLUR_COUNT; i++)
@@ -838,6 +843,13 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
     if (launcher_memory_index( launcher_video_memory_values, LAUNCHER_VIDEO_MEMORY_COUNT,
                                settings->video_memory_mb ) < 0 ||
         launcher_memory_index( launcher_memory_values, LAUNCHER_MEMORY_COUNT, settings->memory_mb ) < 0) return 0;
+    for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++)
+    {
+        const int choice = settings->framegen_depth_adjust[i];
+
+        if (choice < 0 || choice >= FRAMEGEN_DEPTH_CHOICES || !framegen_depth_keys[i].choices[choice].text ||
+            !launcher_kv_set( kv, framegen_depth_keys[i].key, choice ? framegen_depth_keys[i].choices[choice].text : NULL )) return 0;
+    }
     snprintf( video_memory, sizeof(video_memory), "%d", settings->video_memory_mb );
     snprintf( memory, sizeof(memory), "%d", settings->memory_mb );
 
