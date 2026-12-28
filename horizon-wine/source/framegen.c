@@ -257,6 +257,7 @@ struct job
     VkFence fence;
     VkSemaphore acquired;           /* the screen is done with the image it goes into, */
     VkFence free;                   /* for the processor too */
+    VkFence drawn;                  /* what goes over the picture is in it */
     struct bound sets[FG_JOB_SETS];
     VkDescriptorSet scale;
     int timed, checked;
@@ -276,6 +277,7 @@ struct stats
     unsigned int gaps[FG_SPREAD], begun[FG_SPREAD]; /* from frame to frame as they were handed over, and begun, */
     unsigned int steps[FG_SPREAD];                  /* and of the world's from a picture shown to the next */
     double behind, latency, longest;                    /* the last two without the busy ones */
+    double over, back;      /* of that, for what goes over the picture; when the busy ones' image came back after a refresh */
     double work[FG_STAMPS - 1], picture[FG_STAMPS - 1]; /* the GPU's ms from stamp to stamp */
     unsigned int near, camera;              /* frames with a depth buffer; and the camera's motion came out of it; how many */
     double fit;                             /* patches went as it says, as parts of those looked at, added up */
@@ -1107,6 +1109,7 @@ static VkResult make_commands( struct wine_nx_framegen *fg )
         if ((res = vk->AllocateCommandBuffers( device, &info, &fg->jobs[i].cmd )) ||
             (res = vk->CreateFence( device, &fence, NULL, &fg->jobs[i].fence )) ||
             (res = vk->CreateFence( device, &fence, NULL, &fg->jobs[i].free )) ||
+            (res = vk->CreateFence( device, &fence, NULL, &fg->jobs[i].drawn )) ||
             (res = vk->CreateSemaphore( device, &semaphore, NULL, &fg->jobs[i].acquired )))
             return res;
     for (i = 0; i < fg->screen_count; i++)
@@ -2313,15 +2316,16 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     VkDevice device = fg->device->info.device;
     VkPresentInfoKHR present = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     struct job *job = &fg->jobs[fg->job_count % FG_JOBS];
-    const VkFence fences[2] = { job->fence, job->free };
+    const VkFence fences[3] = { job->free, job->fence, job->drawn };
     const char *what = "the screen's next image";
     struct choice choice;
     VkSemaphore done;
-    double ended, picture[FG_STAMPS - 1] = { 0.0 };
+    double ended, back = 0.0, made = 0.0, picture[FG_STAMPS - 1] = { 0.0 };
     struct sums sums;
     uint32_t image;
     VkResult res = VK_SUCCESS;
     int show, busy = 0, timed = 0;
+    uint32_t waits = 2;
     unsigned int i;
 
     if (!take( fg, &fg->lock )) return;
@@ -2373,13 +2377,28 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
         what = "vkQueuePresentKHR to the screen";
         if (!take( fg, &fg->device->lock )) return;
         res = vk->QueuePresentKHR( fg->device->info.queue, &present );
+        /* What goes over the picture is the GPU's work of its own, and the
+         * screen waits for that too. Behind the game's it can take as long
+         * as the picture: left out, all were begun too late with scanlines. */
+        if (res >= VK_SUCCESS && done != fg->screen_done[image])
+        {
+            VkResult drawn = submit( fg, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, job->drawn );
+
+            if (drawn) res = drawn;
+            else waits = 3;
+        }
         pthread_mutex_unlock( &fg->device->lock );
         if (res >= VK_SUCCESS)
         {
-            res = vk->WaitForFences( device, 2, fences, VK_TRUE, 1000000000ull );
             what = "a picture's fence";
+            /* One after the other, for the log. */
+            res = vk->WaitForFences( device, 1, &fences[0], VK_TRUE, 1000000000ull );
+            back = wine_nx_framegen_now();
+            if (!res) res = vk->WaitForFences( device, 1, &fences[1], VK_TRUE, 1000000000ull );
+            made = wine_nx_framegen_now();
+            if (!res && waits > 2) res = vk->WaitForFences( device, 1, &fences[2], VK_TRUE, 1000000000ull );
         }
-        if (!res) res = vk->ResetFences( device, 2, fences );
+        if (!res) res = vk->ResetFences( device, waits, fences );
     }
     ended = wine_nx_framegen_now();
     if (!res && job->timed) timed = stamps_read( fg, FG_STAMPS * (FG_IMAGES + (uint32_t)(job - fg->jobs)), picture );
@@ -2399,10 +2418,15 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     if (choice.t > 0.0) fg->stats.made++;
     else fg->stats.own++;
     fg->stats.late += ended > vsync;
-    if (busy) fg->stats.busy++;
+    if (busy)
+    {
+        fg->stats.busy++;
+        fg->stats.back += back - vsync;
+    }
     else
     {
         fg->stats.latency += ended - woke;
+        fg->stats.over += ended - made;
         if (ended - woke > fg->stats.longest) fg->stats.longest = ended - woke;
     }
     if (timed)
@@ -2696,6 +2720,7 @@ void wine_nx_framegen_destroy( struct wine_nx_framegen *fg )
     {
         vk->DestroyFence( device, fg->jobs[i].fence, NULL );
         vk->DestroyFence( device, fg->jobs[i].free, NULL );
+        vk->DestroyFence( device, fg->jobs[i].drawn, NULL );
         vk->DestroySemaphore( device, fg->jobs[i].acquired, NULL );
     }
     for (i = 0; i < FG_SCREEN; i++) vk->DestroySemaphore( device, fg->screen_done[i], NULL );
@@ -2844,6 +2869,8 @@ int wine_nx_framegen_report( char *line, size_t size )
          stats.made / seconds, stats.own / seconds, stats.held, stats.cuts, stats.late, stats.skipped,
          stats.refreshes ? stats.behind / stats.refreshes : 0.0, ahead.lead, period, at_once ? stats.latency / at_once : 0.0,
          stats.longest );
+    if (at_once && stats.over / at_once >= 0.05)
+        add( line, size, &used, " (%.1f of it for what goes over the picture)", stats.over / at_once );
     if (stats.cuts)
         add( line, size, &used, "; the cuts were %.2f unlike the frame before, the other frames %.2f at most",
              stats.unlike / stats.cuts, stats.alike );
@@ -2854,8 +2881,8 @@ int wine_nx_framegen_report( char *line, size_t size )
              spread_part( stats.begun, 0.05 ), spread_part( stats.begun, 0.5 ), spread_part( stats.begun, 0.95 ),
              spread_part( stats.steps, 0.05 ), spread_part( stats.steps, 0.5 ), spread_part( stats.steps, 0.95 ) );
     if (stats.busy)
-        add( line, size, &used, "; the screen still had the image for %u, %u refreshes went without a picture for that",
-             stats.busy, stats.let_go );
+        add( line, size, &used, "; the screen still had the image for %u, until %.1f ms after the refresh, %u refreshes went "
+             "without a picture for that", stats.busy, stats.back / stats.busy, stats.let_go );
     if (late)
         add( line, size, &used, "; late by quarters of a refresh %u+%u+%u+%u+%u, and it kept its images after %u+%u+%u+%u+%u",
              ahead.late[0], ahead.late[1], ahead.late[2], ahead.late[3], ahead.late[4],

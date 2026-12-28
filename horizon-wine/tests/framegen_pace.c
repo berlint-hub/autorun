@@ -716,8 +716,9 @@ static void panel_show( struct panel *p, double vsync, double done )
 
 /* How the GPU gets on with pictures: what one takes that is begun so long
  * before its refresh. */
-enum gpu { QUICK, HICCUPS, LOADED, IN_THE_WAY, KEEPS, GPUS };
-static const char *gpus[GPUS] = {"one late", "late every 20 s", "late every 1.5 s", "the game's work", "images kept"};
+enum gpu { QUICK, HICCUPS, LOADED, IN_THE_WAY, KEEPS, UNSEEN, GPUS };
+static const char *gpus[GPUS] = {"one late", "late every 20 s", "late every 1.5 s", "the game's work", "images kept",
+                                    "more than is seen"};
 
 struct outcome { unsigned int pictures, late, busy, without; double lead; };
 
@@ -751,7 +752,8 @@ static struct outcome show( enum gpu gpu, unsigned int seconds, int cure )
             }
         }
         done = (start > begun ? start : begun) + takes;
-        panel_show( &panel, vsync, done );
+        /* DiRT with scanlines: they were done as long after the picture. */
+        panel_show( &panel, vsync, gpu == UNSEEN ? done + 4.0 : done );
         framegen_ahead_done( &ahead, begun, done, vsync, PERIOD, start > begun );
         ret.pictures++;
         ret.late += done > vsync;
@@ -764,7 +766,7 @@ static struct outcome show( enum gpu gpu, unsigned int seconds, int cure )
 static void screens(void)
 {
     /* the most late ones, and refreshes without a picture, in ten minutes */
-    static const unsigned int most[GPUS][2] = {{5, 1}, {150, 30}, {36000, 24}, {400, 80}, {36000, 24}};
+    static const unsigned int most[GPUS][2] = {{5, 1}, {150, 30}, {36000, 36}, {400, 80}, {36000, 36}, {800, 16}};
     struct framegen_ahead ahead;
     unsigned int i;
 

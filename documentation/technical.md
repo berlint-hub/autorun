@@ -675,9 +675,12 @@ an image while nothing else does. And a picture that is late for its refresh is
 shown at the next, as all that follow it are, each a refresh later: the screen
 has one of its three images more under way then, and gives each back only at the
 refresh the next picture is for. The fence of the image acquired says so, and
-one refresh goes without a picture, which puts the next ones back in time; where
-that does not last for five seconds, it is done less and less often, down to
-twice a minute.
+one refresh goes without a picture, which puts the next ones back in time. Where
+that does not last for five seconds, pictures are begun a millisecond earlier
+and it is tried again, until there is nothing left to begin earlier; from then
+on it is done less and less often, down to twice a minute. How early a picture
+is begun is from how long the ones before took, with all that goes over them,
+as scanlines, the menu and the keyboard: the screen waits for those too.
 
 - **Vulkan and Direct3D** (`dlls/win32u/vulkan.c`): win32u's own swapchains and
   devices. The queue is only there when the setting was on as the device was
