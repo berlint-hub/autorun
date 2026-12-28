@@ -715,9 +715,9 @@ static void test_reset(void)
                     "orchestrator=1\nlock-boost=1\nserver-pool=1\nwindows=framebuffer\npicture=edges\n"
                     "video-memory=512\nmemory=1536\n"
                     "mode-emulation=0\ngraphics-driver=zink\nd3d=wine\ndxvk-hud=fps\nvsync=0\nlow-latency=0\nauto-refresh=1\nlsfg=1\n"
-                    "large-pages=1\nyield-backoff=0\nfpslocker=0\nverbose=1\nprofile=0\nFEX_TSOENABLED=1\n" );
+                    "widescreen=1\nlarge-pages=1\nyield-backoff=0\nfpslocker=0\nverbose=1\nprofile=0\nFEX_TSOENABLED=1\n" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.gl_thread == 1 && settings.gl_old_extensions == 1 );
+    assert( settings.gl_thread == 1 && settings.gl_old_extensions == 1 && settings.widescreen == 1 );
     assert( settings.video_memory_mb == 512 && settings.memory_mb == 1536 );
     assert( launcher_settings_reset( &kv ) );
     memset( &settings, 0, sizeof(settings) );  /* padding and unused bytes alike, for memcmp */

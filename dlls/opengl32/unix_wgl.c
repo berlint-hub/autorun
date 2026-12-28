@@ -55,6 +55,47 @@ WINE_DEFAULT_DEBUG_CHANNEL(opengl);
 
 static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
 
+/* Widescreen for a program that only knows 4:3 (gl_widescreen.h): its contexts
+ * get a function table where some of the driver's functions are the ones
+ * there. wine_nx_gl_widescreen is horizon-wine/source/runtime.c's, widescreen=1
+ * in the program's settings; everybody else's table is the driver's. */
+#ifdef __SWITCH__
+extern int wine_nx_gl_widescreen __attribute__((weak));
+#endif
+static struct opengl_funcs wide_driver_funcs, wide_funcs;
+
+static struct gl_wide *current_wide(void)
+{
+    struct opengl_context *ctx = NtCurrentTeb()->glContext;
+    return ctx ? &ctx->wide : NULL;
+}
+
+#define GL_WIDE_STATE() current_wide()
+#define GL_WIDE_CALL( f ) wide_driver_funcs.p_gl ## f
+#include "../../horizon-wine/source/gl_widescreen.h"
+
+static const struct opengl_funcs *widescreen_funcs( const struct opengl_funcs *funcs )
+{
+#ifdef __SWITCH__
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static const struct opengl_funcs *from;
+
+    if (!&wine_nx_gl_widescreen || !wine_nx_gl_widescreen || !funcs->p_glLoadMatrixf || !funcs->p_glPushAttrib) return funcs;
+    pthread_mutex_lock( &lock );
+    if (!from)
+    {
+        from = funcs;
+        wide_driver_funcs = wide_funcs = *funcs;
+#define X( f ) if (wide_funcs.p_gl ## f) wide_funcs.p_gl ## f = gl_wide_ ## f;
+        GL_WIDE_HOOKS( X )
+#undef X
+    }
+    if (from == funcs) funcs = &wide_funcs;
+    pthread_mutex_unlock( &lock );
+#endif
+    return funcs;
+}
+
 static BOOL is_wow64(void)
 {
     return !!NtCurrentTeb()->WowTebOffset;
@@ -908,7 +949,13 @@ BOOL wrap_wglSwapBuffers( TEB *teb, HDC hdc )
          * (a resize, a render resolution taking effect): the next frame's. */
         struct opengl_context *ctx;
 
-        if ((ctx = get_current_context( teb, NULL, NULL, NULL ))) update_program_rects( teb, ctx );
+        if ((ctx = get_current_context( teb, NULL, NULL, NULL )))
+        {
+            update_program_rects( teb, ctx );
+            if (ctx->wide.k > 0.0f)
+                gl_wide_clear_sides( &ctx->wide, ctx->scaled_to.cx ? ctx->scaled_to.cx : ctx->draw->virtual_size.cx,
+                                     ctx->scaled_to.cy ? ctx->scaled_to.cy : ctx->draw->virtual_size.cy );
+        }
     }
     return ret;
 }
@@ -948,7 +995,7 @@ BOOL wrap_wglMakeContextCurrentARB( TEB *teb, HDC draw_hdc, HDC read_hdc, HGLRC 
         if (!funcs->p_make_current( draw_hdc, read_hdc, ctx )) return FALSE;
         teb->glReserved1[0] = draw_hdc;
         teb->glReserved1[1] = read_hdc;
-        teb->glTable = (void *)funcs;
+        teb->glTable = (void *)widescreen_funcs( funcs );
         if (!client->major_version)
         {
             init_client_context( teb, client, ctx );
@@ -957,6 +1004,7 @@ BOOL wrap_wglMakeContextCurrentARB( TEB *teb, HDC draw_hdc, HDC read_hdc, HGLRC 
             ctx->viewport[2] = ctx->scissor[2] = ctx->draw->virtual_size.cx;
             ctx->viewport[3] = ctx->scissor[3] = ctx->draw->virtual_size.cy;
             ctx->scaled_from.cx = ctx->scaled_from.cy = ctx->scaled_to.cx = ctx->scaled_to.cy = 0;
+            memset( &ctx->wide, 0, sizeof(ctx->wide) );
         }
         pop_default_fbo_buffers( teb );
         update_program_rects( teb, ctx );
@@ -1063,23 +1111,51 @@ static void context_draw_scale( const struct opengl_context *ctx, SIZE *from, SI
 static void program_rect_in_effect( const struct opengl_context *ctx, const GLint *rect, GLint *out )
 {
     memcpy( out, rect, 4 * sizeof(*out) );
+    if (rect == ctx->scissor) gl_wide_scissor( ctx->wide.k, ctx->wide.width, &out[0], &out[2] );
+    else gl_wide_viewport( ctx->wide.k, ctx->wide.width, &out[0], &out[2] );
     if (!ctx->scaled_to.cx) return;
     gl_render_scale_rect( ctx->scaled_from.cx, ctx->scaled_from.cy, ctx->scaled_to.cx, ctx->scaled_to.cy,
                           &out[0], &out[1], &out[2], &out[3] );
 }
 
+/* How much the current context's picture is widened now, put into its matrix
+ * when that changed; TRUE then. */
+static BOOL update_program_wide( TEB *teb, struct opengl_context *ctx )
+{
+    int width = ctx->draw ? ctx->draw->virtual_size.cx : 0;
+    float k = 0.0f;
+
+    if (teb->glTable != &wide_funcs) return FALSE;
+    /* A core context has no matrices to put it in. */
+    if (!ctx->draw_fbo && ctx->draw && ctx->draw->wide > 0.0f)
+    {
+        struct opengl_client_context *client = opengl_client_context_from_client( ctx->client_context );
+        GLint profile = 0;
+
+        if (client && (client->major_version > 3 || (client->major_version == 3 && client->minor_version >= 2)) &&
+            ctx->wide.k != ctx->draw->wide)
+            wide_driver_funcs.p_glGetIntegerv( GL_CONTEXT_PROFILE_MASK, &profile );
+        if (!(profile & GL_CONTEXT_CORE_PROFILE_BIT)) k = ctx->draw->wide;
+    }
+    if (ctx->wide.k == k && (!(k > 0.0f) || ctx->wide.width == width)) return FALSE;
+    gl_wide_set( &ctx->wide, k, width );
+    return TRUE;
+}
+
 /* Puts the program's viewport and scissor box into effect again when the
  * scale of what it draws changed since they were put (a framebuffer of its
  * own bound or the default again, another drawable, a resize); TRUE when it
- * did. Without a render resolution nothing ever changes, and nothing is put. */
+ * did. Without a render resolution or widescreen nothing ever changes, and
+ * nothing is put. */
 static BOOL update_program_rects( TEB *teb, struct opengl_context *ctx )
 {
     const struct opengl_funcs *funcs = teb->glTable;
+    BOOL widened = update_program_wide( teb, ctx );
     SIZE from, to;
     GLint rect[4];
 
     context_draw_scale( ctx, &from, &to );
-    if (from.cx == ctx->scaled_from.cx && from.cy == ctx->scaled_from.cy &&
+    if (!widened && from.cx == ctx->scaled_from.cx && from.cy == ctx->scaled_from.cy &&
         to.cx == ctx->scaled_to.cx && to.cy == ctx->scaled_to.cy)
         return FALSE;
     ctx->scaled_from = from;
@@ -1119,7 +1195,8 @@ static BOOL get_program_rect( TEB *teb, GLenum pname, GLint *rect )
     struct opengl_context *ctx;
 
     if (pname != GL_VIEWPORT && pname != GL_SCISSOR_BOX) return FALSE;
-    if (!(ctx = get_current_context( teb, NULL, NULL, NULL )) || !ctx->scaled_to.cx) return FALSE;
+    if (!(ctx = get_current_context( teb, NULL, NULL, NULL ))) return FALSE;
+    if (!ctx->scaled_to.cx && !(ctx->wide.k > 0.0f)) return FALSE;
     memcpy( rect, pname == GL_VIEWPORT ? ctx->viewport : ctx->scissor, 4 * sizeof(*rect) );
     return TRUE;
 }

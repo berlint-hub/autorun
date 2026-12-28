@@ -129,6 +129,10 @@ struct opengl_wow64_str
 
 struct opengl_drawable;
 
+#define GL_WIDE_ARITHMETIC_ONLY
+#include "../../horizon-wine/source/gl_widescreen.h"
+#undef GL_WIDE_ARITHMETIC_ONLY
+
 struct opengl_context
 {
     HGLRC                       client_context;     /* client side context pointer */
@@ -151,6 +155,7 @@ struct opengl_context
     GLuint                      scale_fbo;          /* glReadPixels' enlargement of a scaled picture */
     GLuint                      scale_rb;           /* its colour */
     SIZE                        scale_rb_size;      /* the colour's size */
+    struct gl_wide              wide;               /* its picture widened (horizon-wine/source/gl_widescreen.h) */
 };
 
 static inline struct opengl_context *opengl_context_from_handle( HGLRC client_context )
@@ -269,6 +274,8 @@ struct opengl_drawable
     SIZE                                render_size;    /* the smaller size its default framebuffer is drawn at, a
                                                            render resolution forced on the program
                                                            (horizon-wine/source/gl_render_scale.h); 0x0 none */
+    float                               wide;           /* how much wider than drawn it is shown, for a program set to
+                                                           widescreen (horizon-wine/source/gl_widescreen.h); 0 none */
 };
 
 static inline const char *debugstr_opengl_drawable( struct opengl_drawable *drawable )

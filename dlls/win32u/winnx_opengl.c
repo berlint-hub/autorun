@@ -1499,6 +1499,7 @@ static int nx_fps_lock_frame( struct opengl_drawable *base )
 extern void wine_nx_low_latency_frame( int interval, int frames ) __attribute__((weak));
 
 static void nx_screen_fit( struct opengl_drawable *base );
+static void nx_screen_wide( struct opengl_drawable *base );
 
 /* When the program's thread left the last swap of the screen, for its own
  * time for a frame (nx_frame_work); 0 none yet. 100 ns. */
@@ -1546,6 +1547,7 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
         if (clears) nx_screen_clear();
     }
     if (ret) nx_screen_fit( base );
+    if (ret) nx_screen_wide( base );
     if (ret && wine_nx_low_latency_frame)
         wine_nx_low_latency_frame( interval, nx_framegen_frame == NX_FRAME_MADE ? 2 : 1 );
     nx_swap_left = horizon_interrupt_time();
@@ -1664,6 +1666,22 @@ static void nx_screen_fit( struct opengl_drawable *base )
         nx_screen_refused = want;
         memset( &nx_easu_picture, 0, sizeof(nx_easu_picture) );
     }
+}
+
+/* After nx_screen_fit: whether the picture is over the whole screen, for a
+ * program set to widescreen. */
+extern void wine_nx_gl_set_wide( struct opengl_drawable *drawable, int shown_width, int shown_height );
+
+static void nx_screen_wide( struct opengl_drawable *base )
+{
+    BOOL whole;
+
+    if (emulate_modeset) return;    /* the program draws to win32u's framebuffer: opengl.c */
+    /* Its picture is over the whole of the screen, in the surface or its corner. */
+    whole = (nx_screen_size.cx == base->virtual_size.cx && nx_screen_size.cy == base->virtual_size.cy) ||
+            (nx_easu_picture.width == base->virtual_size.cx && nx_easu_picture.height == base->virtual_size.cy);
+    if (whole) wine_nx_gl_set_wide( base, 1280, 720 );
+    else wine_nx_gl_set_wide( base, base->virtual_size.cx, base->virtual_size.cy );
 }
 
 /* The first frame of a surface that takes the screen while the loading screen

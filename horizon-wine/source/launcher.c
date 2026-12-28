@@ -1832,7 +1832,7 @@ static void draw_home( struct launcher *l )
 enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
-    ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
+    ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
     ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
@@ -2825,6 +2825,16 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                   state_text( p->settings.mode_emulation > 0 ? 1 : p->settings.mode_emulation < 0 ? 0 : -1,
                               l->options->mode_emulation, "On", "Off", buffer, sizeof(buffer) ) );
 
+        ADD_ROW( ROW_WIDESCREEN, SECTION_GRAPHICS, "Widescreen 16:9 (OpenGL)",
+                 "For an old OpenGL game that only knows 4:3 (Anachronox, Kingpin, Quake 2): the screen is filled "
+                 "and more of the world is seen at the sides, in its right shape, with menus and texts in the "
+                 "middle. Set the game to 1280 x 960 for the sharpest picture. Where parts of the world are "
+                 "missing at the sides, add +set r_nocull 1 to a Quake 2 engine game's arguments. It stretches "
+                 "a game that draws through Direct3D, and does nothing for one already in 16:9." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.widescreen;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.widescreen ? "Enabled" : "Disabled" );
+
         ADD_ROW( ROW_GL_OLD_EXTENSIONS, SECTION_GRAPHICS, "Old OpenGL extension list",
                  "Shows an OpenGL game only the extensions a graphics card of its day had. For a game of the "
                  "Quake 2 years that crashes as it starts drawing, because today's list overruns the room it "
@@ -3564,6 +3574,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_LOCK_BOOST:
             p->settings.lock_boost = action == UI_ACTION_RESET ? 0 : !p->settings.lock_boost;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_WIDESCREEN:
+            p->settings.widescreen = action == UI_ACTION_RESET ? 0 : !p->settings.widescreen;
             save_program_settings( l, p );
             break;
 
