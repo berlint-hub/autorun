@@ -1140,6 +1140,19 @@ changes, and fails if the pinned text moves.
   jumps to 0x745f6c69, the letters "il_t"). **Old OpenGL extension list** in
   the game's settings (`gl-old-extensions=1`) shows the program the short list
   such a driver had; `[NXGL] old extension list` in the log says how many.
+- **Widescreen 16:9 (OpenGL)** in a game's settings (`widescreen=1`) is for a
+  game that only knows 4:3 (Anachronox, `gl_widescreen.h`). It goes on drawing
+  its 4:3 picture, which is stretched over the screen, and whatever it loads
+  into the projection matrix is narrowed by as much: the world has its shape and
+  4/3 as much of it is seen across, `glOrtho`'s menus are in the middle. Small
+  viewports and scissor boxes move with them, a plain rectangle from edge to edge
+  (a fade) goes on to the screen's edges, and the sides are blackened after each
+  swap. opengl32's `unix_wgl.c` does it with a function table of its own, which
+  only such a program gets; win32u tells it how much wider the picture is shown
+  (`wine_nx_gl_set_wide`, `[NXGL] widescreen` in the log). What the game itself
+  leaves out at the sides stays out (Quake II's engine: `+set r_nocull 1` for the
+  world, models can still pop up there), a finger's points are the stretched
+  picture's, and a game that gives its matrices to shaders is only stretched.
 - mesa-switch's EGL starts glthread for every context by itself (its
   `MESA_GLTHREAD`, unset, is on), with nvc0 and with Zink: an OpenGL game held
   back by its one busy thread (Doom 3: 98% of a core at 30 FPS) hands its

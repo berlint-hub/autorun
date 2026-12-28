@@ -871,6 +871,12 @@ int wine_nx_emulate_modeset = 1;
  * game whose buffer the full list overruns. */
 int wine_nx_gl_old_extensions;
 
+/* widescreen=1 in a program's settings: an OpenGL program that only knows 4:3
+ * is stretched over the screen and sees as much more at the sides
+ * (gl_widescreen.h; opengl32's unix_wgl.c, win32u's opengl.c and
+ * winnx_opengl.c). Its picture is always the stretched one. */
+int wine_nx_gl_widescreen;
+
 /* render-resolution in a program's settings: the size an OpenGL program draws
  * its window's picture at, whatever its own menu says, enlarged when shown
  * (gl_render_scale.h; win32u's opengl.c and winnx_opengl.c, opengl32's
@@ -7353,6 +7359,7 @@ int main( int argc, char **argv )
         wine_nx_lazy_file_views = 0;
         wine_nx_large_address_aware = 0;
         wine_nx_gl_old_extensions = 0;
+        wine_nx_gl_widescreen = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_batch_off = 0;
         runtime_cs_wait_slices = 1;
@@ -7376,6 +7383,7 @@ int main( int argc, char **argv )
             wine_nx_lazy_file_views = settings.lazy_file_views;
             wine_nx_large_address_aware = settings.large_address_aware;
             wine_nx_gl_old_extensions = settings.gl_old_extensions;
+            wine_nx_gl_widescreen = settings.widescreen;
             if (gl_render_resolution_parse( launcher_render_resolution_values[settings.render_resolution],
                                             &wine_nx_render_width, &wine_nx_render_height ) < 0)
                 wine_nx_render_width = wine_nx_render_height = 0;
@@ -7412,6 +7420,12 @@ int main( int argc, char **argv )
             {
                 wine_nx_picture_mode = settings.picture_mode;
                 log_line( "[INIT] the program's own picture: %s", picture_mode_text( wine_nx_picture_mode ) );
+            }
+            if (wine_nx_gl_widescreen)
+            {
+                wine_nx_picture_mode = 2;
+                log_line( "[INIT] widescreen (widescreen): a 4:3 picture is stretched over the screen, and an OpenGL "
+                          "program's world is seen wider in it, its menus in the middle" );
             }
 #ifdef WINE_NX_MESA_SWITCH
             /* mesa-switch's EGL takes Zink on NVK instead of nvc0 from this

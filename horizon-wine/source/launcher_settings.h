@@ -254,6 +254,9 @@ struct launcher_settings
     /* An OpenGL program is shown only the extensions a driver of the Quake 2
      * years had (dlls/opengl32/unix_wgl.c). */
     int gl_old_extensions;
+    /* An OpenGL program that only knows 4:3 fills the screen, its world seen
+     * wider and its menus in the middle (gl_widescreen.h). */
+    int widescreen;
     /* gl-thread=1, which only nxvk, a runtime that is gone, acted on:
      * mesa-switch's EGL runs every context on Mesa's glthread. Kept so a
      * program's file keeps its line. */
@@ -681,6 +684,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->lazy_file_views = launcher_setting_state( kv, "lazy-file-views" ) == 1;
     settings->large_address_aware = launcher_setting_state( kv, "large-address-aware" ) == 1;
     settings->gl_old_extensions = launcher_setting_state( kv, "gl-old-extensions" ) == 1;
+    settings->widescreen = launcher_setting_state( kv, "widescreen" ) == 1;
     settings->gl_thread = launcher_setting_state( kv, "gl-thread" ) == 1;
     settings->video_memory_mb = launcher_memory_setting( kv, "video-memory", launcher_video_memory_values,
                                                          LAUNCHER_VIDEO_MEMORY_COUNT );
@@ -902,6 +906,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "lazy-file-views", settings->lazy_file_views ? "1" : NULL ) &&
            launcher_kv_set( kv, "large-address-aware", settings->large_address_aware ? "1" : NULL ) &&
            launcher_kv_set( kv, "gl-old-extensions", settings->gl_old_extensions ? "1" : NULL ) &&
+           launcher_kv_set( kv, "widescreen", settings->widescreen ? "1" : NULL ) &&
            launcher_kv_set( kv, "gl-thread", settings->gl_thread ? "1" : NULL ) &&
            launcher_kv_set( kv, "video-memory", settings->video_memory_mb ? video_memory : NULL ) &&
            launcher_kv_set( kv, "memory", settings->memory_mb ? memory : NULL ) &&

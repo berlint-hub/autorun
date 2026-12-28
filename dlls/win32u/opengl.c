@@ -670,6 +670,30 @@ void wine_nx_gl_set_render_size( struct opengl_drawable *drawable, SIZE render, 
 }
 #endif
 
+#ifdef __SWITCH__
+/* horizon-wine/source/runtime.c: widescreen=1 in the program's settings. */
+extern int wine_nx_gl_widescreen __attribute__((weak));
+
+/* A window's drawable is shown over that much of the screen: how much wider
+ * than drawn, for opengl32 to widen what the program sees by from its next
+ * frame on (gl_widescreen.h). */
+void wine_nx_gl_set_wide( struct opengl_drawable *drawable, int shown_width, int shown_height )
+{
+    float wide = 0.0f;
+    char line[200];
+
+    if (&wine_nx_gl_widescreen && wine_nx_gl_widescreen)
+        wide = gl_wide_factor( drawable->virtual_size.cx, drawable->virtual_size.cy, shown_width, shown_height );
+    if (wide == drawable->wide) return;
+    drawable->wide = wide;
+    if (!&wine_nx_runtime_trace) return;
+    snprintf( line, sizeof(line), "[NXGL] widescreen (widescreen): the program's %dx%d over %dx%d of the screen, its world "
+              "seen %.2f times as wide", (int)drawable->virtual_size.cx, (int)drawable->virtual_size.cy, shown_width,
+              shown_height, wide > 0.0f ? wide : 1.0f );
+    wine_nx_runtime_trace( line );
+}
+#endif
+
 static struct framebuffer_surface *framebuffer_from_opengl_drawable( struct opengl_drawable *base )
 {
     return CONTAINING_RECORD( base, struct framebuffer_surface, base );
@@ -1006,6 +1030,7 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
         origin.y = screen_height - screen_rect.bottom;
         screen.cx = screen_width;
         screen.cy = screen_height;
+        wine_nx_gl_set_wide( drawable, dst.cx, dst.cy );
         /* FSR's upscaling draws it over that part of the screen when the
          * surface is swapped (winnx_opengl.c), straight from the framebuffer. */
         if (wine_nx_gl_easu_takes( target, screen, drawable->read_fbo, src, origin, dst )) return;

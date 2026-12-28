@@ -254,7 +254,7 @@ jobs:
         # run over Mesa's llvmpipe in a compatibility context, as old games make,
         # and from it in a core one that shares its objects, as win32u's does.
         run: |
-          sudo apt-get install -y --no-install-recommends libegl-dev libgl1-mesa-dri libegl-mesa0
+          sudo apt-get install -y --no-install-recommends libegl-dev libgl-dev libgl1-mesa-dri libegl-mesa0
           cd horizon-wine
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_postfx.c -lEGL -lm -o "$RUNNER_TEMP/gl_postfx"
           "$RUNNER_TEMP/gl_postfx"
@@ -371,7 +371,7 @@ jobs:
                        check_shader_affinity check_futex_exit check_orchestrator_setting check_server_pool \
                        check_horizon_suspend check_core_affinity check_sampled_turns check_profiler_blocks check_yield_backoff \
                        check_fps_counter \
-                       check_fpslocker check_wine_mono check_gl_postfx check_gl_framegen check_screen_fit \
+                       check_fpslocker check_wine_mono check_gl_postfx check_gl_widescreen check_gl_framegen check_screen_fit \
                        check_picture_place check_movie_screen check_own_size_windows check_text_edit check_texture_filtering \
                        check_low_latency check_refresh_auto check_heap_reservation check_gamma_ramp; do
             python3 tests/$check.py > "$RUNNER_TEMP/$check.log" 2>&1 || {
