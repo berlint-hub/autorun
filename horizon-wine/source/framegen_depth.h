@@ -28,6 +28,10 @@ void wine_nx_framegen_depth_configure( int on );
 extern int wine_nx_framegen_depth_adjusts[WINE_NX_DEPTH_ADJUSTS];
 void wine_nx_framegen_depth_adjust( int what, int value );
 
+/* Whether the distance is to be shown (WINE_NX_DEPTH_VIEW) and no frame
+ * generation is there to do it: ambient occlusion does, with the same buffer. */
+int wine_nx_framegen_depth_view_left( void );
+
 /* What the program is to call instead of the driver's function of that name;
  * NULL for those that are nothing to do with it. All devices are the one
  * driver's: driver is the same for all of them. The device's functions that

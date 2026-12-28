@@ -1797,13 +1797,19 @@ static void test_blur( void )
     blurred( fg, &p, "fast", &how, WINE_NX_FRAMEGEN_BLUR_MEDIUM, 6.0 );
     stats = stats_of( fg );
     expect( !stats.made, "%u made at the screen's rate", stats.made );
+    /* nor without frame generation */
     wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    expect( wine_nx_framegen_wanted(), "motion blur alone is reason enough" );
+    blurred( fg, &p, "alone", &how, WINE_NX_FRAMEGEN_BLUR_MEDIUM, 6.0 );
+    stats = stats_of( fg );
+    expect( !stats.made, "%u made without frame generation", stats.made );
+    wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_OFF );
+    expect( !wine_nx_framegen_wanted(), "with neither there is none" );
     CHECK( program_run( &p, fg, &how, 8 ) );
     show_report();
     CHECK( program_run( &p, fg, &how, 8 ) );
     stats = stats_of( fg );
-    expect( !stats.pictures_blurred && !stats.works, "nothing is searched or blurred without frame generation" );
-    wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_OFF );
+    expect( !stats.pictures_blurred && !stats.works, "nothing is searched or blurred with both off" );
     hud = -1;
     wine_nx_framegen_destroy( fg );
     program_close( &p );

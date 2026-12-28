@@ -59,7 +59,7 @@ static int nx_gl_picture;
 
 static BOOL nx_gl_framegen_wanted(void)
 {
-    return __atomic_load_n( &wine_nx_framegen, __ATOMIC_RELAXED ) && __atomic_load_n( &nx_gl_screen, __ATOMIC_ACQUIRE ) &&
+    return wine_nx_framegen_wanted() && __atomic_load_n( &nx_gl_screen, __ATOMIC_ACQUIRE ) &&
            __atomic_load_n( &nx_gl_possible, __ATOMIC_ACQUIRE ) && !wine_nx_framegen_stopped();
 }
 

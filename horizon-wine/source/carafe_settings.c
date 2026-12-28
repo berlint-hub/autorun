@@ -1940,12 +1940,16 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
         note("[CARAFE] settings menu: scanlines %s%s while the game runs", strength ? strengths[strength] : "off",
              coarse && strength ? ", coarse," : "");
     } else if (strcasecmp(setting->key, "motion-blur") == 0) {
-        /* The next picture of the screen follows it, with frame generation on. */
+        /* The next picture of the screen follows it. Without frame generation too, but
+         * a Vulkan or Direct3D program must have begun with one of the two on. */
         int strength = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2 : 0;
+        bool later = strength && &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
+            && !(wine_nx_framegen_active != NULL && wine_nx_framegen_active());
         if (wine_nx_framegen_blur_configure != NULL) {
             wine_nx_framegen_blur_configure(strength);
         }
-        note("[CARAFE] settings menu: motion blur %s while the game runs", strength ? val : "off");
+        note("[CARAFE] settings menu: motion blur %s while the game runs%s", strength ? val : "off",
+             later ? ", for this one from its next start" : "");
     } else if (strcasecmp(setting->key, "framegen-depth") == 0) {
         /* The game's next frame follows it, if its buffers have been watched from its start. */
         int on = strcmp(val, "1") == 0;

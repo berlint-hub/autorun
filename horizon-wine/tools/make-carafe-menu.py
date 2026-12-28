@@ -521,9 +521,9 @@ def build_menu(horizon_wine: Path) -> str:
     emit_setting(
         lines, "motion-blur", "program", "motion-blur", "now", 0, "-", "-",
         "Motion blur",
-        "With Frame generation on: blurs what moves along its motion, as a camera does, and so hides uneven steps. "
-        "What stays where it is on the screen stays sharp: text, the speedometer, your car or weapon. Takes effect "
-        "immediately.",
+        "Blurs what moves along its motion, as a camera does, with Frame generation or without. What stays where it is "
+        "on the screen stays sharp: text, your car or weapon. Takes effect immediately; a Vulkan or Direct3D game that "
+        "started with both off has it from its next start.",
         [("-", "Off"), ("light", "Light"), ("medium", "Medium")],
         unset="off",
     )
@@ -531,7 +531,8 @@ def build_menu(horizon_wine: Path) -> str:
         lines, "ambient-occlusion", "program", "ambient-occlusion", "now", 0, "-", "-",
         "Ambient occlusion",
         "Soft shadows in corners and where things meet, which older games do not draw themselves. Medium has finer ones "
-        "and costs the GPU a little more; leave it off where the GPU is busy already. Takes effect immediately in a game "
+        "and costs the GPU a little more. Finds the depth buffer itself, with nothing else turned on; most OpenGL games "
+        "need no Depth buffer setting below, and they change nothing there. Takes effect immediately in a game "
         "that was started with it on, else from its next start.",
         [("-", "Off"), ("low", "Low"), ("medium", "Medium")],
         unset="off",
@@ -540,7 +541,8 @@ def build_menu(horizon_wine: Path) -> str:
         lines, "ambient-occlusion-view", "program", "ambient-occlusion-view", "now", 0, "on:ambient-occlusion=1,2", "-",
         "Ambient occlusion: show it",
         "For setting it up, instead of the picture. Shadows alone: white where there are none. Distance: near is black "
-        "and far is white; if that is not the picture's, the Depth buffer settings below are for it. A picture that stays "
+        "and far is white; if that is not the picture's in a Vulkan or Direct3D game, the Depth buffer settings below are "
+        "for it. A picture that stays "
         "as it is has no depth buffer to go by.",
         [("-", "Off"), ("shade", "Shadows alone"), ("distance", "Distance")],
     )
@@ -557,17 +559,19 @@ def build_menu(horizon_wine: Path) -> str:
     # Ambient occlusion goes by the same buffer.
     DEPTH_USED = "on:framegen-depth=1|ambient-occlusion=1,2"
     emit_setting(
-        lines, "framegen-depth-view", "program", "framegen-depth-view", "now", 0, "on:framegen-depth=1", "-",
+        lines, "framegen-depth-view", "program", "framegen-depth-view", "now", 0, DEPTH_USED, "-",
         "Depth buffer: show it",
         "For setting it up, instead of the picture. Depth: near is black and far is white, dark blue without a depth "
         "buffer. Where it is used: green follows the depth, red does not. A line at the bottom says which buffer it is. "
-        "Needs Frame generation. Takes effect immediately, as all of these do.",
+        "Needs Frame generation, Motion blur or Ambient occlusion; the last shows the depth alone. Takes effect immediately, "
+        "as all of these do.",
         [("-", "Off"), ("depth", "Depth"), ("use", "Where it is used")],
     )
     emit_setting(
         lines, "framegen-depth-buffer", "program", "framegen-depth-buffer", "now", 0, DEPTH_USED, "-",
         "Depth buffer: which one",
-        "Automatic takes the one most of the frame is drawn with. If the picture flickers or shows the wrong depth, "
+        "For Vulkan, Direct3D and OpenGL through Zink; ambient occlusion in OpenGL takes the window's own. Automatic takes "
+        "the one most of the frame is drawn with. If the picture flickers or shows the wrong depth, "
         "try the others: the line at the bottom of Depth buffer: show it says how many there are.",
         [("-", "Automatic")] + [(str(number), str(number)) for number in range(1, 9)],
     )

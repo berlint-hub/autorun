@@ -531,7 +531,8 @@ static void nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present
 {
     struct vulkan_device *device = queue->device;
     const int mode = nx_ao_on() ? __atomic_load_n( &wine_nx_ambient_occlusion, __ATOMIC_RELAXED ) : GL_AO_OFF;
-    const int show = &wine_nx_ambient_occlusion_view ? __atomic_load_n( &wine_nx_ambient_occlusion_view, __ATOMIC_RELAXED ) : 0;
+    const int asked = &wine_nx_ambient_occlusion_view ? __atomic_load_n( &wine_nx_ambient_occlusion_view, __ATOMIC_RELAXED ) : 0;
+    const int show = !asked && wine_nx_framegen_depth_view_left() ? GL_AO_DISTANCE : asked;
     const uint32_t index = present_info->pImageIndices[0];
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
     struct wine_nx_framegen_depth depth;

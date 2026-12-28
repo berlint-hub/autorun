@@ -2036,11 +2036,11 @@ static void test_scanlines( void )
         program_close( &p, 0 );
     }
     /* moving, over pictures frame generation made: the lines stay where they are;
-     * with motion blur too, which writes the screen's image itself */
-    for (k = 0; k < 2; k++)
+     * with motion blur too, which writes the screen's image itself, and with that alone */
+    for (k = 0; k < 3; k++)
     {
         wine_nx_framegen_blur_configure( k ? WINE_NX_FRAMEGEN_BLUR_MEDIUM : 0 );
-        wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+        wine_nx_framegen_configure( k == 2 ? WINE_NX_FRAMEGEN_OFF : WINE_NX_FRAMEGEN_LOCKED );
         wine_nx_scanlines_configure( 3, 0 );
         lsfg_on = lsfg_takes = nx_upscaling_mode = 0;
         program_open( &p, SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
@@ -2059,7 +2059,8 @@ static void test_scanlines( void )
             most += fabs( sum[0] / sum[1] - 0.38 / 1.16 ) < 0.03;
             checked++;
         }
-        expect( checked > 12 && most == checked, "in motion %u of %u pictures have them", most, checked );
+        expect( checked > (k == 2 ? 7 : 12) && most == checked, "in motion %u of %u pictures have them", most, checked );
+        expect( wine_nx_framegen_active(), "%s", k == 2 ? "motion blur alone has the frames" : "frame generation has the frames" );
         program_close( &p, 0 );
     }
     wine_nx_framegen_blur_configure( 0 );
@@ -2318,11 +2319,14 @@ static void test_occlusion( void )
         wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_FLIP, cases[c].flipped ? 2 : 0 );
         wine_nx_vk_aa_configure( cases[c].aa, 0.07f, 0, 0, 12 );
         wine_nx_ambient_occlusion = cases[c].mode;
-        wine_nx_ambient_occlusion_view = cases[c].show;
+        /* the distance through the depth buffer's own view, which is for this one without frame generation */
+        wine_nx_ambient_occlusion_view = cases[c].show == 2 ? 0 : cases[c].show;
+        wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_VIEW, cases[c].show == 2 );
         smooth_shown( width, height, cases[c].format, picture, c & 1, shown, &steady );
         expect( steady <= 1, "%s: %u of 255 between its frames", cases[c].what, steady );
         expect( logged( "ambient occlusion (" ), "%s: and it is said", cases[c].what );
         wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = 0;
+        wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_VIEW, 0 );
         drawn_depth = NULL;
 
         memcpy( darker, picture, 4 * pixels );
@@ -3277,7 +3281,9 @@ static void test_zink( void )
     made = z.made;
     for (i = 0; i < 3; i++)
     {
-        wine_nx_framegen_configure( i & 1 ? WINE_NX_FRAMEGEN_ADAPTIVE : WINE_NX_FRAMEGEN_OFF );
+        /* motion blur alone is as good a reason */
+        wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+        wine_nx_framegen_blur_configure( i & 1 ? WINE_NX_FRAMEGEN_BLUR_LIGHT : 0 );
         zink_frame( &z, 6.0 );
         zink_frame( &z, 6.0 );
         expect( z.made == made + 1 + i && wine_nx_gl_present_state() == (i & 1 ? 2 : 0) &&
@@ -3285,6 +3291,7 @@ static void test_zink( void )
         for (white = 0; white < 5; white++) zink_frame( &z, 6.0 );
     }
     expect( !driver.refused_creates && !logged( "could not" ), "none of them is refused" );
+    wine_nx_framegen_blur_configure( 0 );
     /* the screen is given back with it on */
     wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
     for (i = 0; i < 5; i++) zink_frame( &z, 6.0 );
@@ -3667,12 +3674,16 @@ static void test_nvc0( void )
     for (i = 0; i < 4; i++)
     {
         opened = gl.opened;
-        wine_nx_framegen_configure( i & 1 ? WINE_NX_FRAMEGEN_ADAPTIVE : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_framegen_configure( (i & 3) == 1 ? WINE_NX_FRAMEGEN_ADAPTIVE : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_framegen_blur_configure( (i & 3) == 3 ? WINE_NX_FRAMEGEN_BLUR_LIGHT : 0 );
         nvc0_frame( &gl, 6.0 );
         expect( gl.opened == opened + (i & 1) && !gl.presenter == !(i & 1) && wine_nx_gl_present_state() == (i & 1 ? 2 : 0) &&
                 !screen.windows[0].owner == !(i & 1), "switched %s", i & 1 ? "on" : "off" );
         for (white = 0; white < 5; white++) nvc0_frame( &gl, 6.0 );
     }
+
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_ADAPTIVE );
+    wine_nx_framegen_blur_configure( 0 );
 
     /* what goes wrong: a frame, then the ways of three surfaces */
     __atomic_store_n( &driver.fail_submits, 5, __ATOMIC_RELAXED );
