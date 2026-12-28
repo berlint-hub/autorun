@@ -125,7 +125,7 @@ enum { HORIZON_SERVER_OBJECT_FILE = 1, HORIZON_SERVER_OBJECT_MAPPING, HORIZON_SE
 ''' + struct(horizon, 'horizon_server_request_header') + struct(horizon, 'horizon_server_reply_header') + \
     struct(horizon, 'horizon_get_handle_fd_request') + struct(horizon, 'horizon_get_handle_fd_reply') + \
     struct(horizon, 'horizon_set_fd_name_info_request') + struct(horizon, 'horizon_set_fd_eof_info_request') + r'''
-struct horizon_server_object { int type, file_fd, file_is_dir, file_is_null, file_moving; unsigned int refs, file_access, file_options; char *file_name; };
+struct horizon_server_object { int type, file_fd, file_is_dir, file_is_null, file_moving, file_delete; unsigned int refs, file_access, file_options; char *file_name; };
 struct horizon_server_handle_entry { unsigned int handle, owner_pid; struct horizon_server_object *object;
                                      struct horizon_server_handle_entry *next; };
 static struct horizon_server_handle_entry *horizon_server_handles;
@@ -141,7 +141,6 @@ static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t horizon_server_files_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* No handle is closed in the middle of a request here (check_directory_listing.py). */
 static void horizon_server_unlist_file_locked( struct horizon_server_object *object ) { (void)object; assert( 0 ); }
-static unsigned int horizon_server_end_file( struct horizon_server_object *object ) { (void)object; assert( 0 ); }
 static void horizon_server_free_object( struct horizon_server_object *object ) { (void)object; assert( 0 ); }
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
 {
@@ -174,7 +173,13 @@ static int horizon_server_write_status( int fd, unsigned int status )
 static unsigned int card_result;
 static unsigned int fsdevGetLastResult( void ) { return card_result; }
 #define HORIZON_STATUS_ACCESS_DENIED 0xc0000022u
+struct horizon_memfile;
+static struct horizon_memfile *horizon_memfile_from_fd( int fd ) { (void)fd; return NULL; }
 @CLOSING@
+static unsigned int horizon_server_end_file( struct horizon_server_object *object, struct horizon_closing_file *closing )
+{
+    (void)object; (void)closing; assert( 0 );
+}
 static unsigned int horizon_server_errno_status( int error ) { return 0xc0000000u | error; }
 
 /* The queue to the client: one descriptor in flight at a time. */
@@ -231,16 +236,19 @@ static int wine_server_receive_fd( obj_handle_t *handle )
 card = r'''
 static const char *refuse, *open_elsewhere;
 static int fat, refuse_close = -1;
+static int refusals, refuse_opens;   /* how many times the card finds the file open, or every time */
 static int locked( const char *path )
 {
     card_result = 0;
     if (!open_elsewhere || strcmp( path, open_elsewhere )) return 0;
+    if (refusals && !--refusals) open_elsewhere = NULL;
     card_result = 0xe02;
     errno = EIO;
     return 1;
 }
 static unsigned int card_requests;
 static void (*rename_at_card)( void );   /* what another thread does meanwhile, once */
+static void (*close_meanwhile)( void );
 static void card_request( void )
 {
     card_requests++;
@@ -250,14 +258,25 @@ static void card_request( void )
 }
 static int card_close( int fd )
 {
+    void (*now)( void ) = close_meanwhile;
     int ret;
 
     card_request();
+    close_meanwhile = NULL;
+    if (now) now();
     ret = close( fd );
     if (fd == refuse_close) return errno = ENOSPC, -1;
     return ret;
 }
-static int card_open( const char *path, int flags ) { card_request(); return open( path, flags ); }
+static int card_open( const char *path, int flags )
+{
+    card_request();
+    if (!refuse_opens) return open( path, flags );
+    refuse_opens--;
+    card_result = 0xe02;
+    errno = EIO;
+    return -1;
+}
 static int card_stat( const char *path, struct stat *st ) { card_request(); return locked( path ) ? -1 : stat( path, st ); }
 static int card_unlink( const char *path ) { card_request(); return locked( path ) ? -1 : unlink( path ); }
 static int card_ftruncate( int fd, off_t size ) { card_request(); return ftruncate( fd, size ); }
@@ -268,6 +287,8 @@ static int fat_rename( const char *from, const char *to )
     card_request();
     rename_at_card = NULL;
     if (now) now();
+    /* Who finds no file by the name knows that one is about to be there. */
+    if (fat || strstr( to, ".old-" ) || strstr( from, ".old-" )) assert( horizon_server_replacements & 1 );
     if (locked( from ) || locked( to )) return -1;
     if (fat && refuse && !strcmp( from, refuse )) return errno = EACCES, -1;
     if (fat && !access( to, F_OK )) return errno = EEXIST, -1;
@@ -347,6 +368,32 @@ static void start_reader( void )
     usleep( 30000 );
     assert( !__atomic_load_n( &reader_calls, __ATOMIC_SEQ_CST ) );
 }
+/* A thread that was refused the file while another one renames it. */
+static int asked_again;
+static void *ask_meanwhile( void *arg )
+{
+    unsigned int asked = 0;
+
+    assert( horizon_server_ask_again( arg, NULL, 1, NULL, &asked ) == 1 && asked == 1 );
+    assert( !renamed->file_moving && renamed->file_fd != -1 );
+    __atomic_store_n( &asked_again, 1, __ATOMIC_SEQ_CST );
+    return NULL;
+}
+static unsigned int waiters( void )
+{
+    unsigned int waiting;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    waiting = horizon_server_closing_waiters;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return waiting;
+}
+static void start_asker( void )
+{
+    assert( !pthread_create( &reader, NULL, ask_meanwhile, renamed->file_name ) );
+    while (!waiters()) usleep( 1000 );
+    assert( !__atomic_load_n( &asked_again, __ATOMIC_SEQ_CST ) );
+}
 /* Another thread closes the last handle of a file, which takes the card a while:
  * until somebody waits for it. */
 static struct horizon_closing_file last_handle;
@@ -354,27 +401,33 @@ static void close_begins( const char *path )
 {
     open_elsewhere = path;
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    horizon_server_closing_file_locked( &last_handle, path );
+    horizon_server_closing_file_locked( &last_handle, path, 0 );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 }
 static void *close_ends( void *arg )
 {
-    unsigned int waiting;
-
     (void)arg;
-    do
-    {
-        usleep( 1000 );
-        pthread_mutex_lock( &horizon_server_objects_mutex );
-        waiting = horizon_server_closing_waiters;
-        pthread_mutex_unlock( &horizon_server_objects_mutex );
-    } while (!waiting);
+    while (!waiters()) usleep( 1000 );
     open_elsewhere = NULL;
     pthread_mutex_lock( &horizon_server_objects_mutex );
     horizon_server_closed_file_locked( &last_handle );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return NULL;
 }
+/* Or it has closed the file and deletes it, by the name the rename gives to another. */
+static void *deletes( void *path )
+{
+    while (!waiters()) usleep( 1000 );
+    assert( !card_requests && !strcmp( read_text( path ), "old save" ) && !unlink( path ) );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_closed_file_locked( &last_handle );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return NULL;
+}
+/* Somebody looks at the old file as soon as it has its other name. */
+static const char *stepped_aside;
+static void look_at_old( void ) { open_elsewhere = stepped_aside; }
+static void when_aside( void ) { rename_at_card = look_at_old; }
 static ino_t inode( int fd ) { struct stat st; assert( !fstat( fd, &st ) ); return st.st_ino; }
 
 int main( void )
@@ -391,6 +444,7 @@ int main( void )
     int fd, needs_close, sockets[2], high, old_fd, calls;
     struct stat st;
 
+    alarm( 50 );  /* threads that wait for each other */
     assert( mkdtemp( dir ) );
     snprintf( a, sizeof(a), "%s/a.txt", dir );
     snprintf( b, sizeof(b), "%s/b.txt", dir );
@@ -558,20 +612,62 @@ int main( void )
         assert( !written_status && !strcmp( file.file_name, to ) && access( from, F_OK ) && !access( to, F_OK ) );
         assert( file.refs == 3 && file.file_fd != -1 && !file.file_moving && count_files( dir ) == 2 );
     }
-    /* Open somewhere the server knows nothing of: refused, and asked once. */
+    /* Another thread is deleting the file whose name this one is to have, as
+     * it closed it. The deletion comes first: afterwards it would take this one. */
     write_text( a, "old save" );
     strcpy( rename_message.target, a );
+    card_requests = 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_closing_file_locked( &last_handle, a, 1 );
+    last_handle.closed = 1;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    assert( !pthread_create( &reader, NULL, deletes, a ) );
+    assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
+                                                     (const unsigned char *)rename_message.target, strlen( a ) ) );
+    assert( !pthread_join( reader, NULL ) && !horizon_server_closing_files && !horizon_server_closing_waiters );
+    assert( !written_status && !strcmp( file.file_name, a ) && access( b, F_OK ) && !access( a, F_OK ) );
+    /* Open for a moment that nobody tells the end of: the file itself, the one
+     * it replaces, and then the file again under its new name. */
+    write_text( b, "old save" );
+    for (calls = 0; calls < 3; calls++)
+    {
+        const char *from = calls & 1 ? b : a, *to = calls & 1 ? a : b;
+
+        assert( lseek( file.file_fd, 4, SEEK_SET ) == 4 );
+        open_elsewhere = calls == 2 ? NULL : calls ? to : from;
+        refusals = calls == 2 ? 0 : 5;
+        refuse_opens = calls == 2 ? 5 : 0;
+        if (calls) write_text( to, "old save" );
+        strcpy( rename_message.target, to );
+        assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
+                                                         (const unsigned char *)rename_message.target, strlen( to ) ) );
+        assert( !written_status && !open_elsewhere && !refusals && !refuse_opens );
+        assert( !strcmp( file.file_name, to ) && access( from, F_OK ) && count_files( dir ) == 2 );
+        assert( file.file_fd != -1 && lseek( file.file_fd, 0, SEEK_CUR ) == 4 );
+    }
+    /* Who is refused the file while it is renamed waits for the end of that,
+     * whatever has become of it, and asks again. */
+    write_text( a, "old save" );
+    strcpy( rename_message.target, a );
+    refuse_close = file.file_fd;
+    close_meanwhile = start_asker;
+    assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
+                                                     (const unsigned char *)rename_message.target, strlen( a ) ) );
+    refuse_close = -1;
+    assert( !pthread_join( reader, NULL ) && asked_again && !horizon_server_closing_waiters );
+    assert( written_status == horizon_server_errno_status( ENOSPC ) && !strcmp( file.file_name, b ) );
+    /* Open for good somewhere the server knows nothing of: refused, and not asked for ever. */
     open_elsewhere = a;
     card_requests = 0;
     assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
                                                      (const unsigned char *)rename_message.target, strlen( a ) ) );
-    assert( written_status == HORIZON_STATUS_ACCESS_DENIED && card_requests == 1 && !strcmp( read_text( a ), "old save" ) );
+    assert( written_status == HORIZON_STATUS_ACCESS_DENIED && card_requests == 11 && !strcmp( read_text( a ), "old save" ) );
     open_elsewhere = b;
     card_requests = 0;
     assert( !horizon_server_handle_set_fd_name_info( &connection, (const unsigned char *)&rename_message.request,
                                                      (const unsigned char *)rename_message.target, strlen( a ) ) );
     /* The old one is back in its place: stat, close, a free name, aside, over, back, open. */
-    assert( written_status == HORIZON_STATUS_SHARING_VIOLATION && card_requests == 7 );
+    assert( written_status == HORIZON_STATUS_SHARING_VIOLATION && card_requests == 11 * 7 );
     assert( !strcmp( read_text( a ), "old save" ) && !strcmp( file.file_name, b ) && count_files( dir ) == 3 );
     open_elsewhere = NULL;
     unlink( a );
@@ -598,8 +694,35 @@ int main( void )
     write_text( ro, "last save" );
     write_text( b, "new save" );
     fat = 1;
-    assert( !horizon_server_rename_over( b, ro ) && !strcmp( read_text( ro ), "new save" ) );
+    calls = horizon_server_replacements;
+    assert( !(calls & 1) && !horizon_server_rename_over( b, ro ) && !strcmp( read_text( ro ), "new save" ) );
     assert( access( b, F_OK ) && count_files( dir ) == 1 );
+    /* Who found no file since then looks once more, and who does so now does not. */
+    assert( horizon_server_replaced_since( calls ) && horizon_server_replaced_since( calls + 1 ) );
+    assert( !horizon_server_replaced_since( calls + 2 ) );
+    /* A listing of the folder asks for the old one's size: it goes all the same... */
+    write_text( b, "new save" );
+    snprintf( aside, sizeof(aside), "%s.old-00", ro );
+    stepped_aside = aside;
+    refusals = 5;
+    rename_at_card = when_aside;
+    assert( !horizon_server_rename_over( b, ro ) && !refusals && !open_elsewhere && count_files( dir ) == 1 );
+    /* ...and so it comes back, when the new one cannot take its place. */
+    write_text( b, "newer save" );
+    refuse = b;
+    refusals = 6;
+    rename_at_card = when_aside;
+    assert( horizon_server_rename_over( b, ro ) == horizon_server_errno_status( EACCES ) && !refusals && !open_elsewhere );
+    assert( !strcmp( read_text( ro ), "new save" ) && !strcmp( read_text( b ), "newer save" ) && count_files( dir ) == 2 );
+    refuse = NULL;
+    assert( !(horizon_server_replacements & 1) );
+    /* A name that is taken by a file somebody has open is not free. */
+    write_text( aside, "older save" );
+    open_elsewhere = aside;
+    assert( !horizon_server_rename_over( b, ro ) && !strcmp( read_text( ro ), "newer save" ) );
+    open_elsewhere = NULL;
+    assert( !strcmp( read_text( aside ), "older save" ) && count_files( dir ) == 2 && !(unlink)( aside ) );
+    write_text( ro, "new save" );
     write_text( b, "newer save" );
     refuse = b;
     assert( horizon_server_rename_over( b, ro ) == horizon_server_errno_status( EACCES ) );
@@ -633,7 +756,7 @@ int main( void )
     free( readonly.file_name );
     puts( "Lent file descriptors: one server call per handle, never closed by the client, "
           "forgotten on rename for every handle; mapping and socket copies as before; "
-          "a file is replaced only by one that is in place and whole, once nobody is closing either; "
+          "a file is replaced only by one that is in place and whole, once nobody is closing, deleting or looking at either; "
           "the card asked without the lock of all objects" );
     return 0;
 }
@@ -642,7 +765,7 @@ int main( void )
 with tempfile.TemporaryDirectory(prefix='wine-nx-lent-fds-') as tmp:
     c, exe = Path(tmp) / 'test.c', Path(tmp) / 'test'
     closing = horizon[horizon.index('struct horizon_closing_file\n{'):
-                      horizon.index('static unsigned int horizon_server_close_object_handle(')]
+                      horizon.index('/* What the card has to do for a file or a mapping nothing refers to any more:')]
     c.write_text(fixture.replace('@CLOSING@', closing) + cache + '\n' + function(server, 'int server_get_unix_fd(') + '\n' +
                  function(horizon, 'static void horizon_fd_queue_push_dup(') + '\n' +
                  function(horizon, 'void horizon_server_queue_fd(') + '\n' +

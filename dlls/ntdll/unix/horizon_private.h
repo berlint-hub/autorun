@@ -98,7 +98,7 @@ extern void wine_nx_start_user_shared_data_clock(void);
 extern void horizon_mark_std_stream( HANDLE handle, int stream );
 extern void horizon_echo_std_write( HANDLE handle, const void *data, size_t size );
 struct stat;
-extern int horizon_stat_open_file( const char *path, struct stat *st );
+extern int horizon_stat_file( const char *path, struct stat *st );
 
 /* Live resources that each Wine thread owns; updated atomically. */
 struct horizon_lifecycle_counters

@@ -1858,9 +1858,10 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     int attr_len, ret;
 
     *attr = 0;
-    ret = lstat( path, st );
 #ifdef __SWITCH__
-    if (ret == -1 && errno == EIO) ret = horizon_stat_open_file( path, st );
+    ret = horizon_stat_file( path, st );
+#else
+    ret = lstat( path, st );
 #endif
     if (ret == -1) return ret;
     if (reparse_tag) *reparse_tag = 0;

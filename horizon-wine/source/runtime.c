@@ -2343,7 +2343,7 @@ void wine_nx_runtime_dump_std_streams(void)
         rc = stat( stream->path, &st );
         log_line( "[STDIO] %s bytes=%llu lines=%u; stat while open: rc=%d errno=%d fs=0x%x; open-file stat=%d",
                   stream->tag, stream->lines.bytes, stream->lines.lines, rc, errno,
-                  rc ? (unsigned int)fsdevGetLastResult() : 0, horizon_stat_open_file( stream->path, &st ) );
+                  rc ? (unsigned int)fsdevGetLastResult() : 0, horizon_stat_file( stream->path, &st ) );
     }
     pthread_mutex_unlock( &std_stream_mutex );
 }

@@ -21,7 +21,8 @@ source = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 card = ('open', 'close', 'opendir', 'readdir', 'closedir', 'stat', 'fstat', 'lstat', 'statvfs', 'ftruncate', 'truncate',
         'rename', 'unlink', 'rmdir', 'mkdir', 'read', 'write', 'pread', 'pwrite', 'lseek', 'fsync', 'fopen', 'fclose',
         'fread', 'fwrite', 'fflush', 'horizon_server_end_file', 'horizon_server_rename_file', 'horizon_server_rename_over',
-        'horizon_server_dir_is_empty', 'horizon_open_file_copy', 'horizon_stat_open_file', 'horizon_server_read_exact_at',
+        'horizon_server_dir_is_empty', 'horizon_open_file_copy', 'horizon_stat_file', 'horizon_server_stat_file',
+        'horizon_server_ask_again', 'horizon_server_read_exact_at',
         'horizon_server_read_pe_image_info', 'horizon_server_file_section_size', 'horizon_server_grow_file',
         'horizon_dir_entry_is_resource_fork', 'horizon_server_use_file', 'horizon_server_done_with_file')
 # Known, and no program waits for them while it plays.
@@ -52,19 +53,24 @@ for match in re.finditer(r'^(?:static |int |void |unsigned |const |struct )[^;{}
     body = re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', body)
     callers_lock = name.endswith('_locked') or name == 'horizon_server_free_object'
     held = callers_lock
+    block = -1  # how far in the lock was taken
     checked += 1
     lines = body.split('\n')
     for number, text in enumerate(lines):
+        indent = len(text) - len(text.lstrip())
         if take.search(text):
+            if not held: block = indent
             held = True
             taken += 1
         if held:
             for c in call.finditer(text):
                 if c.group(1) in allowed.get(name, ()): used[name].add(c.group(1))
                 else: found.append(f'horizon.c:{line + number}: {name} calls {c.group(1)}: {text.strip()[:100]}')
-        # An early way out (unlock; return) does not end what comes after it.
-        if release in text and not any(re.match(r'\s*(return|goto|continue|break)\b', later) for later in
-                                       [t for t in lines[number + 1:number + 5] if t.strip()][:2]):
+        # An early way out (unlock; return) of a block further in does not end
+        # what comes after it.
+        if release in text and (indent <= block or
+                                not any(re.match(r'\s*(return|goto|continue|break)\b', later) for later in
+                                        [t for t in lines[number + 1:number + 5] if t.strip()][:2])):
             held = False
     if name not in helpers and not callers_lock and take.search(body) and release not in body:
         found.append(f'horizon.c:{line}: {name} does not release the lock')

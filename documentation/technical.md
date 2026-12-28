@@ -255,6 +255,13 @@ runtime; the full package now ships the Mesa 26 one.
   objects (`horizon_server_objects_mutex`), which every wait, event and window
   call takes: files have a lock of their own (`horizon_server_use_file`), and
   `check_server_card_lock.py` looks for calls made otherwise.
+  The card refuses to open, rename or delete a file that is open, also when
+  Windows would not: while another thread closes it, asks for its size by name
+  or has it open for its attributes alone. What is refused so is asked for again
+  until nobody has the file, for up to 18 ms when nothing tells the end of that
+  (`horizon_server_ask_again`). A file that takes the place of another is
+  missing for a moment, as the card has no such step; who finds none by the name
+  then looks once more (`horizon_server_replaced_since`).
 - **Launcher.** An SDL2 launcher with a Home and a Library view, per-game
   options, a controls editor, SteamGridDB artwork, and forwarder installation
   (`horizon-wine/source/launcher*.c`, `forwarder.c`). Add Game begins with an
@@ -974,6 +981,7 @@ for t in horizon-wine/tests/check_*.py; do python3 "$t"; done  # server pieces r
 python3 horizon-wine/tests/check_server_pool.py   # Carafe's server thread pool with real threads, under the address and thread sanitizers
 python3 horizon-wine/tests/check_horizon_suspend.py  # the server's suspend, resume, thread context and terminate handlers, and where the stall report may take locks
 python3 horizon-wine/tests/check_server_card_lock.py # no request asks the card for anything while it holds the lock every wait and window call needs
+python3 horizon-wine/tests/check_file_open_races.py # threads that open, read, look at, replace and delete the same files: nobody is refused one, or told that it is missing, when Windows would not say so
 python3 horizon-wine/tests/check_window_memory.py    # windows, classes and their shared memory: what a closed one held is used again, and by nobody before that
 python3 horizon-wine/tests/check_file_sections.py    # mapped files: what a program wrote to its view reaches the file, and nothing else does
 python3 horizon-wine/tests/check_core_affinity.py    # which cores the runtime gives graphics and shader threads, and the core the orchestrator keeps

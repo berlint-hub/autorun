@@ -84,8 +84,15 @@ static struct horizon_server_handle_entry *horizon_server_find_handle_locked( un
 { return handle == 1 && !closed ? &entry : NULL; }
 static void horizon_server_unlist_file_locked( struct horizon_server_object *file )
 { assert( file == &object && !file->refs ); unlisted++; }
-static unsigned int horizon_server_end_file( struct horizon_server_object *file )
-{ assert( file == &object && unlisted == 1 ); ended++; return 0; }
+struct horizon_closing_file { int closing; };
+static int horizon_server_deletes_file( const struct horizon_server_object *file )
+{ assert( file == &object && unlisted == 1 ); return 0; }
+static void horizon_server_closing_file_locked( struct horizon_closing_file *file, const char *name, int deletes )
+{ assert( name == object.file_name && !deletes ); file->closing = 1; }
+static unsigned int horizon_server_end_file( struct horizon_server_object *file, struct horizon_closing_file *closing )
+{ assert( file == &object && closing->closing == 1 ); closing->closing = 2; ended++; return 0; }
+static void horizon_server_closed_file_locked( struct horizon_closing_file *file )
+{ assert( file->closing == 2 && ended == 1 && !freed ); file->closing = 0; }
 static void horizon_server_free_object( struct horizon_server_object *file )
 { assert( file == &object && ended == 1 ); freed++; }
 static unsigned int horizon_server_errno_status( int error ) { return 0xc0010000u | error; }
