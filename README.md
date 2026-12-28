@@ -338,6 +338,16 @@ the screen stays sharp: text, the speedometer, the car you follow or your weapon
 It costs the GPU a little for each picture, works only with this frame
 generation, not with LSFG-VK, and the settings menu changes it at once.
 
+**Use the game's depth buffer** (off until you turn it on) lets both of them know
+how far away everything in the picture is, which the game knows as it draws. The
+camera's own motion is worked out from it, so walls, edges and what is small and
+near are sharper in the made frames as you turn and drive. It gives no more frames
+a second and costs the GPU a little. It works in OpenGL (Zink and nvc0), Vulkan and
+Direct3D games; one that clears its depth before the frame is shown, draws it with
+MSAA or without depth goes on as it does without. The `[FRAMEGEN]` lines in the log
+say which buffer it is, or why there is none. Turn it on before the game starts;
+then the settings menu switches it at once, to compare.
+
 The picture is up to one of the game's frames later while frames are made, and
 the GPU works more: at 1280x720 one to two milliseconds for each of the game's
 frames and about half a one for each picture, and at 960x540 half as much for a

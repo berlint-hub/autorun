@@ -29,6 +29,9 @@ void wine_nx_framegen_configure(int mode);
 /* Motion blur of its pictures: 0 off, 1 light, 2 medium. Read at each. */
 void wine_nx_framegen_blur_configure(int strength);
 extern int wine_nx_framegen_blur;
+/* framegen_depth.c: frame generation looks at the program's depth buffer. */
+void wine_nx_framegen_depth_configure(int on);
+extern int wine_nx_framegen_depth;
 /* Whether a program's frames go through it now, and how many a second it
  * showed lately, those it made among them. */
 int wine_nx_framegen_active(void);

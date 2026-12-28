@@ -415,9 +415,16 @@ static PFN_vkVoidFunction nx_zink_get_instance_proc( VkInstance instance, const 
 
 static PFN_vkVoidFunction nx_zink_get_device_proc( VkDevice device, const char *name )
 {
+    PFN_vkVoidFunction func, watched;
+
     for (unsigned int i = 0; i < ARRAY_SIZE(nx_zink_funcs); i++)
         if (!strcmp( name, nx_zink_funcs[i].name )) return (PFN_vkVoidFunction)nx_zink_funcs[i].func;
-    return wine_nx_vkGetDeviceProcAddr( device, name );
+    func = wine_nx_vkGetDeviceProcAddr( device, name );
+    /* The ones that tell which its depth buffer is, as nx_framegen_device_made has them for the others. */
+    if (func && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) && nx_framegen_find( device ) &&
+        (watched = wine_nx_framegen_depth_proc( device, wine_nx_vkGetDeviceProcAddr, name, func, TRUE )))
+        return watched;
+    return func;
 }
 
 /* nvc0's buffers */

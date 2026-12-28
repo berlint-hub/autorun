@@ -42,6 +42,8 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-vk-framegen-') as directory:
                           '-c', str(tests / 'vulkan_framegen.c'), '-o', str(directory / 'vulkan.o')]),
         subprocess.Popen([*common, '-Wall', '-Wextra', '-Werror', '-c', str(root / 'horizon-wine/source/framegen.c'),
                           '-o', str(directory / 'framegen.o')]),
+        subprocess.Popen([*common, '-Wall', '-Wextra', '-Werror', '-c', str(root / 'horizon-wine/source/framegen_depth.c'),
+                          '-o', str(directory / 'framegen_depth.o')]),
         subprocess.Popen([*common, '-Wall', '-Wextra', '-Werror', '-I', str(root / 'horizon-wine/source'),
                           '-c', str(tests / 'postfx_reference.c'), '-o', str(directory / 'reference.o')]),
     ]
@@ -49,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-vk-framegen-') as directory:
         sys.exit('it does not build')
     # What vulkan.c asks of the rest of win32u and is never called for here
     # stays without an address.
-    subprocess.run([*common, str(directory / 'vulkan.o'), str(directory / 'framegen.o'),
+    subprocess.run([*common, str(directory / 'vulkan.o'), str(directory / 'framegen.o'), str(directory / 'framegen_depth.o'),
                     str(directory / 'reference.o'), '-Wl,--unresolved-symbols=ignore-all',
                     '-ldl', '-lm', '-lpthread', '-o', str(directory / 'vulkan_framegen')], check=True)
     env = dict(os.environ)

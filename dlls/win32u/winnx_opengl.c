@@ -34,6 +34,7 @@
 #include "../../horizon-wine/source/fpslocker.h"
 #include "../../horizon-wine/source/gl_postfx.h"
 #include "../../horizon-wine/source/gl_framegen.h"
+#include "../../horizon-wine/source/gl_depth.h"
 #include "../../horizon-wine/source/picture_place.h"
 #define SCANLINES_GL
 #include "../../horizon-wine/source/scanlines.h"
@@ -290,6 +291,7 @@ struct nx_osk_gl
     void *pixels;
     struct gl_postfx postfx;  /* the program's own names for its post-processing */
     struct gl_framegen framegen;  /* and for frame generation, with the frames it keeps */
+    struct gl_depth depth;  /* and for what Vulkan's is told of the depth */
 };
 static struct nx_osk_gl nx_osk_gl[8];
 static unsigned int nx_osk_gl_next;
@@ -1051,6 +1053,59 @@ static void nx_osk_draw_hook( void *data )
  * the switch-dev image's mesa-switch, has the overlays drawn here. */
 extern void horizon_egl_next_swap_hook( void (*hook)(void *), void *data ) __attribute__((weak));
 
+/* Whether a swap interval above 1 is kept: nvc0's EGL hands it to the
+ * NWindow, but Zink presents through the Switch's Vulkan WSI, whose FIFO is
+ * an interval of 1 whatever EGL was given (mesa-switch's zink_kopper.c and
+ * wsi_common_switch.c), so a game set to Zink with FPSLocker at 30 on the
+ * 60 Hz panel ran at whatever it could. There the target is kept by waiting
+ * instead. -1 until looked at: the runtime sets MESA_SWITCH_GL_DRIVER before
+ * the first frame. */
+static int nx_swap_interval_multiples = -1;
+
+static BOOL nx_swap_interval_kept( void )
+{
+    if (nx_swap_interval_multiples < 0)
+    {
+        const char *driver = getenv( "MESA_SWITCH_GL_DRIVER" );
+
+        nx_swap_interval_multiples = !driver || strcmp( driver, "zink" );
+    }
+    return nx_swap_interval_multiples;
+}
+
+/* Vulkan's frame generation shows the program's frames and is to know how near
+ * things are in them (framegen_depth.h). Under Zink it sees the program's depth
+ * buffers itself, and is only told where in the window's the picture was drawn;
+ * nvc0's go into the frame. After all else that is drawn in it. */
+extern int wine_nx_framegen_depth __attribute__((weak));
+extern void wine_nx_framegen_depth_part( const float from[2], const float size[2] ) __attribute__((weak));
+extern void wine_nx_framegen_depth_written( void ) __attribute__((weak));
+
+static BOOL nx_depth_wanted( void )
+{
+    return &wine_nx_framegen_depth && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED );
+}
+
+/* Of the program's thread, which knows how the next frame is shown. */
+static void nx_depth_part( const struct nx_osk_target *target )
+{
+    const struct gl_postfx_picture *picture = &target->picture;
+    float from[2] = { 0.0f, 0.0f }, size[2] = { 1.0f, 1.0f };
+
+    if (picture->width > 0 && picture->height > 0 && !picture->framebuffer)
+    {
+        const BOOL placed = picture->place_width > 0 && picture->place_height > 0;
+        const float width = target->width, height = target->height;
+
+        /* The surface's first row is its top, places are counted from its bottom. */
+        size[0] = picture->width / (placed ? picture->place_width : width);
+        size[1] = picture->height / (placed ? picture->place_height : height);
+        from[0] = -(placed ? picture->x : 0) * size[0] / width;
+        from[1] = 1.0f - (height - (placed ? picture->y : 0)) * size[1] / height;
+    }
+    wine_nx_framegen_depth_part( from, size );
+}
+
 static void nx_osk_draw( struct opengl_drawable *base )
 {
     /* One swap may still be drawing while the next is set up: two targets, in turn. */
@@ -1064,6 +1119,7 @@ static void nx_osk_draw( struct opengl_drawable *base )
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
     BOOL scan_on = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) != 0;
     int framegen = nx_framegen_wanted();
+    BOOL depth_on = framegen == NX_FRAME_PACED && nx_depth_wanted(), zink = !nx_swap_interval_kept();
 
     nx_framegen_frame = NX_FRAME_PLAIN;
     if (framegen == NX_FRAME_PACED)
@@ -1074,8 +1130,11 @@ static void nx_osk_draw( struct opengl_drawable *base )
     target.gamma = nx_gamma_wanted;
     nx_gamma_wanted = FALSE;
     if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted() && !base->render_size.cx &&
-        !framegen && !target.gamma)
+        !framegen && !target.gamma && (!depth_on || zink))
+    {
+        if (depth_on) nx_depth_part( &target );
         return;
+    }
     if (!funcs->p_eglQuerySurface( egl->display, base->surface, EGL_WIDTH, &target.width ) ||
         !funcs->p_eglQuerySurface( egl->display, base->surface, EGL_HEIGHT, &target.height ) ||
         !(target.context = funcs->p_eglGetCurrentContext()))
@@ -1091,6 +1150,7 @@ static void nx_osk_draw( struct opengl_drawable *base )
         target.picture.height = base->render_size.cy;
         target.render_scaled = TRUE;
     }
+    if (depth_on && zink) nx_depth_part( &target );
     target.framegen = framegen;  /* only with the hook: nx_framegen_wanted */
     if (horizon_egl_next_swap_hook)
     {
@@ -1102,6 +1162,24 @@ static void nx_osk_draw( struct opengl_drawable *base )
         return;
     }
     nx_osk_draw_gl( &target );
+}
+
+static void nx_depth_draw( struct nx_osk_gl *osk, const struct nx_osk_target *target )
+{
+    static BOOL logged;
+    char error[256];
+
+    if (!nx_postfx_loaded) nx_postfx_loaded = gl_postfx_load( &nx_postfx_funcs, nx_postfx_get ) ? 1 : -1;
+    if (nx_postfx_loaded < 0) return;
+    if (gl_depth_write( &nx_postfx_funcs, &osk->depth, target->width, target->height, &target->picture, error,
+                        sizeof(error) ))
+    {
+        wine_nx_framegen_depth_written();
+        if (!logged) nx_log( "[NXGL] the depth of the game's window goes to frame generation, format %d",
+                             gl_depth_formats[osk->depth.format].internal );
+        logged = TRUE;
+    }
+    else if (error[0]) nx_log( "[NXGL] frame generation goes without the game's depth: %s", error );
 }
 
 static void nx_osk_draw_gl( const struct nx_osk_target *target )
@@ -1128,17 +1206,20 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.width) || target->render_scaled;
     int framegen = paced ? NX_FRAME_PLAIN : target->framegen;
+    BOOL depth_on = paced && nx_depth_wanted() && nx_swap_interval_kept();
     BOOL made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen && !depth_on)
+        return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
     {
         overlay_visible = FALSE;
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen) return;
+    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen && !depth_on)
+        return;
     /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
      * name of ours would look deleted. This frame goes without; the next is as
      * always. */
@@ -1187,6 +1268,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     /* The game's picture first; the overlays go over it untouched. */
     if (postfx_on) nx_postfx_draw( osk, target );
     if (target->gamma) nx_gamma_draw( osk, target );
+    if (depth_on) nx_depth_draw( osk, target );
     /* With frame generation the frame made halfway takes its place, and the
      * program's, kept, follows it. Off, the frames kept are let go of, and
      * turned on again it starts over. */
@@ -1356,26 +1438,6 @@ static void nx_screen_clear( void )
  * its swap interval (1 when it was never set: EGL's own) or 2 with frame
  * generation, or 0 when it had to wait for its time. */
 static uint64_t nx_fps_lock_due;  /* 100 ns */
-
-/* Whether a swap interval above 1 is kept: nvc0's EGL hands it to the
- * NWindow, but Zink presents through the Switch's Vulkan WSI, whose FIFO is
- * an interval of 1 whatever EGL was given (mesa-switch's zink_kopper.c and
- * wsi_common_switch.c), so a game set to Zink with FPSLocker at 30 on the
- * 60 Hz panel ran at whatever it could. There the target is kept by waiting
- * instead. -1 until looked at: the runtime sets MESA_SWITCH_GL_DRIVER before
- * the first frame. */
-static int nx_swap_interval_multiples = -1;
-
-static BOOL nx_swap_interval_kept( void )
-{
-    if (nx_swap_interval_multiples < 0)
-    {
-        const char *driver = getenv( "MESA_SWITCH_GL_DRIVER" );
-
-        nx_swap_interval_multiples = !driver || strcmp( driver, "zink" );
-    }
-    return nx_swap_interval_multiples;
-}
 
 static int nx_fps_lock_frame( struct opengl_drawable *base )
 {

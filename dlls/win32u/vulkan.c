@@ -91,6 +91,7 @@ extern void wine_nx_loupe_drawable_add( int delta );
 #endif
 #ifdef WINE_NX_MESA_SWITCH
 #include "../../horizon-wine/source/framegen.h"
+#include "../../horizon-wine/source/framegen_depth.h"
 #endif
 #ifdef __SWITCH__
 #include "../../horizon-wine/source/picture_place.h"
@@ -590,6 +591,17 @@ static void nx_framegen_device_made( struct vulkan_device *device, uint32_t fami
     device->p_vkDeviceWaitIdle = nx_framegen_wait_idle;
     if (device->p_vkReleaseSwapchainImagesKHR) device->p_vkReleaseSwapchainImagesKHR = nx_framegen_release_images;
     if (device->p_vkReleaseSwapchainImagesEXT) device->p_vkReleaseSwapchainImagesEXT = nx_framegen_release_images;
+    if (__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ))
+    {
+        PFN_vkVoidFunction func;
+
+#define USE_VK_FUNC( name ) \
+        if ((func = wine_nx_framegen_depth_proc( device->host.device, wine_nx_vkGetDeviceProcAddr, #name, \
+                                                 (PFN_vkVoidFunction)device->p_##name, FALSE ))) \
+            device->p_##name = (void *)func;
+        ALL_VK_DEVICE_FUNCS
+#undef USE_VK_FUNC
+    }
     pthread_mutex_lock( &nx_framegen_lock );
     list_add_tail( &nx_framegen_devices, &framegen->entry );
     pthread_mutex_unlock( &nx_framegen_lock );
@@ -628,6 +640,7 @@ static void nx_framegen_device_gone( struct vulkan_device *device )
         nx_framegen_swapchain_gone( left );
         left->nx_framegen_device = NULL;
     } while (left);
+    wine_nx_framegen_depth_device_gone( device->host.device );
     pthread_mutex_lock( &nx_framegen_lock );
     list_remove( &framegen->entry );
     pthread_mutex_unlock( &nx_framegen_lock );

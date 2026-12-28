@@ -313,6 +313,7 @@ struct launcher_settings
      * to half the screen's rate, 2 while it is slower than the screen. */
     int gl_framegen;
     int motion_blur;    /* of its pictures: 0 off, 1 light, 2 medium */
+    int framegen_depth; /* it looks at the game's depth buffer */
     /* Scanlines over the finished picture (scanlines.h): how strong, 0 none,
      * and whether they are far apart. */
     int scanlines;
@@ -755,6 +756,7 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->gl_framegen = 0;
     if (launcher_kv_get( kv, "gl-framegen", value, sizeof(value) ))
         settings->gl_framegen = !strcasecmp( value, "adaptive" ) ? 2 : launcher_setting_state( kv, "gl-framegen" ) == 1;
+    settings->framegen_depth = launcher_kv_get( kv, "framegen-depth", value, sizeof(value) ) && !strcmp( value, "1" );
     settings->motion_blur = 0;
     if (launcher_kv_get( kv, "motion-blur", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_MOTION_BLUR_COUNT; i++)
@@ -857,7 +859,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->anti_aliasing_sharpening < 0 || settings->anti_aliasing_sharpening > 1 ||
         settings->fxaa_quality < 0 || settings->fxaa_quality >= LAUNCHER_FXAA_COUNT ||
         settings->gl_framegen < 0 || settings->gl_framegen >= LAUNCHER_GL_FRAMEGEN_COUNT ||
-        settings->motion_blur < 0 || settings->motion_blur >= LAUNCHER_MOTION_BLUR_COUNT ||
+        settings->framegen_depth < 0 || settings->framegen_depth > 1 || settings->motion_blur < 0 || settings->motion_blur >= LAUNCHER_MOTION_BLUR_COUNT ||
         settings->scanlines < 0 || settings->scanlines >= LAUNCHER_SCANLINES_COUNT ||
         settings->scanlines_coarse < 0 || settings->scanlines_coarse > 1 ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
@@ -925,6 +927,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                             launcher_lsfg_flow_values[settings->lsfg_flow] ) &&
            launcher_kv_set( kv, "gl-framegen", launcher_gl_framegen_values[settings->gl_framegen] ) &&
            launcher_kv_set( kv, "motion-blur", launcher_motion_blur_values[settings->motion_blur] ) &&
+           launcher_kv_set( kv, "framegen-depth", settings->framegen_depth ? "1" : NULL ) &&
            launcher_kv_set( kv, "scanlines", launcher_scanlines_values[settings->scanlines] ) &&
            launcher_kv_set( kv, "scanline-spacing", settings->scanlines_coarse ? "coarse" : NULL ) &&
            launcher_kv_set( kv, "upscaling", settings->upscaling ?

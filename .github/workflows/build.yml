@@ -280,6 +280,15 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_framegen.c -lEGL -lm -o "$RUNNER_TEMP/gl_framegen"
           "$RUNNER_TEMP/gl_framegen"
 
+      - name: OpenGL's depth for frame generation
+        # How near things are, written into the lowest bits of a frame's blue
+        # (source/gl_depth.h) for what is below: read back and held against
+        # the depth drawn, over llvmpipe as the others.
+        run: |
+          cd horizon-wine
+          cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -I source tests/gl_depth.c -lEGL -lm -o "$RUNNER_TEMP/gl_depth"
+          "$RUNNER_TEMP/gl_depth"
+
       - name: Frame generation
         # All of source/framegen.c on Mesa's lavapipe, with Khronos' validation:
         # a program that draws a moving scene, and a screen in memory whose
@@ -291,7 +300,7 @@ jobs:
           { echo '#include <stdint.h>'
             sed -n '/^const uint32_t blit_comp_spv\[\]/,/^};/p' ../dlls/win32u/vulkan.c | sed 's/^const/static const/'
           } > "$RUNNER_TEMP/blit_comp_spv.h"
-          cc -std=gnu11 -Wall -Wextra -Werror -O2 -g -I "$RUNNER_TEMP" tests/framegen.c -ldl -lm -lpthread \
+          cc -std=gnu11 -Wall -Wextra -Werror -O2 -g -I "$RUNNER_TEMP" tests/framegen.c source/framegen_depth.c -ldl -lm -lpthread \
             -o "$RUNNER_TEMP/framegen"
           for try in 1 2 3; do
             VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)" "$RUNNER_TEMP/framegen" -v && break

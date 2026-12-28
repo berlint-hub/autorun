@@ -528,6 +528,15 @@ def build_menu(horizon_wine: Path) -> str:
         unset="off",
     )
     emit_setting(
+        lines, "framegen-depth", "program", "framegen-depth", "now", 0, "-", "-",
+        "Use the game's depth buffer",
+        "Frame generation and Motion blur look at how far away everything is: sharper made frames and cleaner edges "
+        "as you turn, no more frames a second. Takes effect immediately in a game that was started with it on, else "
+        "from its next start.",
+        [("-", "Disabled"), ("1", "Enabled")],
+        unset="0",
+    )
+    emit_setting(
         lines, "upscaling", "program", "upscaling", "restart", 0, "-", "-",
         "Upscaling",
         "Scales lower game resolutions to the Switch screen using bilinear filtering, AMD FSR 1.0, or integer scaling.",

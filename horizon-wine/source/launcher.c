@@ -1834,6 +1834,7 @@ enum program_row
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
+    ROW_FRAMEGEN_DEPTH,
     ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
@@ -3133,6 +3134,17 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s", launcher_motion_blur_labels[p->settings.motion_blur] );
             row->choices = LAUNCHER_MOTION_BLUR_COUNT;
+
+            ADD_ROW( ROW_FRAMEGEN_DEPTH, SECTION_FRAME_GENERATION, "Use the game's depth buffer",
+                     "Frame generation and Motion blur look at how far away everything in the picture is, which the "
+                     "game knows as it draws, and work out the camera's own motion from it: sharper made frames and "
+                     "cleaner edges as you turn, and no more frames a second. For OpenGL, Vulkan and Direct3D. A game "
+                     "that clears its depth before it shows the frame, or draws with multisampling (MSAA), goes on "
+                     "without it; the log says which. Carafe's menu switches it as the game runs, if the game was "
+                     "started with it on." );
+            row->kind = UI_ROW_SWITCH;
+            row->on = p->settings.framegen_depth;
+            snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled" );
         }
 #endif
 
@@ -3735,6 +3747,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 p->settings.gl_framegen = selected;
             }
             else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_FRAMEGEN_DEPTH:
+            p->settings.framegen_depth = action == UI_ACTION_RESET ? 0 : !p->settings.framegen_depth;
             save_program_settings( l, p );
             break;
 
