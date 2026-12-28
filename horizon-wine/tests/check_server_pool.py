@@ -66,7 +66,10 @@ for name, wait in (('horizon_server_sleep_locked', 'horizon_server_sleepers++;')
 # pool, and the request that opens the gate was never served (DiRT).
 connect = definition('horizon_sock_ioctl_connect')
 assert connect.index('if (!nonblocking)\n') < connect.index('horizon_server_pool_blocking();') < \
-       connect.index('fcntl( fd, F_SETFL, 0 );') < connect.index('ret = connect( fd,')
+       connect.index('ret = connect( fd,') < connect.index('horizon_sock_connect_wait( handle, fd )')
+# Nor does the socket become a blocking one for it: the bsd service would keep
+# the call, and other threads' socket calls behind it.
+assert 'F_SETFL' not in connect and 'F_SETFL' not in definition('horizon_sock_connect_wait')
 poll = definition('horizon_sock_ioctl_poll')
 assert poll.index('if (timeout_ms) horizon_server_pool_blocking();') < poll.index('poll( pfds, count, timeout_ms )')
 
