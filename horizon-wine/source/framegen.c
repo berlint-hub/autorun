@@ -90,7 +90,9 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 #define FG_LEAST      5         /* pictures from outside there have to be */
 #define FG_JOBS       3         /* pictures for the screen on their way at once */
 #define FG_SCREEN     8         /* images a screen's swapchain has at most */
-#define FG_WAITING    2         /* the program's frames that may wait to be shown before it is held back */
+#define FG_WAITING    3         /* the program's frames that may wait to be shown before it is held back: one the GPU still has, the
+                                 * next picture and one to spare. With two a game that could keep up began each frame only when
+                                 * another was on the screen, and stayed at 40 a second */
 #define FG_CHECK      5000.0    /* ms between two made frames measured for the log */
 #define FG_REFUSED    3         /* swapchains it went wrong for before a device does without */
 #define FG_APART      0.35f     /* the parts of a picture may differ so much, as log2, in how much further they go (pace.comp) */
