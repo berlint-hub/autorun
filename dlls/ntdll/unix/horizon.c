@@ -17469,6 +17469,52 @@ static unsigned int horizon_sock_ioctl_create( unsigned int handle, const unsign
     return status;
 }
 
+/* A blocking connect's wait, as Windows has it: for 21 seconds. The socket stays
+ * nonblocking and is looked at from time to time. In a connect() that blocks,
+ * the bsd service keeps the call, for 75 seconds when nobody answers, and other
+ * threads' socket calls may wait behind it: DiRT connects to a server that is
+ * gone whenever it saves, and its picture stood still as another of its threads
+ * received from a socket meanwhile. Returns 0 or an errno. */
+#ifndef HORIZON_SOCK_CONNECT_LIMIT
+#define HORIZON_SOCK_CONNECT_LIMIT 21000  /* ms */
+#endif
+static int horizon_sock_connect_wait( unsigned int handle, int fd )
+{
+    extern volatile int wine_nx_quit_requested __attribute__((weak));
+    unsigned int waited = 0, since = 0, step, lasting = 0;
+    int seen = 0, now_fd;
+
+    for (;;)
+    {
+        struct sockaddr_in peer;
+        socklen_t len = sizeof(peer);
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int err = 0;
+
+        /* Horizon's poll() does not tell when it is connected (see the poller
+         * above), and it may tell of an error that is over while it is not: one
+         * counts when it stays, or when nothing better comes after it. */
+        if (!getpeername( fd, (struct sockaddr *)&peer, &len )) return 0;
+        if (poll( &pfd, 1, 0 ) > 0 && (pfd.revents & (POLLHUP | POLLERR)))
+        {
+            len = sizeof(err);
+            if (getsockopt( fd, SOL_SOCKET, SO_ERROR, &err, &len )) return errno;
+            if (err == EINPROGRESS || err == EALREADY || err == EWOULDBLOCK) err = 0;
+        }
+        if (err && !seen) since = waited;
+        if (err) seen = err;
+        if (seen && (lasting >= 200 || waited - since >= 3000)) return seen;
+        if (waited >= HORIZON_SOCK_CONNECT_LIMIT) return seen ? seen : ETIMEDOUT;
+        step = waited < 200 ? 5 : 20;
+        lasting = err ? lasting + step : 0;
+        usleep( step * 1000 );
+        waited += step;
+        /* Closed meanwhile, or the program ends and the sockets with it. */
+        if (&wine_nx_quit_requested && wine_nx_quit_requested) return ECONNABORTED;
+        if (horizon_server_get_sock_fd( handle, &now_fd, NULL ) || now_fd != fd) return ECONNABORTED;
+    }
+}
+
 static unsigned int horizon_sock_ioctl_connect( unsigned int handle, const unsigned char *data,
                                                 unsigned int data_size )
 {
@@ -17493,17 +17539,19 @@ static unsigned int horizon_sock_ioctl_connect( unsigned int handle, const unsig
 
     if (!nonblocking)
     {
-        /* An address nobody answers at keeps connect() for more than a minute.
-         * Uncounted, this and a new thread at its start gate were both of the
+        /* An address nobody answers at is waited for. Uncounted, this and a new thread at its start gate were both of the
          * pool's threads, and the ResumeThread that opens the gate was never
          * served: DiRT stopped while loading. */
         horizon_server_pool_blocking();
-        fcntl( fd, F_SETFL, 0 );
     }
     ret = connect( fd, (struct sockaddr *)&sa, sizeof(sa) );
     err = ret ? errno : 0;
+    if (!nonblocking && (err == EINPROGRESS || err == EWOULDBLOCK))
+    {
+        err = horizon_sock_connect_wait( handle, fd );
+        ret = err ? -1 : 0;
+    }
     status = ret ? horizon_sock_errno_status( err ) : HORIZON_STATUS_SUCCESS;
-    if (!nonblocking) fcntl( fd, F_SETFL, O_NONBLOCK );
 
     horizon_trace( "[server] WINE_CONNECT handle=%08x fd=%d port=%u nonblocking=%d ret=%d errno=%d -> status=%08x\n",
                    handle, fd, (unsigned)((data[10] << 8) | data[11]), nonblocking, ret, err, status );

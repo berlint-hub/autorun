@@ -84,7 +84,7 @@ assert 'horizon_server_find_io_object_locked' in definition('horizon_server_hand
 functions = '\n\n'.join(definition(name) for name in (
     'horizon_sock_errno_status', 'horizon_ws_sockaddr_to_unix_for', 'horizon_ws_sockaddr_from_unix_as',
     'horizon_server_get_sock_fd', 'horizon_sock_ioctl_create',
-    'horizon_sock_ioctl_connect',
+    'horizon_sock_connect_wait', 'horizon_sock_ioctl_connect',
     'horizon_sock_ioctl_family',
     'horizon_sock_ioctl_timeout',
     'horizon_server_async_create_locked', 'horizon_server_async_free_locked',
@@ -104,6 +104,7 @@ fixture = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -114,6 +115,7 @@ fixture = r'''
 #endif
 
 @DEFINES@
+#define HORIZON_SOCK_CONNECT_LIMIT 400
 #define HORIZON_FILE_SKIP_COMPLETION_PORT_ON_SUCCESS 0x1
 #define LONG int
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -666,6 +668,46 @@ int main( void )
                 HORIZON_STATUS_INVALID_PARAMETER );
         close( entries[v6_h].object->file_fd );
         close( entries[into_h].object->file_fd );
+    }
+
+    /* A blocking connect ends with an error where nobody listens, and in time
+     * where nobody answers: with a full backlog Linux drops what comes. It never
+     * makes the socket a blocking one, which another thread may be using. */
+    {
+        struct sockaddr_in gone;
+        unsigned char connect4[8 + 16] = {0};
+        unsigned int closed_h, full_h, blocking_h, status, i;
+        int addr_len = 16, fillers[4];
+        time_t from;
+
+        closed_h = new_sock( 1, &gone );
+        memcpy( connect4, &addr_len, sizeof(addr_len) );
+        connect4[8] = HORIZON_WS_AF_INET;
+        memcpy( connect4 + 10, &gone.sin_port, sizeof(gone.sin_port) );
+        connect4[12] = 127;
+        connect4[15] = 1;
+        blocking_h = new_sock( 0, NULL );
+        assert( horizon_sock_ioctl_connect( blocking_h, connect4, sizeof(connect4) ) ==
+                HORIZON_STATUS_CONNECTION_REFUSED );
+        close( entries[closed_h].object->file_fd );
+
+        full_h = new_sock( 1, &gone );
+        assert( !listen( entries[full_h].object->file_fd, 0 ) );
+        for (i = 0; i < ARRAY_SIZE(fillers); i++)
+        {
+            fillers[i] = socket( AF_INET, SOCK_STREAM, 0 );
+            fcntl( fillers[i], F_SETFL, O_NONBLOCK );
+            connect( fillers[i], (struct sockaddr *)&gone, sizeof(gone) );
+        }
+        memcpy( connect4 + 10, &gone.sin_port, sizeof(gone.sin_port) );
+        blocking_h = new_sock( 0, NULL );
+        from = time( NULL );
+        status = horizon_sock_ioctl_connect( blocking_h, connect4, sizeof(connect4) );
+        assert( status == HORIZON_STATUS_IO_TIMEOUT );
+        assert( time( NULL ) - from <= 3 );
+        assert( fcntl( entries[blocking_h].object->file_fd, F_GETFL ) & O_NONBLOCK );
+        for (i = 0; i < ARRAY_SIZE(fillers); i++) close( fillers[i] );
+        close( entries[full_h].object->file_fd );
     }
 
     /* A nonblocking connect must return to ws2_32 while it is in progress. */
