@@ -566,6 +566,8 @@ int main( int argc, char **argv )
     }
     if (argc > 3 && !strcmp( argv[3], "--carousel-fixture" )) carousel_fixture();
     else if (argc > 3 && !strcmp( argv[3], "--setup-fixture" )) {}
+    /* A console started without the low addresses. */
+    else if (argc > 3 && !strcmp( argv[3], "--stock-layout" )) options.low_window = 0;
     else if (argc > 3) snprintf( target, sizeof(target), "%s", argv[3] );
 
     ui_present_hook = on_frame;

@@ -9,4 +9,10 @@ extern u64 test_system_tick;
 static inline u64 armGetSystemTick(void) { return test_system_tick; }
 static inline u64 armTicksToNs( u64 ticks ) { return ticks; }
 
+typedef uint32_t Result;
+#define R_MODULE( result ) ((result) & 0x1ff)
+#define R_DESCRIPTION( result ) (((result) >> 9) & 0x1fff)
+/* What libnx was last told by the FS service on this thread. */
+Result fsdevGetLastResult( void );
+
 #endif

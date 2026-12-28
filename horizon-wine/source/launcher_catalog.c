@@ -41,13 +41,14 @@ static int write_value( FILE *file, const char *key, const char *value )
 {
     const unsigned char *p = (const unsigned char *)value;
     if (fprintf( file, "%s=", key ) < 0) return 0;
-    while (*p)
+    for (; *p; p++)
     {
-        if (*p == '%' || *p == '\r' || *p == '\n' || *p == '=' || *p == '[' || *p == ']')
+        if (*p == '%' || *p == '=' || *p == '[' || *p == ']')
         {
-            if (fprintf( file, "%%%02X", *p++ ) < 0) return 0;
+            if (fprintf( file, "%%%02X", *p ) < 0) return 0;
         }
-        else if (fputc( *p++, file ) == EOF) return 0;
+        /* copy_value takes no line ends: one would make the whole library unreadable. */
+        else if (fputc( *p == '\r' || *p == '\n' ? ' ' : *p, file ) == EOF) return 0;
     }
     return fputc( '\n', file ) != EOF;
 }
@@ -59,7 +60,7 @@ void launcher_catalog_init( struct launcher_catalog *catalog )
 }
 
 /* Little-endian fields of a PE header, read by hand: the launcher has no Windows
- * headers, and only four of them are wanted. */
+ * headers, and only a few of them are wanted. */
 static unsigned int pe_u16( const unsigned char *p ) { return p[0] | (p[1] << 8); }
 static unsigned long long pe_u32( const unsigned char *p )
 {
@@ -67,23 +68,33 @@ static unsigned long long pe_u32( const unsigned char *p )
            ((unsigned long long)p[2] << 16) | ((unsigned long long)p[3] << 24);
 }
 
-enum launcher_address_space launcher_program_address_space( const char *path )
+/* The bytes of code the program's section table tells of. */
+static unsigned long long pe_code_size( const unsigned char *head, size_t size, size_t lfanew )
 {
-    /* Enough for the DOS stub's one useful field and the whole PE header. */
-    unsigned char head[0x400];
-    const unsigned char *pe, *optional, *directories;
-    unsigned long long lfanew, image_base;
-    unsigned int magic, characteristics, dll_characteristics, directory_count, relocations;
-    size_t read;
-    FILE *file = fopen( path, "rb" );
+    size_t section = lfanew + 24 + pe_u16( head + lfanew + 20 );
+    unsigned int count = pe_u16( head + lfanew + 6 );
+    unsigned long long code = 0;
 
-    if (!file) return LAUNCHER_ADDRESS_UNKNOWN;
-    read = fread( head, 1, sizeof(head), file );
-    fclose( file );
-    if (read < 0x40 || head[0] != 'M' || head[1] != 'Z') return LAUNCHER_ADDRESS_UNKNOWN;
+    for (; count && section + 40 <= size; count--, section += 40)
+    {
+        unsigned long long mapped = pe_u32( head + section + 8 ), raw = pe_u32( head + section + 16 );
+
+        if (!(pe_u32( head + section + 36 ) & 0x20000000)) continue;   /* IMAGE_SCN_MEM_EXECUTE */
+        code += mapped && mapped < raw ? mapped : raw;
+    }
+    return code;
+}
+
+enum launcher_address_space launcher_header_address_space( const void *header, size_t size )
+{
+    const unsigned char *head = header, *pe, *optional, *directories;
+    unsigned long long lfanew, image_base;
+    unsigned int magic, characteristics, dll_characteristics, directory_count, relocations, managed;
+
+    if (size < 0x40 || head[0] != 'M' || head[1] != 'Z') return LAUNCHER_ADDRESS_UNKNOWN;
     lfanew = pe_u32( head + 0x3c );
     /* The COFF header is 20 bytes and the smallest optional header 96. */
-    if (lfanew + 4 + 20 + 96 > read) return LAUNCHER_ADDRESS_UNKNOWN;
+    if (lfanew + 4 + 20 + 96 > size) return LAUNCHER_ADDRESS_UNKNOWN;
     pe = head + lfanew;
     if (pe[0] != 'P' || pe[1] != 'E' || pe[2] || pe[3]) return LAUNCHER_ADDRESS_UNKNOWN;
     characteristics = pe_u16( pe + 4 + 18 );
@@ -95,7 +106,7 @@ enum launcher_address_space launcher_program_address_space( const char *path )
         directory_count = (unsigned int)pe_u32( optional + 92 );
         directories = optional + 96;
     }
-    else if (magic == 0x20b)   /* PE32+ */
+    else if (magic == 0x20b && optional + 112 <= head + size)   /* PE32+ */
     {
         image_base = pe_u32( optional + 24 ) | (pe_u32( optional + 28 ) << 32);
         directory_count = (unsigned int)pe_u32( optional + 108 );
@@ -104,17 +115,44 @@ enum launcher_address_space launcher_program_address_space( const char *path )
     else return LAUNCHER_ADDRESS_UNKNOWN;
     dll_characteristics = pe_u16( optional + 70 );
     /* Directory 5 is the base relocations. */
-    if (directories + 6 * 8 > head + read) return LAUNCHER_ADDRESS_UNKNOWN;
+    if (directories + 6 * 8 > head + size) return LAUNCHER_ADDRESS_UNKNOWN;
     relocations = directory_count > 5 ? (unsigned int)pe_u32( directories + 5 * 8 + 4 ) : 0;
 
     /* It can be moved if it says where to, or if it allows being moved at all.
      * IMAGE_FILE_RELOCS_STRIPPED is 0x0001, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
      * 0x0040. An image above 4 GB is out of a 32-bit address space's reach and
      * cannot want one. */
-    if (relocations && !(characteristics & 0x0001)) return LAUNCHER_ADDRESS_ANY;
     if (dll_characteristics & 0x0040) return LAUNCHER_ADDRESS_ANY;
     if (image_base >= 0x100000000ull) return LAUNCHER_ADDRESS_ANY;
-    return LAUNCHER_ADDRESS_LOW;
+    if (!relocations || (characteristics & 0x0001)) return LAUNCHER_ADDRESS_LOW;
+
+    /* 32-bit x86 code has an address in it every fifty to a hundred bytes, and
+     * each takes a relocation of two. One for 512 bytes of code is a fraction of
+     * what any linker writes. x86-64 code finds its data from where it stands
+     * and needs next to none, and neither does a .NET program (directory 14),
+     * whose code is not x86. */
+    managed = directory_count > 14 && directories + 15 * 8 <= head + size ?
+              (unsigned int)pe_u32( directories + 14 * 8 + 4 ) : 0;
+    if (magic == 0x10b && pe_u16( pe + 4 ) == 0x014c && !managed)
+    {
+        unsigned long long code = pe_code_size( head, size, lfanew );
+
+        if (code >= 0x10000 && relocations / 2 < code / 512) return LAUNCHER_ADDRESS_LOW_LIKELY;
+    }
+    return LAUNCHER_ADDRESS_ANY;
+}
+
+enum launcher_address_space launcher_program_address_space( const char *path )
+{
+    /* The headers of a file are 1 KB as a rule and a page at the most. */
+    unsigned char head[0x1000];
+    size_t read;
+    FILE *file = fopen( path, "rb" );
+
+    if (!file) return LAUNCHER_ADDRESS_UNKNOWN;
+    read = fread( head, 1, sizeof(head), file );
+    fclose( file );
+    return launcher_header_address_space( head, read );
 }
 
 int launcher_catalog_find( const struct launcher_catalog *catalog, const char *path )
@@ -151,7 +189,7 @@ void launcher_catalog_remove( struct launcher_catalog *catalog, int index )
 
 enum launcher_catalog_result launcher_catalog_load( struct launcher_catalog *catalog, const char *path )
 {
-    char line[1200];
+    char line[1600];  /* a value of 511 characters takes three times that at most, with all of them escaped */
     struct launcher_catalog parsed;
     struct launcher_catalog_entry *entry = NULL;
     FILE *file = fopen( path, "r" );
@@ -169,7 +207,8 @@ enum launcher_catalog_result launcher_catalog_load( struct launcher_catalog *cat
         if (line[0] == '[')
         {
             char tail;
-            if (sscanf( line, "[game %u]%c", &n, &tail ) != 1 || !n || parsed.count >= LAUNCHER_MAX_ENTRIES)
+            if (sscanf( line, "[game %u]%c", &n, &tail ) != 1 || !n || n > INT_MAX ||
+                parsed.count >= LAUNCHER_MAX_ENTRIES)
             { invalid = 1; break; }
             entry = &parsed.entries[parsed.count++];
             memset( entry, 0, sizeof(*entry) );
@@ -218,6 +257,19 @@ enum launcher_catalog_result launcher_catalog_load( struct launcher_catalog *cat
     return LAUNCHER_CATALOG_OK;
 }
 
+enum launcher_catalog_result launcher_catalog_open( struct launcher_catalog *catalog, const char *path, int *recovered )
+{
+    enum launcher_catalog_result result = launcher_catalog_load( catalog, path );
+    char other[600];
+
+    *recovered = 0;
+    if (result != LAUNCHER_CATALOG_MISSING && result != LAUNCHER_CATALOG_INVALID) return result;
+    if ((size_t)snprintf( other, sizeof(other), "%s%s", path, result == LAUNCHER_CATALOG_MISSING ? ".tmp" : ".bak" ) >=
+        sizeof(other) || launcher_catalog_load( catalog, other ) != LAUNCHER_CATALOG_OK) return result;
+    *recovered = 1;
+    return LAUNCHER_CATALOG_OK;
+}
+
 int launcher_catalog_save( const struct launcher_catalog *catalog, const char *path )
 {
     char temp[600], backup[600];
@@ -257,6 +309,7 @@ int launcher_catalog_import_legacy( struct launcher_catalog *catalog, const char
 {
     char line[600];
     FILE *file = fopen( path, "r" );
+    int read;
     if (!file) return errno == ENOENT;
     while (fgets( line, sizeof(line), file ))
     {
@@ -264,5 +317,6 @@ int launcher_catalog_import_legacy( struct launcher_catalog *catalog, const char
         trim( line );
         if (line[0] && launcher_catalog_add( catalog, line, "" ) < 0) { fclose( file ); return 0; }
     }
-    return !ferror( file ) && !fclose( file );
+    read = !ferror( file );
+    return !fclose( file ) && read;
 }

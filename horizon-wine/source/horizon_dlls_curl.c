@@ -1,7 +1,10 @@
 /* The DLL repository over HTTPS: a few connections kept open for every file,
  * since an update is hundreds of small downloads from the same host. They share
  * one DNS lookup and TLS session, as sphaira's downloader does, so the second
- * connection does not pay for a handshake the first already made. */
+ * connection does not pay for a handshake the first already made. The
+ * connections themselves each keeps for itself: every one downloads on a
+ * thread of its own, and libcurl's shared connections are for one thread
+ * (CURLSHOPT_SHARE's CURL_LOCK_DATA_CONNECT, whatever locks it is given). */
 #include "horizon_dlls_curl.h"
 #include "game_fixes.h"
 
@@ -59,7 +62,6 @@ static struct horizon_dlls_share *share_create( void )
     curl_share_setopt( s->share, CURLSHOPT_USERDATA, s );
     curl_share_setopt( s->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS );
     curl_share_setopt( s->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION );
-    curl_share_setopt( s->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT );
     return s;
 }
 
@@ -83,7 +85,7 @@ struct transfer
     int stopped, cancelled;
 };
 
-static size_t receive( void *data, size_t size, size_t count, void *opaque )
+static size_t receive( char *data, size_t size, size_t count, void *opaque )
 {
     struct transfer *t = opaque;
 
@@ -143,13 +145,19 @@ static enum horizon_dlls_result fetch_range( void *opaque, const char *url, unsi
 static enum horizon_dlls_result size_of( void *opaque, const char *url, unsigned long long *size )
 {
     struct horizon_dlls_curl *c = opaque;
+    /* Nobody is told how far a HEAD is. The connection's last download left
+     * its own transfer here, which was gone with it: a card brought up from
+     * the fork, which has no release, asked for the other one's size next. */
+    struct transfer t = { .url = url };
     curl_off_t length = -1;
     CURLcode code;
     long status = 0;
 
     if (!allowed( url )) return HORIZON_DLLS_INVALID;
     curl_easy_setopt( c->curl, CURLOPT_RANGE, NULL );
-    if (curl_easy_setopt( c->curl, CURLOPT_URL, url ) || curl_easy_setopt( c->curl, CURLOPT_NOBODY, 1L ))
+    if (curl_easy_setopt( c->curl, CURLOPT_XFERINFOFUNCTION, report ) ||
+        curl_easy_setopt( c->curl, CURLOPT_XFERINFODATA, &t ) ||
+        curl_easy_setopt( c->curl, CURLOPT_URL, url ) || curl_easy_setopt( c->curl, CURLOPT_NOBODY, 1L ))
         return HORIZON_DLLS_NETWORK;
     code = curl_easy_perform( c->curl );
     curl_easy_getinfo( c->curl, CURLINFO_RESPONSE_CODE, &status );
@@ -196,11 +204,13 @@ static enum horizon_dlls_result perform( struct horizon_dlls_curl *c, const char
                   seconds > 0 ? bytes / 1024 / seconds : 0, connect, tls, (int)strcspn( host, "/?" ), host );
     }
     if (t.cancelled) return HORIZON_DLLS_CANCELLED;
+    /* Asked for a part and sent the whole, which overflows the part: that
+     * is the server's, not the card's. */
+    if (range && status == 200) return HORIZON_DLLS_INVALID;
     if (t.stopped) return HORIZON_DLLS_IO;
     if (code != CURLE_OK) return HORIZON_DLLS_NETWORK;
     if (status == 404) return HORIZON_DLLS_NOT_FOUND;
     if (status < 200 || status >= 300) return HORIZON_DLLS_NETWORK;
-    /* Asked for a part and sent the whole: the engine sees the bytes overflow. */
     if (range && status != 206) return HORIZON_DLLS_INVALID;
     return HORIZON_DLLS_OK;
 }

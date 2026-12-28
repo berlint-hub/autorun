@@ -74,17 +74,33 @@ Result splCryptoGenerateAesKey( const void *kek, const void *src, void *out )
 static int placeholders;
 static int registered;
 static char placeholder_path[512];
+/* What is on the card: the placeholders not yet registered, and the contents.
+ * The call of the store numbered fail_call fails, as on a full card. */
+static int placeholder_held[64], store_calls, fail_call;
+static NcmContentId contents_held[64];
+static int contents_count;
+
+static int store_fails( void ) { return ++store_calls == fail_call; }
 
 Result ncmOpenContentStorage( NcmContentStorage *out, NcmStorageId id ) { (void)id; out->handle = 1; return 0; }
 void ncmContentStorageClose( NcmContentStorage *cs ) { (void)cs; }
 Result ncmContentStorageGeneratePlaceHolderId( NcmContentStorage *cs, NcmPlaceHolderId *out )
-{ (void)cs; memset( out, 0, sizeof(*out) ); out->c[0] = ++placeholders; return 0; }
-Result ncmContentStorageDeletePlaceHolder( NcmContentStorage *cs, NcmPlaceHolderId *id ) { (void)cs; (void)id; return 0; }
+{
+    (void)cs;
+    memset( out, 0, sizeof(*out) );
+    if (store_fails()) return 1;
+    out->c[0] = ++placeholders;
+    return 0;
+}
+Result ncmContentStorageDeletePlaceHolder( NcmContentStorage *cs, NcmPlaceHolderId *id )
+{ (void)cs; placeholder_held[id->c[0]] = 0; return 0; }
 Result ncmContentStorageCreatePlaceHolder( NcmContentStorage *cs, const NcmContentId *content,
                                            const NcmPlaceHolderId *id, u64 size )
 {
     (void)cs; (void)content; (void)size;
     snprintf( placeholder_path, sizeof(placeholder_path), "%s/nca-%d.bin", shim_out_dir, id->c[0] );
+    if (store_fails()) return 1;
+    placeholder_held[id->c[0]] = 1;
     return 0;
 }
 Result ncmContentStorageWritePlaceHolder( NcmContentStorage *cs, const NcmPlaceHolderId *id, u64 offset,
@@ -93,14 +109,31 @@ Result ncmContentStorageWritePlaceHolder( NcmContentStorage *cs, const NcmPlaceH
     FILE *file;
 
     (void)cs; (void)id; (void)offset;
+    if (store_fails()) return 1;
     if (!(file = fopen( placeholder_path, "wb" ))) return 1;
     fwrite( data, 1, size, file );
     fclose( file );
     return 0;
 }
-Result ncmContentStorageDelete( NcmContentStorage *cs, const NcmContentId *id ) { (void)cs; (void)id; return 0; }
+Result ncmContentStorageDelete( NcmContentStorage *cs, const NcmContentId *id )
+{
+    int i;
+
+    (void)cs;
+    for (i = 0; i < contents_count; i++)
+        if (!memcmp( &contents_held[i], id, sizeof(*id) )) contents_held[i--] = contents_held[--contents_count];
+    return 0;
+}
 Result ncmContentStorageRegister( NcmContentStorage *cs, const NcmContentId *content, const NcmPlaceHolderId *id )
-{ (void)cs; (void)content; (void)id; registered++; return 0; }
+{
+    (void)cs;
+    if (store_fails()) return 1;
+    assert( placeholder_held[id->c[0]] && contents_count < 64 );
+    placeholder_held[id->c[0]] = 0;
+    contents_held[contents_count++] = *content;
+    registered++;
+    return 0;
+}
 Result ncmContentStorageHas( NcmContentStorage *cs, bool *out, const NcmContentId *id )
 { (void)cs; (void)id; *out = true; return 0; }
 /* Nothing else is installed here, so there is nothing to hold ours against. */
@@ -561,10 +594,26 @@ int main( int argc, char **argv )
         request.game_id = 42;
         request.address_space = (enum wine_nx_forwarder_address_space)7;
         assert( wine_nx_forwarder_install( &request, &step ) );
+        request.address_space = WINE_NX_FORWARDER_32_BIT_NO_ALIAS;
+    }
+
+    /* A card that has no room for some part of it: the entry is not made, and
+     * nothing of it stays there, neither a part half written nor those before
+     * it. Four calls of the store for each of the three. */
+    for (fail_call = 1; fail_call <= 13; fail_call++)
+    {
+        int held = 0, j;
+
+        store_calls = placeholders = contents_count = 0;
+        step = NULL;
+        assert( !wine_nx_forwarder_install( &request, &step ) == (fail_call == 13) );
+        for (j = 0; j < 64; j++) held += placeholder_held[j];
+        assert( !held && contents_count == (fail_call == 13 ? 3 : 0) );
+        assert( fail_call == 13 ? !step : !strcmp( step, "writing the contents" ) );
     }
 
     puts( "forwarder: title ids, program exefs and romfs, the address space and ForceDebug in the NPDM, the "
           "four-core permissions, control romfs and the NACP it inherits, taking the old entry away before writing, "
-          "and a game's 32-bit (no alias) forwarder beside its 39-bit one passed" );
+          "a game's 32-bit (no alias) forwarder beside its 39-bit one, and a full card passed" );
     return 0;
 }

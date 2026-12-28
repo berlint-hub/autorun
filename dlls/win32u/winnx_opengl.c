@@ -468,7 +468,7 @@ static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, const struct sca
     GLint program, array, active, texture, sampler = 0, viewport[4];
     GLint src_rgb, dst_rgb, src_alpha, dst_alpha, equation_rgb, equation_alpha;
     GLint clip_origin, clip_depth = 0;
-    GLboolean blend, depth, stencil, cull, discard, mask[4];
+    GLboolean blend, depth, stencil, cull, discard, alpha, mask[4];
 
     if (!nx_menu_gl_prepare( osk )) return FALSE;
 
@@ -494,6 +494,7 @@ static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, const struct sca
     stencil = funcs->p_glIsEnabled( GL_STENCIL_TEST );
     cull = funcs->p_glIsEnabled( GL_CULL_FACE );
     discard = funcs->p_glIsEnabled( GL_RASTERIZER_DISCARD );
+    alpha = gl_postfx_has_alpha_test( funcs->p_glGetString( GL_VERSION ) ) && funcs->p_glIsEnabled( GL_ALPHA_TEST );
     p_glActiveTexture( GL_TEXTURE0 );
     funcs->p_glGetIntegerv( GL_TEXTURE_BINDING_2D, &texture );
     if (p_glBindSampler) funcs->p_glGetIntegerv( GL_SAMPLER_BINDING, &sampler );
@@ -517,8 +518,10 @@ static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, const struct sca
     funcs->p_glDisable( GL_STENCIL_TEST );
     funcs->p_glDisable( GL_CULL_FACE );
     funcs->p_glDisable( GL_RASTERIZER_DISCARD );
+    if (alpha) funcs->p_glDisable( GL_ALPHA_TEST );
     funcs->p_glDrawArrays( GL_TRIANGLES, 0, 3 );
 
+    if (alpha) funcs->p_glEnable( GL_ALPHA_TEST );
     if (discard) funcs->p_glEnable( GL_RASTERIZER_DISCARD );
     if (cull) funcs->p_glEnable( GL_CULL_FACE );
     if (stencil) funcs->p_glEnable( GL_STENCIL_TEST );

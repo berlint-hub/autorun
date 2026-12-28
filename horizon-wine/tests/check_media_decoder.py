@@ -13,7 +13,8 @@ tests/media_decoder.c pushes their packets and reads the sound back:
   - every sample is the one the other build decodes, as float and as 16 bits,
     with the channels left as they are or mixed, read into buffers of any size,
     with any queue length, through both call tables, from frames with a header
-    and without, and from packets that hold two frames;
+    and without, from packets that hold two frames, and into a format whose
+    speakers are not as many as its channels;
   - every buffer's time is the time of the sound in it, also at another rate
     than the file's;
   - packets that are not AAC cost the sound they held and nothing else;
@@ -56,7 +57,9 @@ ENCODER = ['-c:a', 'aac', '-b:a', '320k', '-aac_pns', '0', '-aac_coder', 'fast']
 SHAPES = ((32, 2), (16, 2), (16, 1))
 WAYS = ({}, {'capacity': 8}, {'capacity': 1000}, {'queue': 0}, {'queue': 7, 'capacity': 4096}, {'queue': 15},
         {'eager': 1}, {'eager': 1, 'queue': 15, 'capacity': 256}, {'adts': 1}, {'raw': 1}, {'join': 7},
-        {'join': 7, 'adts': 1, 'queue': 3}, {'wow64': 1}, {'wow64': 1, 'adts': 1, 'capacity': 500})
+        {'join': 7, 'adts': 1, 'queue': 3}, {'wow64': 1}, {'wow64': 1, 'adts': 1, 'capacity': 500},
+        # The speakers of six channels for one and for two, and of the two there are.
+        {'mask': 0x3f}, {'mask': 0x3f}, {'mask': 3})
 # Other rates: the times and the tone are all there is to hold them against.
 RATES = (8000, 11025, 22050, 44100, 48000, 96000)
 # What stands in a packet's place (see play_file in the test).

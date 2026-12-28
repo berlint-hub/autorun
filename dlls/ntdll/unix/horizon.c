@@ -687,9 +687,13 @@ struct horizon_fd_queue
 #define HORIZON_STATUS_ADDRESS_ALREADY_ASSOCIATED 0xc0000238u
 #define HORIZON_STATUS_INVALID_ADDRESS_COMPONENT 0xc0000207u
 #define HORIZON_STATUS_SHARING_VIOLATION 0xc0000043u
+#define HORIZON_STATUS_DISK_FULL 0xc000007fu
 #define HORIZON_STATUS_INSTANCE_NOT_AVAILABLE 0xc00000abu
 #define HORIZON_STATUS_PIPE_NOT_AVAILABLE 0xc00000acu
 #define HORIZON_STATUS_PIPE_DISCONNECTED 0xc00000b0u
+#define HORIZON_STATUS_PIPE_BROKEN 0xc000014bu
+#define HORIZON_STATUS_SECTION_TOO_BIG 0xc0000040u
+#define HORIZON_STATUS_MAPPED_FILE_SIZE_ZERO 0xc000011eu
 #define HORIZON_STATUS_PIPE_CONNECTED 0xc00000b2u
 #define HORIZON_STATUS_NOT_IMPLEMENTED 0xc0000002u
 #define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
@@ -3088,6 +3092,15 @@ struct horizon_destroy_class_request
     unsigned long long instance;
 };
 
+struct horizon_destroy_class_reply
+{
+    struct horizon_server_reply_header header;
+    unsigned long long client_ptr;
+    unsigned int background;
+    char __pad_20[4];
+    unsigned long long menu_name;
+};
+
 struct horizon_set_class_info_request
 {
     struct horizon_server_request_header header;
@@ -3267,6 +3280,7 @@ struct horizon_atom_entry
 
 struct horizon_user_class
 {
+    unsigned int pid;               /* the program it belongs to; 0 for a builtin class, which all have */
     int local;
     unsigned int fnid;
     unsigned int ansi;
@@ -3309,6 +3323,7 @@ struct horizon_input_message
     struct horizon_raw_keyboard raw;
     int raw_mouse;                   /* WM_INPUT, carrying raw_m */
     struct horizon_raw_mouse raw_m;
+    int taken;                       /* get_message has given it out; it stays until it is accepted */
     struct horizon_input_message *next;
 };
 
@@ -3431,12 +3446,13 @@ struct horizon_sync_waiter
 #define HORIZON_USER_APC_MAX 512
 
 /* A user APC a thread has been given and has not yet waited alertably for:
- * ReadFileEx's completion routine, QueueUserAPC's function. The call is the
- * client's own apc_call, kept as it arrived and handed back untouched, so the
- * server needs to know nothing of its shape. */
+ * ReadFileEx's completion routine, QueueUserAPC's function, a waitable timer's
+ * routine. The call is the client's own apc_call, kept as it arrived and handed
+ * back untouched, so the server needs to know nothing of its shape. */
 struct horizon_user_apc
 {
     struct horizon_user_apc *next;
+    const struct horizon_server_object *owner;  /* the timer whose routine it calls, or NULL */
     unsigned int size;
     unsigned char call[1];
 };
@@ -3493,12 +3509,15 @@ struct horizon_server_object
     unsigned char *name;
     long long timer_when;
     unsigned int timer_period;
+    struct horizon_server_object *timer_thread;  /* set the timer with a routine to call; a reference */
+    unsigned long long timer_routine, timer_arg;
     int file_fd;
     int file_peer_fd;
     char *file_name;
     unsigned int file_access;
     unsigned int file_options;
     int file_delete;                /* FileDispositionInformation asked for deletion at last close */
+    int file_moving;                /* being renamed: file_fd is closed, and opened again after it */
     unsigned int file_sharing;      /* FILE_SHARE_* it was opened with, when file_shared */
     int file_shared;                /* opened by create_file, whose sharing mode is known */
     unsigned int handle_count;      /* handles that are this object's */
@@ -3508,6 +3527,7 @@ struct horizon_server_object
     int file_is_dir;
     int file_is_null;
     unsigned int pipe_flags;
+    /* A directory's listing, under horizon_server_files_mutex. */
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
     /* The listing so far, kept open between queries (Carafe's 0181): the next
@@ -3594,6 +3614,15 @@ extern int wine_nx_create_guest_winprocs( unsigned int pid ) __attribute__((weak
 extern void wine_nx_destroy_guest_winprocs( unsigned int pid ) __attribute__((weak));
 static struct horizon_server_object *horizon_server_processes;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* What the card has to do for the handle of a file takes it milliseconds: a
+ * new length, the next entries of a listing, a new name, a copy. Every wait,
+ * event and window call of the program needs horizon_server_objects_mutex and
+ * stood still for them: DiRT sets the length of a file every few seconds, and
+ * the frame it did that in was the slowest of them all. They are done with
+ * this lock instead, one after another, and a reference to the file's object
+ * (horizon_server_use_file), which keeps its descriptor, name and listing where
+ * they are. Taken before horizon_server_objects_mutex, never with it held. */
+static pthread_mutex_t horizon_server_files_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Pending selects and thread start gates sleep here, releasing the object lock;
  * each change that can signal an object wakes them. */
 static pthread_cond_t horizon_server_objects_cond = PTHREAD_COND_INITIALIZER;
@@ -4131,6 +4160,8 @@ static struct horizon_fd_queue horizon_client_to_server_fds =
     NULL
 };
 
+#include "horizon_file_view.h"
+
 struct horizon_backing
 {
     void *heap_addr;
@@ -4140,7 +4171,8 @@ struct horizon_backing
     unsigned int refs;
     int fd;
     off_t file_offset;
-    BOOL write_back;
+    BOOL write_back;                 /* what a program changes goes back to fd */
+    struct horizon_file_view view;   /* and how that is told */
 #ifdef WINE_NX_SWAP_POC
     struct horizon_swap_entry swap;
     unsigned char swap_private, swap_managed, swap_excluded;
@@ -5664,17 +5696,27 @@ static int horizon_server_handle_unlock_file( struct horizon_server_connection *
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
+/* No other handle of the file is refused anything for this object any more. */
+static void horizon_server_unlist_file_locked( struct horizon_server_object *object )
+{
+    if (object->type == HORIZON_SERVER_OBJECT_FILE) horizon_file_locks_release_locked( object );
+    if (!object->shared_file_pprev) return;
+    if ((*object->shared_file_pprev = object->shared_file_next))
+        object->shared_file_next->shared_file_pprev = object->shared_file_pprev;
+    object->shared_file_pprev = NULL;
+}
+
+static void horizon_server_drop_timer_routine_locked( struct horizon_server_object *timer );
+
 static void horizon_server_free_object( struct horizon_server_object *object )
 {
     if (!object) return;
-    if (object->type == HORIZON_SERVER_OBJECT_FILE) horizon_file_locks_release_locked( object );
-    if (object->shared_file_pprev)
+    horizon_server_unlist_file_locked( object );
+    if (object->type == HORIZON_SERVER_OBJECT_TIMER)
     {
-        if ((*object->shared_file_pprev = object->shared_file_next))
-            object->shared_file_next->shared_file_pprev = object->shared_file_pprev;
-        object->shared_file_pprev = NULL;
+        horizon_server_unlink_timer_locked( object );
+        horizon_server_drop_timer_routine_locked( object );
     }
-    if (object->type == HORIZON_SERVER_OBJECT_TIMER) horizon_server_unlink_timer_locked( object );
     if (object->type == HORIZON_SERVER_OBJECT_DEVICE && carafeHidClose) carafeHidClose( object->device_file );
     if (object->type == HORIZON_SERVER_OBJECT_PROCESS && object->process.is_child)
     {
@@ -5737,6 +5779,30 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     free( object );
 }
 
+/* Forgets the completion routine a timer was set with, and the call of it its
+ * thread has not made yet (server/timer.c's cancel_timer). */
+static void horizon_server_drop_timer_routine_locked( struct horizon_server_object *timer )
+{
+    struct horizon_server_object *thread = timer->timer_thread;
+    struct horizon_user_apc **ptr, *apc;
+
+    if (!thread) return;
+    timer->timer_thread = NULL;
+    thread->apc_last = NULL;
+    for (ptr = &thread->apc_first; (apc = *ptr); )
+    {
+        if (apc->owner == timer)
+        {
+            *ptr = apc->next;
+            free( apc );
+            continue;
+        }
+        thread->apc_last = apc;
+        ptr = &apc->next;
+    }
+    if (!--thread->refs) horizon_server_free_object( thread );
+}
+
 static pthread_key_t horizon_sync_thread_key;
 static pthread_once_t horizon_sync_thread_once = PTHREAD_ONCE_INIT;
 static int horizon_sync_thread_key_valid;
@@ -5786,11 +5852,218 @@ static int horizon_server_object_has_handles_locked( const struct horizon_server
     return 0;
 }
 
-static unsigned int horizon_server_close_handle_entry_locked( struct horizon_server_handle_entry *entry )
+/* The card refuses to open, to rename and to delete a file that is open, and one
+ * can be when Windows would refuse the program nothing: another thread is
+ * closing its last handle, or took a descriptor of its own to ask the card
+ * something. Each of those is on its thread's stack, and on this list under
+ * horizon_server_objects_mutex. Who is refused a file waits for them and asks
+ * the card again (horizon_server_ask_again). Until it is closed, none of them
+ * waits for another; one that deletes the file then may ask again itself, so
+ * that nobody who does waits for it. */
+struct horizon_closing_file
 {
-    struct horizon_server_object *object = entry->object;
+    const char *name;
+    int closed;
+    int deletes;  /* after its close */
+    struct horizon_closing_file *next;
+};
+static struct horizon_closing_file *horizon_server_closing_files;
+static pthread_cond_t horizon_server_closing_cond = PTHREAD_COND_INITIALIZER;
+static unsigned int horizon_server_closing_waiters;
+
+static void horizon_server_closing_file_locked( struct horizon_closing_file *file, const char *name, int deletes )
+{
+    file->name = name;
+    file->closed = 0;
+    file->deletes = deletes;
+    file->next = horizon_server_closing_files;
+    horizon_server_closing_files = file;
+}
+
+static void horizon_server_await_closing_locked(void)
+{
+    horizon_server_closing_waiters++;
+    pthread_cond_wait( &horizon_server_closing_cond, &horizon_server_objects_mutex );
+    horizon_server_closing_waiters--;
+}
+
+static void horizon_server_wake_closing_locked(void)
+{
+    if (horizon_server_closing_waiters) pthread_cond_broadcast( &horizon_server_closing_cond );
+}
+
+static void horizon_server_closed_file_locked( struct horizon_closing_file *file )
+{
+    struct horizon_closing_file **ptr = &horizon_server_closing_files;
+
+    while (*ptr != file) ptr = &(*ptr)->next;
+    *ptr = file->next;
+    horizon_server_wake_closing_locked();
+}
+
+/* While a file takes the place of another (horizon_server_rename_over) there is
+ * none by that name for a moment. Counted under horizon_server_objects_mutex as
+ * it begins and as it ends, so that the count is odd meanwhile: who found no
+ * file since it was count looks again, once there is one. */
+static unsigned int horizon_server_replacements;
+
+static void horizon_server_count_replacement(void)
+{
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    __atomic_add_fetch( &horizon_server_replacements, 1, __ATOMIC_SEQ_CST );
+    horizon_server_wake_closing_locked();
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
+
+static int horizon_server_replaced_since( unsigned int count )
+{
+    if (!(count & 1) && __atomic_load_n( &horizon_server_replacements, __ATOMIC_SEQ_CST ) == count) return 0;
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    while (horizon_server_replacements & 1) horizon_server_await_closing_locked();
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return 1;
+}
+
+/* A thread that closes the last handle of the file at path to delete it goes by
+ * its name, and must not find a file there that the program made since. */
+static void horizon_server_await_deletion_locked( const char *path )
+{
+    const struct horizon_closing_file *file;
+
+    for (;;)
+    {
+        for (file = horizon_server_closing_files; file; file = file->next)
+            if (file->deletes && horizon_unix_path_equal( file->name, path )) break;
+        if (!file) return;
+        horizon_server_await_closing_locked();
+    }
+}
+
+/* Whether the object has path open on the card, or will again in a moment. A
+ * reader's copy of it (horizon_open_file_copy) is not that. */
+static int horizon_server_has_file( const struct horizon_server_object *object, const char *path )
+{
+    return (object->type == HORIZON_SERVER_OBJECT_FILE || object->type == HORIZON_SERVER_OBJECT_MAPPING) &&
+           !object->file_is_dir && (object->file_fd != -1 || object->file_moving) && object->file_name &&
+           horizon_unix_path_equal( object->file_name, path ) && !horizon_memfile_from_fd( object->file_fd );
+}
+
+/* The file or mapping other than self that is in the way of one that wants path
+ * for itself, or only reads it. Windows counts no handle for a file's attributes
+ * alone, and next to one that reads the card lets others read. */
+static const struct horizon_server_object *horizon_server_file_in_use_locked( const char *path, int reads,
+                                                                              const struct horizon_server_object *self )
+{
+    const struct horizon_server_handle_entry *entry;
+
+    for (entry = horizon_server_handles; entry; entry = entry->next)
+    {
+        const struct horizon_server_object *object = entry->object;
+        const int is_file = object->type == HORIZON_SERVER_OBJECT_FILE;
+
+        if (object == self || !horizon_server_has_file( object, path )) continue;
+        if (reads ? is_file && (object->file_access & 0x0006)
+                  : !is_file || !horizon_file_attributes_only( object->file_access )) return object;
+    }
+    return NULL;
+}
+
+/* The card refused something for path being open, or target, the name it was to
+ * have (NULL for none). 0 when a handle is in the way by now, which is for the
+ * caller to deal with. Otherwise it is worth asking once more: whoever was
+ * closing the file, or giving it another name, has done so, or it is open for a
+ * moment that nobody tells the end of. A thread that asks for a file's size by
+ * its name has it open meanwhile (libnx does that), as has one whose open has
+ * no handle yet, or a handle for the attributes alone. *asked counts the calls,
+ * which end after 18 ms of waiting: what something other than the program keeps
+ * open stays refused. reads says that the file was only to be read. */
+#define HORIZON_CARD_ASK_AGAIN 10
+
+static int horizon_server_ask_again( const char *path, const char *target, int reads,
+                                     const struct horizon_server_object *self, unsigned int *asked )
+{
+    const struct horizon_server_object *in_way;
+    const struct horizon_closing_file *file;
+    int moved = 0;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (;;)
+    {
+        for (file = horizon_server_closing_files; file; file = file->next)
+            if (file->name && !file->closed && (horizon_unix_path_equal( file->name, path ) ||
+                                                (target && horizon_unix_path_equal( file->name, target )))) break;
+        if (!(in_way = horizon_server_file_in_use_locked( path, reads, self )) && target)
+            in_way = horizon_server_file_in_use_locked( target, reads, self );
+        if (!file && !(in_way && in_way->file_moving)) break;
+        if (!file) moved = 1;
+        horizon_server_await_closing_locked();
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (*asked >= HORIZON_CARD_ASK_AGAIN) return 0;
+    ++*asked;
+    if (moved) return 1;
+    if (in_way) return 0;
+    if (*asked > 1) usleep( 2000 );
+    return 1;
+}
+
+/* What the card says of a file that is open (FS result 0xe02, EIO in libnx). */
+static int horizon_server_card_refused(void)
+{
+    return errno == EIO && fsdevGetLastResult() == 0xe02;
+}
+
+static int horizon_server_deletes_file( const struct horizon_server_object *object )
+{
+    return object->type == HORIZON_SERVER_OBJECT_FILE && object->file_name &&
+           ((object->file_options & 0x00001000u) || object->file_delete);
+}
+
+/* What the card has to do for a file or a mapping nothing refers to any more:
+ * its descriptor's close, which may send what was written, and the deletion
+ * DeleteFileW (it opens the file with DELETE_ON_CLOSE, then closes it) or a
+ * disposition asked for. closing is its entry on the list above, which the
+ * caller takes off it; NULL when the caller has the lock. */
+static unsigned int horizon_server_end_file( struct horizon_server_object *object, struct horizon_closing_file *closing )
+{
+    unsigned int status = HORIZON_STATUS_SUCCESS, asked = 0;
+    int ret, error;
+
+    /* Bytes the card refused after the program was told they were written
+     * (sd_cache.c) are told here at the latest. */
+    if (object->file_fd != -1 && close( object->file_fd ) == -1 && (object->file_access & 0x0006))
+        status = horizon_server_errno_status( errno );
+    object->file_fd = -1;
+    if (object->dir_stream) closedir( object->dir_stream );
+    object->dir_stream = NULL;
+    /* Horizon's filesystem cannot delete an open file: after its close. */
+    if (horizon_server_deletes_file( object ))
+    {
+        if (closing)
+        {
+            pthread_mutex_lock( &horizon_server_objects_mutex );
+            closing->closed = 1;
+            horizon_server_wake_closing_locked();
+            pthread_mutex_unlock( &horizon_server_objects_mutex );
+        }
+        do ret = object->file_is_dir ? rmdir( object->file_name ) : unlink( object->file_name );
+        while (ret == -1 && closing && horizon_server_card_refused() &&
+               horizon_server_ask_again( object->file_name, NULL, 0, object, &asked ));
+        error = ret == -1 ? errno : 0;
+        status = error && error != ENOENT ? horizon_server_errno_status( error ) : HORIZON_STATUS_SUCCESS;
+        horizon_trace( "[HZFILE] delete result=%d errno=%d", ret, error );
+        horizon_trace( "[HZFILE] delete-on-close path=%s status=%08x", object->file_name, status );
+    }
+    return status;
+}
+
+/* Closes a handle. The file or mapping whose last one it was is the caller's
+ * to end: horizon_server_end_file, best without this lock, and then
+ * horizon_server_free_object. */
+static struct horizon_server_object *horizon_server_close_handle_entry_locked( struct horizon_server_handle_entry *entry )
+{
+    struct horizon_server_object *object = entry->object, *ended = NULL;
     unsigned int handle = entry->handle;
-    unsigned int status = HORIZON_STATUS_SUCCESS;
 
     horizon_server_unlink_handle_locked( entry );
     if (object) horizon_sync_notify_object_locked( object, 0 );
@@ -5813,31 +6086,14 @@ static unsigned int horizon_server_close_handle_entry_locked( struct horizon_ser
         horizon_reg_handle_closed( &horizon_registry, object->reg_key, handle );
     if (object && object->refs && !--object->refs)
     {
-        /* DeleteFileW opens with DELETE_ON_CLOSE, then closes. Defer until
-         * the last duplicate handle releases this file object. */
-        if (object->type == HORIZON_SERVER_OBJECT_FILE &&
-            ((object->file_options & 0x00001000u) || object->file_delete) && object->file_name)
-        {
-            int ret, error;
-            /* Horizon's filesystem cannot delete an open file. Release
-             * this object's descriptor before removing its path. */
-            if (object->file_fd != -1)
-            {
-                ret = close( object->file_fd );
-                object->file_fd = -1;
-                if (ret == -1) status = horizon_server_errno_status( errno );
-            }
-            ret = object->file_is_dir ? rmdir( object->file_name ) : unlink( object->file_name );
-            error = ret == -1 ? errno : 0;
-            if (error && error != ENOENT) status = horizon_server_errno_status( error );
-            horizon_trace( "[HZFILE] delete result=%d errno=%d", ret, error );
-            horizon_trace( "[HZFILE] delete-on-close path=%s status=%08x",
-                           object->file_name, status );
-        }
-        horizon_server_free_object( object );
+        horizon_server_unlist_file_locked( object );
+        if (object->type == HORIZON_SERVER_OBJECT_FILE || object->type == HORIZON_SERVER_OBJECT_MAPPING)
+            ended = object;
+        else
+            horizon_server_free_object( object );
     }
     free( entry );
-    return status;
+    return ended;
 }
 
 /* A guest child process that ends closes every handle it still holds, as
@@ -5849,6 +6105,7 @@ static void horizon_server_close_all_handles_for_pid_locked( unsigned int pid )
     {
         struct horizon_server_handle_entry *entry;
         struct horizon_server_handle_entry *victim = NULL;
+        struct horizon_server_object *ended;
 
         for (entry = horizon_server_handles; entry; entry = entry->next)
         {
@@ -5859,22 +6116,104 @@ static void horizon_server_close_all_handles_for_pid_locked( unsigned int pid )
             }
         }
         if (!victim) break;
-        horizon_server_close_handle_entry_locked( victim );
+        if ((ended = horizon_server_close_handle_entry_locked( victim )))
+        {
+            horizon_server_end_file( ended, NULL );
+            horizon_server_free_object( ended );
+        }
     }
 }
 
 static unsigned int horizon_server_close_object_handle( unsigned int handle )
 {
     struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *ended = NULL;
+    struct horizon_closing_file closing;
     unsigned int status = HORIZON_STATUS_INVALID_HANDLE;
 
     if (!handle) return HORIZON_STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if ((entry = horizon_server_find_handle_locked( handle )))
-        status = horizon_server_close_handle_entry_locked( entry );
+    {
+        if ((ended = horizon_server_close_handle_entry_locked( entry )))
+            horizon_server_closing_file_locked( &closing, ended->file_name, horizon_server_deletes_file( ended ) );
+        status = HORIZON_STATUS_SUCCESS;
+    }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (ended)
+    {
+        status = horizon_server_end_file( ended, &closing );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closed_file_locked( &closing );
+        horizon_server_free_object( ended );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
     return status;
+}
+
+/* The file object of a handle, with a reference and horizon_server_files_mutex
+ * taken, until horizon_server_done_with_file. NULL with the reason in *status
+ * when there is none; the lock is taken all the same. */
+static struct horizon_server_object *horizon_server_use_file( unsigned int handle, unsigned int *status )
+{
+    struct horizon_server_handle_entry *entry;
+    struct horizon_server_object *object = NULL;
+
+    pthread_mutex_lock( &horizon_server_files_mutex );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!(entry = horizon_server_find_handle_locked( handle ))) *status = HORIZON_STATUS_INVALID_HANDLE;
+    else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE) *status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    else
+    {
+        object = entry->object;
+        object->refs++;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return object;
+}
+
+static void horizon_server_done_with_file( struct horizon_server_object *object )
+{
+    struct horizon_closing_file closing;
+    int ended = 0;
+
+    if (object)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        /* Another thread closed the last handle meanwhile. */
+        if ((ended = !--object->refs))
+        {
+            horizon_server_unlist_file_locked( object );
+            horizon_server_closing_file_locked( &closing, object->file_name, horizon_server_deletes_file( object ) );
+        }
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    if (ended)
+    {
+        horizon_server_end_file( object, &closing );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closed_file_locked( &closing );
+        horizon_server_free_object( object );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    pthread_mutex_unlock( &horizon_server_files_mutex );
+}
+
+/* The entry of a handle, once no other request is giving its file a new name:
+ * the file has no descriptor until that is done. */
+static struct horizon_server_handle_entry *horizon_server_find_file_handle_locked( unsigned int handle )
+{
+    struct horizon_server_handle_entry *entry;
+
+    while ((entry = horizon_server_find_handle_locked( handle )) && entry->object->file_moving)
+    {
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        pthread_mutex_lock( &horizon_server_files_mutex );
+        pthread_mutex_unlock( &horizon_server_files_mutex );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+    }
+    return entry;
 }
 
 /* Generic mapping and implied rights from server/process.c. */
@@ -6090,6 +6429,8 @@ static unsigned int horizon_server_errno_status( int error )
         return HORIZON_STATUS_TOO_MANY_OPENED_FILES;
     case ENOMEM:
         return HORIZON_STATUS_NO_MEMORY;
+    case ENOSPC:
+        return HORIZON_STATUS_DISK_FULL;
     default:
         return HORIZON_STATUS_INVALID_PARAMETER;
     }
@@ -6100,16 +6441,16 @@ static unsigned int horizon_server_read_exact_at( int fd, unsigned long long off
 {
     unsigned char *ptr = buffer;
 
-    if (lseek( fd, (off_t)offset, SEEK_SET ) == (off_t)-1)
-        return horizon_server_errno_status( errno );
-
+    /* Not through the position: it is the one the program's own handle reads
+     * by, whose descriptor the mapping's was duplicated from. */
     while (size)
     {
-        ssize_t ret = read( fd, ptr, size );
+        ssize_t ret = pread( fd, ptr, size, (off_t)offset );
 
         if (ret > 0)
         {
             ptr += ret;
+            offset += ret;
             size -= ret;
             continue;
         }
@@ -6953,29 +7294,86 @@ static unsigned int horizon_server_flush_session_range_locked( unsigned long lon
     return HORIZON_STATUS_SUCCESS;
 }
 
+static unsigned long long horizon_server_shared_object_size( unsigned long long shm_size )
+{
+    unsigned long long size = offsetof( struct horizon_shared_object, shm ) +
+                              max( shm_size, sizeof(union horizon_object_shm) );
+
+    return (size + 7) & ~7ull;
+}
+
+/* The mapping has room for some 1700 shared objects, and a program may open and
+ * close more windows than that while it runs, so what a window or a class had
+ * is used again. It waits in line in its own memory, in the server's copy only,
+ * for an object of its size. */
+struct horizon_free_shared_object
+{
+    long long seq;                   /* as in struct horizon_shared_object */
+    unsigned long long id;           /* 0: a reader who still has the place finds nothing there */
+    unsigned long long next;         /* offset of the next one, or 0 */
+    unsigned long long size;
+};
+
+static unsigned long long horizon_session_free;    /* offset of the one that has waited longest, or 0 */
+static unsigned long long *horizon_session_free_tail = &horizon_session_free;
+
 static unsigned int horizon_server_alloc_shared_object_locked( unsigned long long shm_size,
                                                                struct horizon_obj_locator *locator )
 {
     struct horizon_shared_object *object;
-    unsigned long long offset, size;
+    unsigned long long offset, *link, size = horizon_server_shared_object_size( shm_size );
     unsigned int status;
+    long long seq = 0;
 
     memset( locator, 0, sizeof(*locator) );
     if ((status = horizon_server_ensure_session_locked())) return status;
+    if (!shm_size) return HORIZON_STATUS_NO_MEMORY;
 
-    offset = (horizon_session_used + 7) & ~7ull;
-    size = offsetof( struct horizon_shared_object, shm ) + max( shm_size, sizeof(union horizon_object_shm) );
-    size = (size + 7) & ~7ull;
-    if (!shm_size || offset + size > HORIZON_SESSION_MAPPING_SIZE)
-        return HORIZON_STATUS_NO_MEMORY;
+    for (link = &horizon_session_free; (offset = *link);)
+    {
+        struct horizon_free_shared_object *unused = (void *)(horizon_session_data + offset);
+
+        if (unused->size == size)
+        {
+            if (!(*link = unused->next)) horizon_session_free_tail = link;
+            seq = unused->seq;       /* goes on, so whoever still reads the old object notices */
+            break;
+        }
+        link = &unused->next;
+    }
+    if (!offset)
+    {
+        offset = (horizon_session_used + 7) & ~7ull;
+        if (offset + size > HORIZON_SESSION_MAPPING_SIZE) return HORIZON_STATUS_NO_MEMORY;
+        horizon_session_used = offset + size;
+    }
 
     object = (struct horizon_shared_object *)(horizon_session_data + offset);
     memset( object, 0, size );
+    object->seq = seq;
     object->id = ++horizon_session_next_id;
-    horizon_session_used = offset + size;
     locator->id = object->id;
     locator->offset = offset;
     return horizon_server_flush_session_range_locked( offset, size );
+}
+
+/* shm_size is what the object was allocated with. */
+static void horizon_server_free_shared_object_locked( struct horizon_obj_locator locator,
+                                                      unsigned long long shm_size )
+{
+    unsigned long long size = horizon_server_shared_object_size( shm_size );
+    struct horizon_free_shared_object *unused;
+
+    if (!locator.id || locator.offset > HORIZON_SESSION_MAPPING_SIZE ||
+        size > HORIZON_SESSION_MAPPING_SIZE - locator.offset) return;
+    unused = (void *)(horizon_session_data + locator.offset);
+    if (unused->id != locator.id) return;    /* another object has the place by now */
+    unused->id = 0;
+    horizon_server_flush_session_range_locked( locator.offset, size );
+    unused->next = 0;
+    unused->size = size;
+    *horizon_session_free_tail = locator.offset;
+    horizon_session_free_tail = &unused->next;
 }
 
 static struct horizon_shared_object *horizon_server_shared_object_locked( struct horizon_obj_locator locator )
@@ -7283,10 +7681,6 @@ static unsigned long long horizon_server_timer_clock(void)
     return armTicksToNs( armGetSystemTick() ) / 1000000ull;
 }
 
-/* Shared queue data of ended threads, for reuse. */
-static struct horizon_obj_locator horizon_free_queue_shm[32];
-static unsigned int horizon_free_queue_shm_count;
-
 static void horizon_server_publish_hooks_locked( struct horizon_msgq *queue );
 static void horizon_server_remove_thread_hooks_locked( unsigned int tid );
 
@@ -7295,30 +7689,19 @@ static void horizon_server_remove_thread_hooks_locked( unsigned int tid );
 static struct horizon_msgq *horizon_server_queue_locked( unsigned int tid )
 {
     struct horizon_obj_locator locator;
-    struct horizon_shared_object *shared;
     struct horizon_server_object *sync;
     struct horizon_msgq *queue;
     int created;
 
     if (!(queue = horizon_msgq_get( &horizon_msg_queues, tid, &created )) || !created) return queue;
-    if (horizon_free_queue_shm_count &&
-        (shared = horizon_server_shared_object_locked( horizon_free_queue_shm[horizon_free_queue_shm_count - 1] )))
-    {
-        locator = horizon_free_queue_shm[--horizon_free_queue_shm_count];
-        memset( &shared->shm.queue, 0, sizeof(shared->shm.queue) );
-        shared->id = locator.id = ++horizon_session_next_id;
-        horizon_server_flush_session_range_locked(
-            locator.offset, offsetof( struct horizon_shared_object, shm ) + sizeof(struct horizon_queue_shm) );
-    }
-    else if (horizon_server_alloc_shared_object_locked( sizeof(struct horizon_queue_shm), &locator ))
+    if (horizon_server_alloc_shared_object_locked( sizeof(struct horizon_queue_shm), &locator ))
     {
         horizon_msgq_destroy( &horizon_msg_queues, queue );
         return NULL;
     }
     if (!(sync = calloc( 1, sizeof(*sync) )))
     {
-        if (horizon_free_queue_shm_count < ARRAY_SIZE(horizon_free_queue_shm))
-            horizon_free_queue_shm[horizon_free_queue_shm_count++] = locator;
+        horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_queue_shm) );
         horizon_msgq_destroy( &horizon_msg_queues, queue );
         return NULL;
     }
@@ -7332,6 +7715,16 @@ static struct horizon_msgq *horizon_server_queue_locked( unsigned int tid )
     queue->shm_offset = locator.offset;
     horizon_server_publish_hooks_locked( queue );
     return queue;
+}
+
+/* As server/queue.c's get_hardware_msg_bit. Every message but a movement used
+ * to count as a mouse button, so a wait for QS_KEY slept through the keys. */
+static unsigned int horizon_server_input_bit( unsigned int msg )
+{
+    if (msg == HORIZON_WM_INPUT) return HORIZON_MSGQ_QS_RAWINPUT;
+    if (msg == HORIZON_WM_MOUSEMOVE) return HORIZON_MSGQ_QS_MOUSEMOVE;
+    if (msg >= HORIZON_KBD_WM_KEYDOWN && msg <= HORIZON_KBD_WM_SYSKEYUP) return HORIZON_MSGQ_QS_KEY;
+    return HORIZON_MSGQ_QS_MOUSEBUTTON;
 }
 
 /* Recompute the wake bits from what is pending for the thread and publish
@@ -7348,8 +7741,7 @@ static void horizon_server_refresh_queue_locked( struct horizon_msgq *queue, uns
     if (horizon_message_queue_find( &horizon_posted_messages, queue->tid, 0, 0, 0, NULL, NULL ))
         external |= HORIZON_MSGQ_QS_POSTMESSAGE | HORIZON_MSGQ_QS_ALLPOSTMESSAGE;
     for (input = horizon_input_messages; input; input = input->next)
-        if (input->tid == queue->tid)
-            external |= input->msg == HORIZON_WM_MOUSEMOVE ? HORIZON_MSGQ_QS_MOUSEMOVE : HORIZON_MSGQ_QS_MOUSEBUTTON;
+        if (input->tid == queue->tid) external |= horizon_server_input_bit( input->msg );
     for (window = horizon_windows; window; window = window->next)
     {
         if (window->tid != queue->tid || !(window->style & HORIZON_WS_VISIBLE)) continue;
@@ -7406,17 +7798,16 @@ static void horizon_server_refresh_wait_queue_locked( struct horizon_msgq *queue
 static void horizon_server_destroy_queue_locked( unsigned int tid )
 {
     struct horizon_msgq *queue = horizon_msgq_find( &horizon_msg_queues, tid );
+    struct horizon_obj_locator locator;
     struct horizon_server_object *sync;
 
     horizon_server_remove_thread_hooks_locked( tid );
     horizon_server_release_input_locked( tid );
     if (!queue) return;
     sync = queue->sync;
-    if (horizon_free_queue_shm_count < ARRAY_SIZE(horizon_free_queue_shm))
-    {
-        struct horizon_obj_locator locator = { queue->shm_id, queue->shm_offset };
-        horizon_free_queue_shm[horizon_free_queue_shm_count++] = locator;
-    }
+    locator.id = queue->shm_id;
+    locator.offset = queue->shm_offset;
+    horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_queue_shm) );
     horizon_msgq_destroy( &horizon_msg_queues, queue );
     if (sync)
     {
@@ -7531,6 +7922,28 @@ static unsigned int horizon_server_alloc_user_handle_locked( unsigned short type
     return horizon_server_flush_session_range_locked( entry_offset, sizeof(*entry) );
 }
 
+/* The slot keeps its generation: the next handle of it is another number, and
+ * this one is no handle any more. */
+static unsigned int horizon_server_free_user_handle_locked( unsigned int handle, unsigned short type )
+{
+    unsigned int low = handle & 0xffff, index;
+    struct horizon_user_entry *entry;
+
+    if (!horizon_session_data || low < HORIZON_FIRST_USER_HANDLE || ((low - HORIZON_FIRST_USER_HANDLE) & 1))
+        return HORIZON_STATUS_INVALID_HANDLE;
+    index = (low - HORIZON_FIRST_USER_HANDLE) >> 1;
+    if (index >= horizon_user_handle_count) return HORIZON_STATUS_INVALID_HANDLE;
+    entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
+    if (entry->type != type || entry->generation != (handle >> 16)) return HORIZON_STATUS_INVALID_HANDLE;
+    entry->offset = 0;
+    entry->tid = 0;
+    entry->pid = 0;
+    entry->id = 0;
+    entry->uniq = (unsigned int)entry->generation << 16;
+    return horizon_server_flush_session_range_locked(
+        offsetof( struct horizon_session_shm, user_entries ) + index * sizeof(*entry), sizeof(*entry) );
+}
+
 static int horizon_server_handle_alloc_user_handle( struct horizon_server_connection *connection,
                                                     const unsigned char *message )
 {
@@ -7554,30 +7967,10 @@ static int horizon_server_handle_free_user_handle( struct horizon_server_connect
 {
     const struct horizon_free_user_handle_request *request = (const void *)message;
     struct horizon_server_reply_header reply;
-    struct horizon_user_entry *entry = NULL;
-    unsigned int low = request->handle & 0xffff;
-    unsigned int index = HORIZON_MAX_USER_HANDLES;
-    unsigned long long entry_offset;
 
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (low >= HORIZON_FIRST_USER_HANDLE && !((low - HORIZON_FIRST_USER_HANDLE) & 1))
-        index = (low - HORIZON_FIRST_USER_HANDLE) >> 1;
-    if (index < horizon_user_handle_count && horizon_session_data)
-        entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
-    if (!entry || entry->type != request->type ||
-        entry->generation != (request->handle >> 16))
-        reply.error = HORIZON_STATUS_INVALID_HANDLE;
-    else
-    {
-        entry->offset = 0;
-        entry->tid = 0;
-        entry->pid = 0;
-        entry->id = 0;
-        entry->uniq = (unsigned int)entry->generation << 16;
-        entry_offset = offsetof( struct horizon_session_shm, user_entries ) + index * sizeof(*entry);
-        reply.error = horizon_server_flush_session_range_locked( entry_offset, sizeof(*entry) );
-    }
+    reply.error = horizon_server_free_user_handle_locked( request->handle, request->type );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZUSER] free_user_handle type=%u hwnd=%08x err=%08x\n",
                    request->type, request->handle, reply.error );
@@ -7817,25 +8210,6 @@ static void horizon_server_publish_all_hooks_locked( void )
         horizon_server_publish_hooks_locked( queue );
 }
 
-static void horizon_server_free_hook_handle_locked( unsigned int handle )
-{
-    unsigned int low = handle & 0xffff, index;
-    struct horizon_user_entry *entry;
-
-    if (!horizon_session_data || low < HORIZON_FIRST_USER_HANDLE || ((low - HORIZON_FIRST_USER_HANDLE) & 1)) return;
-    index = (low - HORIZON_FIRST_USER_HANDLE) >> 1;
-    if (index >= horizon_user_handle_count) return;
-    entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
-    if (entry->type != HORIZON_NTUSER_OBJ_HOOK || entry->generation != (handle >> 16)) return;
-    entry->offset = 0;
-    entry->tid = 0;
-    entry->pid = 0;
-    entry->id = 0;
-    entry->uniq = (unsigned int)entry->generation << 16;
-    horizon_server_flush_session_range_locked(
-        offsetof( struct horizon_session_shm, user_entries ) + index * sizeof(*entry), sizeof(*entry) );
-}
-
 static void horizon_window_hook_free_locked( struct horizon_window_hook *hook )
 {
     struct horizon_window_hook **link;
@@ -7846,7 +8220,7 @@ static void horizon_window_hook_free_locked( struct horizon_window_hook *hook )
         *link = hook->next;
         break;
     }
-    horizon_server_free_hook_handle_locked( hook->handle );
+    horizon_server_free_user_handle_locked( hook->handle, HORIZON_NTUSER_OBJ_HOOK );
     free( hook->module );
     free( hook );
 }
@@ -8198,6 +8572,52 @@ static unsigned int horizon_server_current_tid(void)
     return horizon_server_current ? horizon_server_current->tid : 0;
 }
 
+/* Windows runs a thread's user APCs when it waits alertably, oldest first, and
+ * the wait ends with STATUS_USER_APC rather than performing the wait: that is
+ * how ReadFileEx's completion routine is called and how SleepEx returns
+ * WAIT_IO_COMPLETION. The caller holds horizon_server_objects_mutex. */
+static unsigned int horizon_server_queue_user_apc_locked( struct horizon_server_object *thread,
+                                                          const unsigned char *call, unsigned int size )
+{
+    struct horizon_user_apc *apc;
+    struct horizon_sync_waiter *waiter;
+
+    if (!size || size > HORIZON_USER_APC_MAX) return HORIZON_STATUS_INVALID_PARAMETER;
+    if (!(apc = calloc( 1, offsetof( struct horizon_user_apc, call[size] ) ))) return HORIZON_STATUS_NO_MEMORY;
+    memcpy( apc->call, call, size );
+    apc->size = size;
+    if (thread->apc_last) thread->apc_last->next = apc;
+    else thread->apc_first = apc;
+    thread->apc_last = apc;
+    horizon_sync_notify_legacy_locked();
+    for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next)
+        if (waiter->connection->thread == thread && (waiter->request->flags & HORIZON_SELECT_ALERTABLE))
+            horizon_sync_notify_locked( waiter );
+    return HORIZON_STATUS_SUCCESS;
+}
+
+/* A timer set with a completion routine was due at when: the thread that set
+ * it calls the routine the next time it waits alertably. At most one call of a
+ * timer waits for that, as on Windows. */
+static void horizon_server_queue_timer_routine_locked( struct horizon_server_object *timer, long long when )
+{
+    struct horizon_server_object *thread = timer->timer_thread;
+    unsigned int type = HORIZON_APC_USER, low = (unsigned int)when, high = (unsigned int)(when >> 32);
+    unsigned char call[HORIZON_APC_CALL_SIZE];
+    struct horizon_user_apc *apc;
+
+    if (!thread || thread->thread.terminated) return;
+    for (apc = thread->apc_first; apc; apc = apc->next) if (apc->owner == timer) return;
+    /* union apc_call's user: func, then its argument and the time's halves. */
+    memset( call, 0, sizeof(call) );
+    memcpy( call, &type, sizeof(type) );
+    memcpy( call + 8, &timer->timer_routine, 8 );
+    memcpy( call + 16, &timer->timer_arg, 8 );
+    memcpy( call + 24, &low, sizeof(low) );
+    memcpy( call + 32, &high, sizeof(high) );
+    if (!horizon_server_queue_user_apc_locked( thread, call, sizeof(call) )) thread->apc_last->owner = timer;
+}
+
 /* Signal expired timers and advance periodic deadlines. */
 static void horizon_server_update_timers_locked(void)
 {
@@ -8208,6 +8628,8 @@ static void horizon_server_update_timers_locked(void)
     NtQuerySystemTime( &now );
     while ((object = *ptr))
     {
+        long long due = object->timer_when;
+
         if (object->timer_when > now.QuadPart)
         {
             ptr = &object->timer_next;
@@ -8225,8 +8647,10 @@ static void horizon_server_update_timers_locked(void)
             long long period = (long long)object->timer_period * 10000;
 
             object->timer_when += ((now.QuadPart - object->timer_when) / period + 1) * period;
+            due = object->timer_when - period;
             ptr = &object->timer_next;
         }
+        horizon_server_queue_timer_routine_locked( object, due );
         horizon_sync_notify_object_locked( object, 1 );
     }
 }
@@ -8353,6 +8777,8 @@ static void horizon_server_end_completion_wait_locked( struct horizon_server_con
     if (!--wait->refs) horizon_server_free_object( wait );
 }
 
+static void horizon_server_remove_process_windows_locked( unsigned int pid );
+
 static void horizon_guest_process_finalize_locked( struct horizon_server_object *proc )
 {
     struct horizon_guest_exited_thread *exited;
@@ -8395,6 +8821,7 @@ static void horizon_guest_process_finalize_locked( struct horizon_server_object 
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (wine_nx_destroy_guest_winprocs) wine_nx_destroy_guest_winprocs( child_pid );
+    horizon_server_remove_process_windows_locked( child_pid );
     horizon_server_close_all_handles_for_pid_locked( child_pid );
     if (!proc->process.terminated)
     {
@@ -8405,6 +8832,9 @@ static void horizon_guest_process_finalize_locked( struct horizon_server_object 
     }
     if (!--proc->refs) horizon_server_free_object( proc );
 }
+
+static void horizon_server_remove_thread_windows_locked( unsigned int tid );
+static void horizon_server_drop_thread_input_locked( unsigned int tid );
 
 /* The client's request pipe closed: it can no longer run Windows code. Mark it
  * terminated (waiters wake), abandon its mutexes and drop the connection's
@@ -8424,6 +8854,8 @@ static void horizon_server_end_thread_locked( struct horizon_server_connection *
     connection->thread = NULL;
     if (horizon_thread_mark_terminated( &thread->thread, horizon_server_now() ))
         horizon_server_running_threads--;
+    horizon_server_remove_thread_windows_locked( thread->thread.tid );
+    horizon_server_drop_thread_input_locked( thread->thread.tid );
     horizon_message_queue_drop( &horizon_posted_messages, thread->thread.tid, 0 );
     horizon_win_timers_drop( &horizon_timers, thread->thread.tid, 0 );
     if (horizon_clip_thread_ended( &horizon_clipboard, thread->thread.tid )) horizon_server_clipboard_notify_locked();
@@ -9792,17 +10224,34 @@ static int horizon_server_handle_set_user_object_info( struct horizon_server_con
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* A program sees its own classes and the builtin ones: two programs that run
+ * one after the other, or beside each other, may use the same names. */
 static struct horizon_user_class *horizon_server_find_class_locked( unsigned int atom,
-                                                                    unsigned long long instance )
+                                                                    unsigned long long instance,
+                                                                    unsigned int pid )
 {
     struct horizon_user_class *class;
 
     for (class = horizon_classes; class; class = class->next)
     {
-        if (class->atom != atom) continue;
-        if (!instance || !class->local || class->instance == instance) return class;
+        if (class->atom != atom || (class->pid && class->pid != pid)) continue;
+        if (!instance || !class->local || class->instance == instance ||
+            ((class->instance >> 16) && (class->instance & ~0xffffull) == (instance & ~0xffffull))) return class;
     }
     return NULL;
+}
+
+/* Takes a class no window has any more out of the list. */
+static void horizon_server_remove_class_locked( struct horizon_user_class *class )
+{
+    struct horizon_user_class **ptr;
+
+    for (ptr = &horizon_classes; *ptr != class; ptr = &(*ptr)->next) {}
+    *ptr = class->next;
+    horizon_server_free_shared_object_locked( class->locator,
+                                              offsetof( struct horizon_class_shm, extra ) + class->cls_extra );
+    free( class->name );
+    free( class );
 }
 
 static int horizon_server_is_desktop_class( const struct horizon_user_class *class )
@@ -9884,7 +10333,8 @@ static int horizon_server_handle_create_class( struct horizon_server_connection 
     }
     if (!reply.header.error)
     {
-        struct horizon_user_class *existing = horizon_server_find_class_locked( atom, info.instance );
+        struct horizon_user_class *existing = horizon_server_find_class_locked( atom, info.instance,
+                                                                                connection->pid );
 
         /* As Wine's server: callers such as quartz's video window check for this
          * error to reuse a class they registered before; a local and a global
@@ -9903,16 +10353,19 @@ static int horizon_server_handle_create_class( struct horizon_server_connection 
     }
     if (!reply.header.error)
     {
-        if (!(class = calloc( 1, sizeof(*class) ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
-        else if (!(class->name = malloc( name_len )))
+        if (!(class = calloc( 1, sizeof(*class) )) || !(class->name = malloc( name_len )))
         {
             free( class );
+            horizon_server_free_shared_object_locked( locator, shm_size );
             reply.header.error = HORIZON_STATUS_NO_MEMORY;
         }
         else
         {
+            struct horizon_user_class **ptr = &horizon_classes;
+
             memcpy( class->name, name, name_len );
             class->name_len = name_len;
+            class->pid = request->fnid ? 0 : connection->pid;
             class->local = local;
             class->atom = atom;
             class->base_atom = base_atom;
@@ -9924,8 +10377,10 @@ static int horizon_server_handle_create_class( struct horizon_server_connection 
             class->fnid = request->fnid;
             class->ansi = !!request->ansi;
             class->locator = locator;
-            class->next = horizon_classes;
-            horizon_classes = class;
+            /* A program's own class goes before a global one of the same name. */
+            if (!local) while (*ptr) ptr = &(*ptr)->next;
+            class->next = *ptr;
+            *ptr = class;
 
             shared = horizon_server_shared_object_locked( locator );
             info.atom = base_atom;
@@ -9953,26 +10408,32 @@ static int horizon_server_handle_destroy_class( struct horizon_server_connection
                                                 const unsigned char *data, unsigned int data_size )
 {
     const struct horizon_destroy_class_request *request = (const void *)message;
-    struct horizon_server_reply_header reply;
-    struct horizon_user_class **ptr;
+    struct horizon_destroy_class_reply reply;
+    struct horizon_user_window *window;
+    struct horizon_user_class *class;
     unsigned int atom = request->atom;
 
     memset( &reply, 0, sizeof(reply) );
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!atom) horizon_server_find_atom_locked( data, data_size, &atom );
-    for (ptr = &horizon_classes; *ptr; ptr = &(*ptr)->next)
+    class = horizon_server_find_class_locked( atom, request->instance, connection->pid );
+    /* The builtin classes are there once for every program. */
+    if (class && !class->pid && connection->pid != horizon_server_root_pid) class = NULL;
+    for (window = horizon_windows; class && window; window = window->next)
+        if (window->class == class) break;
+    if (!class) reply.header.error = 0xc0010583u;  /* ERROR_CLASS_DOES_NOT_EXIST */
+    else if (window) reply.header.error = 0xc0010584u;  /* ERROR_CLASS_HAS_WINDOWS */
+    else
     {
-        struct horizon_user_class *class = *ptr;
+        const struct horizon_class_info *info = &horizon_server_shared_object_locked( class->locator )->shm.class.info;
 
-        if (class->atom != atom) continue;
-        if (request->instance && class->local && class->instance != request->instance) continue;
-        *ptr = class->next;
-        free( class->name );
-        free( class );
-        pthread_mutex_unlock( &horizon_server_objects_mutex );
-        return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
+        /* What the client has of it. Without client_ptr win32u takes the class
+         * for one that is still there, and tells the program so. */
+        reply.client_ptr = class->client_ptr;
+        reply.background = info->background;
+        reply.menu_name = info->menu_name;
+        horizon_server_remove_class_locked( class );
     }
-    reply.error = HORIZON_STATUS_INVALID_HANDLE;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
@@ -10084,7 +10545,7 @@ static int horizon_server_handle_set_window_fnid( struct horizon_server_connecti
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!(window = horizon_server_find_window_locked( request->handle )) ||
-        !(class = horizon_server_find_class_locked( request->atom, 0 )))
+        !(class = horizon_server_find_class_locked( request->atom, 0, connection->pid )))
         status = HORIZON_STATUS_INVALID_HANDLE;
     else
     {
@@ -10143,7 +10604,7 @@ static unsigned int horizon_server_create_window_locked( unsigned int parent_han
     if (!desktop_handle) return HORIZON_STATUS_ACCESS_DENIED;
     if (!(desktop = horizon_server_find_handle_object_locked( desktop_handle, HORIZON_SERVER_OBJECT_DESKTOP )))
         return HORIZON_STATUS_INVALID_HANDLE;
-    if (!(class = horizon_server_find_class_locked( atom, class_instance )))
+    if (!(class = horizon_server_find_class_locked( atom, class_instance, pid )))
         return HORIZON_STATUS_INVALID_HANDLE;
     if (parent_handle && !(parent = horizon_server_find_window_locked( parent_handle )))
         return HORIZON_STATUS_INVALID_HANDLE;
@@ -10162,11 +10623,12 @@ static unsigned int horizon_server_create_window_locked( unsigned int parent_han
     if ((status = horizon_server_alloc_shared_object_locked( sizeof(struct horizon_window_shm) + class->win_extra,
                                                               &locator )))
         return status;
-    if (!(window = calloc( 1, sizeof(*window) ))) return HORIZON_STATUS_NO_MEMORY;
-    if ((status = horizon_server_alloc_user_handle_locked( HORIZON_NTUSER_OBJ_WINDOW, locator,
-                                                           pid, tid, &handle )))
+    if (!(window = calloc( 1, sizeof(*window) ))) status = HORIZON_STATUS_NO_MEMORY;
+    else status = horizon_server_alloc_user_handle_locked( HORIZON_NTUSER_OBJ_WINDOW, locator, pid, tid, &handle );
+    if (status)
     {
         free( window );
+        horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_window_shm) + class->win_extra );
         return status;
     }
 
@@ -10188,6 +10650,8 @@ static unsigned int horizon_server_create_window_locked( unsigned int parent_han
              sizeof(struct horizon_window_shm) + class->win_extra )))
     {
         free( window );
+        horizon_server_free_user_handle_locked( handle, HORIZON_NTUSER_OBJ_WINDOW );
+        horizon_server_free_shared_object_locked( locator, sizeof(struct horizon_window_shm) + class->win_extra );
         return status;
     }
 
@@ -10268,19 +10732,101 @@ static int horizon_server_handle_create_window( struct horizon_server_connection
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
+/* Takes the window *ptr points at out of the list and gives back what it had.
+ * Its handle is no window's from here on: IsWindow says so, and a message to
+ * it no longer reaches a window procedure that has thrown its data away. */
+static void horizon_server_remove_window_locked( struct horizon_user_window **ptr )
+{
+    struct horizon_user_window *window = *ptr;
+    struct horizon_window_property *property;
+    struct horizon_input_shm *input;
+
+    *ptr = window->next;
+    horizon_server_attach_parent_thread_locked( window, 0 );
+    horizon_message_queue_drop( &horizon_posted_messages, window->tid, window->handle );
+    horizon_win_timers_drop( &horizon_timers, window->tid, window->handle );
+    if (horizon_clip_window_destroyed( &horizon_clipboard, window->handle )) horizon_server_clipboard_notify_locked();
+    if ((input = horizon_server_input_shared_locked( window->tid )) &&
+        (input->active == window->handle || input->focus == window->handle ||
+         input->capture == window->handle || input->menu_owner == window->handle ||
+         input->move_size == window->handle || input->caret == window->handle))
+    {
+        if (input->active == window->handle) input->active = 0;
+        if (input->focus == window->handle) input->focus = 0;
+        if (input->capture == window->handle) input->capture = 0;
+        if (input->menu_owner == window->handle) input->menu_owner = 0;
+        if (input->move_size == window->handle) input->move_size = 0;
+        if (input->caret == window->handle) horizon_server_set_caret_window_locked( input, 0, 0, 0 );
+        horizon_server_flush_input_locked( input );
+    }
+    horizon_server_free_user_handle_locked( window->handle, HORIZON_NTUSER_OBJ_WINDOW );
+    /* The class's win_extra may have changed since; the window has its own. */
+    horizon_server_free_shared_object_locked( window->locator, sizeof(struct horizon_window_shm) +
+        horizon_server_shared_object_locked( window->locator )->shm.window.extra_size );
+    while ((property = window->properties))
+    {
+        window->properties = property->next;
+        free( property );
+    }
+    free( window->text );
+    free( window->win_region );
+    free( window );
+}
+
+/* A thread that ends takes its windows along. It destroys them itself when it
+ * ends in the ordinary way; one that was terminated, or whose program ended,
+ * leaves them behind. */
+static void horizon_server_remove_thread_windows_locked( unsigned int tid )
+{
+    struct horizon_user_window **ptr = &horizon_windows;
+
+    while (*ptr)
+    {
+        if ((*ptr)->tid == tid) horizon_server_remove_window_locked( ptr );
+        else ptr = &(*ptr)->next;
+    }
+}
+
+/* What a child program that has ended leaves: windows, classes, and handles of
+ * menus, icons and the like. The next one may be at its address and use its
+ * names, and must not find window procedures that are gone. */
+static void horizon_server_remove_process_windows_locked( unsigned int pid )
+{
+    struct horizon_user_window **ptr = &horizon_windows;
+    struct horizon_user_class *class, *next;
+    struct horizon_user_entry *entry;
+    unsigned int index;
+
+    while (*ptr)
+    {
+        if ((*ptr)->pid == pid) horizon_server_remove_window_locked( ptr );
+        else ptr = &(*ptr)->next;
+    }
+    for (class = horizon_classes; class; class = next)
+    {
+        next = class->next;
+        if (class->pid == pid) horizon_server_remove_class_locked( class );
+    }
+    for (index = 0; index < horizon_user_handle_count; index++)
+    {
+        entry = &((struct horizon_session_shm *)horizon_session_data)->user_entries[index];
+        if (!entry->type || entry->type == HORIZON_NTUSER_OBJ_HOOK || entry->pid != pid) continue;
+        horizon_server_free_user_handle_locked( (index << 1) + HORIZON_FIRST_USER_HANDLE +
+                                                ((unsigned int)entry->generation << 16), entry->type );
+    }
+}
+
 static int horizon_server_handle_destroy_window( struct horizon_server_connection *connection,
                                                  const unsigned char *message )
 {
     const struct horizon_destroy_window_request *request = (const void *)message;
     struct horizon_user_window **ptr;
-    struct horizon_input_shm *input;
     unsigned int status = HORIZON_STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock( &horizon_server_objects_mutex );
     for (ptr = &horizon_windows; *ptr;)
     {
         struct horizon_user_window *window = *ptr;
-        struct horizon_window_property *property;
 
         if (request->handle ? window->handle != request->handle :
             window->pid != connection->pid || window->tid != connection->tid)
@@ -10288,32 +10834,7 @@ static int horizon_server_handle_destroy_window( struct horizon_server_connectio
             ptr = &window->next;
             continue;
         }
-        *ptr = window->next;
-        horizon_server_attach_parent_thread_locked( window, 0 );
-        horizon_message_queue_drop( &horizon_posted_messages, window->tid, window->handle );
-        horizon_win_timers_drop( &horizon_timers, window->tid, window->handle );
-        if (horizon_clip_window_destroyed( &horizon_clipboard, window->handle )) horizon_server_clipboard_notify_locked();
-        if ((input = horizon_server_input_shared_locked( window->tid )) &&
-            (input->active == window->handle || input->focus == window->handle ||
-             input->capture == window->handle || input->menu_owner == window->handle ||
-             input->move_size == window->handle || input->caret == window->handle))
-        {
-            if (input->active == window->handle) input->active = 0;
-            if (input->focus == window->handle) input->focus = 0;
-            if (input->capture == window->handle) input->capture = 0;
-            if (input->menu_owner == window->handle) input->menu_owner = 0;
-            if (input->move_size == window->handle) input->move_size = 0;
-            if (input->caret == window->handle) horizon_server_set_caret_window_locked( input, 0, 0, 0 );
-            horizon_server_flush_input_locked( input );
-        }
-        while ((property = window->properties))
-        {
-            window->properties = property->next;
-            free( property );
-        }
-        free( window->text );
-        free( window->win_region );
-        free( window );
+        horizon_server_remove_window_locked( ptr );
         status = HORIZON_STATUS_SUCCESS;
         if (request->handle) break;
     }
@@ -10980,7 +11501,9 @@ static int horizon_server_handle_set_window_pos( struct horizon_server_connectio
     if (!(window = horizon_server_find_window_locked( request->handle )))
         reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
     /* A window placed after another must be its sibling. */
-    else if (!(request->swp_flags & HORIZON_SWP_NOZORDER) && window->parent && (int)request->previous > 1 &&
+    else if (!(request->swp_flags & HORIZON_SWP_NOZORDER) && window->parent &&
+             request->previous != HORIZON_LINK_TOP && request->previous != HORIZON_LINK_BOTTOM &&
+             request->previous != HORIZON_LINK_TOPMOST && request->previous != HORIZON_LINK_NOTOPMOST &&
              request->previous != window->handle &&
              (!(previous = horizon_server_find_window_locked( request->previous )) ||
               previous->parent != window->parent))
@@ -11292,15 +11815,36 @@ static void horizon_server_log_mouse_target_locked( const struct horizon_user_wi
     wine_nx_runtime_trace( line );
 }
 
+/* The movement still waiting for the program that a new one joins, as
+ * server/queue.c's merge_mousemove: a program that comes for its messages late
+ * finds one, to where the mouse is, and not every place it went through.
+ * Another thread that looks for messages often has the movement delivered
+ * often, and a program that takes one message a frame fell further and further
+ * behind the mouse. One that get_message has given out is left as it is. */
+static struct horizon_input_message *horizon_server_take_waiting_move_locked( const struct horizon_user_window *window )
+{
+    struct horizon_input_message **ptr, **last = NULL, *queued;
+
+    for (ptr = &horizon_input_messages; *ptr; ptr = &(*ptr)->next)
+        if ((*ptr)->tid == window->tid && (*ptr)->msg != HORIZON_WM_INPUT) last = ptr;
+    if (!last || (*last)->msg != HORIZON_WM_MOUSEMOVE || (*last)->win != window->handle || (*last)->taken) return NULL;
+    queued = *last;
+    *last = queued->next;
+    if (horizon_input_messages_tail == &queued->next) horizon_input_messages_tail = last;
+    queued->next = NULL;
+    return queued;
+}
+
 static unsigned int horizon_server_queue_mouse_locked( struct horizon_user_window *window,
                                                        unsigned int msg, unsigned long long wparam,
                                                        int x, int y, unsigned int time,
                                                        unsigned long long info )
 {
-    struct horizon_input_message *queued;
+    struct horizon_input_message *queued = NULL;
 
     if (!window) return HORIZON_STATUS_SUCCESS;
-    if (!(queued = calloc( 1, sizeof(*queued) ))) return HORIZON_STATUS_NO_MEMORY;
+    if (msg == HORIZON_WM_MOUSEMOVE) queued = horizon_server_take_waiting_move_locked( window );
+    if (!queued && !(queued = calloc( 1, sizeof(*queued) ))) return HORIZON_STATUS_NO_MEMORY;
     queued->id = horizon_next_input_message_id++;
     if (!queued->id) queued->id = horizon_next_input_message_id++;
     queued->tid = window->tid;
@@ -11421,6 +11965,23 @@ static void horizon_server_remove_input_message_locked( struct horizon_input_mes
         free( message );
         return;
     }
+}
+
+/* A thread that has ended comes for no more of them. */
+static void horizon_server_drop_thread_input_locked( unsigned int tid )
+{
+    struct horizon_input_message **ptr = &horizon_input_messages, *queued;
+
+    while ((queued = *ptr))
+    {
+        if (queued->tid == tid)
+        {
+            *ptr = queued->next;
+            free( queued );
+        }
+        else ptr = &queued->next;
+    }
+    horizon_input_messages_tail = ptr;
 }
 
 static int horizon_server_msg_in_filter( const struct horizon_get_message_request *request, unsigned int msg )
@@ -13659,6 +14220,7 @@ static int horizon_server_handle_get_message( struct horizon_server_connection *
             reply.header.reply_size = hardware.size;
             reply_data = hardware_raw;
             reply_data_size = hardware.size;
+            queued->taken = 1;
             /* No accept_hardware_message follows raw input: PM_REMOVE takes it, as in server/queue.c. */
             if ((queued->raw_keyboard || queued->raw_mouse) && (request->flags & HORIZON_PM_REMOVE))
                 horizon_server_remove_input_message_locked( queued );
@@ -13820,7 +14382,46 @@ static void horizon_report_missing_file( const char *path, unsigned int status,
     wine_nx_runtime_trace( message );
 }
 
-/* The server answers nothing else while it copies: 16 MB is 0.4 s of the card. */
+/* The SD card will not open a file a second time while it is open for
+ * writing, so stat() of such a file fails with EIO (seen on hardware for the
+ * runtime's stdout.txt). Answer from a descriptor this process already holds,
+ * or from the card once nobody has the file any more: it is there all the time,
+ * whatever a program that asks just then is told. *asked is the count of
+ * horizon_server_ask_again. */
+static int horizon_server_stat_file( const char *path, struct stat *st, unsigned int *asked )
+{
+    struct horizon_server_handle_entry *entry;
+    struct horizon_closing_file closing;
+    int saved_errno = errno, ret = -1, fd;
+
+    for (;;)
+    {
+        fd = -1;
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        for (entry = horizon_server_handles; entry && fd == -1; entry = entry->next)
+            if (entry->object->file_fd != -1 && horizon_server_has_file( entry->object, path ))
+                fd = dup( entry->object->file_fd );
+        if (fd != -1) horizon_server_closing_file_locked( &closing, path, 0 );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        if (fd != -1)
+        {
+            ret = fstat( fd, st );
+            close( fd );
+            pthread_mutex_lock( &horizon_server_objects_mutex );
+            horizon_server_closed_file_locked( &closing );
+            pthread_mutex_unlock( &horizon_server_objects_mutex );
+            break;
+        }
+        if (fsdevGetLastResult() != 0xe02 || *asked >= HORIZON_CARD_ASK_AGAIN) break;
+        /* Or somebody has it by now, who is found the next time. */
+        if (horizon_server_ask_again( path, NULL, 1, NULL, asked ) &&
+            (!(ret = stat( path, st )) || !horizon_server_card_refused())) return ret;
+    }
+    if (ret) errno = saved_errno;
+    return ret;
+}
+
+/* The program waits for the open while it copies: 16 MB is 0.4 s of the card. */
 #define HORIZON_FILE_COPY_MAX_SIZE (16u << 20)
 
 extern int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size ) __attribute__((weak));
@@ -13831,10 +14432,13 @@ extern int wine_nx_sd_copy_open_file( int fd, void *buf, size_t size ) __attribu
  * read. That reader gets a descriptor on a copy of the file as it is now, or
  * -1 when no handle of the program writes it or the copy fails. It does not
  * see what the other handle writes later. A handle that only writes cannot be
- * read from, and a file over HORIZON_FILE_COPY_MAX_SIZE stays refused. */
-static int horizon_open_file_copy( const char *path )
+ * read from, and a file over HORIZON_FILE_COPY_MAX_SIZE stays refused. *gone
+ * is set when no handle writes the file any more: it can be opened then,
+ * whoever else reads it. */
+static int horizon_open_file_copy( const char *path, int *gone )
 {
     const struct horizon_server_handle_entry *other;
+    struct horizon_closing_file closing;
     struct horizon_memfile *copy;
     static LONG reported;
     int writer_fd = -1, fd = -1;
@@ -13842,17 +14446,20 @@ static int horizon_open_file_copy( const char *path )
     struct stat st;
 
     if (!wine_nx_sd_copy_open_file) return -1;
-    /* Held until the copy is made: no handle is closed without it. */
+    /* Copied through a descriptor of its own, which keeps the file open. */
     pthread_mutex_lock( &horizon_server_objects_mutex );
+    *gone = 1;
     for (other = horizon_server_handles; other && writer_fd == -1; other = other->next)
     {
         const struct horizon_server_object *object = other->object;
 
-        if (object->type == HORIZON_SERVER_OBJECT_FILE && !object->file_is_dir && object->file_fd != -1 &&
-            (object->file_access & 0x0006) && (object->file_access & 0x0001) &&
-            object->file_name && horizon_unix_path_equal( object->file_name, path ))
-            writer_fd = object->file_fd;
+        if (object->type != HORIZON_SERVER_OBJECT_FILE || !(object->file_access & 0x0006) ||
+            !horizon_server_has_file( object, path )) continue;
+        *gone = 0;
+        if (object->file_fd != -1 && (object->file_access & 0x0001)) writer_fd = dup( object->file_fd );
     }
+    if (writer_fd != -1) horizon_server_closing_file_locked( &closing, path, 0 );
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
     if (writer_fd != -1 && !fstat( writer_fd, &st ) && st.st_size <= HORIZON_FILE_COPY_MAX_SIZE &&
         (fd = horizon_memfile_create( (st.st_size / HORIZON_MEMFILE_PAGE_SIZE + 1) * HORIZON_MEMFILE_PAGE_SIZE, 0 )) != -1)
     {
@@ -13864,7 +14471,13 @@ static int horizon_open_file_copy( const char *path )
             fd = -1;
         }
     }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (writer_fd != -1)
+    {
+        close( writer_fd );
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        horizon_server_closed_file_locked( &closing );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
     if (fd != -1 && __atomic_add_fetch( &reported, 1, __ATOMIC_RELAXED ) <= 64)
     {
         snprintf( message, sizeof(message), "[FS] %s is open for writing; this handle reads a copy of %llu bytes",
@@ -13872,6 +14485,31 @@ static int horizon_open_file_copy( const char *path )
         wine_nx_runtime_trace( message );
     }
     return fd;
+}
+
+/* Windows refuses what the handles already open on the file do not share,
+ * before the file system is asked. Only the files create_file opened are looked
+ * at, not every handle of the program. */
+static int horizon_server_file_not_shared( const char *filename, unsigned int access, unsigned int sharing )
+{
+    unsigned int existing_access = 0, existing_sharing = 7;
+    const struct horizon_server_object *object;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (object = horizon_server_shared_files; object; object = object->shared_file_next)
+    {
+        if (!object->handle_count || object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||
+            (object->file_fd == -1 && !object->file_moving) || !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
+            continue;
+        /* What a handle for the attributes alone shares says nothing (server/fd.c):
+         * a program that asks for a file's size through one names no sharing,
+         * and nobody could open the file while it was there. */
+        if (horizon_file_attributes_only( object->file_access )) continue;
+        existing_access |= object->file_access;
+        existing_sharing &= object->file_sharing;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_file_sharing_violation( existing_access, existing_sharing, access, sharing );
 }
 
 static int horizon_server_handle_create_file( struct horizon_server_connection *connection,
@@ -13929,39 +14567,49 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
     }
     else if (!reply.header.error)
     {
-        /* Windows refuses what the handles already open on the file do not
-         * share, before the file system is asked. Only the files create_file
-         * opened are looked at, not every handle of the program. */
-        unsigned int existing_access = 0, existing_sharing = 7;
-        const struct horizon_server_object *object;
+        const unsigned int access = horizon_file_map_access( request->access );
+        const int reads = (flags & O_ACCMODE) == O_RDONLY && !(flags & O_TRUNC);
+        const int attributes = horizon_file_attributes_only( access ) && !(flags & O_TRUNC);
+        unsigned int asked = 0, replacements;
 
-        pthread_mutex_lock( &horizon_server_objects_mutex );
-        for (object = horizon_server_shared_files; object; object = object->shared_file_next)
-        {
-            if (!object->handle_count || object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||
-                object->file_fd == -1 || !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
-                continue;
-            existing_access |= object->file_access;
-            existing_sharing &= object->file_sharing;
-        }
-        pthread_mutex_unlock( &horizon_server_objects_mutex );
-        if (horizon_file_sharing_violation( existing_access, existing_sharing,
-                                            horizon_file_map_access( request->access ), request->sharing ))
+    ask:
+        replacements = __atomic_load_n( &horizon_server_replacements, __ATOMIC_SEQ_CST );
+        if (horizon_server_file_not_shared( filename, access, request->sharing ))
             reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
-    }
-    if (!reply.header.error && !is_dir)
-    {
-        fd = open( filename, flags, 0666 );
-        if (fd == -1)
+        else if ((fd = open( filename, flags, 0666 )) == -1)
         {
-            int open_errno = errno;
-            unsigned int open_result = fsdevGetLastResult();
+            /* The SD card refuses to open a file again while it is open for
+             * writing, where Windows might share. */
+            const int open_errno = errno, refused = horizon_server_card_refused();
+            int gone = 0;
+            struct stat st;
             DIR *dir;
 
             open_error = open_errno;
+            /* A handle for attributes alone is given whatever the others
+             * share, and needs no descriptor: like a directory's, it is
+             * answered by name, from the handle that writes. OpenAL Soft
+             * lists the program's folder, asks about each file in it this
+             * way and gave up at the first the game was writing. */
+            if (refused && attributes && !horizon_server_stat_file( filename, &st, &asked ) && S_ISREG( st.st_mode ))
+            {
+                if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
+            }
+            /* Only for a handle that reads: one to delete or rename the
+             * file has no use for a copy. */
+            else if (refused && (access & 0x0001) && reads && (fd = horizon_open_file_copy( filename, &gone )) != -1)
+            {
+                if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
+            }
+            /* What was in the way is not any more, or another handle is. None
+             * is in that of the attributes: the file was gone, and is made anew. */
+            else if (refused && (horizon_server_ask_again( filename, NULL, reads, NULL, &asked ) ||
+                                 ((gone || attributes) && asked < HORIZON_CARD_ASK_AGAIN)))
+                goto ask;
+            else if (open_errno == ENOENT && horizon_server_replaced_since( replacements )) goto ask;
             /* libnx cannot open() a directory, but NT opens an existing one
              * without FILE_DIRECTORY_FILE (CreateFileW with backup semantics). */
-            if (open_errno != EEXIST && (dir = opendir( filename )))
+            else if (open_errno != EEXIST && (dir = opendir( filename )))
             {
                 closedir( dir );
                 if (!(reply.header.error = horizon_directory_open_status( request->options, flags )))
@@ -13970,21 +14618,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
                     if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
                 }
             }
-            /* The SD card refuses to open a file again while it is open for
-             * writing (FS result 0xe02, EIO in libnx), where Windows might share.
-             * The result is taken before opendir() above replaces it. */
-            else if (open_errno == EIO && open_result == 0xe02)
-            {
-                /* Only for a handle that reads: one for attributes, or to delete
-                 * or rename the file, has no use for a copy. */
-                if ((horizon_file_map_access( request->access ) & 0x0001) && (flags & O_ACCMODE) == O_RDONLY &&
-                    !(flags & O_TRUNC) && (fd = horizon_open_file_copy( filename )) != -1)
-                {
-                    if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
-                }
-                else reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
-            }
-            else reply.header.error = horizon_server_errno_status( open_errno );
+            else reply.header.error = refused ? HORIZON_STATUS_SHARING_VIOLATION : horizon_server_errno_status( open_errno );
         }
         else if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
     }
@@ -14012,6 +14646,9 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
             }
             reply.handle = entry->handle;
             stored_name = NULL;
+            /* A deletion under way is refused while this handle has the file. */
+            if (fd != -1 && !horizon_file_attributes_only( entry->object->file_access ))
+                horizon_server_await_deletion_locked( filename );
             fd = -1;
         }
         else reply.header.error = HORIZON_STATUS_NO_MEMORY;
@@ -14036,19 +14673,16 @@ static int horizon_server_handle_set_fd_eof_info( struct horizon_server_connecti
                                                   const unsigned char *message )
 {
     const struct horizon_set_fd_eof_info_request *request = (const void *)message;
-    struct horizon_server_handle_entry *entry;
     unsigned int status = HORIZON_STATUS_SUCCESS;
+    struct horizon_server_object *object = horizon_server_use_file( request->handle, &status );
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    entry = horizon_server_find_handle_locked( request->handle );
-    if (!entry) status = HORIZON_STATUS_INVALID_HANDLE;
-    else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-    else if (entry->object->file_is_dir) status = HORIZON_STATUS_FILE_IS_A_DIRECTORY;
-    else if (entry->object->file_fd == -1) status = HORIZON_STATUS_INVALID_HANDLE;
+    if (!object) ;
+    else if (object->file_is_dir) status = HORIZON_STATUS_FILE_IS_A_DIRECTORY;
+    else if (object->file_fd == -1) status = HORIZON_STATUS_INVALID_HANDLE;
     else if (request->eof > 0x7fffffffffffffffull) status = HORIZON_STATUS_INVALID_PARAMETER;
-    else if (ftruncate( entry->object->file_fd, (off_t)request->eof ) == -1)
+    else if (ftruncate( object->file_fd, (off_t)request->eof ) == -1)
         status = horizon_server_errno_status( errno );
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_server_done_with_file( object );
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
@@ -14078,15 +14712,12 @@ static int horizon_server_handle_set_fd_disp_info( struct horizon_server_connect
                                                    const unsigned char *message )
 {
     const struct horizon_set_fd_disp_info_request *request = (const void *)message;
-    struct horizon_server_handle_entry *entry;
-    struct horizon_server_object *object = NULL;
     unsigned int status = HORIZON_STATUS_SUCCESS;
+    struct horizon_server_object *object = horizon_server_use_file( request->handle, &status );
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!(entry = horizon_server_find_handle_locked( request->handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
-    else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_name)
-        status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-    else if (!((object = entry->object)->file_access & 0x00010000u)) status = HORIZON_STATUS_ACCESS_DENIED;
+    if (!object) ;
+    else if (!object->file_name) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+    else if (!(object->file_access & 0x00010000u)) status = HORIZON_STATUS_ACCESS_DENIED;
     else if ((request->flags & 0x00000001u) && object->file_is_dir)
     {
         switch (horizon_server_dir_is_empty( object->file_name ))
@@ -14095,8 +14726,13 @@ static int horizon_server_handle_set_fd_disp_info( struct horizon_server_connect
         case 0: status = HORIZON_STATUS_DIRECTORY_NOT_EMPTY; break;
         }
     }
-    if (!status) object->file_delete = horizon_disposition_update( &object->file_options, request->flags );
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (!status)
+    {
+        pthread_mutex_lock( &horizon_server_objects_mutex );
+        object->file_delete = horizon_disposition_update( &object->file_options, request->flags );
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+    }
+    horizon_server_done_with_file( object );
     return horizon_server_write_status( connection->reply_fd, status );
 }
 
@@ -14107,21 +14743,174 @@ static unsigned int horizon_server_rename_errno_status( int error )
     return horizon_server_errno_status( error );
 }
 
-/* FileRenameInformation: MoveFileExW, and 7-Zip replacing an archive with its
- * temporary copy. The client resolved the target's unix name. Horizon cannot
+/* Rename a file to the name of one that is there. The card cannot do that in
+ * one step, and removing the old file first lost it when the rename then
+ * failed: a program that saves by writing a new file and moving it over the
+ * last one had neither. The old one steps aside, and comes back. Only one is
+ * done at a time (horizon_server_files_mutex). */
+static unsigned int horizon_server_rename_over( const char *path, const char *target )
+{
+    size_t size = strlen( target ) + sizeof(".old-00");
+    unsigned int status, i, asked = 0;
+    struct stat st;
+    char *aside;
+
+    if (!(aside = malloc( size ))) return HORIZON_STATUS_NO_MEMORY;
+    for (i = 0; i < 100; i++)
+    {
+        snprintf( aside, size, "%s.old-%02u", target, i );
+        if (stat( aside, &st ) == -1 && errno != EIO) break;  /* EIO: there, and open */
+    }
+    horizon_server_count_replacement();
+    if (i < 100 && !rename( target, aside ))
+    {
+        if (!rename( path, target )) status = HORIZON_STATUS_SUCCESS;
+        else
+        {
+            status = horizon_server_rename_errno_status( errno );
+            while (rename( aside, target ) == -1 && horizon_server_card_refused() &&
+                   horizon_server_ask_again( aside, NULL, 0, NULL, &asked )) ;
+        }
+    }
+    /* Somebody has it open: it cannot be deleted either. */
+    else if (i < 100 && (status = horizon_server_rename_errno_status( errno )) == HORIZON_STATUS_SHARING_VIOLATION) i = 100;
+    else
+    {
+        /* A name too long for one more suffix. */
+        i = 100;
+        if (unlink( target ) == -1 && errno != ENOENT) status = horizon_server_errno_status( errno );
+        else if (rename( path, target ) == -1) status = horizon_server_rename_errno_status( errno );
+        else status = HORIZON_STATUS_SUCCESS;
+    }
+    horizon_server_count_replacement();
+    /* It has a name nobody knows, but a listing of the folder may be asking for its size. */
+    while (i < 100 && !status && unlink( aside ) == -1 && horizon_server_card_refused() &&
+           horizon_server_ask_again( aside, NULL, 0, NULL, &asked )) ;
+    free( aside );
+    return status;
+}
+
+/* The rename of a file, with horizon_server_files_mutex held. Horizon cannot
  * rename an open file, so this handle's descriptor is released for the rename
- * and reopened under the new name; another open handle makes it fail. */
+ * and opened again after it, meanwhile file_moving says so; another open handle
+ * makes it fail. *target may be replaced by the whole name. */
+static unsigned int horizon_server_rename_file( struct horizon_server_object *object,
+                                                const struct horizon_set_fd_name_info_request *request,
+                                                char **target, enum horizon_rename_action *action )
+{
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+    int exists = 0, target_is_dir = 0, target_open = 0, fd;
+    struct horizon_server_handle_entry *entry;
+    char *joined, *name;
+    off_t position = 0;
+    struct stat st;
+
+    if (!object->file_name) return HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    /* A name relative to a root directory handle. */
+    if (request->rootdir && !strchr( *target, ':' ))
+    {
+        if (!(entry = horizon_server_find_handle_locked( request->rootdir )) ||
+            entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_is_dir ||
+            !entry->object->file_name)
+            status = HORIZON_STATUS_INVALID_HANDLE;
+        else if (!(joined = horizon_dir_entry_path( entry->object->file_name, *target )))
+            status = HORIZON_STATUS_NO_MEMORY;
+        else
+        {
+            free( *target );
+            *target = joined;
+        }
+    }
+    horizon_server_await_deletion_locked( *target );
+    for (entry = horizon_server_handles; entry && !status; entry = entry->next)
+    {
+        const struct horizon_server_object *other = entry->object;
+
+        if (other == object || other->type != HORIZON_SERVER_OBJECT_FILE ||
+            !other->file_name || other->file_fd == -1)
+            continue;
+        if (horizon_unix_path_equal( other->file_name, object->file_name ))
+            status = HORIZON_STATUS_SHARING_VIOLATION;
+        else if (horizon_unix_path_equal( other->file_name, *target ))
+            target_open = 1;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    if (status) return status;
+
+    if (!stat( *target, &st ))
+    {
+        exists = 1;
+        target_is_dir = S_ISDIR( st.st_mode );
+    }
+    else if (errno == EIO) exists = target_open = 1; /* open for writing somewhere */
+    if ((status = horizon_rename_check( exists, horizon_unix_path_equal( object->file_name, *target ),
+                                        target_is_dir, target_open, request->flags, action )))
+        return status;
+    if (*action == HORIZON_RENAME_NOTHING) return HORIZON_STATUS_SUCCESS;
+    if (!(name = strdup( *target ))) return HORIZON_STATUS_NO_MEMORY;
+
+    if ((fd = object->file_fd) != -1) position = lseek( fd, 0, SEEK_CUR );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (fd != -1)
+    {
+        /* The client may hold this very descriptor for any handle of the
+         * object (get_handle_fd lends it): it forgets it first, and asks
+         * for the reopened one next time. */
+        for (entry = horizon_server_handles; entry; entry = entry->next)
+            if (entry->owner_pid == horizon_server_root_pid && entry->object == object)
+                horizon_client_forget_fd( entry->handle );
+        object->file_moving = 1;
+        object->file_fd = -1;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+
+    /* A file the card refused the end of does not take the place of a whole one. */
+    if (fd != -1 && close( fd ) == -1 && (object->file_access & 0x0006))
+        status = horizon_server_errno_status( errno );
+    else if (*action == HORIZON_RENAME_REPLACE) status = horizon_server_rename_over( object->file_name, *target );
+    else if (rename( object->file_name, *target ) == -1) status = horizon_server_rename_errno_status( errno );
+    if (fd != -1)
+    {
+        const char *now = status ? object->file_name : name;
+        const int mode = horizon_file_access_mode( object->file_access );
+        unsigned int asked = 0;
+
+        /* The same access without creation flags, at the same position. */
+        do fd = open( now, mode );
+        while (fd == -1 && horizon_server_card_refused() &&
+               horizon_server_ask_again( now, NULL, (mode & O_ACCMODE) == O_RDONLY, object, &asked ));
+        if (fd != -1 && position > 0) lseek( fd, position, SEEK_SET );
+    }
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (!status)
+    {
+        char *old = object->file_name;
+
+        object->file_name = name;
+        name = old;
+    }
+    object->file_fd = fd;
+    object->file_moving = 0;
+    horizon_server_wake_closing_locked();
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    free( name );
+    return status;
+}
+
+/* FileRenameInformation: MoveFileExW, and 7-Zip replacing an archive with its
+ * temporary copy. The client resolved the target's unix name. */
 static int horizon_server_handle_set_fd_name_info( struct horizon_server_connection *connection,
                                                    const unsigned char *message,
                                                    const unsigned char *data, unsigned int data_size )
 {
     const struct horizon_set_fd_name_info_request *request = (const void *)message;
     enum horizon_rename_action action = HORIZON_RENAME_MOVE;
-    struct horizon_server_handle_entry *entry;
-    struct horizon_server_object *object = NULL;
+    struct horizon_server_object *object;
     unsigned int status = HORIZON_STATUS_SUCCESS, name_size = 0;
-    char *target = NULL, *joined, *new_name;
-    struct stat st;
+    char *target = NULL;
 
     if (request->namelen > data_size) status = HORIZON_STATUS_INVALID_PARAMETER;
     else if (!(name_size = data_size - request->namelen)) status = HORIZON_STATUS_OBJECT_PATH_SYNTAX_BAD;
@@ -14131,94 +14920,17 @@ static int horizon_server_handle_set_fd_name_info( struct horizon_server_connect
     {
         memcpy( target, data + request->namelen, name_size );
         target[name_size] = 0;
-    }
+        if ((object = horizon_server_use_file( request->handle, &status )))
+        {
+            unsigned int asked = 0;
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!status)
-    {
-        if (!(entry = horizon_server_find_handle_locked( request->handle ))) status = HORIZON_STATUS_INVALID_HANDLE;
-        else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_name)
-            status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-        else object = entry->object;
+            /* Refused for the file itself, or for the one whose name it is to have. */
+            do status = horizon_server_rename_file( object, request, &target, &action );
+            while ((status == HORIZON_STATUS_SHARING_VIOLATION || status == HORIZON_STATUS_ACCESS_DENIED) &&
+                   object->file_name && horizon_server_ask_again( object->file_name, target, 0, object, &asked ));
+        }
+        horizon_server_done_with_file( object );
     }
-    /* A name relative to a root directory handle. */
-    if (!status && request->rootdir && !strchr( target, ':' ))
-    {
-        if (!(entry = horizon_server_find_handle_locked( request->rootdir )) ||
-            entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_is_dir ||
-            !entry->object->file_name)
-            status = HORIZON_STATUS_INVALID_HANDLE;
-        else if (!(joined = horizon_dir_entry_path( entry->object->file_name, target )))
-            status = HORIZON_STATUS_NO_MEMORY;
-        else
-        {
-            free( target );
-            target = joined;
-        }
-    }
-    if (!status)
-    {
-        int exists = 0, target_is_dir = 0, target_open = 0;
-
-        for (entry = horizon_server_handles; entry && !status; entry = entry->next)
-        {
-            const struct horizon_server_object *other = entry->object;
-
-            if (other == object || other->type != HORIZON_SERVER_OBJECT_FILE ||
-                !other->file_name || other->file_fd == -1)
-                continue;
-            if (horizon_unix_path_equal( other->file_name, object->file_name ))
-                status = HORIZON_STATUS_SHARING_VIOLATION;
-            else if (horizon_unix_path_equal( other->file_name, target ))
-                target_open = 1;
-        }
-        if (!status)
-        {
-            if (!stat( target, &st ))
-            {
-                exists = 1;
-                target_is_dir = S_ISDIR( st.st_mode );
-            }
-            else if (errno == EIO) exists = target_open = 1; /* open for writing somewhere */
-            status = horizon_rename_check( exists, horizon_unix_path_equal( object->file_name, target ),
-                                           target_is_dir, target_open, request->flags, &action );
-        }
-    }
-    if (!status && action != HORIZON_RENAME_NOTHING)
-    {
-        off_t position = 0;
-        int reopen = object->file_fd != -1;
-
-        if (reopen)
-        {
-            position = lseek( object->file_fd, 0, SEEK_CUR );
-            /* The client may hold this very descriptor for any handle of the
-             * object (get_handle_fd lends it): it forgets it first, and asks
-             * for the reopened one next time. */
-            for (entry = horizon_server_handles; entry; entry = entry->next)
-                if (entry->owner_pid == horizon_server_root_pid && entry->object == object)
-                    horizon_client_forget_fd( entry->handle );
-            close( object->file_fd );
-            object->file_fd = -1;
-        }
-        if (action == HORIZON_RENAME_REPLACE && unlink( target ) == -1 && errno != ENOENT)
-            status = horizon_server_errno_status( errno );
-        else if (rename( object->file_name, target ) == -1)
-            status = horizon_server_rename_errno_status( errno );
-        else if (!(new_name = strdup( target ))) status = HORIZON_STATUS_NO_MEMORY;
-        else
-        {
-            free( object->file_name );
-            object->file_name = new_name;
-        }
-        if (reopen)
-        {
-            /* The same access without creation flags, at the same position. */
-            object->file_fd = open( object->file_name, horizon_file_access_mode( object->file_access ) );
-            if (object->file_fd != -1 && position > 0) lseek( object->file_fd, position, SEEK_SET );
-        }
-    }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZFILE] rename handle=%08x target=%s flags=%x action=%d status=%08x\n",
                    request->handle, target ? target : "<none>", request->flags, (int)action, status );
     free( target );
@@ -14264,7 +14976,7 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
 
     memset( &reply, 0, sizeof(reply) );
     horizon_server_sync_lock( connection );
-    entry = horizon_server_find_handle_locked( request->handle );
+    entry = horizon_server_find_file_handle_locked( request->handle );
     if (!entry) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
     else if ((entry->object->type != HORIZON_SERVER_OBJECT_FILE &&
               entry->object->type != HORIZON_SERVER_OBJECT_MAPPING &&
@@ -14272,7 +14984,10 @@ static int horizon_server_handle_get_handle_fd( struct horizon_server_connection
               entry->object->type != HORIZON_SERVER_OBJECT_NAMED_PIPE) ||
              entry->object->file_fd == -1)
     {
-        if ((entry->object->type == HORIZON_SERVER_OBJECT_FILE && entry->object->file_is_dir) ||
+        /* A directory, or a file opened for its attributes while another
+         * handle writes it (create_file): the client asks by name. */
+        if ((entry->object->type == HORIZON_SERVER_OBJECT_FILE &&
+             (entry->object->file_is_dir || entry->object->file_name)) ||
             entry->object->type == HORIZON_SERVER_OBJECT_DEVICE)
             reply.header.error = HORIZON_STATUS_BAD_DEVICE_TYPE;
         else
@@ -14373,8 +15088,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
 {
     const struct horizon_query_directory_file_request *request = (const void *)message;
     struct horizon_query_directory_file_reply reply;
-    struct horizon_server_handle_entry *entry;
-    struct horizon_server_object *object = NULL;
+    struct horizon_server_object *object;
     struct horizon_directory_file_entry dir_entry;
     unsigned int entry_size = 0, name_len = 0;
     unsigned char *out = NULL;
@@ -14383,7 +15097,8 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     char trace_mask[128] = "<all>";
     unsigned int trace_index = 0;
     WCHAR *new_mask = NULL;
-    int mask_changed = 0;
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+    int mask_changed = 0, listed;
     int ret;
 
     memset( &reply, 0, sizeof(reply) );
@@ -14397,18 +15112,14 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         else mask_changed = 1;
     }
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (!reply.header.error)
+    if ((object = horizon_server_use_file( request->handle, &status )))
     {
-        entry = horizon_server_find_handle_locked( request->handle );
-        if (!entry) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
-        else if (entry->object->type != HORIZON_SERVER_OBJECT_FILE || !entry->object->file_is_dir)
-            reply.header.error = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
-        else if (!entry->object->file_name) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
-        else object = entry->object;
+        if (!object->file_is_dir) status = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
+        else if (!object->file_name) status = HORIZON_STATUS_INVALID_HANDLE;
     }
+    if (!reply.header.error) reply.header.error = status;
 
-    if (!reply.header.error)
+    if ((listed = !reply.header.error))
     {
         if (request->restart_scan)
         {
@@ -14522,7 +15233,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         break;
     }
 
-    if (object)
+    if (listed)
     {
         object->dir_queried = 1;
         trace_index = object->dir_enum_index;
@@ -14535,7 +15246,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
             trace_mask[bytes] = 0;
         }
     }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_server_done_with_file( object );
     horizon_trace( "[HZDIR] query handle=%08x restart=%u mask=%s name=%s idx=%u err=%08x\n",
                    request->handle, request->restart_scan, trace_mask, trace_name,
                    trace_index, reply.header.error );
@@ -16858,8 +17569,12 @@ static unsigned int horizon_sock_ioctl_poll( unsigned int handle, const unsigned
         int fd = -1;
 
         horizon_sock_poll_entry_read( &entry.socket, &entry.flags, &entry.status, data + 16 + i * stride, stride );
-        status = horizon_server_get_sock_fd( (unsigned int)entry.socket, &fd, NULL );
-        pfds[i].fd = status ? -1 : fd;
+        /* As Wine's server, and Windows: select() with a socket that has been
+         * closed fails at once. Waited for with the others, and with none it
+         * would have been for ever, it kept a thread that a closed socket is
+         * to stop, and the program that waits for the thread. */
+        if ((status = horizon_server_get_sock_fd( (unsigned int)entry.socket, &fd, NULL ))) return status;
+        pfds[i].fd = fd;
         pfds[i].events = 0;
         pfds[i].revents = 0;
         if (entry.flags & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT)) pfds[i].events |= POLLIN;
@@ -16889,22 +17604,18 @@ static unsigned int horizon_sock_ioctl_poll( unsigned int handle, const unsigned
         int flags = 0;
 
         horizon_sock_poll_entry_read( &entry.socket, &entry.flags, &entry.status, data + 16 + i * stride, stride );
-        if (pfds[i].fd == -1) flags = HORIZON_AFD_POLL_CLOSE;
-        else
+        if (pfds[i].revents & POLLIN) flags |= entry.flags & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT);
+        if (pfds[i].revents & POLLOUT) flags |= entry.flags & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT);
+        if (pfds[i].revents & POLLPRI) flags |= HORIZON_AFD_POLL_OOB;
+        if (pfds[i].revents & POLLHUP) flags |= HORIZON_AFD_POLL_HUP;
+        if (pfds[i].revents & POLLNVAL) flags |= HORIZON_AFD_POLL_CLOSE;
+        if (pfds[i].revents & POLLERR)
         {
-            if (pfds[i].revents & POLLIN) flags |= entry.flags & (HORIZON_AFD_POLL_READ | HORIZON_AFD_POLL_ACCEPT);
-            if (pfds[i].revents & POLLOUT) flags |= entry.flags & (HORIZON_AFD_POLL_WRITE | HORIZON_AFD_POLL_CONNECT);
-            if (pfds[i].revents & POLLPRI) flags |= HORIZON_AFD_POLL_OOB;
-            if (pfds[i].revents & POLLHUP) flags |= HORIZON_AFD_POLL_HUP;
-            if (pfds[i].revents & POLLNVAL) flags |= HORIZON_AFD_POLL_CLOSE;
-            if (pfds[i].revents & POLLERR)
-            {
-                int err = 0;
-                socklen_t err_len = sizeof(err);
-                getsockopt( pfds[i].fd, SOL_SOCKET, SO_ERROR, &err, &err_len );
-                flags |= HORIZON_AFD_POLL_CONNECT_ERR;
-                entry.status = (int)horizon_sock_errno_status( err );
-            }
+            int err = 0;
+            socklen_t err_len = sizeof(err);
+            getsockopt( pfds[i].fd, SOL_SOCKET, SO_ERROR, &err, &err_len );
+            flags |= HORIZON_AFD_POLL_CONNECT_ERR;
+            entry.status = (int)horizon_sock_errno_status( err );
         }
         if (!flags) continue;
         entry.flags = flags;
@@ -17555,6 +18266,10 @@ static int horizon_server_handle_pipe_ioctl( struct horizon_server_connection *c
             {
                 pthread_mutex_lock( &end->pipe->mutex );
                 if (!end->pipe->connected) reply.header.error = HORIZON_STATUS_PIPE_DISCONNECTED;
+                /* The end of what the other side had to say. A program that
+                 * looks for output until this fails never stopped looking. */
+                else if (!(end->pipe->open & (1u << (1 - end->side))) && !ring->used && !ring->messages)
+                    reply.header.error = HORIZON_STATUS_PIPE_BROKEN;
                 else
                 {
                     info[0] = (end->pipe->open == 3) ? 3 : 4; /* connected / closing */
@@ -18147,27 +18862,20 @@ void horizon_echo_std_write( HANDLE handle, const void *data, size_t size )
     if (stream) wine_nx_runtime_std_write( stream, data, size );
 }
 
-/* The SD card will not open a file a second time while it is open for
- * writing, so stat() of such a file fails with EIO (seen on hardware for the
- * runtime's stdout.txt). Answer from a descriptor this process already holds.
- * On failure errno is left as the caller's stat() set it. */
-int horizon_stat_open_file( const char *path, struct stat *st )
+/* stat() of a file by its name, which finds it also while the card opens it for
+ * nobody else, or while it takes the place of another. */
+int horizon_stat_file( const char *path, struct stat *st )
 {
-    struct horizon_server_handle_entry *entry;
-    int saved_errno = errno, ret = -1;
+    unsigned int asked = 0, replacements;
+    int ret;
 
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    for (entry = horizon_server_handles; entry && ret; entry = entry->next)
+    do
     {
-        const struct horizon_server_object *object = entry->object;
-
-        if (object->type != HORIZON_SERVER_OBJECT_FILE || object->file_is_dir ||
-            object->file_fd == -1 || !object->file_name)
-            continue;
-        if (horizon_unix_path_equal( object->file_name, path )) ret = fstat( object->file_fd, st );
+        replacements = __atomic_load_n( &horizon_server_replacements, __ATOMIC_SEQ_CST );
+        ret = stat( path, st );
+        if (ret == -1 && errno == EIO) ret = horizon_server_stat_file( path, st, &asked );
     }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
-    if (ret) errno = saved_errno;
+    while (ret == -1 && errno == ENOENT && horizon_server_replaced_since( replacements ));
     return ret;
 }
 
@@ -18297,6 +19005,42 @@ void horizon_get_address_space_limits( void **start, void **limit )
 }
 #endif
 
+/* A section may be larger than its file when the program can write it: the file
+ * grows to it. wineserver's grow_file; what is new is zeros, as programs find it
+ * on Windows, written out because nothing says what the card has there. */
+static unsigned int horizon_server_grow_file( int fd, unsigned long long size, unsigned long long wanted )
+{
+    const size_t piece = 1024 * 1024;
+    unsigned int status = HORIZON_STATUS_SUCCESS;
+    char *zeros;
+
+    if (ftruncate( fd, (off_t)wanted ) == -1) return horizon_server_errno_status( errno );
+    if (!(zeros = calloc( 1, min( piece, wanted - size ) ))) return HORIZON_STATUS_NO_MEMORY;
+    while (size < wanted && !status)
+    {
+        ssize_t ret = pwrite( fd, zeros, min( piece, wanted - size ), (off_t)size );
+
+        if (ret > 0) size += ret;
+        else if (!ret) status = HORIZON_STATUS_DISK_FULL;
+        else if (errno != EINTR) status = horizon_server_errno_status( errno );
+    }
+    free( zeros );
+    return status;
+}
+
+/* How large a section of a file is: what was asked for, or all of the file for
+ * 0. As wineserver's mapping_init. */
+static unsigned int horizon_server_file_section_size( int fd, unsigned int access, unsigned long long *size )
+{
+    struct stat st;
+
+    if (fstat( fd, &st ) == -1) return horizon_server_errno_status( errno );
+    if (!*size) return (*size = st.st_size) ? HORIZON_STATUS_SUCCESS : HORIZON_STATUS_MAPPED_FILE_SIZE_ZERO;
+    if (*size <= (unsigned long long)st.st_size) return HORIZON_STATUS_SUCCESS;
+    if (!(access & FILE_WRITE_DATA) || *size >> 54) return HORIZON_STATUS_SECTION_TOO_BIG;
+    return horizon_server_grow_file( fd, st.st_size, *size );
+}
+
 static int horizon_server_handle_create_mapping( struct horizon_server_connection *connection,
                                                  const unsigned char *message,
                                                  const unsigned char *data, unsigned int data_size )
@@ -18347,7 +19091,7 @@ static int horizon_server_handle_create_mapping( struct horizon_server_connectio
     else
     {
         pthread_mutex_lock( &horizon_server_objects_mutex );
-        file_entry = horizon_server_find_handle_locked( request->file_handle );
+        file_entry = horizon_server_find_file_handle_locked( request->file_handle );
         if (!file_entry) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
         else if (file_entry->object->type != HORIZON_SERVER_OBJECT_FILE || file_entry->object->file_fd == -1)
             reply.header.error = HORIZON_STATUS_OBJECT_TYPE_MISMATCH;
@@ -18368,13 +19112,8 @@ static int horizon_server_handle_create_mapping( struct horizon_server_connectio
                        image_info.map_size, mapping_name ? mapping_name : "(null)" );
 #endif
     }
-    else if (!reply.header.error && !mapping_size)
-    {
-        struct stat st;
-
-        if (fstat( fd, &st ) == -1) reply.header.error = horizon_server_errno_status( errno );
-        else mapping_size = st.st_size;
-    }
+    else if (!reply.header.error && request->file_handle)
+        reply.header.error = horizon_server_file_section_size( fd, file_access, &mapping_size );
 
     if (!reply.header.error)
     {
@@ -18593,14 +19332,9 @@ static void horizon_server_remove_image_view_locked( unsigned int pid, unsigned 
 static int horizon_server_same_image_file_locked( const struct horizon_server_object *first,
                                                   const struct horizon_server_object *second )
 {
-    struct stat first_stat, second_stat;
-
     if (first == second) return 1;
     if (first->file_fd == -1 || second->file_fd == -1) return 0;
-    if (!fstat( first->file_fd, &first_stat ) && !fstat( second->file_fd, &second_stat ) &&
-        first_stat.st_ino && first_stat.st_dev == second_stat.st_dev &&
-        first_stat.st_ino == second_stat.st_ino)
-        return 1;
+    /* By name: files on the card have no numbers (st_ino is 0), and no second name. */
     return first->file_name && second->file_name &&
            horizon_unix_path_equal( first->file_name, second->file_name );
 }
@@ -18703,9 +19437,12 @@ static int horizon_server_handle_map_view( struct horizon_server_connection *con
         status = horizon_server_note_session_view_locked( request->base, request->start, request->size );
     else if (entry->object->mapping_memfile)
     {
-        const unsigned long long start = request->start, mapping_size = entry->object->mapping_size;
+        const unsigned long long start = request->start;
+        /* wineserver's map_view checks. The view is whole pages, and so is a
+         * section with no file; one of the copy of a file being written
+         * (horizon_open_file_copy) is as long as the file. */
+        const unsigned long long mapping_size = (entry->object->mapping_size + 0xfff) & ~0xfffull;
 
-        /* wineserver's map_view checks; the section's size is whole pages. */
         if (request->start < 0 || start >= mapping_size || start + request->size < start ||
             start + request->size > mapping_size)
             status = HORIZON_STATUS_INVALID_PARAMETER;
@@ -19396,10 +20133,20 @@ static int horizon_server_handle_set_timer( struct horizon_server_connection *co
             object->timer_next = horizon_server_timers;
             horizon_server_timers = object;
         }
-        object->timer_when = request->expire <= 0 ? now.QuadPart - request->expire
-                                                  : max( request->expire, now.QuadPart );
+        if (request->expire > 0) object->timer_when = max( request->expire, now.QuadPart );
+        /* A delay that ends past what a time can say never does. */
+        else if (request->expire < now.QuadPart - 0x7fffffffffffffffLL) object->timer_when = 0x7fffffffffffffffLL;
+        else object->timer_when = now.QuadPart - request->expire;
         object->timer_period = request->period > 0 ? request->period : 0;
         object->signaled = 0;
+        horizon_server_drop_timer_routine_locked( object );
+        if (request->callback && connection->thread)
+        {
+            object->timer_thread = connection->thread;
+            object->timer_thread->refs++;
+            object->timer_routine = request->callback;
+            object->timer_arg = request->arg;
+        }
         horizon_sync_notify_object_locked( object, 0 );
     }
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -19421,9 +20168,11 @@ static int horizon_server_handle_cancel_timer( struct horizon_server_connection 
     status = horizon_server_find_typed_object_locked( request->handle, HORIZON_SERVER_OBJECT_TIMER, &object );
     if (status == HORIZON_STATUS_SUCCESS)
     {
+        /* One that expired stays signaled: cancelling only stops it, and
+         * takes back a call of its routine. */
         reply.signaled = object->signaled;
         horizon_server_unlink_timer_locked( object );
-        object->signaled = 0;
+        horizon_server_drop_timer_routine_locked( object );
         object->timer_when = 0;
         object->timer_period = 0;
         horizon_sync_notify_object_locked( object, 0 );
@@ -19970,28 +20719,21 @@ static void horizon_report_user_apc( const char *what, unsigned int tid, unsigne
     wine_nx_runtime_trace( message );
 }
 
-/* Windows runs a thread's user APCs when it waits alertably, oldest first, and
- * the wait ends with STATUS_USER_APC rather than performing the wait: that is
- * how ReadFileEx's completion routine is called and how SleepEx returns
- * WAIT_IO_COMPLETION. The caller holds horizon_server_objects_mutex. */
-static unsigned int horizon_server_queue_user_apc_locked( struct horizon_server_object *thread,
-                                                          const unsigned char *call, unsigned int size )
+/* How long a thread that waits alertably may sleep: a timer it set itself with
+ * a completion routine ends the wait. */
+static long long horizon_server_routine_timeout_locked( const struct horizon_server_object *thread, long long timeout )
 {
-    struct horizon_user_apc *apc;
-    struct horizon_sync_waiter *waiter;
+    const struct horizon_server_object *timer;
+    LARGE_INTEGER now;
 
-    if (!size || size > HORIZON_USER_APC_MAX) return HORIZON_STATUS_INVALID_PARAMETER;
-    if (!(apc = calloc( 1, offsetof( struct horizon_user_apc, call[size] ) ))) return HORIZON_STATUS_NO_MEMORY;
-    memcpy( apc->call, call, size );
-    apc->size = size;
-    if (thread->apc_last) thread->apc_last->next = apc;
-    else thread->apc_first = apc;
-    thread->apc_last = apc;
-    horizon_sync_notify_legacy_locked();
-    for (waiter = horizon_sync_waiters; waiter; waiter = waiter->next)
-        if (waiter->connection->thread == thread && (waiter->request->flags & HORIZON_SELECT_ALERTABLE))
-            horizon_sync_notify_locked( waiter );
-    return HORIZON_STATUS_SUCCESS;
+    if (!thread) return timeout;
+    for (timer = horizon_server_timers; timer; timer = timer->timer_next)
+    {
+        if (timer->timer_thread != thread) continue;
+        NtQuerySystemTime( &now );
+        if (timeout > timer->timer_when - now.QuadPart) timeout = max( timer->timer_when - now.QuadPart, 1 );
+    }
+    return timeout;
 }
 
 static struct horizon_user_apc *horizon_server_take_user_apc_locked( struct horizon_server_object *thread )
@@ -20289,6 +21031,13 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             reply.header.error = HORIZON_STATUS_KERNEL_APC;
             break;
         }
+        /* Before the APCs: one that expired may have a routine to call. */
+        horizon_server_update_timers_locked();
+        if (waiter.completed)
+        {
+            reply.header.error = waiter.status;
+            break;
+        }
 
         /* Before the wait itself, as Windows does: an APC that arrived while
          * the thread ran is due the moment it waits alertably. */
@@ -20297,12 +21046,6 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
         {
             reply.header.error = HORIZON_STATUS_USER_APC;
             horizon_report_user_apc( "run by thread", connection->thread->thread.tid, apc->size, 0 );
-            break;
-        }
-        horizon_server_update_timers_locked();
-        if (waiter.completed)
-        {
-            reply.header.error = waiter.status;
             break;
         }
         reply.header.error = horizon_server_select_status( request, data, data_size );
@@ -20322,6 +21065,8 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
                 timeout = request->timeout - now.QuadPart;
             }
         }
+        if (request->flags & HORIZON_SELECT_ALERTABLE)
+            timeout = horizon_server_routine_timeout_locked( connection->thread, timeout );
         if (connection->direct_reply && queued < 0)
             queued = horizon_sync_queue_locked( &waiter );
         if (queued > 0)
@@ -20444,6 +21189,22 @@ int horizon_server_sync_call( unsigned int tid, const void *message, const void 
     return 1;
 }
 
+/* What came with a request there is no memory to take: read all the same, or
+ * the next request would be read from the middle of it. */
+static int horizon_server_skip_data( int fd, size_t size )
+{
+    unsigned char skipped[256];
+
+    while (size)
+    {
+        size_t part = min( size, sizeof(skipped) );
+
+        if (horizon_read_exact( fd, skipped, part ) <= 0) return 0;
+        size -= part;
+    }
+    return 1;
+}
+
 static int horizon_server_serve_one( struct horizon_server_connection *connection, void *diag_slot,
                                      unsigned int *served )
 {
@@ -20474,6 +21235,7 @@ static int horizon_server_serve_one( struct horizon_server_connection *connectio
         {
             if (!(request_data = malloc( header->request_size )))
             {
+                if (!horizon_server_skip_data( connection->request_fd, header->request_size )) return 0;
                 if (connection->reply_fd != -1)
                     status = horizon_server_write_status( connection->reply_fd, HORIZON_STATUS_NO_MEMORY );
                 return !status;
@@ -21488,14 +22250,20 @@ static BOOL horizon_redirect_user_shared_data( ThreadExceptionDump *ctx )
  * handler asks, svcQueryMemory says it is plain accessible heap again.
  *
  * Resume the instruction once the kernel agrees the page is back. An address
- * that keeps faulting is not a window closing, and still parks the thread.
+ * that keeps faulting is not a window closing, and still parks the thread:
+ * keeps, without a pause. A page the program writes all the time can meet the
+ * window hundreds of times in an evening, and is no broken one for that.
  */
+#define HORIZON_TRANSIENT_FAULTS    256
+#define HORIZON_TRANSIENT_FAULTS_NS 100000000ull  /* between two that are the same trouble */
+
 static BOOL horizon_transient_page_fault( ThreadExceptionDump *ctx, BOOL *gpu )
 {
-    static u64 last_address;
+    static u64 last_address, last_tick;
     static unsigned int repeats;
     unsigned int exception_class = ctx->esr >> 26, fault_status = ctx->esr & 0x3f, i;
     u32 needed = (ctx->esr & 0x40) ? (Perm_R | Perm_W) : Perm_R;
+    u64 tick, last;
     MemoryInfo info;
     u32 page_info;
 
@@ -21504,9 +22272,12 @@ static BOOL horizon_transient_page_fault( ThreadExceptionDump *ctx, BOOL *gpu )
     if ((fault_status & ~3u) != 0x04) return FALSE;  /* translation fault, any level */
     if (ctx->esr & (1u << 10)) return FALSE;         /* FnV: FAR means nothing */
 
-    if (__atomic_exchange_n( &last_address, ctx->far.x, __ATOMIC_RELAXED ) == ctx->far.x)
+    tick = armGetSystemTick();
+    last = __atomic_exchange_n( &last_tick, tick, __ATOMIC_RELAXED );
+    if (__atomic_exchange_n( &last_address, ctx->far.x, __ATOMIC_RELAXED ) == ctx->far.x &&
+        armTicksToNs( tick - last ) < HORIZON_TRANSIENT_FAULTS_NS)
     {
-        if (__atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > 256) return FALSE;
+        if (__atomic_add_fetch( &repeats, 1, __ATOMIC_RELAXED ) > HORIZON_TRANSIENT_FAULTS) return FALSE;
     }
     else __atomic_store_n( &repeats, 0, __ATOMIC_RELAXED );
 
@@ -22281,106 +23052,49 @@ static struct horizon_mapping *find_overlap_mapping( void *addr, size_t size )
     return found && (char *)found->addr < end ? found : NULL;
 }
 
-static int read_fd_at( int fd, void *buffer, size_t size, off_t offset )
+/* Fills buffer with what a file has from offset on: how many bytes, fewer than
+ * size only at its end, or -1. The descriptor was duplicated from the program's
+ * and shares its position, which mapping a file does not move on Windows: a
+ * program that reads one in order and maps some of it in between goes on where
+ * it was. pread() leaves it alone. */
+static ssize_t read_fd_at( int fd, void *buffer, size_t size, off_t offset )
 {
     struct horizon_memfile *section = horizon_memfile_from_fd( fd );
-    char *ptr = buffer;
-    int work_fd;
+    ssize_t ret;
 
-    /* A section with no file: one copy under its lock, at the offset, leaving
-     * the position that duplicated descriptors share alone. */
+    if (!section) return pread( fd, buffer, size, offset );
+    /* A section with no file: one copy under its lock, at the offset. */
+    if ((ret = horizon_memfile_pread( section, buffer, size, offset )) >= 0) return ret;
+    errno = -ret;
+    return -1;
+}
+
+/* Writes what a program changed in a view: context is the view's backing. */
+static int write_backing_file( void *context, const void *data, size_t size, size_t offset )
+{
+    const struct horizon_backing *backing = context;
+    struct horizon_memfile *section = horizon_memfile_from_fd( backing->fd );
+    static unsigned int failures;
+    char message[160];
+    ssize_t ret;
+
     if (section)
     {
-        ssize_t ret = horizon_memfile_pread( section, buffer, size, offset );
-
-        if (ret >= 0) return 0;
+        if ((ret = horizon_memfile_pwrite( section, data, size, backing->file_offset + offset )) >= 0) return 0;
         errno = -ret;
-        return -1;
     }
-    if ((work_fd = dup( fd )) == -1) return -1;
-    if (lseek( work_fd, offset, SEEK_SET ) == (off_t)-1)
+    else if ((ret = pwrite( backing->fd, data, size, backing->file_offset + offset )) == (ssize_t)size) return 0;
+    if (failures++ < 16)
     {
-        int saved_errno = errno;
-
-        close( work_fd );
-        errno = saved_errno;
-        return -1;
+        snprintf( message, sizeof(message), "[HMAP] %zu bytes the program wrote to its view of a file, at %#llx of it, "
+                  "did not reach it: errno %d", size, (unsigned long long)(backing->file_offset + offset), errno );
+        wine_nx_runtime_trace( message );
     }
-
-    while (size)
-    {
-        ssize_t ret = read( work_fd, ptr, size );
-
-        if (ret > 0)
-        {
-            ptr += ret;
-            size -= ret;
-            continue;
-        }
-        if (!ret)
-        {
-            close( work_fd );
-            return 0;
-        }
-        if (errno == EINTR) continue;
-        {
-            int saved_errno = errno;
-
-            close( work_fd );
-            errno = saved_errno;
-        }
-        return -1;
-    }
-
-    close( work_fd );
-    return 0;
+    return -1;
 }
 
-static void write_fd_at( int fd, const void *buffer, size_t size, off_t offset )
-{
-    struct horizon_memfile *section = horizon_memfile_from_fd( fd );
-    const char *ptr = buffer;
-    int work_fd;
-
-    if (section)
-    {
-        if (horizon_memfile_pwrite( section, buffer, size, offset ) < 0)
-            WARN( "failed to write back a view of a section at offset %#lx.\n", (unsigned long)offset );
-        return;
-    }
-    work_fd = dup( fd );
-    if (work_fd == -1)
-    {
-        WARN( "failed to duplicate Horizon file mapping fd: %s.\n", strerror(errno) );
-        return;
-    }
-    if (lseek( work_fd, offset, SEEK_SET ) == (off_t)-1)
-    {
-        WARN( "failed to seek Horizon file mapping to offset %#lx: %s.\n",
-              (unsigned long)offset, strerror(errno) );
-        close( work_fd );
-        return;
-    }
-
-    while (size)
-    {
-        ssize_t ret = write( work_fd, ptr, size );
-
-        if (ret > 0)
-        {
-            ptr += ret;
-            size -= ret;
-            continue;
-        }
-        if (ret < 0 && errno == EINTR) continue;
-        WARN( "failed to write back Horizon file mapping at offset %#lx: %s.\n",
-              (unsigned long)offset, strerror(errno) );
-        close( work_fd );
-        return;
-    }
-
-    close( work_fd );
-}
+/* Views that are written back; most programs have none. Under mapping_mutex. */
+static unsigned int written_back_views;
 
 static void remove_reservation( VirtmemReservation *reservation );
 
@@ -22402,8 +23116,14 @@ static void free_backing( struct horizon_backing *backing, BOOL write_back )
         WARN( "freeing Horizon backing %p while the kernel still aliases it.\n", backing->heap_addr );
     }
 
-    if (!aliased && write_back && backing->write_back && backing->fd != -1)
-        write_fd_at( backing->fd, backing->heap_addr, backing->size, backing->file_offset );
+    if (backing->write_back)
+    {
+        if (!aliased && write_back)
+            horizon_file_view_write( &backing->view, backing->heap_addr, 0, backing->size, NULL,
+                                     write_backing_file, backing );
+        horizon_file_view_release( &backing->view );
+        written_back_views--;
+    }
     if (backing->code_reservation) remove_reservation( backing->code_reservation );
     if (backing->fd != -1) close( backing->fd );
 #ifdef WINE_NX_SWAP_POC
@@ -23246,9 +23966,10 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
 
     if (fd != -1)
     {
+        ssize_t filled = read_fd_at( fd, backing->heap_addr, size, offset );
         int saved_errno;
 
-        if (read_fd_at( fd, backing->heap_addr, size, offset ))
+        if (filled < 0)
         {
             saved_errno = errno;
             destroy_backing( backing );
@@ -23268,6 +23989,8 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
             }
             backing->file_offset = offset;
             backing->write_back = TRUE;
+            horizon_file_view_init( &backing->view, backing->heap_addr, filled );
+            written_back_views++;
         }
     }
 
@@ -25582,6 +26305,77 @@ int horizon_munmap( void *start, size_t size )
     ret = unmap_range_locked( start, size );
     pthread_mutex_unlock( &mapping_mutex );
     return ret;
+}
+
+/* What the program has written to its views of files in [start, end) so far goes
+ * to the files. Read where the program has them: the pages behind a view cannot
+ * be read while it is mapped. One it made inaccessible is written when it goes. */
+static void write_back_range_locked( char *start, char *end )
+{
+    struct horizon_mapping *mapping;
+    char *copy = NULL;
+
+    while (written_back_views && start < end && (mapping = find_overlap_mapping( start, end - start )))
+    {
+        char *from = max( start, (char *)mapping->addr ), *stop = (char *)mapping->addr + mapping->size;
+        struct horizon_backing *backing = mapping->backing;
+
+        start = stop;
+        if (!backing || !backing->write_back || !(mapping->prot & PROT_READ)) continue;
+        if (!copy && !(copy = malloc( HORIZON_FILE_VIEW_COPY ))) break;
+        horizon_file_view_write( &backing->view, from, mapping->source_offset + (from - (char *)mapping->addr),
+                                 min( end, stop ) - from, copy, write_backing_file, backing );
+    }
+    free( copy );
+}
+
+/* FlushViewOfFile (NtFlushVirtualMemory). */
+int horizon_msync( void *start, size_t size, int flags )
+{
+    const ULONG_PTR first = (ULONG_PTR)start & ~(ULONG_PTR)0xfff;
+    const ULONG_PTR end = ((ULONG_PTR)start + size + 0xfff) & ~(ULONG_PTR)0xfff;
+
+    (void)flags;
+    pthread_mutex_lock( &mapping_mutex );
+    write_back_range_locked( (char *)first, (char *)end );
+    pthread_mutex_unlock( &mapping_mutex );
+    return 0;
+}
+
+/* The same for every view there is, when the program has ended or is about to
+ * be closed: on Windows what it wrote to them is the files' without its doing
+ * anything more. Waits for the lock no longer than it is told to, as a thread
+ * may have been stopped with it. Returns how many such views there were, or -1. */
+int horizon_write_back_views( unsigned int wait_ms )
+{
+    int count;
+
+    while (pthread_mutex_trylock( &mapping_mutex ))
+    {
+        if (!wait_ms--) return -1;
+        svcSleepThread( 1000000 );
+    }
+    count = written_back_views;
+    write_back_range_locked( (char *)0x1000, (char *)((ULONG_PTR)1 << 48) );
+    pthread_mutex_unlock( &mapping_mutex );
+    return count;
+}
+
+/* Whether the kernel would refuse to unmap any of these pages for now: they are
+ * lent to a device, the GPU, or through IPC (result 0xd401). */
+int horizon_range_lent( const void *start, size_t size )
+{
+    u64 at = (u64)(uintptr_t)start, end = at + size;
+    MemoryInfo info;
+    u32 page_info;
+
+    while (at < end && R_SUCCEEDED( svcQueryMemory( &info, &page_info, at ) ))
+    {
+        if (info.type != MemType_Unmapped && (info.attr & (MemAttr_IsIpcMapped | MemAttr_IsDeviceMapped))) return 1;
+        if (info.addr + info.size <= at) break;
+        at = info.addr + info.size;
+    }
+    return 0;
 }
 
 int horizon_mprotect( void *start, size_t size, int prot )

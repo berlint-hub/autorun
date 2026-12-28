@@ -57,6 +57,19 @@ void wine_nx_graphics_configure( int frame_limit, int vsync )
     g_gfx_vsync = vsync;
 }
 
+/* What follows a setting while the game runs. */
+int wine_nx_low_latency = 1, wine_nx_auto_refresh;
+unsigned int wine_nx_vk_presents;
+static int g_scanlines = -1, g_coarse = -1, g_blur = -1, g_framegen = -1, g_gl_framegen = -1;
+static char g_audio[32];
+
+void wine_nx_scanlines_configure( int strength, int coarse ) { g_scanlines = strength; g_coarse = coarse; }
+void wine_nx_framegen_blur_configure( int strength ) { g_blur = strength; }
+void wine_nx_framegen_configure( int mode ) { g_framegen = mode; }
+void wine_nx_gl_framegen_configure( int mode ) { g_gl_framegen = mode; }
+int wine_nx_framegen_active( void ) { return 1; }
+void wine_nx_audio_profile_choose( const char *value ) { snprintf( g_audio, sizeof(g_audio), "%s", value ); }
+
 void wine_nx_request_quit( const char *why )
 {
     (void)why;
@@ -158,6 +171,18 @@ static const char TEST_REGISTRY[] =
 static const char TEST_PROGRAM_CFG[] = "frame-limit = 0\nvsync = 1\n";
 static char* g_custom_menu;
 
+/* The lines of a kind in the catalog given on the command line. */
+static int menu_lines( const char *kind )
+{
+    size_t len = strlen( kind );
+    int count = 0;
+    const char *line;
+
+    for (line = g_custom_menu; line; line = strchr( line, '\n' ) ? strchr( line, '\n' ) + 1 : NULL)
+        count += !strncmp( line, kind, len ) && line[len] == '\t';
+    return count;
+}
+
 void *carafeOverlayReadRomfsFile( const char *path, size_t limit, size_t *size )
 {
     const char *src = NULL;
@@ -199,6 +224,51 @@ bool carafeOverlayReadRomfsText( const char *path, char *out, size_t size )
 void carafeOverlayLog( const char *line ) { (void)line; }
 void carafeOverlayCommit( const char *reason ) { (void)reason; }
 
+static u64 press_ns = 2000000000000ULL;
+
+/* One press of buttons, or a touch, and what the menu says to it. */
+static CarafeMenuAction press( unsigned int buttons )
+{
+    CarafeMenuAction action = carafeMenuInput( buttons, false, 0, 0, press_ns += 50000000 );
+    assert( carafeMenuInput( 0, false, 0, 0, press_ns += 50000000 ) == CarafeMenuStay );
+    return action;
+}
+
+static CarafeMenuAction touch( int x, int y )
+{
+    CarafeMenuAction action = carafeMenuInput( 0, true, x, y, press_ns += 50000000 );
+    assert( carafeMenuInput( 0, false, 0, 0, press_ns += 50000000 ) == CarafeMenuStay );
+    return action;
+}
+
+/* The game's next frame, with the menu over it. */
+static void frame_shown( void )
+{
+    static uint32_t pixels[CARAFE_SCREEN_WIDTH * CARAFE_SCREEN_HEIGHT];
+    assert( wine_nx_osk_copy( CARAFE_SCREEN_WIDTH, CARAFE_SCREEN_HEIGHT, pixels, CARAFE_SCREEN_WIDTH * 4, 1 ) );
+}
+
+static void write_text( const char *path, const char *text )
+{
+    FILE *f = fopen( path, "wb" );
+    assert( f != NULL && fputs( text, f ) >= 0 && !fclose( f ) );
+}
+
+/* Whether a file has the line. */
+static int has_line( const char *path, const char *line )
+{
+    char text[4096], *at;
+    FILE *f = fopen( path, "rb" );
+    size_t got, len = strlen( line );
+    if (!f) return 0;
+    got = fread( text, 1, sizeof(text) - 1, f );
+    text[got] = 0;
+    fclose( f );
+    for (at = text; at; at = strchr( at, '\n' ) ? strchr( at, '\n' ) + 1 : NULL)
+        if (!strncmp( at, line, len ) && (at[len] == '\n' || !at[len])) return 1;
+    return 0;
+}
+
 int main( int argc, char **argv )
 {
     const u64 menu_chord = HidNpadButton_Minus | HidNpadButton_Plus | HidNpadButton_L | HidNpadButton_R;
@@ -238,12 +308,13 @@ int main( int argc, char **argv )
     assert( catalog != NULL );
     if (g_custom_menu)
     {
-        assert( catalog->section_count == 4 );
-        assert( catalog->setting_count == 141 );
-        assert( catalog->group_count == 2 );
-        assert( catalog->suggest_count == 11 );
-        assert( catalog->pad_count == 24 );
-        assert( catalog->key_count == 120 );
+        /* Everything the shipped catalog lists fits the reader's tables. */
+        assert( catalog->section_count == menu_lines( "section" ) );
+        assert( catalog->setting_count == menu_lines( "setting" ) );
+        assert( catalog->group_count == menu_lines( "group" ) );
+        assert( catalog->suggest_count == menu_lines( "suggest" ) );
+        assert( catalog->pad_count == menu_lines( "pad" ) );
+        assert( catalog->key_count == menu_lines( "key" ) );
         assert( carafeCatalogFindKey( catalog, CarafeFileProgram, "FEX_TSOENABLED" ) >= 0 );
         assert( carafeCatalogFind( catalog, "large-pages" ) >= 0 );
         assert( carafeCatalogFindKey( catalog, CarafeFileProgram, "lazy-file-views" ) >= 0 );
@@ -613,7 +684,101 @@ int main( int argc, char **argv )
             assert( !carafeTrialRead( trial_buf, sizeof(trial_buf) ) );
         }
 
-        /* Test 8: HitTab disarms reset-confirm, and registry DWORD base toggle rejects >32-bit overflow. */
+        /* Test 8: what the menu does to the program's files, and at once to the running game. */
+        {
+            static const char PROGRAM[] = "sdmc:/switch/wine/drive_c/Games/test.wine-nx.txt";
+            static const char KEYS[] = "sdmc:/switch/wine/drive_c/Games/test.keys.txt";
+            static const char BINDINGS[] = "pad.ZL=0x5\nkey.ZL=0x41\npad.ZR=0x5\nkey.ZR=0x41\n";
+            char text[256];
+            int mode;
+
+            /* Y on a button of the controller's picture gives back the binding
+             * the picture shows: the gamepad's, with the keyboard's as input
+             * mode the keyboard's; on either side of the console. */
+            for (mode = 0; mode <= 2; mode += 2)
+            {
+                snprintf( text, sizeof(text), "%sinput-mode=%d\n", BINDINGS, mode );
+                write_text( KEYS, text );
+                wine_nx_menu_poll( 0 );
+                wine_nx_menu_poll( menu_chord );
+                wine_nx_menu_poll( 0 );
+                assert( carafeMenuVisible() );
+                press( 0 );
+                press( OSK_Y );            /* the Controls tab is first, on ZL */
+                assert( has_line( KEYS, "pad.ZL=0x5" ) == (mode == 2) );
+                assert( has_line( KEYS, "key.ZL=0x41" ) == (mode == 0) );
+                press( OSK_RIGHT );        /* ZR */
+                press( OSK_Y );
+                assert( has_line( KEYS, "pad.ZR=0x5" ) == (mode == 2) );
+                assert( has_line( KEYS, "key.ZR=0x41" ) == (mode == 0) );
+                assert( press( OSK_B ) == CarafeMenuBack );
+                carafeMenuClose();
+            }
+            remove( KEYS );
+
+            /* The recommended settings, restored while the game runs, take
+             * effect at once where a change of the setting does. */
+            write_text( PROGRAM, "title=Kept\nscanlines=strong\nscanline-spacing=coarse\nmotion-blur=medium\n"
+                                 "gl-framegen=adaptive\nlow-latency=0\nauto-refresh=1\nframe-limit=30\n"
+                                 "audio-profile=headphones\nvsync=0\n" );
+            carafeSettingsSyncProgram();
+            wine_nx_low_latency = 0;
+            wine_nx_auto_refresh = 1;
+            carafeCatalogFree( disk_cat );
+            disk_cat = carafeCatalogLoad();
+            assert( disk_cat != NULL );
+            assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "scanlines" ), 2 ) );
+            assert( g_scanlines == 2 && g_coarse == 1 && has_line( PROGRAM, "scanlines=medium" ) );
+            assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "motion-blur" ), 1 ) );
+            assert( g_blur == 1 && has_line( PROGRAM, "motion-blur=light" ) );
+            assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "gl-framegen" ), 1 ) );
+            assert( g_framegen == 1 && g_gl_framegen == 1 && has_line( PROGRAM, "gl-framegen=1" ) );
+            assert( carafeResetAll( disk_cat, true ) );
+            assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_framegen == 0 && g_gl_framegen == 0 );
+            assert( wine_nx_low_latency == 1 && wine_nx_auto_refresh == 0 && !strcmp( g_audio, "-" ) );
+            assert( g_gfx_limit == 0 && g_gfx_vsync == 0 );  /* VSync follows at the next start */
+            assert( has_line( PROGRAM, "title=Kept" ) && has_line( PROGRAM, "vsync=0" ) );
+            assert( !has_line( PROGRAM, "scanlines=medium" ) && !has_line( PROGRAM, "scanline-spacing=coarse" ) );
+            assert( !has_line( PROGRAM, "low-latency=0" ) && !has_line( PROGRAM, "audio-profile=headphones" ) );
+
+            /* A settings file that is there and cannot be read keeps what it has. */
+            assert( !remove( PROGRAM ) && !mkdir( PROGRAM, 0777 ) );
+            carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "scanlines" ), 1 );
+            struct stat st;
+            assert( !stat( PROGRAM, &st ) && S_ISDIR( st.st_mode ) );
+            assert( !rmdir( PROGRAM ) );
+            carafeUndoPending( disk_cat );
+            assert( carafeWriteChangesText( NULL ) );
+        }
+
+        /* Test 9: a touch presses what is on the picture shown, not what an older one had there. */
+        {
+            static const char KEYS[] = "sdmc:/switch/wine/drive_c/Games/test.keys.txt";
+            remove( KEYS );
+            wine_nx_menu_poll( 0 );
+            wine_nx_menu_poll( menu_chord );
+            wine_nx_menu_poll( 0 );
+            press( 0 );
+            frame_shown();                 /* the Controls tab: a strip of settings on top */
+            carafeMenuClose();
+            wine_nx_menu_poll( menu_chord );
+            wine_nx_menu_poll( 0 );
+            press( 0 );
+            assert( carafeMenuVisible() );
+            /* The game shows no frame for a while: nothing to press yet. */
+            touch( 100, 130 );
+            touch( 100, 130 );
+            assert( !has_line( KEYS, "input-mode=1" ) && !has_line( KEYS, "input-mode=2" ) );
+            frame_shown();
+            touch( 100, 130 );             /* the focus, and then the setting's next value */
+            frame_shown();
+            touch( 100, 130 );
+            assert( has_line( KEYS, "input-mode=1" ) || has_line( KEYS, "input-mode=2" ) );
+            remove( KEYS );
+            carafeMenuClose();
+        }
+
+        /* Test 10: HitTab disarms reset-confirm, and registry DWORD base toggle rejects >32-bit overflow. */
         {
             /* Open registry browser via System tab + enter registry row. */
             const char *reg_menu =
@@ -629,11 +794,13 @@ int main( int argc, char **argv )
             g_custom_menu = strdup( reg_menu );
             assert( g_custom_menu != NULL );
 
-            /* 8a: Arm reset on System tab, tap Graphics tab, tap System tab again -> pressing A must only re-arm, not reset. */
+            /* 10a: Arm reset on System tab, tap Graphics tab, tap System tab again -> pressing A must only re-arm, not reset. */
             wine_nx_menu_poll( 0 );
             wine_nx_menu_poll( menu_chord );
             wine_nx_menu_poll( 0 );
             assert( carafeMenuVisible() );
+            /* The buttons that opened it count as held until they are let go. */
+            assert( carafeMenuInput( 0, false, 0, 0, 890000000ULL ) == CarafeMenuStay );
             assert( carafeMenuInput( OSK_R, false, 0, 0, 900000000ULL ) == CarafeMenuStay );
             assert( carafeMenuInput( 0, false, 0, 0, 920000000ULL ) == CarafeMenuStay );
             /* Move to Reset row (row 0 = registry row when g_mock_reg_ok=1, or row 0 = reset? system section with registry has registry at 0, reset at 1). */
@@ -642,21 +809,18 @@ int main( int argc, char **argv )
             assert( carafeMenuInput( OSK_A, false, 0, 0, 980000000ULL ) == CarafeMenuStay );
             assert( carafeMenuInput( 0, false, 0, 0, 1000000000ULL ) == CarafeMenuStay );
             /* Render to populate hit targets for tabs. */
-            uint32_t *tab_px = calloc( 1280 * 720, 4 );
-            assert( tab_px != NULL );
-            CarafeImage tab_img = { tab_px, 1280, 720 };
-            carafeMenuRender( &tab_img );
-            free( tab_px );
+            frame_shown();
             /* Tap first tab (Graphics, left side of tab strip y=10..42, x=90) then return to System via R. */
             assert( carafeMenuInput( 0, true, 100, 104, 1020000000ULL ) == CarafeMenuStay );
             assert( carafeMenuInput( 0, false, 0, 0, 1040000000ULL ) == CarafeMenuStay );
             carafeMenuClose();
 
-            /* 8b: In registry editor for DWORD, enter "4294967296" and press Y (toggle base):
+            /* 10b: In registry editor for DWORD, enter "4294967296" and press Y (toggle base):
              * must NOT convert/commit as 0x100000000. */
             g_mock_reg_ok = 1;
             wine_nx_menu_poll( menu_chord );
             wine_nx_menu_poll( 0 );
+            assert( carafeMenuInput( 0, false, 0, 0, 1090000000ULL ) == CarafeMenuStay );
             assert( carafeMenuInput( OSK_R, false, 0, 0, 1100000000ULL ) == CarafeMenuStay );
             assert( carafeMenuInput( 0, false, 0, 0, 1110000000ULL ) == CarafeMenuStay );
             /* Open registry (row 0 = Browse registry), descend to HKCU (down + A). */

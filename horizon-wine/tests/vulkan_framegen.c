@@ -264,7 +264,11 @@ int wine_nx_lsfg_present( struct wine_nx_lsfg *state, VkQueue queue, unsigned in
     F(vkCreateFence) F(vkCreateImage) F(vkDestroyBuffer) F(vkDestroyCommandPool) F(vkDestroyDevice) F(vkDestroyFence) \
     F(vkDestroyImage) F(vkDeviceWaitIdle) F(vkEndCommandBuffer) F(vkFreeMemory) F(vkGetBufferMemoryRequirements) \
     F(vkGetDeviceQueue) F(vkGetFenceStatus) F(vkGetImageMemoryRequirements) F(vkMapMemory) F(vkQueueSubmit) \
-    F(vkQueueSubmit2) F(vkQueueWaitIdle) F(vkResetFences) F(vkWaitForFences)
+    F(vkQueueSubmit2) F(vkQueueWaitIdle) F(vkResetFences) F(vkWaitForFences) MAKING_FUNCS(F)
+/* What a scaled swapchain is made with besides, and driver.fail_making fails. */
+#define MAKING_FUNCS(F) F(vkAllocateDescriptorSets) F(vkCreateComputePipelines) F(vkCreateDescriptorPool) \
+    F(vkCreateDescriptorSetLayout) F(vkCreateImageView) F(vkCreatePipelineLayout) F(vkCreateSampler) F(vkCreateSemaphore) \
+    F(vkCreateShaderModule)
 
 static struct
 {
@@ -312,6 +316,7 @@ static struct
     /* what goes wrong */
     int no_more_queues, no_clock;
     int fail_images;                    /* images until one cannot be made; 0 never */
+    int fail_making;                    /* the same for all there is to make; not with fail_images */
     int fail_submits;                   /* the same for submits */
     int leaving;                        /* the device is to go with what is on it */
     VkResult fail_create;               /* what the next swapchain answers */
@@ -495,13 +500,40 @@ static VkBufferImageCopy whole_copy( VkExtent2D extent )
     return copy;
 }
 
+static int making_fails( void )
+{
+    return driver.fail_making && !--driver.fail_making;
+}
+
+#define MAKING(name, params, args) \
+static VkResult drv_##name params { return making_fails() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : host.name args; }
+#define MAKING_ONE(name, type) \
+MAKING( vkCreate##name, ( VkDevice device, const Vk##name##CreateInfo *info, const VkAllocationCallbacks *allocator, type *ret ), \
+        ( device, info, allocator, ret ) )
+MAKING_ONE( DescriptorPool, VkDescriptorPool )
+MAKING_ONE( DescriptorSetLayout, VkDescriptorSetLayout )
+MAKING_ONE( ImageView, VkImageView )
+MAKING_ONE( PipelineLayout, VkPipelineLayout )
+MAKING_ONE( Sampler, VkSampler )
+MAKING_ONE( Semaphore, VkSemaphore )
+MAKING_ONE( ShaderModule, VkShaderModule )
+MAKING( vkAllocateDescriptorSets, ( VkDevice device, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *ret ),
+        ( device, info, ret ) )
+MAKING( vkAllocateMemory, ( VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator,
+                            VkDeviceMemory *ret ), ( device, info, allocator, ret ) )
+MAKING( vkBindImageMemory, ( VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset ),
+        ( device, image, memory, offset ) )
+MAKING( vkCreateComputePipelines, ( VkDevice device, VkPipelineCache cache, uint32_t count,
+                                    const VkComputePipelineCreateInfo *infos, const VkAllocationCallbacks *allocator,
+                                    VkPipeline *ret ), ( device, cache, count, infos, allocator, ret ) )
+
 /* An image of a program's or of frame generation's, or the one that fails. */
 static VkResult drv_vkCreateImage( VkDevice device, const VkImageCreateInfo *info, const VkAllocationCallbacks *allocator,
                                    VkImage *ret )
 {
     VkImageCreateInfo mine = *info;
 
-    if (driver.fail_images && !--driver.fail_images) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if ((driver.fail_images && !--driver.fail_images) || making_fails()) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     /* nvc0's, which this is to draw in as well */
     if (mine.usage == VK_IMAGE_USAGE_SAMPLED_BIT) mine.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     return host.vkCreateImage( device, &mine, allocator, ret );
@@ -983,7 +1015,7 @@ PFN_vkVoidFunction wine_nx_vkGetDeviceProcAddr( VkDevice device, const char *nam
     F(vkAcquireNextImage2KHR) F(vkAcquireNextImageKHR) F(vkCreateImage) F(vkCreateSwapchainKHR) F(vkDestroyDevice)
     F(vkDestroySwapchainKHR) F(vkDeviceWaitIdle) F(vkGetDeviceQueue) F(vkGetDeviceQueue2) F(vkGetFenceStatus)
     F(vkGetSwapchainImagesKHR) F(vkQueuePresentKHR) F(vkQueueSubmit) F(vkQueueSubmit2) F(vkQueueWaitIdle)
-    F(vkReleaseSwapchainImagesKHR) F(vkResetFences)
+    F(vkReleaseSwapchainImagesKHR) F(vkResetFences) F(vkAllocateMemory) F(vkBindImageMemory) MAKING_FUNCS(F)
 #undef F
     if (!strcmp( name, "vkReleaseSwapchainImagesEXT" )) return (PFN_vkVoidFunction)drv_vkReleaseSwapchainImagesKHR;
     if (!strcmp( name, "vkQueueSubmit2KHR" )) return (PFN_vkVoidFunction)drv_vkQueueSubmit2;
@@ -2167,12 +2199,15 @@ static void test_displaced( void )
 {
     struct program p;
     pthread_t thread;
-    unsigned int i, old;
+    unsigned int i, kind;
 
-    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_ADAPTIVE );
-    for (old = 0; old < 2; old++)
+    for (kind = 0; kind < 4; kind++)
     {
-        program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+        /* With frame generation, and without, in the screen's own images. */
+        const int framegen = kind < 2, old = kind & 1;
+
+        wine_nx_framegen_configure( framegen ? WINE_NX_FRAMEGEN_ADAPTIVE : WINE_NX_FRAMEGEN_OFF );
+        program_open( &p, framegen ? WIDTH : SCREEN_WIDTH, framegen ? HEIGHT : SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
         p.plain_old = old;
         program_swapchain( &p, 0 );
         panel = 1;          /* what goes over the frames goes with them */
@@ -2187,12 +2222,114 @@ static void test_displaced( void )
         for (i = 0; i < 8; i++) program_frame( &p, 6.0 );
         expect( p.recreated >= 3, "the swapchain was taken and made again %u times%s", p.recreated,
                 old ? ", with the old one" : "" );
-        expect( swapchain_of( &p )->nx_framegen && wine_nx_framegen_active(), "with frame generation each time" );
+        expect( !swapchain_of( &p )->nx_framegen == !framegen && !wine_nx_framegen_active() == !framegen,
+                "with%s frame generation each time", framegen ? "" : "out" );
         expect( !driver.released && !driver.refused_creates, "no image of the program's was given to the screen" );
         /* and one taken for good, that the program never hears of */
         wine_nx_vk_displace_screen();
         program_close( &p, 0 );
     }
+}
+
+/* The images of one that was taken are the program's still, the screen's own
+ * among them, until it destroys the swapchain: it may ask for them only now,
+ * have one acquired that it draws in next, and the GPU may be at one. */
+static void test_taken( void )
+{
+    static const struct { unsigned int width, height; int aa, upscaling; const char *what; } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 0, 0, "the screen's size" }, { SCREEN_WIDTH, SCREEN_HEIGHT, 1, 0, "smoothed" },
+        { WIDTH, HEIGHT, 0, 0, "scaled" }, { WIDTH, HEIGHT, 2, 1, "smoothed and scaled" },
+    };
+    struct program p;
+    unsigned int c, i, drawn;
+    VkImage images[8];
+    uint32_t count;
+    VkResult res;
+
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        nx_upscaling_mode = cases[c].upscaling;
+        wine_nx_vk_aa_configure( cases[c].aa, 0.07f, 0, 0, 12 );
+        program_open( &p, cases[c].width, cases[c].height, VK_FORMAT_B8G8R8A8_UNORM );
+        p.plain_old = c & 1;
+        panel = 1;
+        driver.released = 0;
+        program_swapchain( &p, 0 );
+        wine_nx_vk_displace_screen();
+        count = 0;
+        CHECK( vk->p_vkGetSwapchainImagesKHR( &p.made.device, p.swapchain, &count, NULL ) );
+        expect( count == p.image_count, "%s: %u images of %u", cases[c].what, count, p.image_count );
+        CHECK( vk->p_vkGetSwapchainImagesKHR( &p.made.device, p.swapchain, &count, images ) );
+        expect( !memcmp( images, p.images, count * sizeof(*images) ), "%s: which are the same", cases[c].what );
+        for (i = 0; i < 4; i++) program_frame( &p, 6.0 );
+        expect( p.recreated == 1, "%s: made again %u times", cases[c].what, p.recreated );
+        for (drawn = 0; drawn < 2; drawn++)
+        {
+            CHECK( program_acquire( &p ) );
+            if (drawn) program_draw( &p );
+            wine_nx_vk_displace_screen();
+            expect( driver.swapchains == 1 && !screen.windows[0].owner && !loupes, "%s: the window is free, %u swapchains",
+                    cases[c].what, driver.swapchains );
+            if (!drawn) program_draw( &p );
+            res = program_present( &p );
+            expect( res == VK_ERROR_OUT_OF_DATE_KHR, "%s: a present answers %d", cases[c].what, res );
+            for (i = 0; i < 4; i++) program_frame( &p, 6.0 );
+            expect( p.recreated == 2 + drawn && loupes == (cases[c].width == SCREEN_WIDTH), "%s: made again %u times",
+                    cases[c].what, p.recreated );
+        }
+        expect( !driver.released && !driver.refused_creates, "%s: no image was given back", cases[c].what );
+        panel = 0;
+        wine_nx_vk_displace_screen();
+        program_close( &p, 0 );
+    }
+    nx_upscaling_mode = 0;
+    wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
+}
+
+/* One that cannot be made, whichever part of it: the program hears of it, there
+ * is nothing left of it, and the next is as good as any. */
+static void test_unmade( void )
+{
+    VkSwapchainCreateInfoKHR info = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
+    struct program p;
+    unsigned int i, failed;
+    VkSwapchainKHR made;
+    VkResult res;
+
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    for (nx_upscaling_mode = 0; nx_upscaling_mode < 2; nx_upscaling_mode++)
+    {
+        program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+        info.surface = p.surfaces[0];
+        info.minImageCount = 3;
+        info.imageFormat = p.format;
+        info.imageExtent = p.extent;
+        info.imageArrayLayers = 1;
+        info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        for (failed = 0; ; failed++)
+        {
+            driver.fail_making = failed + 1;
+            made = VK_NULL_HANDLE;
+            res = vk->p_vkCreateSwapchainKHR( &p.made.device, &info, NULL, &made );
+            if (!res) break;
+            expect( res == VK_ERROR_OUT_OF_DEVICE_MEMORY && !driver.fail_making && !made && !driver.swapchains &&
+                    !screen.windows[0].owner && !nx_screen_swapchain && !nx_screen_swapchains,
+                    "without its part %u: %d, %u swapchains", failed, res, driver.swapchains );
+        }
+        driver.fail_making = 0;
+        expect( failed > (nx_upscaling_mode ? 30 : 20), "%u parts", failed );
+        vk->p_vkDestroySwapchainKHR( &p.made.device, made, NULL );
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 4; i++) program_frame( &p, 6.0 );
+        expect( !p.recreated && !driver.refused_creates, "the next one shows its frames" );
+        program_close( &p, 0 );
+    }
+    nx_upscaling_mode = 0;
 }
 
 static int waiting;
@@ -2274,7 +2411,6 @@ static void test_device( void )
     release.imageIndexCount = count;
     release.pImageIndices = taken;
     CHECK( p.device->p_vkReleaseSwapchainImagesKHR( p.device->host.device, &release ) );
-    __atomic_store_n( &swapchain_of( &p )->nx_acquired, 0, __ATOMIC_RELAXED );
     for (i = 0; i < 8; i++) program_frame( &p, 6.0 );
     expect( !p.recreated, "and the frames go on" );
     vk->p_vkDestroyFence( &p.made.device, fence, NULL );
@@ -3392,7 +3528,8 @@ int main( int argc, char **argv )
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
         { "over", test_over }, { "scanlines", test_scanlines }, { "smooth", test_smooth },
-        { "counter", test_counter }, { "displaced", test_displaced }, { "device", test_device }, { "refused", test_refused },
+        { "counter", test_counter }, { "displaced", test_displaced }, { "taken", test_taken }, { "unmade", test_unmade },
+        { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },
         { "end", test_end, 1 }, { "zink-end", test_zink_end, 1 }, { "nvc0-end", test_nvc0_end, 1 },
     };

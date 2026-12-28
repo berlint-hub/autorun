@@ -50,9 +50,11 @@
 #define NX_PROF_MIN_PERMILLE 30  /* sample threads that used at least 3% of a core */
 /* The program's threads all have the first; a sampled one that goes on ahead
  * of the others of its core has the second until it is sampled again, as one
- * waiting for a lock has with the lock wait boost (carafe_lock_boost.c). */
+ * waiting for a lock has with the lock wait boost (carafe_lock_boost.c); one
+ * on core 3 has the third, the lowest there is, for the system works there. */
 #define NX_PROF_PROGRAM_PRIORITY 59
 #define NX_PROF_TURN_PRIORITY    58
+#define NX_PROF_HELPER_PRIORITY  63
 #define NX_PROF_SVC_LOCK         0x1a  /* svcArbitrateLock */
 #define NX_PROF_CORES_ROUNDS     64    /* the cores of the threads sampled are asked again every so many rounds */
 #define NX_PROF_DEPTH        8
@@ -290,27 +292,34 @@ static int offload_thread_locked( struct nx_prof_thread *thread )
     if (!four_cores_enabled || thread->fixed || thread->helper) return 0;
     if (R_FAILED( svcGetThreadCoreMask( &thread->app_core, &thread->app_mask, thread->handle ) ) ||
         R_FAILED( svcGetThreadPriority( &thread->app_priority, thread->handle ) )) return -1;
-    /* Not its own: for a turn the sampler gave it, or for a lock it waits for. */
-    if (thread->app_priority == NX_PROF_TURN_PRIORITY) thread->app_priority = NX_PROF_PROGRAM_PRIORITY;
+    /* A program's thread may be at another one for the moment, which is not its
+     * own: for a turn the sampler gave it, for a lock it waits for, or that of a
+     * thread waiting for a lock it holds. */
+    if (thread->kind == 'w') thread->app_priority = NX_PROF_PROGRAM_PRIORITY;
     if (R_FAILED( __real_svcSetThreadCoreMask( thread->handle, 3, 8 ) )) return -1;
-    if (R_FAILED( svcSetThreadPriority( thread->handle, 63 ) ))
+    /* Said first, then done (wine_nx_thread_own_priority). */
+    __atomic_store_n( &thread->helper, 1, __ATOMIC_SEQ_CST );
+    if (R_FAILED( svcSetThreadPriority( thread->handle, NX_PROF_HELPER_PRIORITY ) ))
     {
+        __atomic_store_n( &thread->helper, 0, __ATOMIC_SEQ_CST );
         svcSetThreadCoreMask( thread->handle, thread->app_core, thread->app_mask );
         return -1;
     }
-    thread->helper = 1;
     return 1;
 }
 
 static int restore_thread_locked( struct nx_prof_thread *thread, s32 core, u32 mask )
 {
-    if (thread->helper && R_FAILED( svcSetThreadPriority( thread->handle, thread->app_priority ) )) return 0;
-    if (R_FAILED( svcSetThreadCoreMask( thread->handle, core, mask ) ))
+    int helper = thread->helper;
+
+    __atomic_store_n( &thread->helper, 0, __ATOMIC_SEQ_CST );
+    if ((helper && R_FAILED( svcSetThreadPriority( thread->handle, thread->app_priority ) )) ||
+        R_FAILED( svcSetThreadCoreMask( thread->handle, core, mask ) ))
     {
-        if (thread->helper) svcSetThreadPriority( thread->handle, 63 );
+        __atomic_store_n( &thread->helper, helper, __ATOMIC_SEQ_CST );
+        if (helper) svcSetThreadPriority( thread->handle, NX_PROF_HELPER_PRIORITY );
         return 0;
     }
-    thread->helper = 0;
     thread->migratable = NX_SHADER_AFFINITY_NONE;
     if (thread->teb && &horizon_follow_thread_cores)
         horizon_follow_thread_cores( (void *)(uintptr_t)thread->teb, mask );
@@ -481,6 +490,19 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         }
     }
     pthread_mutex_unlock( &registry_mutex );
+}
+
+/* The calling thread's priority, one of the program's, when nothing raises it:
+ * what one that raised its own for a while goes back to. It may have been moved
+ * to core 3 or back since. A move changes the answer first and the priority
+ * after it, so a thread that asks again once it has set what it was told, until
+ * the answer stays the same, ends with the right one. */
+int wine_nx_thread_own_priority( void )
+{
+    const struct nx_prof_thread *thread = self_thread;
+
+    if (thread && __atomic_load_n( &thread->helper, __ATOMIC_SEQ_CST )) return NX_PROF_HELPER_PRIORITY;
+    return NX_PROF_PROGRAM_PRIORITY;
 }
 
 unsigned int wine_nx_threads_wake( void )

@@ -2343,7 +2343,7 @@ void wine_nx_runtime_dump_std_streams(void)
         rc = stat( stream->path, &st );
         log_line( "[STDIO] %s bytes=%llu lines=%u; stat while open: rc=%d errno=%d fs=0x%x; open-file stat=%d",
                   stream->tag, stream->lines.bytes, stream->lines.lines, rc, errno,
-                  rc ? (unsigned int)fsdevGetLastResult() : 0, horizon_stat_open_file( stream->path, &st ) );
+                  rc ? (unsigned int)fsdevGetLastResult() : 0, horizon_stat_file( stream->path, &st ) );
     }
     pthread_mutex_unlock( &std_stream_mutex );
 }
@@ -2377,7 +2377,7 @@ static void runtime_report_interpreter(void)
                             wine_nx_sd_flush_end, wine_nx_sd_flush_close, wine_nx_sd_flush_timer;
         extern unsigned int wine_nx_sd_kept_opens, wine_nx_sd_fstat_hits;
         extern unsigned int wine_nx_sd_closes_parked, wine_nx_sd_parked_taken, wine_nx_sd_stat_refills;
-        extern unsigned int wine_nx_sd_truncs_later;
+        extern unsigned int wine_nx_sd_truncs_later, wine_nx_sd_lengths_later;
         extern unsigned long long wine_nx_file_read_bytes __attribute__((weak));
         extern unsigned int wine_nx_sd_cache_mb( void );
         extern unsigned int wine_nx_usb_reads __attribute__((weak));
@@ -2586,7 +2586,7 @@ static void runtime_report_interpreter(void)
          * the cache holds, which follows the heap the game leaves free. */
         log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
                   "sd_writes=%u sd_write_ms=%llu writes_held=%u writes_behind=%u sd_stats=%u stat_hits=%u stat_refills=%u kept_opens=%u fstat_hits=%u "
-                  "flushes=%u/%u/%u/%u/%u closes_later=%u/%u truncs_later=%u "
+                  "flushes=%u/%u/%u/%u/%u closes_later=%u/%u truncs_later=%u/%u "
                   "cache_hits=%u cache_mb=%u syscalls=%u "
                   "frames=%u heap_used_mb=%llu heap_free_mb=%llu%s%s%s%s%s%s%s",
                   (unsigned long long)(armTicksToNs( now - start ) / 1000000000ull), reads, read_ms,
@@ -2609,6 +2609,7 @@ static void runtime_report_interpreter(void)
                   __atomic_load_n( &wine_nx_sd_closes_parked, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_parked_taken, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_truncs_later, __ATOMIC_RELAXED ),
+                  __atomic_load_n( &wine_nx_sd_lengths_later, __ATOMIC_RELAXED ),
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
                   (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, yields, native, gl, audio, usb, vk );
         {
@@ -4502,28 +4503,23 @@ static int runtime_describe_image( void *module, SIZE_T size, void **entry )
               module, (unsigned long)size,
               (unsigned long long)IMAGE_FIELD(ImageBase),
               IMAGE_FIELD(AddressOfEntryPoint), nt->FileHeader.Machine );
-    /* A program with no relocations only works at the address it was linked for. */
     {
         const IMAGE_DATA_DIRECTORY *relocs = guest32 ?
             &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] :
             &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-
-        if ((ULONG_PTR)module != (ULONG_PTR)IMAGE_FIELD(ImageBase) && !relocs->Size &&
-            !(IMAGE_FIELD(DllCharacteristics) & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
-            log_line( "[IMAGE] this program cannot be moved: no relocations, linked for 0x%llx, mapped at %p.",
-                      (unsigned long long)IMAGE_FIELD(ImageBase), module );
-    }
-    /* Fixed-address images still need their preferred guest address. */
-    {
-        const IMAGE_DATA_DIRECTORY *relocs = guest32 ?
-            &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] :
-            &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        enum launcher_address_space needs = launcher_header_address_space( module, min( size, 0x1000 ) );
 
         log_line( "[IMAGE] subsystem=%u dll_char=0x%x imports=0x%x/0x%x sections=%u relocs=0x%x/0x%x (%s)",
                   IMAGE_FIELD(Subsystem), IMAGE_FIELD(DllCharacteristics),
                   imports->VirtualAddress, imports->Size, nt->FileHeader.NumberOfSections,
                   relocs->VirtualAddress, relocs->Size,
-                  relocs->Size ? "relocatable" : "fixed-address image" );
+                  needs == LAUNCHER_ADDRESS_LOW ? "fixed-address image" :
+                  needs == LAUNCHER_ADDRESS_LOW_LIKELY ? "too few for its code: a fixed-address image" : "relocatable" );
+        /* Such a program only works at the address it was linked for. */
+        if ((ULONG_PTR)module != (ULONG_PTR)IMAGE_FIELD(ImageBase) &&
+            (needs == LAUNCHER_ADDRESS_LOW || needs == LAUNCHER_ADDRESS_LOW_LIKELY))
+            log_line( "[IMAGE] this program cannot be moved: linked for 0x%llx, mapped at %p; expect it to crash",
+                      (unsigned long long)IMAGE_FIELD(ImageBase), module );
     }
     return 1;
 #undef IMAGE_FIELD
@@ -6313,7 +6309,12 @@ static int return_to_launcher( void )
     stop_log_flusher();
     {
         extern int horizon_registry_flush( void );
+        /* What the program wrote to views of files it left mapped (dlls/ntdll/
+         * unix/horizon.c), here while the drives and its memory are still there. */
+        extern int horizon_write_back_views( unsigned int wait_ms ) __attribute__((weak));
+        int views = &horizon_write_back_views ? horizon_write_back_views( 1000 ) : 0;
 
+        if (views) log_line( "[QUIT] views of files the program could write, left mapped: %d", views );
         horizon_registry_flush();
     }
     wine_nx_sd_cache_flush();
@@ -6856,10 +6857,11 @@ int main( int argc, char **argv )
         log_flusher_running = !pthread_create( &log_flusher_thread, NULL, log_flusher, NULL );
         /* Above the program's threads (59) and below the audio feeder (56), so
          * it is read even when they are all busy waiting. */
-        if (R_SUCCEEDED( threadCreate( &stall_watch_thread, stall_watch, NULL, NULL, 0x8000, 0x38, -2 ) ) &&
-            R_FAILED( threadStart( &stall_watch_thread ) ))
-            threadClose( &stall_watch_thread );
-        else stall_watch_running = 1;
+        if (R_SUCCEEDED( threadCreate( &stall_watch_thread, stall_watch, NULL, NULL, 0x8000, 0x38, -2 ) ))
+        {
+            if (R_SUCCEEDED( threadStart( &stall_watch_thread ) )) stall_watch_running = 1;
+            else threadClose( &stall_watch_thread );
+        }
     }
     /* First, before anything else: which build this is and which file it was
      * started from. Without it a log from an older NRO on the card reads just
@@ -6948,6 +6950,9 @@ int main( int argc, char **argv )
 #endif
     mkdir( CONFIG_DIR, 0777 );
     wine_nx_config_load( &runtime_config, CONFIG_FILE );
+    if (runtime_config.unread)
+        log_line( "[CONFIG] %s is there but could not be read; this run has the defaults and leaves it as it is",
+                  CONFIG_FILE );
     runtime_headphone_crossfeed = config_bool( "headphone-crossfeed", 0, "headphone-crossfeed.txt", 0 );
     runtime_handheld_speaker_clarity = config_bool( "handheld-speaker-clarity", 0, "handheld-speaker-clarity.txt", 0 );
     runtime_audio_auto_profile = config_bool( "audio-auto-profile", 0, "audio-auto-profile.txt", 0 );
@@ -7122,6 +7127,31 @@ int main( int argc, char **argv )
         }
         game_fixes_free( &fixes );
     }
+    /* Nor is it told there that this boot has no low addresses, without which a
+     * game linked for them falls over at its first look at its own data. */
+    if (forwarded_game > 0 && !low_window_available && runtime_address_space_bits() == 39)
+    {
+        enum launcher_address_space needs = launcher_program_address_space( target );
+
+        if (needs == LAUNCHER_ADDRESS_LOW || needs == LAUNCHER_ADDRESS_LOW_LIKELY)
+        {
+            log_line( "[TARGET] %s runs only at the low addresses it was linked for, and this boot has none", target );
+            launch_error = "This game runs only at the low addresses it was built for, and the console was started "
+                           "without them. " LAUNCHER_LOW_ADDRESS_HELP;
+            forwarded_game = -1;
+        }
+    }
+    /* And a 64-bit game has no room in the address space a 32-bit shortcut's
+     * loader makes. Such a shortcut is only made for a 32-bit game, whose
+     * Locate executable may have found a 64-bit one since. */
+    if (forwarded_game > 0 && runtime_address_space_bits() == 32 &&
+        !runtime_target_machine( target, &target_machine ) && target_machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        log_line( "[TARGET] %s is a 64-bit program, and its shortcut's address space is 32-bit", target );
+        launch_error = "This is a 64-bit game, and its shortcut starts it where only 32-bit games fit. Create the "
+                       "shortcut again from the game's Library settings.";
+        forwarded_game = -1;
+    }
     if (forwarded_game > 0 || resumed_program || (!forwarded_game && argc > 1 && argv[1] && argv[1][0]))
     {
         const char *name;
@@ -7237,7 +7267,10 @@ int main( int argc, char **argv )
                 Result rc = bpcInitialize();
                 if (R_SUCCEEDED( rc ))
                 {
+                    /* The settings saved above are still in the card's cache, which
+                     * the flusher sends within 200 ms: the console is gone sooner. */
                     fflush( NULL );
+                    wine_nx_sd_cache_flush();
                     rc = bpcRebootSystem();
                     bpcExit();
                 }
@@ -7323,9 +7356,14 @@ int main( int argc, char **argv )
         runtime_video_memory_mb = runtime_memory_mb = 0;
         runtime_language = 0;
         if (target[1] != ':' &&
-            launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ) &&
-            launcher_kv_load( &kv, settings_path ))
+            launcher_program_settings_path( RUNTIME_DIR, target, settings_path, sizeof(settings_path) ))
         {
+            if (!launcher_kv_load( &kv, settings_path ))
+            {
+                log_line( "[INIT] %s is too large or could not be read; the program has the defaults", settings_path );
+                kv.size = 0;
+                kv.text[0] = 0;
+            }
             launcher_settings_read( &kv, &settings );
             horizon_fast_sync_enabled = settings.fast_sync;
             horizon_server_pool_wanted = settings.server_pool;
@@ -7470,7 +7508,9 @@ int main( int argc, char **argv )
                         (size_t)(slash + 1 - game_conf) + sizeof("dxvk.conf") <= sizeof(game_conf))
                     {
                         strcpy( slash + 1, "dxvk.conf" );
-                        if (launcher_kv_load( &game, game_conf ) && game.size)
+                        if (!launcher_kv_load( &game, game_conf ))
+                            log_line( "[DXVK] %s left out: too large, or it could not be read", game_conf );
+                        else if (game.size)
                             log_line( launcher_dxvk_config_add( graphics.text, sizeof(graphics.text),
                                                                 game.text, game.size )
                                       ? "[DXVK] %s read after the launcher's settings"
@@ -7729,7 +7769,7 @@ int main( int argc, char **argv )
         if ((ULONG_PTR)end < 0x8000000000ULL)
         {
             log_line( "[FAIL] AMD64 requires the 39-bit forwarder; current address space %p-%p", start, end );
-            park_forever();
+            return return_to_launcher();
         }
     }
 #endif

@@ -342,6 +342,22 @@ static void *writer( void *arg )
     return NULL;
 }
 
+/* Joins the threads that ended because the pool had too many: whether that is
+ * all of them by now. The last of them may still be joining another, or be
+ * about to leave itself to be joined. */
+static int all_joined( void )
+{
+    int joined;
+
+    horizon_zombie_reap( &horizon_server_zombies );
+    pthread_mutex_lock( &horizon_server_zombies.lock );
+    joined = !horizon_server_zombies.head && !horizon_server_zombies.pending &&
+             horizon_server_zombies.reaped + HORIZON_SERVER_POOL_SPARE ==
+             (unsigned int)__atomic_load_n( &started_workers, __ATOMIC_SEQ_CST );
+    pthread_mutex_unlock( &horizon_server_zombies.lock );
+    return joined;
+}
+
 int main( void )
 {
     unsigned int workers, idle, blocked, i, j;
@@ -488,10 +504,7 @@ int main( void )
     for (i = 0; i < HORIZON_SERVER_POOL_SPARE; i++) pthread_join( quit_joinable[i], NULL );
     /* The ones that ended earlier are joined by whoever reaps next, each once:
      * every thread the pool started has now been joined. */
-    horizon_zombie_reap( &horizon_server_zombies );
-    assert( !horizon_server_zombies.head && !horizon_server_zombies.pending );
-    assert( horizon_server_zombies.reaped + HORIZON_SERVER_POOL_SPARE ==
-            (unsigned int)__atomic_load_n( &started_workers, __ATOMIC_SEQ_CST ) );
+    WAIT_FOR( all_joined() );
     assert( __atomic_load_n( &started_workers, __ATOMIC_SEQ_CST ) == 6 );
     puts( "server pool: shared threads, order, blocked threads, retiring, ending clients and quit passed" );
     return 0;

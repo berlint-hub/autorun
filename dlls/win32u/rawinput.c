@@ -66,13 +66,14 @@ static unsigned int registered_device_count;
 static struct list devices = LIST_INIT( devices );
 static pthread_mutex_t rawinput_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static const RID_DEVICE_INFO_KEYBOARD keyboard_info = {0, 0, 1, 12, 3, 101};
+static const RID_DEVICE_INFO_MOUSE mouse_info = {1, 5, 0, FALSE};
+
 static struct device *add_device( HKEY key, DWORD type )
 {
     static const WCHAR symbolic_linkW[] = {'S','y','m','b','o','l','i','c','L','i','n','k',0};
     char value_buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[MAX_PATH * sizeof(WCHAR)])];
     KEY_VALUE_PARTIAL_INFORMATION *value = (KEY_VALUE_PARTIAL_INFORMATION *)value_buffer;
-    static const RID_DEVICE_INFO_KEYBOARD keyboard_info = {0, 0, 1, 12, 3, 101};
-    static const RID_DEVICE_INFO_MOUSE mouse_info = {1, 5, 0, FALSE};
     struct hid_preparsed_data *preparsed = NULL;
     HID_COLLECTION_INFORMATION hid_info;
     IO_STATUS_BLOCK io = {{0}};
@@ -281,6 +282,48 @@ static void enumerate_devices( DWORD type, const WCHAR *class )
     NtClose( class_key );
 }
 
+#ifdef __SWITCH__
+/* The mouse and the keyboard every WM_INPUT but a gamepad's comes from
+ * (dlls/ntdll/unix/horizon.c names them by these handles). Elsewhere
+ * winebus.sys makes devices of them, and no driver runs here: a program that
+ * asked for its mice was told that there are none, and one that asked what had
+ * sent it a WM_INPUT that there is no such device, after a search through the
+ * registry at each movement. */
+static void add_system_device( DWORD type )
+{
+    static const WCHAR mouse_pathW[] =
+        u"\\\\?\\HID#VID_845E&PID_0001#0&0000&0&0#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+    static const WCHAR keyboard_pathW[] =
+        u"\\\\?\\HID#VID_845E&PID_0002#0&0000&0&0#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}";
+    struct device *device;
+
+    if (!(device = calloc( 1, sizeof(*device) ))) return;
+    device->info.cbSize = sizeof(device->info);
+    device->info.dwType = type;
+    if (type == RIM_TYPEMOUSE)
+    {
+        device->handle = WINE_MOUSE_HANDLE;
+        device->info.mouse = mouse_info;
+        wcscpy( device->path, mouse_pathW );
+    }
+    else
+    {
+        device->handle = WINE_KEYBOARD_HANDLE;
+        device->info.keyboard = keyboard_info;
+        wcscpy( device->path, keyboard_pathW );
+    }
+    list_add_tail( &devices, &device->entry );
+}
+#endif
+
+static void close_device( struct device *device )
+{
+    list_remove( &device->entry );
+    if (device->file) NtClose( device->file );
+    free( device->data );
+    free( device );
+}
+
 static void rawinput_update_device_list( BOOL force )
 {
     unsigned int ticks = NtGetTickCount();
@@ -292,14 +335,12 @@ static void rawinput_update_device_list( BOOL force )
     if (ticks - last_check <= 2000 && !force) return;
     last_check = ticks;
 
-    LIST_FOR_EACH_ENTRY_SAFE( device, next, &devices, struct device, entry )
-    {
-        list_remove( &device->entry );
-        NtClose( device->file );
-        free( device->data );
-        free( device );
-    }
+    LIST_FOR_EACH_ENTRY_SAFE( device, next, &devices, struct device, entry ) close_device( device );
 
+#ifdef __SWITCH__
+    add_system_device( RIM_TYPEMOUSE );
+    add_system_device( RIM_TYPEKEYBOARD );
+#endif
     enumerate_devices( RIM_TYPEMOUSE, guid_devinterface_mouseW );
     enumerate_devices( RIM_TYPEKEYBOARD, guid_devinterface_keyboardW );
     enumerate_devices( RIM_TYPEHID, guid_devinterface_hidW );
@@ -577,13 +618,7 @@ BOOL process_rawinput_message( MSG *msg, UINT hw_id, const struct hardware_msg_d
         pthread_mutex_lock( &rawinput_mutex );
         if ((device = find_device_from_handle( UlongToHandle( msg_data->rawinput.device ), refresh )))
         {
-            if (msg->wParam == GIDC_REMOVAL)
-            {
-                list_remove( &device->entry );
-                NtClose( device->file );
-                free( device->data );
-                free( device );
-            }
+            if (msg->wParam == GIDC_REMOVAL) close_device( device );
         }
         pthread_mutex_unlock( &rawinput_mutex );
     }

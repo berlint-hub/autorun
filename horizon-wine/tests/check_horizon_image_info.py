@@ -195,7 +195,10 @@ int main( int argc, char **argv )
         struct horizon_pe_version *version;
         struct pe_mapping_info mapping;
         int fd = open( argv[i], O_RDONLY );
+        /* The descriptor's position is the program's, and stays where it is. */
+        off_t position = lseek( fd, 5, SEEK_SET );
         unsigned int status = horizon_server_read_pe_image_info( fd, &info, &shared_file, &version );
+        if (position != 5 || lseek( fd, 0, SEEK_CUR ) != 5) abort();
 
         mapping.image = info;
         mapping.version_len = version ? version->size : 0;

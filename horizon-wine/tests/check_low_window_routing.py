@@ -95,25 +95,58 @@ def function(marker):
 fixture = r'''
 #include <assert.h>
 #include <stdio.h>
-enum launcher_address_space { LAUNCHER_ADDRESS_LOW, LAUNCHER_ADDRESS_ANY };
+#include <string.h>
+enum launcher_address_space { LAUNCHER_ADDRESS_ANY, LAUNCHER_ADDRESS_LOW, LAUNCHER_ADDRESS_LOW_LIKELY,
+                              LAUNCHER_ADDRESS_UNKNOWN };
 static enum launcher_address_space detected;
+#define LAUNCHER_LOW_ADDRESS_HELP "how to boot"
+enum ui_button { UI_NONE, UI_A, UI_B };
+struct ui_hint { int button; const char *label; };
+struct ui { int unused; };
 struct options { int address_space_bits, low_window; };
-struct launcher { struct options *options; };
+struct launcher { struct options *options; struct ui ui; };
 struct program { const char *path; unsigned short machine; };
 static enum launcher_address_space launcher_program_address_space(const char *path)
 { (void)path; return detected; }
+/* What was said last, and what a question is answered with. */
+static const char *said;
+static int answer, asked;
+static void ui_message(struct ui *ui, const char *title, const char *text)
+{ (void)ui; assert(text[0]); said = title; }
+static int ui_ask(struct ui *ui, const char *title, const char *text, const struct ui_hint *hints, int count)
+{
+    (void)ui; assert(count == 2 && hints[0].button == UI_A && hints[1].button == UI_B);
+    assert(strstr(text, LAUNCHER_LOW_ADDRESS_HELP));
+    said = title;
+    asked++;
+    return answer;
+}
 '''
 fixture += function('static int address_space_fits(')
 fixture += r'''
 int main(void)
 {
     struct options o = {39, 0};
-    struct launcher l = {&o};
+    struct launcher l = {&o, {0}};
     struct program p = {"fixed.exe", 0x014c};
+    /* Without the boot entry's low window a game that must be at its address is
+     * not started, one that most likely must be is only when the player says so,
+     * and a reason is given each time; with it both start without a word. */
     detected = LAUNCHER_ADDRESS_LOW;
-    assert(!address_space_fits(&l, &p));
+    assert(!address_space_fits(&l, &p) && said && !asked);
+    detected = LAUNCHER_ADDRESS_LOW_LIKELY;
+    said = NULL;
+    answer = UI_B;
+    assert(!address_space_fits(&l, &p) && said && asked == 1);
+    answer = UI_NONE;
+    assert(!address_space_fits(&l, &p) && asked == 2);
+    answer = UI_A;
+    assert(address_space_fits(&l, &p) && asked == 3);
+    said = NULL;
     o.low_window = 1;
     assert(address_space_fits(&l, &p));
+    detected = LAUNCHER_ADDRESS_LOW;
+    assert(address_space_fits(&l, &p) && !said && asked == 3);
     /* Started from a game's 32-bit forwarder: a 32-bit game fits wherever its
      * image was linked, with or without the patch; a 64-bit one never does. */
     o.address_space_bits = 32;
@@ -122,17 +155,22 @@ int main(void)
     assert(address_space_fits(&l, &p));
     p.machine = 0x8664;
     detected = LAUNCHER_ADDRESS_ANY;
-    assert(!address_space_fits(&l, &p));
+    assert(!said && !address_space_fits(&l, &p) && said);
     p.machine = 0x014c;
     detected = LAUNCHER_ADDRESS_LOW;
     o.low_window = 1;
     o.address_space_bits = 0;
-    assert(!address_space_fits(&l, &p));
+    said = NULL;
+    assert(!address_space_fits(&l, &p) && said);
     o.address_space_bits = 39;
     o.low_window = 0;
     detected = LAUNCHER_ADDRESS_ANY;
-    assert(address_space_fits(&l, &p));
-    puts("Low window: verified forwarder ID, 39-bit capability gating and 32-bit forwarders passed");
+    said = NULL;
+    assert(address_space_fits(&l, &p) && !said);
+    /* One that cannot be read is started: what is wrong with it shows there. */
+    detected = LAUNCHER_ADDRESS_UNKNOWN;
+    assert(address_space_fits(&l, &p) && !said && asked == 3);
+    puts("Low window: verified forwarder ID, 39-bit capability gating, its messages and 32-bit forwarders passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='autorun-low-window-routing-') as directory:

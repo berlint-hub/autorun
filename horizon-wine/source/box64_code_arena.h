@@ -274,6 +274,18 @@ static inline const struct code_quarantine_entry *code_quarantine_oldest( const 
     return quarantine->count ? &quarantine->entries[quarantine->head] : NULL;
 }
 
+/* The entry freed longest ago if it has waited wait by now, or NULL. One freed
+ * after now was read -- by the purge the caller has just made, or by a thread
+ * that had the lock in between -- has not waited at all. */
+static inline const struct code_quarantine_entry *code_quarantine_due( const struct code_quarantine *quarantine,
+                                                                       unsigned long long now,
+                                                                       unsigned long long wait )
+{
+    const struct code_quarantine_entry *oldest = code_quarantine_oldest( quarantine );
+
+    return oldest && now >= oldest->stamp && now - oldest->stamp >= wait ? oldest : NULL;
+}
+
 static inline void code_quarantine_drop_oldest( struct code_quarantine *quarantine )
 {
     quarantine->head = (quarantine->head + 1) % quarantine->cap;

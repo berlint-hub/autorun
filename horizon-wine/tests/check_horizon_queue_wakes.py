@@ -10,7 +10,7 @@ source = (root / 'dlls/ntdll/unix/horizon.c').read_text()
 
 
 def function(name):
-    match = re.search(r'^static void ' + name + r'\([^;{]*\)\s*\{', source, re.M)
+    match = re.search(r'^static (?:void|unsigned int) ' + name + r'\([^;{]*\)\s*\{', source, re.M)
     assert match
     end, depth = match.end(), 1
     while depth:
@@ -24,10 +24,12 @@ fixture = r'''
 #include <stddef.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include "horizon_keyboard.h"
 #include "horizon_msg_queue.h"
 #include "horizon_message_queue.h"
 #include "horizon_win_timers.h"
 #define HORIZON_WM_MOUSEMOVE 0x200
+#define HORIZON_WM_INPUT 0xff
 #define HORIZON_WS_VISIBLE 0x10000000
 struct horizon_obj_locator { unsigned long long id, offset; };
 struct horizon_queue_shm { unsigned wake_bits, changed_bits, wake_mask, changed_mask; };
@@ -99,13 +101,35 @@ int main(void) {
     horizon_win_timers_drop(&horizon_timers, 8, 0);
     horizon_server_refresh_wait_queue_locked(q);
     assert(!sync[0].signaled);
+    /* Each kind of input wakes the wait that asks for it, and no other. */
+    static const struct { unsigned msg, bit; } kinds[] = {
+        {HORIZON_KBD_WM_KEYDOWN, HORIZON_MSGQ_QS_KEY}, {HORIZON_KBD_WM_SYSKEYUP, HORIZON_MSGQ_QS_KEY},
+        {HORIZON_WM_INPUT, HORIZON_MSGQ_QS_RAWINPUT}, {HORIZON_WM_MOUSEMOVE, HORIZON_MSGQ_QS_MOUSEMOVE},
+        {0x201, HORIZON_MSGQ_QS_MOUSEBUTTON}, {0x20a, HORIZON_MSGQ_QS_MOUSEBUTTON},
+    };
+    for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
+        for (unsigned j = 0; j < sizeof(kinds) / sizeof(kinds[0]); j++) {
+            struct horizon_input_message input = {8, kinds[i].msg, NULL};
+            q->wake_mask = 0;
+            q->changed_mask = kinds[j].bit;
+            q->changed_bits = 0;
+            horizon_server_refresh_wait_queue_locked(q);
+            assert(!sync[0].signaled);
+            horizon_input_messages = &input;
+            horizon_msgq_touch(q, kinds[i].bit);
+            horizon_server_refresh_wait_queue_locked(q);
+            assert(sync[0].signaled == (kinds[i].bit == kinds[j].bit));
+            assert(shared[0].shm.queue.wake_bits == kinds[i].bit && !other->wake_bits);
+            horizon_input_messages = NULL;
+        }
     horizon_msgq_destroy(&horizon_msg_queues, q);
     horizon_msgq_destroy(&horizon_msg_queues, other);
-    puts("Queue publication: targeted wake edges, changed-mask rearm, paint, timers and unchanged-state suppression passed");
+    puts("Queue publication: targeted wake edges, changed-mask rearm, paint, timers, each kind of input and "
+         "unchanged-state suppression passed");
 }
 '''
 body = '\n'.join(function(name) for name in (
-    'horizon_server_refresh_queue_locked', 'horizon_server_refresh_queues_locked',
+    'horizon_server_input_bit', 'horizon_server_refresh_queue_locked', 'horizon_server_refresh_queues_locked',
     'horizon_server_refresh_wait_queue_locked'))
 with tempfile.TemporaryDirectory(prefix='horizon-queue-wakes-') as tmp:
     code, exe = Path(tmp) / 'test.c', Path(tmp) / 'test'

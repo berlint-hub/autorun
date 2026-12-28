@@ -115,6 +115,13 @@ clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-
 # sdl2-compat looks for SDL3 next to the program, not in Homebrew's lib folder.
 ln -s /opt/homebrew/lib/libSDL3.0.dylib "$build/libSDL3.dylib"
 
+# Its lists and drawing by themselves: scrolling, long names, rounded pictures.
+clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -I "$horizon_wine/source" $(sdl2-config --cflags) -I/opt/homebrew/include \
+    "$horizon_wine/tests/launcher_scroll.c" "$horizon_wine/source/launcher_audio.c" "$horizon_wine/source/launcher_svg.c" \
+    $(sdl2-config --libs) -L/opt/homebrew/lib -lSDL2_ttf -lm -o "$build/launcher_scroll"
+SDL_VIDEODRIVER=dummy ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}" "$build/launcher_scroll" "$font"
+
 # The floating keyboard: what its buttons and taps send, and its picture.
 clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
     -I "$horizon_wine/source" $(sdl2-config --cflags) -I/opt/homebrew/include \
@@ -193,6 +200,79 @@ if [ -f "$batcard/switch/wine/launcher-library-v2.ini" ] && grep -q '^\[game ' "
     cat "$batcard/switch/wine/launcher-library-v2.ini"; exit 1
 fi
 echo "launcher host run: + Run a program once through a batch file starts its program with its arguments"
+
+# A console started without the low addresses: a game that has no relocations
+# does not start there, and one that has a few of a protection's own (DiRT) does
+# after the question alone. Both say what to do.
+# The browser opens where it was last, so each run has a card of its own.
+low="$build/low"
+mkdir -p "$low"
+python3 - "$low" <<'PY'
+import struct, sys
+def program(relocations):
+    pe = bytearray(0x1000)
+    pe[0:2] = b'MZ'
+    pe[0x3c:0x40] = struct.pack('<I', 0x80)
+    pe[0x80:0x98] = b'PE\0\0' + struct.pack('<HHIIIHH', 0x14c, 1, 0, 0, 0, 224, 0x102)
+    pe[0x98:0x9a] = struct.pack('<H', 0x10b)
+    pe[0x98 + 28:0x98 + 32] = struct.pack('<I', 0x400000)
+    pe[0x98 + 92:0x98 + 96] = struct.pack('<I', 16)
+    pe[0x98 + 96 + 44:0x98 + 96 + 48] = struct.pack('<I', relocations)
+    pe[0x178:0x1a0] = b'.text\0\0\0' + struct.pack('<IIIIIIHHI', 0x600000, 0x1000, 0x600000, 0x1000, 0, 0, 0, 0, 0x60000020)
+    return pe
+open(sys.argv[1] + '/a-fixed.exe', 'wb').write(program(0))
+open(sys.argv[1] + '/b-dirt.exe', 'wb').write(program(0x27c))
+PY
+for run in "fixed 0 a" "dirt-back 1 b" "dirt 1 a"; do
+    set -- $run
+    mkdir -p "$build/card-low-$1/sdmc:/switch/wine/drive_c/Game"
+    ln -s "$low/a-fixed.exe" "$low/b-dirt.exe" "$build/card-low-$1/sdmc:/switch/wine/drive_c/Game/"
+    {
+        printf 'wait 10\nkey plus\nwait 3\nkey down\nwait 2\nkey a\nwait 3\nkey a\nwait 3\nkey a\nwait 3\n'
+        [ "$2" = 0 ] || printf 'key down\nwait 2\n'
+        printf 'key a\nwait 12\nshot %s/low-%s.png\nkey %s\nwait 5\n' "$shots" "$1" "$3"
+    } > "$build/low-$1.txt"
+    ( cd "$build/card-low-$1" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/low-$1.txt" --stock-layout \
+        > "$build/low-$1-out.txt" 2>&1 ) || { cat "$build/low-$1-out.txt"; exit 1; }
+done
+for run in fixed dirt-back; do
+    if grep -q "launcher returned 1" "$build/low-$run-out.txt"; then cat "$build/low-$run-out.txt"; exit 1; fi
+done
+grep -q "launcher returned 1 target 'sdmc:/switch/wine/drive_c/Game/b-dirt.exe'" "$build/low-dirt-out.txt" || {
+    cat "$build/low-dirt-out.txt"; exit 1; }
+echo "launcher host run: a game of the low addresses is stopped or asked about where the boot has none"
+
+# A game whose program is gone (deleted, or on a drive that is not connected):
+# its menu shows the settings it has, and changing its name keeps the others.
+gonecard="$build/card-gone/sdmc:"
+mkdir -p "$gonecard/switch/wine/drive_c/Game"
+cat > "$gonecard/switch/wine/launcher-library-v2.ini" <<LIBRARY
+version=3
+next-id=2
+
+[game 1]
+path=sdmc:/switch/wine/drive_c/Game/gone.exe
+title=The game that is gone
+added-order=1
+launched-order=1
+favorite=0
+LIBRARY
+printf '# by hand\nverbose=1\nwindows=framebuffer\nd3d=wine\nframe-limit=30\nvsync=0\ncpu=box64\nlow-latency=0\n' \
+    > "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt"
+cp "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt" "$build/gone-before.txt"
+{
+    printf 'wait 20\nkey y\nwait 8\nshot %s/gone-options.png\nkey right\nwait 3\n' "$shots"
+    printf 'key down\nwait 2\nkey down\nwait 2\nkey down\nwait 2\nkey down\nwait 3\n'
+    printf 'shot %s/gone-title.png\ntype Found again\nkey a\nwait 5\nkey b\nwait 3\nkey b\nwait 5\n' "$shots"
+} > "$build/gone-script.txt"
+( cd "$build/card-gone" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/gone-script.txt" \
+    > "$build/gone-out.txt" 2>&1 ) || { cat "$build/gone-out.txt"; exit 1; }
+echo "title=Found again" >> "$build/gone-before.txt"
+cmp "$build/gone-before.txt" "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt" || {
+    cat "$gonecard/switch/wine/drive_c/Game/gone.wine-nx.txt" "$build/gone-out.txt"; exit 1; }
+grep -qx "title=Found again" "$gonecard/switch/wine/launcher-library-v2.ini" || {
+    cat "$gonecard/switch/wine/launcher-library-v2.ini"; exit 1; }
+echo "launcher host run: a game whose program is gone keeps its settings when one is changed"
 
 # An empty explicit catalog must stay empty even though drive_c contains several
 # executables. Add OpenTTD through the browser, verify that adding did not launch

@@ -1,4 +1,8 @@
+/* Host test for the launcher's lists and drawing (source/launcher_ui.c): how a
+ * list scrolls, long names, clipping and pictures with rounded corners.
+ *   launcher_scroll FONT.ttf */
 #include <assert.h>
+#include <unistd.h>
 #include <SDL.h>
 
 static Uint32 text_ticks;
@@ -68,6 +72,47 @@ static void test_text_clip( const char *font_path )
     }
     ui_quit( &ui );
     SDL_FreeSurface( surface );
+}
+
+/* A picture with rounded corners is drawn at every height: one as low as its two
+ * corners has no rows between them, and drawing it never came to an end. */
+static void test_rounded_heights(void)
+{
+    struct ui ui = { .animations = 1 };
+    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat( 0, 64, 96, 32, SDL_PIXELFORMAT_ARGB8888 );
+    static Uint32 white[112 * 160];
+    SDL_Texture *texture;
+    int height, radius, y;
+
+    assert( !SDL_Init( SDL_INIT_VIDEO ) );
+    assert( surface && (ui.renderer = SDL_CreateSoftwareRenderer( surface )) );
+    /* Larger than what is drawn: SDL's software renderer leaves out a row that
+     * less than one of the picture's falls on. */
+    memset( white, 0xff, sizeof(white) );
+    assert( (texture = SDL_CreateTexture( ui.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, 112, 160 )) );
+    assert( !SDL_UpdateTexture( texture, NULL, white, 112 * 4 ) );
+    alarm( 30 );
+    for (radius = 1; radius <= 26; radius += 5)
+        for (height = 1; height <= 80; height++)
+        {
+            SDL_SetRenderDrawColor( ui.renderer, 0, 0, 0, 255 );
+            SDL_RenderClear( ui.renderer );
+            ui_rounded_texture( &ui, texture, NULL, (SDL_Rect){ 4, 8, 56, height }, radius,
+                                (SDL_Color){ 255, 255, 255, 255 } );
+            SDL_RenderPresent( ui.renderer );
+            /* The middle column is whole: every row once, none past the ends. */
+            for (y = 0; y < surface->h; y++)
+            {
+                Uint32 pixel = *(Uint32 *)((char *)surface->pixels + y * surface->pitch + 32 * 4) & 0xffffff;
+
+                assert( pixel == (y >= 8 && y < 8 + height ? 0xffffff : 0) );
+            }
+        }
+    alarm( 0 );
+    SDL_DestroyTexture( texture );
+    SDL_DestroyRenderer( ui.renderer );
+    SDL_FreeSurface( surface );
+    SDL_Quit();
 }
 
 int main( int argc, char **argv )
@@ -169,6 +214,8 @@ int main( int argc, char **argv )
     assert( !dropdown_scroll( &ui, &list, 3 ) );
     assert( argc == 2 );
     test_text_clip( argv[1] );
-    puts( "launcher scrolling: timing, bounds, lookahead, retargeting, hit positions, clipping and selected runtime names passed" );
+    test_rounded_heights();
+    puts( "launcher scrolling: timing, bounds, lookahead, retargeting, hit positions, clipping, selected runtime names "
+          "and rounded pictures of every height passed" );
     return 0;
 }

@@ -59,6 +59,7 @@ extern void horizon_log_low_address_space( void );
  * reservation no free range below 4 GB can hold (horizon_heap_blocks.h). From
  * then on mmap, mprotect and munmap work on it as on any other. */
 extern void *horizon_reserve_from_heap( size_t size, size_t align );
+extern int horizon_range_lent( const void *start, size_t size );
 extern BOOL horizon_get_stack_region( void **start, void **limit );
 extern BOOL horizon_is_native_stack_range( const void *address, size_t size );
 /* Around re-protecting every view: the server's session views stay writable. */
@@ -97,7 +98,7 @@ extern void wine_nx_start_user_shared_data_clock(void);
 extern void horizon_mark_std_stream( HANDLE handle, int stream );
 extern void horizon_echo_std_write( HANDLE handle, const void *data, size_t size );
 struct stat;
-extern int horizon_stat_open_file( const char *path, struct stat *st );
+extern int horizon_stat_file( const char *path, struct stat *st );
 
 /* Live resources that each Wine thread owns; updated atomically. */
 struct horizon_lifecycle_counters

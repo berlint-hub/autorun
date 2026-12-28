@@ -128,28 +128,29 @@ static HRESULT decode_frame(struct wma_decoder *decoder)
 {
     AVPacket packet;
     int ret, samples, capacity;
-    while ((ret = avcodec_receive_frame(decoder->codec, decoder->frame)) == AVERROR(EAGAIN))
+    while ((ret = avcodec_receive_frame(decoder->codec, decoder->frame)) < 0)
     {
+        if (ret == AVERROR_EOF) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        if (ret == AVERROR(ENOMEM)) return E_OUTOFMEMORY;
         if (decoder->packet->size)
         {
             packet = *decoder->packet;
             packet.data += decoder->input_offset;
             packet.size = decoder->codec->block_align;
-            ret = avcodec_send_packet(decoder->codec, &packet);
-            if (ret < 0) break;
+            if (avcodec_send_packet(decoder->codec, &packet) == AVERROR(ENOMEM)) return E_OUTOFMEMORY;
+            /* A block that cannot be decoded costs the sound it held and
+             * nothing else: given to the decoder again, it would fail again,
+             * and no other block would ever have its turn. */
             decoder->input_offset += packet.size;
             if (decoder->input_offset == (unsigned int)decoder->packet->size) av_packet_unref(decoder->packet);
         }
         else if (decoder->draining && !decoder->eof)
         {
-            ret = avcodec_send_packet(decoder->codec, NULL);
-            if (ret < 0) break;
+            avcodec_send_packet(decoder->codec, NULL);
             decoder->eof = TRUE;
         }
         else return MF_E_TRANSFORM_NEED_MORE_INPUT;
     }
-    if (ret == AVERROR_EOF) return MF_E_TRANSFORM_NEED_MORE_INPUT;
-    if (ret < 0) return ret == AVERROR(ENOMEM) ? E_OUTOFMEMORY : MF_E_INVALID_STREAM_DATA;
     if ((unsigned int)decoder->frame->sample_rate != decoder->rate
             || decoder->frame->ch_layout.nb_channels != decoder->codec->ch_layout.nb_channels)
         return MF_E_INVALID_STREAM_DATA;

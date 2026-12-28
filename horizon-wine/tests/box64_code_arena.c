@@ -223,6 +223,18 @@ static void test_quarantine(void)
         code_quarantine_drop_oldest( &quarantine );
     }
     assert( !code_quarantine_oldest( &quarantine ) );
+
+    /* A wait of 50 from the moment of the free, never less: a clock read before
+     * the free, as the one an allocation that purges began with, is no wait. */
+    assert( !code_quarantine_due( &quarantine, 5000, 50 ) );
+    assert( code_quarantine_push( &quarantine, 1, 16, 1000 ) && code_quarantine_push( &quarantine, 1, 32, 1010 ) );
+    assert( !code_quarantine_due( &quarantine, 1049, 50 ) );
+    assert( !code_quarantine_due( &quarantine, 999, 50 ) && !code_quarantine_due( &quarantine, 0, 50 ) );
+    assert( (oldest = code_quarantine_due( &quarantine, 1050, 50 )) && oldest->payload == 16 );
+    code_quarantine_drop_oldest( &quarantine );
+    assert( !code_quarantine_due( &quarantine, 1050, 50 ) );
+    assert( (oldest = code_quarantine_due( &quarantine, 1010, 0 )) && oldest->payload == 32 );
+    code_quarantine_drop_oldest( &quarantine );
     free( quarantine.entries );
 }
 
@@ -234,6 +246,6 @@ int main(void)
     test_full_arena();
     test_churn();
     puts( "Box64 code arena: alignment, holes reused, a full arena, merging neighbours, a block freed twice, "
-          "the quarantine's order and 20000 blocks through an arena a fraction of their size passed" );
+          "the quarantine's order and waits and 20000 blocks through an arena a fraction of their size passed" );
     return 0;
 }

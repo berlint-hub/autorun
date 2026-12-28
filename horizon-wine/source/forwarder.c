@@ -1146,12 +1146,25 @@ static Result forwarder_build_and_install( const struct wine_nx_forwarder *reque
         memcpy( &content_id, hashes[i], sizeof(content_id) );
         if (R_FAILED( rc = ncmContentStorageGeneratePlaceHolderId( &storage, &placeholder ) )) break;
         ncmContentStorageDeletePlaceHolder( &storage, &placeholder );
-        if (R_FAILED( rc = ncmContentStorageCreatePlaceHolder( &storage, &content_id, &placeholder,
-                                                               ncas[i]->size ) )) break;
-        if (R_FAILED( rc = ncmContentStorageWritePlaceHolder( &storage, &placeholder, 0, ncas[i]->data,
-                                                              ncas[i]->size ) )) break;
+        rc = ncmContentStorageCreatePlaceHolder( &storage, &content_id, &placeholder, ncas[i]->size );
+        if (R_SUCCEEDED( rc ))
+            rc = ncmContentStorageWritePlaceHolder( &storage, &placeholder, 0, ncas[i]->data, ncas[i]->size );
         ncmContentStorageDelete( &storage, &content_id );
-        if (R_FAILED( rc = ncmContentStorageRegister( &storage, &content_id, &placeholder ) )) break;
+        if (R_SUCCEEDED( rc )) rc = ncmContentStorageRegister( &storage, &content_id, &placeholder );
+        if (R_FAILED( rc ))
+        {
+            ncmContentStorageDeletePlaceHolder( &storage, &placeholder );
+            break;
+        }
+    }
+    /* The card is full, say. What was written of the entry goes again: nothing
+     * names it, so nothing would ever take it off the card. */
+    while (R_FAILED( rc ) && i--)
+    {
+        NcmContentId content_id;
+
+        memcpy( &content_id, hashes[i], sizeof(content_id) );
+        ncmContentStorageDelete( &storage, &content_id );
     }
     ncmContentStorageClose( &storage );
     if (R_FAILED( rc )) goto done;

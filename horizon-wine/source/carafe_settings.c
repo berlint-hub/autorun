@@ -306,9 +306,28 @@ static char* readWhole(const char* path, size_t limit) {
         return NULL;
     }
     size_t got = fread(text, 1, limit, file);
+    bool failed = ferror(file) != 0;
     fclose(file);
+    if (failed) {
+        free(text);
+        return NULL;
+    }
     text[got] = '\0';
     return text;
+}
+
+/* The text of a settings file about to be written again with a change in it.
+ * False where there is a file and it could not be read (the game has left no
+ * memory, the card had an error): written then, it would hold nothing but the
+ * change. */
+static bool readForChange(const char* path, char** text) {
+    struct stat st;
+    *text = readWhole(path, FILE_LIMIT);
+    if (*text == NULL && stat(path, &st) == 0) {
+        note("[CARAFE] settings: %s could not be read, left as it is", path);
+        return false;
+    }
+    return true;
 }
 
 static bool writeWhole(const char* path, const char* text) {
@@ -613,7 +632,10 @@ static bool applyOneKeyToDisk(CarafeFile file, const char* key, const char* valu
     if (!filePath(file, path, sizeof(path))) {
         return false;
     }
-    char* disk = readWhole(path, FILE_LIMIT);
+    char* disk;
+    if (!readForChange(path, &disk)) {
+        return false;
+    }
     const char* val = (value == NULL || strcmp(value, "-") == 0) ? NULL : value;
     char* updated = textSet(disk, key, val);
     free(disk);
@@ -668,7 +690,10 @@ static void applyPendingArrayToDisk(void) {
         if (!filePath((CarafeFile)f, path, sizeof(path))) {
             continue;
         }
-        char* base = readWhole(path, FILE_LIMIT);
+        char* base;
+        if (!readForChange(path, &base)) {
+            continue;
+        }
         char* merged = mergedText((CarafeFile)f, base);
         free(base);
         if (merged != NULL) {
@@ -1832,16 +1857,11 @@ static void applyKeysLive(CarafeCatalog* catalog) {
     free(profile);
 }
 
-static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
-    if (setting->file == CarafeFileKeys) {
-        applyKeysLive(catalog);
-        return;
-    }
+/* What the runtime can follow while the game runs is told of the setting's
+ * value; false for a setting nothing here follows. */
+static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* setting) {
+    const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
     if (strcasecmp(setting->key, "frame-limit") == 0) {
-        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
-        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
-        removeChange(CarafeFileProgram, setting->key);
-        carafeSaveChanges();
         if (wine_nx_graphics_configure != NULL) {
             int vsync = 1;
             int index = carafeCatalogFindKey(catalog, CarafeFileProgram, "vsync");
@@ -1855,10 +1875,6 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
         }
     } else if (strcasecmp(setting->key, "audio-profile") == 0) {
         /* Heard at once (runtime.c, audio_unix.c); "-" is the launcher's. */
-        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
-        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
-        removeChange(CarafeFileProgram, setting->key);
-        carafeSaveChanges();
         if (wine_nx_audio_profile_choose != NULL) {
             wine_nx_audio_profile_choose(val);
         }
@@ -1866,22 +1882,14 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
     } else if (strcasecmp(setting->key, "low-latency") == 0) {
         /* The next OpenGL frame follows it; "-" is on. wined3d's and DXVK's
          * queue of frames is set as the game starts. */
-        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
         int on = strcmp(val, "0") != 0;
-        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
-        removeChange(CarafeFileProgram, setting->key);
-        carafeSaveChanges();
         if (&wine_nx_low_latency != NULL) {
             __atomic_store_n(&wine_nx_low_latency, on, __ATOMIC_RELAXED);
         }
         note("[CARAFE] settings menu: low latency %s while the game runs", on ? "on" : "off");
     } else if (strcasecmp(setting->key, "auto-refresh") == 0) {
         /* The bridge follows it within a tenth of a second; "-" is off. */
-        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
         int on = strcmp(val, "1") == 0;
-        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
-        removeChange(CarafeFileProgram, setting->key);
-        carafeSaveChanges();
         if (&wine_nx_auto_refresh != NULL) {
             __atomic_store_n(&wine_nx_auto_refresh, on, __ATOMIC_RELAXED);
         }
@@ -1902,9 +1910,6 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
                 coarse = strcasecmp(other->current_text, "coarse") == 0;
             }
         }
-        applyOneKeyToDisk(CarafeFileProgram, setting->key, setting->current_text[0] == '\0' ? "-" : setting->current_text);
-        removeChange(CarafeFileProgram, setting->key);
-        carafeSaveChanges();
         if (wine_nx_scanlines_configure != NULL) {
             wine_nx_scanlines_configure(strength, coarse);
         }
@@ -1912,11 +1917,7 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
              coarse && strength ? ", coarse," : "");
     } else if (strcasecmp(setting->key, "motion-blur") == 0) {
         /* The next picture of the screen follows it, with frame generation on. */
-        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
         int strength = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2 : 0;
-        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
-        removeChange(CarafeFileProgram, setting->key);
-        carafeSaveChanges();
         if (wine_nx_framegen_blur_configure != NULL) {
             wine_nx_framegen_blur_configure(strength);
         }
@@ -1925,13 +1926,9 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
         /* The next frame of the screen follows it; "-" is off, "1" locked. A
          * Vulkan or Direct3D program that began with it off, whose device was
          * made without what it needs, has it from its next start. */
-        const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
         int mode = strcmp(val, "1") == 0 ? 1 : strcasecmp(val, "adaptive") == 0 ? 2 : 0;
         bool later = mode && &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
             && !(wine_nx_framegen_active != NULL && wine_nx_framegen_active());
-        applyOneKeyToDisk(CarafeFileProgram, setting->key, val);
-        removeChange(CarafeFileProgram, setting->key);
-        carafeSaveChanges();
         if (wine_nx_gl_framegen_configure != NULL) {
             wine_nx_gl_framegen_configure(mode);
         }
@@ -1940,6 +1937,19 @@ static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
         }
         note("[CARAFE] settings menu: frame generation %s while the game runs%s",
              mode == 2 ? "adaptive" : mode ? "locked" : "off", later ? ", for this one from its next start" : "");
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static void applyLive(CarafeCatalog* catalog, const CarafeSetting* setting) {
+    if (setting->file == CarafeFileKeys) {
+        applyKeysLive(catalog);
+    } else if (followLive(catalog, setting)) {
+        applyOneKeyToDisk(setting->file, setting->key, setting->current_text[0] == '\0' ? "-" : setting->current_text);
+        removeChange(setting->file, setting->key);
+        carafeSaveChanges();
     }
 }
 
@@ -2294,8 +2304,11 @@ bool carafeResetAll(CarafeCatalog* catalog, bool live) {
     loadBindings(catalog, g_effective[CarafeFileKeys]);
     if (live) {
         applyKeysLive(catalog);
-        if (wine_nx_graphics_configure != NULL) {
-            wine_nx_graphics_configure(0, 1);
+        for (int i = 0; i < catalog->setting_count; i++) {
+            const CarafeSetting* s = &catalog->settings[i];
+            if (s->now && s->file != CarafeFileKeys) {
+                followLive(catalog, s);
+            }
         }
     }
     if (owned != NULL) {

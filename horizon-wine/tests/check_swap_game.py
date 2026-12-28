@@ -29,7 +29,7 @@ def block(start, end):
 
 
 parts = [
-    block('struct horizon_backing\n', '\n#include "horizon_pool.h"'),
+    block('#include "horizon_file_view.h"\n', '\n#include "horizon_pool.h"'),
     block('static struct horizon_swap_storage swap_storage;', '\n#endif'),
     function('compare_mapping'),
     'static struct rb_tree mappings = { compare_mapping, NULL };',

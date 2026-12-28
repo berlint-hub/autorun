@@ -533,6 +533,7 @@ static void gl_framegen_begin( const struct gl_postfx_funcs *f, const struct gl_
     f->Disable( GLPFX_RASTERIZER_DISCARD );
     f->Disable( GLPFX_FRAMEBUFFER_SRGB );
     f->Disable( GLPFX_COLOR_LOGIC_OP );
+    if (saved->base.alpha) f->Disable( GLPFX_ALPHA_TEST );
     f->ColorMask( 1, 1, 1, 1 );
 }
 

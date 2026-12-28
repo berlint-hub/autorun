@@ -62,8 +62,10 @@ Result __real_svcSetThreadCoreMask(Handle handle, s32 core, u32 mask) {
     if (fail_core || !mask || (mask & ~allowed_cores)) return 1;
     assert(core == -1 || (mask & (1u << core))); current_core = core; current_mask = mask; return 0;
 }
+static void check_own_priority(s32 priority);
 static int svcSetThreadPriority(Handle handle, s32 priority) {
     assert(handle == 10); calls++;
+    check_own_priority(priority);
     if (fail_priority || !(priorities & (UINT64_C(1) << priority))) return 1;
     current_priority = priority; return 0;
 }
@@ -84,7 +86,7 @@ void horizon_follow_thread_cores(void *teb, unsigned mask) { assert(teb == (void
 '''
 shader_kinds = re.search(r"^enum nx_shader_affinity\s*\{[^}]*\};", source, re.M)
 assert shader_kinds, "the kinds of shader thread"
-priorities = "\n".join(re.findall(r"^#define NX_PROF_(?:PROGRAM|TURN)_PRIORITY .*", source, re.M))
+priorities = "\n".join(re.findall(r"^#define NX_PROF_(?:PROGRAM|TURN|HELPER)_PRIORITY .*", source, re.M))
 globals_ = priorities + "\n" + shader_kinds.group(0) + r'''
 static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -96,6 +98,15 @@ __thread volatile int *wine_nx_stop_word;
 static __thread struct nx_prof_thread *self_thread;
 '''
 test = r'''
+/* A thread that ends a wait with the lock wait boost on asks for its priority
+ * and sets it (carafe_lock_boost.c), and may be moved at the same moment: the
+ * answer has to be the new one before the move sets it. */
+static int own_checked;
+static void check_own_priority(s32 priority) {
+    if (fail_priority) return;
+    assert(wine_nx_thread_own_priority() == (self_thread ? priority : 59));
+    own_checked++;
+}
 int main(void) {
     assert(!wine_nx_four_cores_available());
     allowed_cores = 15;
@@ -145,12 +156,34 @@ int main(void) {
     wine_nx_thread_set_name(4, "ordinary-worker");
     assert(!registry[0].helper && current_mask == 2 && current_priority == 59);
     /* Named while the profiler's sampler has it ahead of the others of its
-     * core: that priority is not its own, and not the one it gets back. */
-    current_priority = 58;
-    wine_nx_thread_set_name(4, "dxvk-cs");
-    assert(registry[0].helper && current_priority == 63 && registry[0].app_priority == 59);
-    wine_nx_thread_set_name(4, "ordinary-worker");
-    assert(!registry[0].helper && current_mask == 2 && current_priority == 59);
+     * core, or while a server thread waits for a lock it holds: that priority
+     * is not its own, and not the one it gets back. The thread itself is told
+     * the right one all along. */
+    assert(!own_checked || !self_thread);
+    self_thread = &registry[0];
+    own_checked = 0;
+    static const s32 raised[] = {58, 57, 36};
+    for (unsigned int i = 0; i < 3; i++) {
+        current_priority = raised[i];
+        assert(wine_nx_thread_own_priority() == 59);
+        wine_nx_thread_set_name(4, "dxvk-cs");
+        assert(registry[0].helper && current_priority == 63 && registry[0].app_priority == 59);
+        assert(wine_nx_thread_own_priority() == 63);
+        fail_core = 1;
+        wine_nx_thread_set_name(4, "ordinary-worker");
+        assert(registry[0].helper && current_mask == 8 && current_priority == 63);
+        assert(wine_nx_thread_own_priority() == 63);
+        fail_core = 0;
+        wine_nx_thread_set_name(4, "ordinary-worker");
+        assert(!registry[0].helper && current_mask == 2 && current_priority == 59);
+        assert(wine_nx_thread_own_priority() == 59);
+        fail_priority = 1;
+        wine_nx_thread_set_name(4, "dxvk-cs");
+        assert(!registry[0].helper && current_mask == 2 && wine_nx_thread_own_priority() == 59);
+        fail_priority = 0;
+    }
+    assert(own_checked == 3 * 4);
+    self_thread = NULL;
     wine_nx_thread_set_name(4, "dxvk-cs");
     fail_core = 1;
     wine_nx_thread_set_affinity(4, 4);
@@ -247,6 +280,7 @@ functions = "".join(definition(name) for name in (
     "__wrap_svcSetThreadCoreMask",
     "wine_nx_four_cores_available", "wine_nx_thread_configure_cores", "offload_thread_locked",
     "restore_thread_locked", "migrate_shader_locked", "wine_nx_thread_set_name", "wine_nx_thread_set_affinity",
+    "wine_nx_thread_own_priority",
     "wine_nx_thread_register", "wine_nx_thread_affinity_fixed", "wine_nx_thread_balance",
     "wine_nx_thread_reserve_core"))
 with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:

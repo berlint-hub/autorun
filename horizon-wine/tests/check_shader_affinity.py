@@ -30,7 +30,7 @@ typedef int32_t s32;
 #define InfoType_CoreMask 1
 #define R_FAILED(rc) ((rc) != 0)
 '''
-fixture += '\n'.join(re.findall(r'^#define NX_PROF_(?:PROGRAM|TURN)_PRIORITY .*', source, re.M)) + '\n'
+fixture += '\n'.join(re.findall(r'^#define NX_PROF_(?:PROGRAM|TURN|HELPER)_PRIORITY .*', source, re.M)) + '\n'
 fixture += section('enum nx_shader_affinity', '/* horizon.c:')
 fixture += r'''
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;

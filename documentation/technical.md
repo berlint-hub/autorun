@@ -233,6 +233,35 @@ runtime; the full package now ships the Mesa 26 one.
   Wine reserves the program's low address space early, keeps its allocations
   clear of the memory Horizon hands to libnx, and leaves 32-bit programs'
   Vulkan memory in the driver's own mappings.
+  Horizon maps no files: a view of one is a copy of its bytes. What a program
+  writes to a view goes to the file when the view goes, at FlushViewOfFile, when
+  the program ends and when it is closed from the HOME menu
+  (`horizon_write_back_views`), page by page where a page's sum says it changed
+  and no further than the file reaches (`dlls/ntdll/unix/horizon_file_view.h`).
+  Two views of a file do not see each other's changes. A section larger than its
+  file makes the file grow with zeros. Mapping a file leaves the program's
+  position in it alone, since `pread` reads the card through a copy of libnx's
+  per-open data (`wine_nx_sd_read_open_file`).
+- **The card.** Small reads come from chunks kept in memory, and writes are held
+  back and sent together by a thread of the runtime
+  (`horizon-wine/source/sd_cache.c`). So are the close of a file with such
+  writes, and the truncation of a file opened to be written anew together with
+  the length the program gives it. A write that is held is told as written, so
+  nothing is held any more once the card has less than 48 MB left: a write that
+  does not fit then fails as it does on Windows (disk full). Bytes the card
+  refuses later all the same are told by the program's next write, flush or
+  close of the file, and in the log.
+  The in-process server asks the card nothing while it holds the lock of its
+  objects (`horizon_server_objects_mutex`), which every wait, event and window
+  call takes: files have a lock of their own (`horizon_server_use_file`), and
+  `check_server_card_lock.py` looks for calls made otherwise.
+  The card refuses to open, rename or delete a file that is open, also when
+  Windows would not: while another thread closes it, asks for its size by name
+  or has it open for its attributes alone. What is refused so is asked for again
+  until nobody has the file, for up to 18 ms when nothing tells the end of that
+  (`horizon_server_ask_again`). A file that takes the place of another is
+  missing for a moment, as the card has no such step; who finds none by the name
+  then looks once more (`horizon_server_replaced_since`).
 - **Launcher.** An SDL2 launcher with a Home and a Library view, per-game
   options, a controls editor, SteamGridDB artwork, and forwarder installation
   (`horizon-wine/source/launcher*.c`, `forwarder.c`). Add Game begins with an
@@ -947,12 +976,18 @@ sh horizon-wine/check-audio.sh                # the audio driver
 sh horizon-wine/tests/check-launcher-host.sh  # the launcher, headless, with scripted input (Homebrew's sdl2, sdl3, sdl2_ttf, libpng; or Linux's SDL2, SDL2_ttf, libpng, turbojpeg, curl and OpenSSL)
 sh horizon-wine/tests/check-horizon-dlls.sh   # the DLL manager against the horizon-dlls checkout: install, resume, verify, update
 sh horizon-wine/tests/check-game-fixes.sh     # game fixes against the game-fixes checkout: match, download, apply, record, update
+bash horizon-wine/tests/check-host-units.sh   # the small C tests that build anywhere: the card's caches, heaps, pipes, registry, swap, Box64's bridge, the pad
 for t in horizon-wine/tests/check_*.py; do python3 "$t"; done  # server pieces run against real host sockets and files
 python3 horizon-wine/tests/check_server_pool.py   # Carafe's server thread pool with real threads, under the address and thread sanitizers
 python3 horizon-wine/tests/check_horizon_suspend.py  # the server's suspend, resume, thread context and terminate handlers, and where the stall report may take locks
+python3 horizon-wine/tests/check_server_card_lock.py # no request asks the card for anything while it holds the lock every wait and window call needs
+python3 horizon-wine/tests/check_file_open_races.py # threads that open, read, look at, replace and delete the same files: nobody is refused one, or told that it is missing, when Windows would not say so
+python3 horizon-wine/tests/check_window_memory.py    # windows, classes and their shared memory: what a closed one held is used again, and by nobody before that
+python3 horizon-wine/tests/check_file_sections.py    # mapped files: what a program wrote to its view reaches the file, and nothing else does
 python3 horizon-wine/tests/check_core_affinity.py    # which cores the runtime gives graphics and shader threads, and the core the orchestrator keeps
 sh horizon-wine/tools/bootstrap-wma.sh && python3 horizon-wine/tests/media_host.py --widl && python3 horizon-wine/tests/check_media_parser.py   # the media parser plays files FFmpeg wrote, against FFmpeg built with the runtime's configure lines (builds FFmpeg twice on its first run)
 python3 horizon-wine/tests/check_media_decoder.py   # the AAC and H.264 decoder of Media Foundation: AAC that FFmpeg wrote, sample for sample and at its times; damaged packets; a stream that changes (uses the builds of the line above)
+python3 horizon-wine/tests/check_wma_decoder.py   # the WMA decoder behind wmadmod (xWMA, Windows Media): as FFmpeg decodes it, and with a damaged block (the same builds)
 python3 horizon-wine/tests/check_carafe_dlls.py --live   # the Carafe DXVK and FEX releases, downloaded and installed as a card does (curl, zstd, zlib)
 python3 horizon-wine/tests/check_menu_languages.py   # the settings menu's catalog, shown by the menu's own reader under each of the fifteen console languages and held against Carafe's texts
 python3 horizon-wine/tests/check_menu_builds.py   # which rows the settings menu shows for each DXVK and FEX build, against the launcher's own rules
@@ -962,16 +997,16 @@ python3 horizon-wine/tests/check_menu_builds.py   # which rows the settings menu
 ```
 
 CI (`.github/workflows/build.yml`) runs `check-runtime-console.sh`,
-`check-swap.sh`, `check-horizon-threads.sh`, `check-low-window.sh`, both
-`check-wow64-box64-*.sh` and every `check_*.py` that needs neither an ARM64
-host, the submodules, `vendor/` nor FFmpeg (the job runtime (host checks)), and
-`check-launcher-host.sh` with only the game fixes submodule, where a bare
-32-bit image made by the script stands in for the DLL repository's Notepad
-(launcher (host test)); the same runtime job runs `check-horizon-dlls.sh`
-against a shallow checkout of the DLL repository submodule; the media job runs
-its own and `check-audio.sh`, with COM headers its widl makes, and the Carafe
-job its own. The game fix script needs both submodules and is run by hand, on
-macOS or Linux.
+`check-host-units.sh`, `check-swap.sh`, `check-horizon-threads.sh`,
+`check-low-window.sh`, both `check-wow64-box64-*.sh` and every `check_*.py` that
+needs neither an ARM64 host, the submodules, `vendor/` nor FFmpeg (the job
+runtime (host checks)), and `check-launcher-host.sh` with only the game fixes
+submodule, where a bare 32-bit image made by the script stands in for the DLL
+repository's Notepad (launcher (host test)); the same runtime job runs
+`check-horizon-dlls.sh` against a shallow checkout of the DLL repository
+submodule; the media job runs its own and `check-audio.sh`, with COM headers its
+widl makes, and the Carafe job its own. The game fix script needs both
+submodules and is run by hand, on macOS or Linux.
 
 Box64 is pinned in `horizon-wine/vendor/box64` (fetched by
 `tools/bootstrap-box64-core.sh`) and never edited:

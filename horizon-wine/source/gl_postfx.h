@@ -188,6 +188,7 @@ struct gl_postfx
 #define GLPFX_RASTERIZER_DISCARD        0x8C89
 #define GLPFX_FRAMEBUFFER_SRGB          0x8DB9
 #define GLPFX_COLOR_LOGIC_OP            0x0BF2
+#define GLPFX_ALPHA_TEST                0x0BC0
 #define GLPFX_CLIP_ORIGIN               0x935C
 #define GLPFX_CLIP_DEPTH_MODE           0x935D
 #define GLPFX_LOWER_LEFT                0x8CA1
@@ -1184,12 +1185,24 @@ static void gl_postfx_cmaa2_run( const struct gl_postfx_funcs *f, struct gl_post
     f->MemoryBarrier( GLPFX_ALL_BARRIER_BITS );
 }
 
+/* Whether the context of this GL_VERSION has fixed function's alpha test,
+ * which in a compatibility context every fragment goes through, a shader's as
+ * well. Games of Quake 2's engine (Kingpin, Anachronox) have it on when they
+ * show a frame, for alpha above 0.666: what is drawn over the frame fainter
+ * than that was left out of it, and with a comparison the other way round all
+ * of a pass would be. A core context has none, and asking it would leave the
+ * program an error it did not make; Mesa's string says which this is. */
+static inline int gl_postfx_has_alpha_test( const unsigned char *version )
+{
+    return version && !strstr( (const char *)version, "(Core Profile)" );
+}
+
 struct gl_postfx_saved
 {
     int read_fb, draw_fb, read_buffer, program, array, active, texture, sampler, unpack, viewport[4];
     int clip_origin, clip_depth;
     unsigned char mask[4];
-    unsigned char blend, depth, stencil, cull, scissor, discard, srgb, logic;
+    unsigned char blend, depth, stencil, cull, scissor, discard, srgb, logic, alpha;
 };
 
 static void gl_postfx_save( const struct gl_postfx_funcs *f, struct gl_postfx_saved *s )
@@ -1210,6 +1223,8 @@ static void gl_postfx_save( const struct gl_postfx_funcs *f, struct gl_postfx_sa
     s->discard = f->IsEnabled( GLPFX_RASTERIZER_DISCARD );
     s->srgb = f->IsEnabled( GLPFX_FRAMEBUFFER_SRGB );
     s->logic = f->IsEnabled( GLPFX_COLOR_LOGIC_OP );
+    s->alpha = f->GetString && gl_postfx_has_alpha_test( f->GetString( GLPFX_VERSION ) ) &&
+               f->IsEnabled( GLPFX_ALPHA_TEST );
     f->ActiveTexture( GLPFX_TEXTURE0 );
     f->GetIntegerv( GLPFX_TEXTURE_BINDING_2D, &s->texture );
     s->sampler = 0;
@@ -1256,6 +1271,7 @@ static void gl_postfx_restore( const struct gl_postfx_funcs *f, const struct gl_
     gl_postfx_set( f, GLPFX_RASTERIZER_DISCARD, s->discard );
     gl_postfx_set( f, GLPFX_FRAMEBUFFER_SRGB, s->srgb );
     gl_postfx_set( f, GLPFX_COLOR_LOGIC_OP, s->logic );
+    if (s->alpha) f->Enable( GLPFX_ALPHA_TEST );
 }
 
 /* Draws a pass from texture into framebuffer (0: the window). */
@@ -1392,6 +1408,7 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
     f->Disable( GLPFX_RASTERIZER_DISCARD );
     f->Disable( GLPFX_FRAMEBUFFER_SRGB );
     f->Disable( GLPFX_COLOR_LOGIC_OP );
+    if (saved.alpha) f->Disable( GLPFX_ALPHA_TEST );
     f->ColorMask( 1, 1, 1, 1 );
 
     /* The picture, as it is in the back buffer or its framebuffer, whose read
@@ -1542,6 +1559,7 @@ static inline int gl_postfx_gamma( const struct gl_postfx_funcs *f, struct gl_po
     f->Disable( GLPFX_RASTERIZER_DISCARD );
     f->Disable( GLPFX_FRAMEBUFFER_SRGB );
     f->Disable( GLPFX_COLOR_LOGIC_OP );
+    if (saved.alpha) f->Disable( GLPFX_ALPHA_TEST );
     f->ColorMask( 1, 1, 1, 1 );
     f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
     f->ReadBuffer( GLPFX_BACK );

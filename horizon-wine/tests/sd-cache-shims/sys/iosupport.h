@@ -2,6 +2,7 @@
 #define SD_CACHE_TEST_IOSUPPORT_H
 
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 
 struct _reent { int _errno; };
@@ -30,6 +31,7 @@ typedef struct
     int (*rename_r)( struct _reent *, const char *, const char * );
     int (*unlink_r)( struct _reent *, const char * );
     int (*ftruncate_r)( struct _reent *, void *, off_t );
+    int (*statvfs_r)( struct _reent *, const char *, struct statvfs * );
 } devoptab_t;
 
 extern const devoptab_t *devoptab_list[2];

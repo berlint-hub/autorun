@@ -70,11 +70,14 @@ struct sd_write_buffer
     struct sd_write_extent *queue;   /* written before the window's dirty part, oldest first */
     struct sd_write_extent *flight;  /* taken off the queue by a thread sending them */
     int busy;                /* that thread is sending them, without the caller's lock */
-    /* sd_cache.c's: the truncation the file's open owed goes with flight,
-     * the parked close the buffer went to while busy, the flusher's last round. */
+    /* sd_cache.c's: the truncation the file's open owed goes with flight, and
+     * the length that follows it, the parked close the buffer went to while
+     * busy, the flusher's last round. */
     int trunc_flight;
+    long long trunc_len;
     void *parked;
     unsigned int round;
+    int error;               /* why the card refused bytes the program was told were written: for its next call */
     struct sd_write_buffer *next;
 };
 

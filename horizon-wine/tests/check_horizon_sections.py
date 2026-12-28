@@ -43,6 +43,7 @@ fixture = r'''
 #include "horizon_free_range.h"
 #include "horizon_memfile_host.h"
 #include "horizon_memfile.h"
+#include "horizon_file_view.h"
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000

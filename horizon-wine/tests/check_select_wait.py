@@ -68,6 +68,10 @@ static unsigned horizon_server_async_apc_locked(struct horizon_server_connection
 /* Timers are check_waitable_timer.py's business; the loop only looks at them. */
 static unsigned timer_passes;
 static void horizon_server_update_timers_locked(void) { assert_locked(); timer_passes++; }
+static long long routine_due = 0x7fffffffffffffffLL;
+static long long horizon_server_routine_timeout_locked(const struct horizon_server_object *t, long long timeout) {
+    assert_locked(); assert(t); return timeout < routine_due ? timeout : routine_due;
+}
 static long long ticks, first_timeout, last_timeout;
 static unsigned calls, ready_after, signals, sleeps, reply_status;
 static unsigned horizon_server_signal_object_locked(unsigned handle) { (void)handle; signals++; return 0; }
@@ -105,8 +109,9 @@ static int horizon_server_sync_reply(struct horizon_server_connection *connectio
 '''
 fixture += legacy_sync_support(source)
 tests = r'''
+static unsigned wait_flags;
 static void run(long long timeout, unsigned ready, unsigned expected, unsigned attempts) {
-    struct horizon_select_request r = { .header = { 64 }, .timeout = timeout, .size = 8 };
+    struct horizon_select_request r = { .header = { 64 }, .timeout = timeout, .size = 8, .flags = wait_flags };
     struct horizon_server_object t = { .thread = { 4 } };
     struct horizon_server_connection c = { .reply_fd = 1, .tid = 4, .thread = &t };
     ticks = 100000; calls = signals = sleeps = 0; ready_after = ready;
@@ -124,6 +129,15 @@ int main(void) {
     run(-200000, 3, 0, 3); /* Signal arrives before deadline. */
     run(0x7fffffffffffffffLL, 5, 0, 5); /* Infinite waits remain pending, */
     assert(first_timeout == HORIZON_SERVER_WAIT_SLICE); /* sleeping until an object changes. */
+    routine_due = 7000; /* A timer's completion routine is due in 0.7 ms: */
+    run(0x7fffffffffffffffLL, 3, 0, 3);
+    assert(first_timeout == HORIZON_SERVER_WAIT_SLICE);
+    wait_flags = HORIZON_SELECT_ALERTABLE; /* only an alertable wait can call it. */
+    run(0x7fffffffffffffffLL, 3, 0, 3);
+    assert(first_timeout == 7000 && last_timeout == 7000);
+    run(-103000, 100, 0x102, 2); /* The wait's own deadline comes first. */
+    assert(first_timeout == 3000);
+    routine_due = 0x7fffffffffffffffLL; wait_flags = 0;
     queue_wait = 1;
     run(0x7fffffffffffffffLL, 3, 0, 3); /* Message queue waits recheck every millisecond. */
     assert(first_timeout == HORIZON_SERVER_POLL_INTERVAL && last_timeout == HORIZON_SERVER_POLL_INTERVAL);

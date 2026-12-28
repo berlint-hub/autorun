@@ -44,6 +44,10 @@ static void test_set(void)
     assert( launcher_kv_set( &kv, "missing", NULL ) && kv.size == strlen( "# keep me\nfuture=x\nprofile=1\n" ) );
     assert( launcher_kv_set( &kv, "profile", NULL ) && !strcmp( kv.text, "# keep me\nfuture=x\n" ) );
     assert( !launcher_kv_set( &kv, "title", "two\nlines" ) );
+    /* A key somebody wrote twice is read from its first line; back to its
+     * default, it does not get the value of the second. */
+    load_text( &kv, "vsync=0\n# keep me\nVSync = 0\nfuture=x\nvsync=1" );
+    assert( launcher_kv_set( &kv, "vsync", NULL ) && !strcmp( kv.text, "# keep me\nfuture=x\n" ) );
     memset( big, 'a', sizeof(big) - 1 );
     big[sizeof(big) - 1] = 0;
     assert( !launcher_kv_set( &kv, "title", big ) );
@@ -651,6 +655,11 @@ static void test_settings( const char *dir )
 
     snprintf( path, sizeof(path), "%s/missing.txt", dir );
     assert( launcher_kv_load( &kv, path ) && kv.size == 0 );
+    /* There, but the card does not give it (a folder here reads the same way):
+     * not an empty file, which the next change would be saved over. */
+    snprintf( path, sizeof(path), "%s/unreadable.txt", dir );
+    assert( !mkdir( path, 0700 ) );
+    assert( !launcher_kv_load( &kv, path ) );
 
     assert( launcher_settings_on_usb( "ums0:/Games/Test/Game.EXE" ) );
     assert( !launcher_settings_on_usb( "sdmc:/switch/wine/drive_c/Game.EXE" ) );

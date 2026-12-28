@@ -11,7 +11,7 @@ source = (root / "dlls/ntdll/unix/horizon.c").read_text()
 
 
 def definition(name, struct=False):
-    pattern = r"^struct " + name + r"\s*\{" if struct else r"^(?:static )?(?:inline )?(?:unsigned int|long long|int|void|struct horizon_server_object \*)\s*" + name + r"\([^;{]*\)\s*\{"
+    pattern = r"^struct " + name + r"\s*\{" if struct else r"^(?:static )?(?:inline )?(?:unsigned int|long long|int|void|struct horizon_(?:server_object|user_apc) \*)\s*" + name + r"\([^;{]*\)\s*\{"
     match = re.search(pattern, source, re.M)
     assert match, name
     pos, depth = match.end(), 1
@@ -54,10 +54,12 @@ static unsigned int carafe_direct_calls;
 #define CARAFE_SERVER_NOW() 0ull
 #define CARAFE_SERVER_COUNT( req, start ) ((void)(req), (void)(start))
 #define min(a,b) ((a) < (b) ? (a) : (b))
+#define max(a,b) ((a) > (b) ? (a) : (b))
 #define HORIZON_SERVER_WAIT_SLICE 200000LL
 #define HORIZON_SERVER_POLL_INTERVAL 10000LL
 typedef struct { long long QuadPart; } LARGE_INTEGER;
-struct horizon_user_apc { unsigned size; unsigned char call[64]; };
+struct horizon_user_apc { struct horizon_user_apc *next; const struct horizon_server_object *owner; unsigned size; unsigned char call[64]; };
+#define HORIZON_USER_APC_MAX 64
 struct horizon_server_object {
     int type, manual_reset, signaled;
     unsigned refs, count, max;
@@ -66,8 +68,11 @@ struct horizon_server_object {
     struct horizon_server_object *thread_next;
     struct horizon_sync_link *waiters;
     union { struct horizon_user_apc *apc; struct horizon_user_apc *apc_first; };
+    struct horizon_user_apc *apc_last;
     long long timer_when;
     unsigned timer_period;
+    struct horizon_server_object *timer_thread;
+    unsigned long long timer_routine, timer_arg;
     struct horizon_server_object *timer_next;
     int system_apc;
     unsigned queue_tid;
@@ -207,9 +212,6 @@ static void horizon_server_quit_check_locked(void);
 static void horizon_report_user_apc(const char *w, unsigned t, unsigned s, unsigned st) {
     (void)w; (void)t; (void)s; (void)st;
 }
-static struct horizon_user_apc *horizon_server_take_user_apc_locked(struct horizon_server_object *t) {
-    struct horizon_user_apc *a = t->apc; t->apc = NULL; return a;
-}
 static void horizon_server_async_result_locked(const struct horizon_select_request *r, const unsigned char *d, unsigned s) {
     (void)r; (void)d; (void)s;
 }
@@ -252,8 +254,11 @@ static void horizon_server_quit_check_locked(void) {
 '''
 fixture += ''.join(definition(name) for name in (
     'horizon_server_sleep_locked',
-    'horizon_server_unlink_timer_locked', 'horizon_server_update_timers_locked',
     'horizon_sync_notify_legacy_locked', 'horizon_sync_notify_locked', 'horizon_sync_notify_async_locked',
+    'horizon_server_queue_user_apc_locked', 'horizon_server_take_user_apc_locked',
+    'horizon_server_drop_timer_routine_locked', 'horizon_server_queue_timer_routine_locked',
+    'horizon_server_routine_timeout_locked',
+    'horizon_server_unlink_timer_locked', 'horizon_server_update_timers_locked',
     'horizon_server_objects_lock', 'horizon_server_sync_lock',
     'horizon_server_signal_changed_locked', 'horizon_sync_release_thread',
     'horizon_sync_init_thread_key', 'horizon_sync_get_thread_locked'))
@@ -282,10 +287,11 @@ static unsigned wait_for(unsigned tid, unsigned h, long long timeout, int alerta
     struct { unsigned char apc[HORIZON_APC_RESULT_SIZE]; struct horizon_select_wait_op op; } data = {0};
     unsigned char reply[64], extra[64];
     data.op.op = HORIZON_SELECT_WAIT; data.op.handles[0] = h;
+    if (!h) r.size = 0;   /* SleepEx */
     r.header.request_size = HORIZON_APC_RESULT_SIZE + 8;
     unsigned status = call(tid, &r, &data, HORIZON_APC_RESULT_SIZE + 8, reply, extra);
     if (status == HORIZON_STATUS_KERNEL_APC) assert(extra[0] == 0x5a);
-    if (status == HORIZON_STATUS_USER_APC) assert(extra[0] == 0x3c);
+    if (status == HORIZON_STATUS_USER_APC) assert(extra[0] == 0x3c || extra[0] == HORIZON_APC_USER);
     return status;
 }
 static void *worker(void *arg) {
@@ -471,6 +477,26 @@ static void queued_tests(void) {
     assert(!horizon_server_timers && !objects[5].signaled && objects[5].refs == 1);
     horizon_server_unlink_timer_locked(objects + 5);
 
+    /* A timer set with a completion routine ends the alertable wait of the
+     * thread that set it when it is due, whatever that one waits for: another
+     * object, or nothing at all (SleepEx). */
+    for (unsigned sleep = 0; sleep < 2; sleep++) {
+        first.handle = sleep ? 0 : 1; first.alertable = 1;
+        objects[1].signaled = 0;
+        objects[5].timer_thread = threads + 1; threads[1].refs++;
+        objects[5].timer_routine = 0x401000; objects[5].signaled = 0;
+        start = clock_ticks();
+        objects[5].timer_when = start + 200000;
+        horizon_server_timers = &objects[5];
+        assert(!pthread_create(&a, NULL, queued_wait, &first));
+        assert(!pthread_join(a, NULL) && first.status == HORIZON_STATUS_USER_APC);
+        assert(clock_ticks() - start >= 200000 && clock_ticks() - start < 1500000);
+        assert(!horizon_server_timers && objects[5].signaled && !threads[1].apc);
+        horizon_server_drop_timer_routine_locked(objects + 5);
+        assert(threads[1].refs == 1 && !objects[5].timer_thread && objects[1].refs == 1);
+    }
+    first.alertable = 0; objects[5].signaled = 0;
+
     first.handle = 7;
     objects[7].type = HORIZON_SERVER_OBJECT_THREAD;
     assert(!pthread_create(&a, NULL, queued_wait, &first));
@@ -509,7 +535,7 @@ static void queued_tests(void) {
     pthread_mutex_lock(&horizon_server_objects_mutex);
     horizon_server_signal_changed_locked();
     pthread_mutex_unlock(&horizon_server_objects_mutex);
-    puts("Queued waits: unrelated signals, set/reset, FIFO auto-reset, wait-all, semaphore counts, mutex ownership, APC precedence, timer rearming and timeout cleanup passed");
+    puts("Queued waits: unrelated signals, set/reset, FIFO auto-reset, wait-all, semaphore counts, mutex ownership, APC precedence, timer rearming, timers' routines and timeout cleanup passed");
 }
 static void message_io_tests(void) {
     pthread_t a, b;

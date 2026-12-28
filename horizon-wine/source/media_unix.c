@@ -368,7 +368,9 @@ static HRESULT convert_audio(struct media_decoder *d, BOOL flush)
     if (!d->resampler)
     {
         AVChannelLayout layout;
-        if (d->audio_type.dwChannelMask)
+        /* A mask that names other than the format's channels says nothing: the
+         * converter would write as many as it names, past what is reserved. */
+        if (d->audio_type.dwChannelMask && av_popcount(d->audio_type.dwChannelMask) == out->nChannels)
             av_channel_layout_from_mask(&layout, d->audio_type.dwChannelMask);
         else av_channel_layout_default(&layout, out->nChannels);
         ret = swr_alloc_set_opts2(&d->resampler, &layout, d->sample_format, out->nSamplesPerSec,

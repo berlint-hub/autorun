@@ -7,7 +7,15 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 source = (root / 'dlls/ntdll/unix/file.c').read_text()
 start = source.index('static BOOL async_read_proc(')
-end = source.index('\nstatic BOOL async_write_proc(', start)
+end = source.index('\nstatic void set_sync_iosb(', start)
+# A pipe that ends is told the same way to a program that waits for its reads.
+wait = source[source.index('\nNTSTATUS WINAPI NtReadFile('):]
+part = wait[wait.index('virtual_locked_pipe_read( unix_handle,'):]
+assert 'errno == EPIPE' in part[:part.index('virtual_locked_read(')] and \
+    'status = STATUS_PIPE_BROKEN;' in part[:part.index('virtual_locked_read(')]
+part = source[source.index('\nNTSTATUS WINAPI NtWriteFile('):]
+assert 'errno == EPIPE && horizon_is_byte_pipe( unix_handle )) status = STATUS_PIPE_CLOSING;' in \
+    part[:part.index('\n}\n')]
 
 fixture = r'''
 #include <assert.h>
@@ -22,11 +30,14 @@ fixture = r'''
 #define FALSE 0
 #define ULONG_PTR size_t
 #define FILE_READ_DATA 1
+#define FILE_WRITE_DATA 2
 #define STATUS_SUCCESS 0
 #define STATUS_ALERTED 0x101
 #define STATUS_TIMEOUT 0x102
 #define STATUS_IO_TIMEOUT 0xc00000b5u
 #define STATUS_PIPE_BROKEN 0xc000014bu
+#define STATUS_PIPE_CLOSING 0xc00000b1u
+#define STATUS_PIPE_DISCONNECTED 0xc00000b0u
 #define STATUS_BUFFER_OVERFLOW 0x80000005u
 @HEADER@
 struct async_fileio { int unused; };
@@ -37,6 +48,13 @@ struct async_fileio_read
     char *buffer;
     BOOL avail_mode;
 };
+struct async_fileio_write
+{
+    struct async_fileio io;
+    unsigned int handle, already, count;
+    const char *buffer;
+};
+enum server_fd_type { FD_TYPE_CHAR };
 static struct horizon_byte_pipe_end *reader;
 static int releases;
 static unsigned int server_get_unix_fd(unsigned int handle, unsigned int access, int *fd,
@@ -58,7 +76,11 @@ static ssize_t virtual_locked_pipe_read(int fd, void *buffer, size_t size, unsig
 }
 static ssize_t virtual_locked_read(int fd, void *buffer, size_t size)
 { (void)fd; (void)buffer; (void)size; abort(); }
-static unsigned int errno_to_status(int error) { assert(error == EPIPE); return STATUS_PIPE_BROKEN; }
+static ssize_t pipe_write(int fd, const void *buffer, size_t size)
+{ assert(fd == 42); return horizon_byte_pipe_write(reader, buffer, size); }
+#define write pipe_write
+/* What the function in file.c makes of it, which a pipe's end is not. */
+static unsigned int errno_to_status(int error) { assert(error == EPIPE); return STATUS_PIPE_DISCONNECTED; }
 static void release_fileio(struct async_fileio *io) { (void)io; ++releases; }
 @CALLBACK@
 int main(void)
@@ -66,6 +88,7 @@ int main(void)
     struct horizon_byte_pipe *pipe = horizon_byte_pipe_alloc(4096, 4096);
     struct horizon_byte_pipe_end ends[2] = {{pipe, 0}, {pipe, 1}};
     struct async_fileio_read request = {0};
+    struct async_fileio_write written = {0};
     char buffer[16];
     size_t info = 123;
     unsigned int status;
@@ -92,6 +115,13 @@ int main(void)
     status = STATUS_ALERTED;
     assert(async_read_proc(&request, &info, &status));
     assert(status == STATUS_PIPE_BROKEN && !info && releases == 4);
+    /* What came before the end is told first. */
+    request.already = 3; status = STATUS_ALERTED;
+    assert(async_read_proc(&request, &info, &status));
+    assert(status == STATUS_SUCCESS && info == 3 && releases == 5);
+    written.count = 5; written.buffer = "hello"; status = STATUS_ALERTED;
+    assert(async_write_proc(&written, &info, &status));
+    assert(status == STATUS_PIPE_CLOSING && !info && releases == 6);
     horizon_byte_pipe_close(&ends[0]);
 
     pipe = horizon_byte_pipe_alloc(4096, 4096);
@@ -104,7 +134,7 @@ int main(void)
     assert(status == STATUS_SUCCESS && info == 4 && !memcmp(buffer, "byte", 4));
     horizon_byte_pipe_close(&ends[0]);
     horizon_byte_pipe_close(&ends[1]);
-    puts("Wine pipe read callback: pending, partial message, empty message, byte stream and broken pipe passed");
+    puts("Wine pipe callbacks: pending, partial message, empty message, byte stream and the pipe's end passed");
     return 0;
 }
 '''

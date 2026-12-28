@@ -38,6 +38,8 @@
 #define MAP_EXCL            0x400000
 #define MAP_FAILED    ((void *)-1)
 
+#define MS_ASYNC         1
+
 #define MADV_DONTNEED    4
 #define MADV_WILLNEED    3
 #define MADV_NOHUGEPAGE  15
@@ -46,5 +48,6 @@ extern void *horizon_mmap( void *start, size_t size, int prot, int flags, int fd
 extern int horizon_munmap( void *start, size_t size );
 extern int horizon_mprotect( void *start, size_t size, int prot );
 extern int horizon_madvise( void *start, size_t size, int advice );
+extern int horizon_msync( void *start, size_t size, int flags );
 
 #endif /* __NTDLL_UNIX_HORIZON_MMAN_H */

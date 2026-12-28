@@ -5,8 +5,8 @@
 home_flush.c is built on the host with tests/home_flush_test.c standing in
 for the applet (LockExit, the message event, ReceiveMessage, UnlockExit, the
 process's end), the steps it writes out and the runtime's log: the exit
-request writes the pipelines, Mesa's queue (short of the card's reserve),
-the registry and the card, says so, sends the log, lets the exit go and ends
+request writes the program's views of files, the pipelines, Mesa's queue
+(short of the card's reserve), the registry and the card, says so, sends the log, lets the exit go and ends
 the process after a grace; a card that hangs lets the exit go when the
 budget is spent; a stop lets it go once and writes nothing; the focus
 leaving writes out without Mesa's queue; a refused lock watches nothing; the
@@ -74,6 +74,7 @@ MUTANTS = (
      '    hf_unlock();\n    /* The system ends the process once the exit goes', '    /* The system ends the process once the exit goes'),
     ('no budget: waits for the write-out for good',
      'done = hf_job_wait( hf.budget_ms - left );', 'done = hf_job_wait( HOME_FLUSH_FOREVER );'),
+    ('mapped files not written', '        if (&horizon_write_back_views) horizon_write_back_views( HOME_FLUSH_VIEWS_WAIT_MS );\n', ''),
     ('registry not written', '        if (&horizon_registry_flush) horizon_registry_flush();\n', ''),
     ('pipelines not written', '        if (&wine_nx_pipeline_record_flush) wine_nx_pipeline_record_flush();\n', ''),
     ('no tail: the [HOME] line and the log left behind',

@@ -470,7 +470,8 @@ void ui_rounded_texture( struct ui *ui, SDL_Texture *texture, const SDL_Rect *sr
     {
         int edge = y < radius ? radius - y - 1 : y >= rect.h - radius ? y - (rect.h - radius) : 0;
         int inset = edge ? radius - (int)sqrt( radius * radius - edge * edge ) : 0;
-        int rows = y == radius ? rect.h - 2 * radius : 1;
+        /* Between the corners in one piece, when there is anything between them. */
+        int rows = y == radius && rect.h > 2 * radius ? rect.h - 2 * radius : 1;
         SDL_Rect band = { rect.x + inset, rect.y + y, rect.w - 2 * inset, rows }, visible;
 
         if (!clipped || SDL_IntersectRect( &clip, &band, &visible ))
@@ -1483,6 +1484,12 @@ int ui_menu( struct ui *ui, const char *title, const char *const *items, int cou
     }
 done:
     if (ui->running) ui_sound( ui, chosen < 0 ? LAUNCHER_SOUND_BACK : LAUNCHER_SOUND_ACCEPT );
+    /* What opens next stands over the screen the menu was opened from, not over the menu. */
+    if (ui->screen && ui->snapshot)
+    {
+        SDL_SetRenderTarget( ui->renderer, ui->screen );
+        SDL_RenderCopy( ui->renderer, ui->snapshot, NULL, NULL );
+    }
     ui->modal_depth--;
     return chosen;
 }

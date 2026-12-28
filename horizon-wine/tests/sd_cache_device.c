@@ -33,8 +33,13 @@ static unsigned char data[15 * 1024 * 1024 + 17];
 static size_t data_size;
 static unsigned int card_reads, card_writes, card_opens, card_closes, card_fstats, card_truncates;
 static int fail_open, fail_open_kept, fail_truncate, fail_write, card_missing, card_dir, fail_stat, fail_fstat;
+static unsigned long long card_room;  /* what a file can still grow by */
+static unsigned int card_asks;        /* for the room left */
+static Result card_result;            /* of the last request that failed */
+static int fail_read;       /* the request with this number from now fails, from 1 */
+static size_t card_most;    /* the most one request brings, 0 for all of it */
 static unsigned int card_stats;
-static void (*during_write)(void), (*during_stat)(void), (*during_read)(void);
+static void (*during_write)(void), (*during_stat)(void), (*during_read)(void), (*during_truncate)(void);
 struct test_file { off_t pos; int flags; };
 static struct test_file reader, writer;
 
@@ -47,8 +52,28 @@ __handle *__get_handle( int fd )
 }
 
 int FindDevice( const char *name ) { return strcmp( name, "sdmc:" ) ? -1 : 0; }
-static char last_trace[512];
-void wine_nx_runtime_trace( const char *msg ) { snprintf( last_trace, sizeof(last_trace), "%s", msg ); }
+Result fsdevGetLastResult( void ) { return card_result; }
+
+/* Room for the file to be size bytes, or the FS service's error for a full
+ * SD card, 2002-0039, which libnx knows no errno for. */
+static int card_grow( struct _reent *r, unsigned long long size )
+{
+    if (size <= data_size) return 0;
+    if (size - data_size > card_room)
+    {
+        card_result = 2 | 39 << 9;
+        r->_errno = EIO;
+        return -1;
+    }
+    card_room -= size - data_size;
+    return 0;
+}
+static char last_trace[512], trace_before[512];
+void wine_nx_runtime_trace( const char *msg )
+{
+    memcpy( trace_before, last_trace, sizeof(last_trace) );
+    snprintf( last_trace, sizeof(last_trace), "%s", msg );
+}
 
 static int card_open( struct _reent *r, void *fd, const char *path, int flags, int mode )
 {
@@ -93,8 +118,10 @@ static ssize_t card_read( struct _reent *r, void *fd, char *buf, size_t len )
         run();
     }
     if ((file->flags & O_ACCMODE) == O_WRONLY) { r->_errno = EBADF; return -1; }
+    if (fail_read && !--fail_read) { r->_errno = EIO; return -1; }
     if ((size_t)file->pos >= data_size) return 0;
     if (len > data_size - file->pos) len = data_size - file->pos;
+    if (card_most && len > card_most) len = card_most;
     memcpy( buf, data + file->pos, len );
     file->pos += len;
     return len;
@@ -106,10 +133,11 @@ static ssize_t card_write( struct _reent *r, void *fd, const char *buf, size_t l
 
     card_writes++;
     if ((file->flags & O_ACCMODE) == O_RDONLY) { r->_errno = EBADF; return -1; }
-    if (fail_write) { r->_errno = ENOSPC; return -1; }
+    if (fail_write) { card_result = 2; r->_errno = EIO; return -1; }
     if (during_write) during_write();
     if (file->flags & O_APPEND) file->pos = data_size;
     assert( file->pos >= 0 && file->pos + len <= sizeof(data) );
+    if (card_grow( r, file->pos + len )) return -1;
     memcpy( data + file->pos, buf, len );
     file->pos += len;
     if ((size_t)file->pos > data_size) data_size = file->pos;
@@ -199,15 +227,40 @@ static int card_ftruncate( struct _reent *r, void *fd, off_t len )
     struct test_file *file = fd;
 
     card_truncates++;
-    if (fail_truncate || (file->flags & O_ACCMODE) == O_RDONLY) { r->_errno = EIO; return -1; }
+    if (during_truncate) during_truncate();
+    if (fail_truncate || (file->flags & O_ACCMODE) == O_RDONLY) { card_result = 2; r->_errno = EIO; return -1; }
+    if (card_grow( r, (unsigned long long)len )) return -1;
     data_size = len;
     return 0;
+}
+
+static int card_statvfs( struct _reent *r, const char *path, struct statvfs *space )
+{
+    assert( !strcmp( path, "sdmc:/" ) );
+    card_asks++;
+    if (fail_stat) { r->_errno = EIO; return -1; }
+    memset( space, 0, sizeof(*space) );
+    space->f_bsize = space->f_frsize = 1;
+    space->f_blocks = 1ull << 40;
+    space->f_bfree = space->f_bavail = card_room;
+    return 0;
+}
+
+static int card_fsync( struct _reent *r, void *fd ) { (void)r; (void)fd; return 0; }
+
+static int card_mkdir( struct _reent *r, const char *path, int mode )
+{
+    (void)path;
+    (void)mode;
+    r->_errno = EIO;
+    return -1;
 }
 
 static const devoptab_t card = {
     .structSize = sizeof(struct test_file), .open_r = card_open, .close_r = card_close, .read_r = card_read, .write_r = card_write,
     .seek_r = card_seek, .fstat_r = card_fstat, .stat_r = card_stat,
-    .unlink_r = card_unlink, .rename_r = card_rename, .ftruncate_r = card_ftruncate,
+    .unlink_r = card_unlink, .rename_r = card_rename, .ftruncate_r = card_ftruncate, .statvfs_r = card_statvfs,
+    .mkdir_r = card_mkdir, .fsync_r = card_fsync,
 };
 
 static void reset(void)
@@ -230,9 +283,12 @@ static void reset(void)
     card_reads = card_writes = wine_nx_sd_reads = wine_nx_sd_hits = 0;
     card_opens = card_closes = card_fstats = wine_nx_sd_kept_opens = wine_nx_sd_fstat_hits = 0;
     card_truncates = wine_nx_sd_closes_parked = wine_nx_sd_parked_taken = wine_nx_sd_truncs_later = 0;
+    wine_nx_sd_lengths_later = 0;
     wine_nx_sd_writes_behind = 0;
     sd_cache_noted = 0;
-    fail_truncate = fail_write = card_missing = card_dir = fail_stat = fail_fstat = 0;
+    last_trace[0] = 0;
+    fail_truncate = fail_write = card_missing = card_dir = fail_stat = fail_fstat = fail_read = 0;
+    card_most = 0;
     card_stats = wine_nx_sd_stat_refills = wine_nx_sd_stats = wine_nx_sd_stat_hits = 0;
     during_stat = NULL;
     for (i = 0; i < SD_PARKED_MAX; i++)
@@ -242,7 +298,12 @@ static void reset(void)
     }
     test_system_tick = 1;
     sd_cache_settled_at = 0;
-    during_write = during_read = NULL;
+    sd_room_left = sd_room_answered = SD_ROOM_UNKNOWN;
+    sd_room_asked_at = sd_room_told = 0;
+    card_room = 1ull << 38;
+    card_asks = 0;
+    card_result = 0;
+    during_write = during_read = during_truncate = NULL;
     data_size = sizeof(data);
     for (i = 0; i < data_size; i++) data[i] = (unsigned char)(i * 37 + (i >> 9));
 }
@@ -418,6 +479,300 @@ static void test_copy_open_file(void)
     assert( !sd_cache_close( &test_reent, &writer ) );
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/save.bin", O_WRONLY, 0 ) );
     assert( !wine_nx_sd_copy_open_file( 5, copy, 4 ) );
+}
+
+static void read_past_during_read(void)
+{
+    char byte[3];
+
+    assert( sd_cache_read_file( &test_reent, &writer, byte, 3 ) == 3 );
+}
+
+/* pread() has the bytes at the offset, held back or not, and the program's own
+ * reads and writes go on where they were, one under way in the middle too. */
+static void test_read_open_file(void)
+{
+    static char buf[SD_CACHE_CHUNK * 3], same[sizeof(buf)];
+    const size_t whole = data_size;
+    unsigned int i, seed = 11, reads;
+    ssize_t got, want;
+    long long at;
+    size_t size;
+
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/data.bin", O_RDWR, 0 ) );
+    assert( sd_cache_seek( &test_reent, &writer, 77, SEEK_SET ) == 77 );
+    /* Small ones share the chunks that the program's own reads fill. */
+    assert( wine_nx_sd_read_open_file( 5, buf, 10, 1000 ) == 10 && !memcmp( buf, data + 1000, 10 ) );
+    assert( card_reads == 1 && !wine_nx_sd_hits );
+    assert( wine_nx_sd_read_open_file( 5, buf, 4000, 5000 ) == 4000 && !memcmp( buf, data + 5000, 4000 ) );
+    assert( sd_cache_read_file( &test_reent, &writer, buf, 5 ) == 5 && !memcmp( buf, data + 77, 5 ) );
+    assert( card_reads == 1 && wine_nx_sd_hits == 2 );
+    /* A large one goes to the card once, at the end of the file too. */
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 3 ) == sizeof(buf) && !memcmp( buf, data + 3, sizeof(buf) ) );
+    assert( card_reads == 2 );
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), whole - 70000 ) == 70000 );
+    assert( !memcmp( buf, data + whole - 70000, 70000 ) && card_reads == 3 );
+    /* One that the card answers in parts is still all of it. */
+    card_most = 50000;
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 9 ) == sizeof(buf) && !memcmp( buf, data + 9, sizeof(buf) ) );
+    card_most = 0;
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 82 );
+    /* The program reads by its position while the card answers. */
+    during_read = read_past_during_read;
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 500 ) == sizeof(buf) && !memcmp( buf, data + 500, sizeof(buf) ) );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 85 );
+
+    /* Whatever is asked for, it is what a read from there gives. */
+    for (i = 0; i < 4000; i++)
+    {
+        seed = seed * 1103515245 + 12345;
+        size = (seed >> 7) % (i % 10 ? 9000 : sizeof(buf));
+        at = (long long)(((unsigned long long)seed * 2654435761u >> 12) % (whole + 20000));
+        if (i % 7 == 3)
+        {
+            /* Written, and held back with those before it. */
+            char text[8];
+
+            snprintf( text, sizeof(text), "%u", i );
+            assert( sd_cache_seek( &test_reent, &writer, at % (long long)(whole - 8), SEEK_SET ) != -1 );
+            write_text( text );
+        }
+        want = at >= (long long)whole ? 0 : at + (long long)size > (long long)whole ? (ssize_t)(whole - at) : (ssize_t)size;
+        assert( sd_cache_seek( &test_reent, &writer, 1234, SEEK_SET ) == 1234 );
+        got = wine_nx_sd_read_open_file( 5, buf, size, at );
+        assert( got == want );
+        assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 1234 );
+        assert( sd_cache_seek( &test_reent, &writer, (off_t)at, SEEK_SET ) == (off_t)at );
+        if (size) assert( sd_cache_read_file( &test_reent, &writer, same, size ) == want );
+        assert( !memcmp( buf, same, (size_t)want ) );
+    }
+    assert( data_size == whole );
+
+    /* A failure on the way is one: fewer bytes would say the file ends there. */
+    assert( !wine_nx_sd_read_open_file( 5, buf, 0, 0 ) );
+    card_most = 60000;
+    fail_read = 2;
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 0 ) == -1 && test_reent._errno == EIO );
+    card_most = 0;
+    sd_cache_drop( sd_cache_files, &sd_cache_pool );
+    fail_read = 1;
+    assert( wine_nx_sd_read_open_file( 5, buf, 100, 0 ) == -1 );
+    assert( wine_nx_sd_read_open_file( 5, buf, 100, 0 ) == 100 && !memcmp( buf, data, 100 ) );
+
+    /* Not this device's: another's, no such descriptor, nowhere in a file. */
+    assert( wine_nx_sd_read_open_file( 6, buf, 4, 0 ) == -2 && wine_nx_sd_read_open_file( 7, buf, 4, 0 ) == -2 );
+    assert( wine_nx_sd_read_open_file( 5, buf, 4, -1 ) == -2 );
+    /* With the cache off, and for a file open only to be written. */
+    sd_cache_off = 1;
+    reads = card_reads;
+    assert( wine_nx_sd_read_open_file( 5, buf, 100, 40 ) == 100 && !memcmp( buf, data + 40, 100 ) && card_reads == reads + 1 );
+    sd_cache_off = 0;
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/data.bin", O_WRONLY, 0 ) );
+    assert( wine_nx_sd_read_open_file( 5, buf, 4, 0 ) == -1 && test_reent._errno == EBADF );
+    assert( wine_nx_sd_read_open_file( 5, buf, sizeof(buf), 0 ) == -1 );
+}
+
+static const char full_save[] = "sdmc:/saves/slot1.sav";
+
+static void open_save( int flags )
+{
+    assert( !sd_cache_open( &test_reent, &writer, full_save, flags | O_RDWR | O_CREAT, 0 ) );
+}
+
+/* -1 with errno set when the card is said to be full, else all of it. */
+static int save( const void *ptr, size_t len )
+{
+    ssize_t ret;
+
+    test_reent._errno = 0;
+    if ((ret = sd_cache_write_file( &test_reent, &writer, ptr, len )) == (ssize_t)len) return 0;
+    assert( ret == -1 && test_reent._errno == ENOSPC );
+    return -1;
+}
+
+/* A write held back is told as written, so there has to be room for it. */
+static void test_card_room(void)
+{
+    static char big[1024 * 1024], back[sizeof(big)];
+    const u64 second = 1000000000;
+    unsigned int i, writes;
+    size_t end;
+
+    for (i = 0; i < sizeof(big); i++) big[i] = (char)(i * 7 + (i >> 11));
+    /* Asked once something was written, by the flusher; not again soon, and
+     * not at all while nothing is written. */
+    wine_nx_sd_cache_flush();
+    assert( !card_asks );
+    open_save( O_TRUNC );
+    assert( !save( "one", 3 ) && !card_writes && !card_asks );
+    wine_nx_sd_cache_flush();
+    assert( card_writes == 1 && card_asks == 1 && sd_room_left == (long long)card_room );
+    test_system_tick += 3600 * second;
+    wine_nx_sd_cache_flush();
+    assert( card_asks == 1 );
+    assert( !save( "two", 3 ) && card_writes == 1 );
+    wine_nx_sd_cache_flush();
+    assert( card_writes == 2 && card_asks == 2 );
+    test_system_tick += 29 * second;
+    assert( !save( "three", 5 ) );
+    wine_nx_sd_cache_flush();
+    assert( card_writes == 3 && card_asks == 2 && sd_room_left == (long long)card_room && !last_trace[0] );
+    /* A card that does not say keeps the last answer. */
+    test_system_tick += 2 * second;
+    fail_stat = 1;
+    assert( !save( "four", 4 ) );
+    wine_nx_sd_cache_flush();
+    fail_stat = 0;
+    assert( card_asks == 3 && sd_room_left == (long long)card_room && data_size == 15 );
+
+    /* Down to 2 MB above what may be held at once: those can be, and what
+     * comes after goes to the card, behind them. */
+    card_room = SD_ROOM_MARGIN + 2 * sizeof(big) + 8;
+    test_system_tick += 30 * second;
+    assert( !save( "five", 4 ) );
+    wine_nx_sd_cache_flush();
+    assert( card_asks == 4 && sd_room_left == SD_ROOM_MARGIN + 2 * (long long)sizeof(big) + 4 && !last_trace[0] );
+    writes = card_writes;
+    assert( !save( big, sizeof(big) ) && !save( big, sizeof(big) ) && card_writes == writes );
+    assert( !save( "six.", 4 ) && card_writes == writes );
+    assert( !save( "seven", 5 ) && card_writes == writes + 4 && !sd_write_queued );
+    assert( data_size == 19 + 2 * sizeof(big) + 9 );
+    assert( !memcmp( data, "onetwothreefourfive", 19 ) && !memcmp( data + 19, big, sizeof(big) ) );
+    assert( !memcmp( data + 19 + sizeof(big), big, sizeof(big) ) && !memcmp( data + 19 + 2 * sizeof(big), "six.seven", 9 ) );
+    /* From then on each at once. The flusher says so in the log, once, and asks
+     * every second that something is written. */
+    for (i = 0; i < 20; i++)
+    {
+        assert( !save( "x", 1 ) && card_writes == writes + 5 + i );
+        test_system_tick += second / 4;
+        wine_nx_sd_cache_flush();
+        assert( card_writes == writes + 5 + i );
+        assert( card_asks == 4 + (i + 1) / 4 );
+        if (i < 2) assert( !last_trace[0] );
+        if (i == 3) assert( !strcmp( last_trace, "[FS] the card is nearly full, 47 MB left: writes are not held back" ) );
+        if (i == 4) last_trace[0] = 0;
+    }
+    assert( !last_trace[0] );
+
+    /* A save that does not fit: the write that no longer does fails, and those
+     * before it are there. */
+    card_room = sizeof(big) + 10;
+    end = data_size;
+    writes = card_writes;
+    assert( !save( big, sizeof(big) ) && !save( "0123456", 7 ) );
+    assert( save( "89abcdef", 8 ) && card_writes == writes + 3 );
+    assert( !save( "789", 3 ) && data_size == end + sizeof(big) + 10 && !card_room );
+    assert( save( "!", 1 ) && save( big, sizeof(big) ) );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == (off_t)data_size );
+    /* What is there can be written over. */
+    assert( sd_cache_seek( &test_reent, &writer, (off_t)end, SEEK_SET ) == (off_t)end );
+    assert( !save( big + 1, sizeof(big) - 1 ) );
+    assert( sd_cache_seek( &test_reent, &writer, (off_t)end, SEEK_SET ) == (off_t)end );
+    assert( sd_cache_read_file( &test_reent, &writer, back, sizeof(back) ) == sizeof(back) );
+    assert( !memcmp( back, big + 1, sizeof(big) - 1 ) && back[sizeof(big) - 1] == big[sizeof(big) - 1] );
+    /* So does a file that is to grow, and a folder. */
+    assert( sd_cache_ftruncate( &test_reent, &writer, (off_t)data_size + 1 ) == -1 && test_reent._errno == ENOSPC );
+    assert( sd_cache_mkdir( &test_reent, "sdmc:/new", 0777 ) == -1 && test_reent._errno == ENOSPC );
+    card_result = 2 | 1 << 9;
+    assert( sd_cache_mkdir( &test_reent, "sdmc:/new", 0777 ) == -1 && test_reent._errno == EIO );
+
+    /* Something was deleted: held back again. */
+    card_room = 1ull << 34;
+    test_system_tick += second;
+    assert( !save( "y", 1 ) );
+    wine_nx_sd_cache_flush();
+    assert( sd_room_left == (long long)card_room && !last_trace[0] );
+    writes = card_writes;
+    assert( !save( "z", 1 ) && card_writes == writes );
+    /* A file made longer takes room as well. */
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 3 * sizeof(big) ) );
+    assert( sd_room_left < (1ll << 34) - 2 * (long long)sizeof(big) );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+}
+
+/* Room that went without a sign, taken by the console itself: bytes held are
+ * refused when the program was told they were written. Its next call says so. */
+static void test_card_filled(void)
+{
+    static char big[SD_WRITE_DIRECT + 1];
+    struct test_file other;
+    unsigned int writes;
+    char byte;
+
+    open_save( O_TRUNC );
+    assert( !save( "start", 5 ) );
+    wine_nx_sd_cache_flush();
+    assert( data_size == 5 && !last_trace[0] );
+    card_room = 100;
+    assert( !save( big, sizeof(big) ) && !save( "after", 5 ) );
+    wine_nx_sd_cache_flush();
+    assert( !strcmp( last_trace, "[FS] held writes to sdmc:/saves/slot1.sav failed after it was opened: the card is full" ) );
+    assert( data_size == 5 && !sd_write_queued );
+    /* Told once. The next is the card's own answer, as nothing is held now. */
+    writes = card_writes;
+    assert( save( "more", 4 ) && card_writes == writes );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == (off_t)sizeof(big) + 10 );
+    assert( save( "more", 4 ) && card_writes == writes + 1 && data_size == 5 );
+    assert( sd_cache_seek( &test_reent, &writer, 5, SEEK_SET ) == 5 );
+    assert( !save( "more", 4 ) && card_writes == writes + 2 && data_size == 9 );
+    assert( save( big, sizeof(big) ) && card_writes == writes + 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+
+    /* By fsync, */
+    reset();
+    open_save( O_TRUNC );
+    card_room = 2;
+    assert( !save( "abc", 3 ) );
+    wine_nx_sd_cache_flush();
+    test_reent._errno = 0;
+    assert( sd_cache_fsync( &test_reent, &writer ) == -1 && test_reent._errno == ENOSPC );
+    assert( !sd_cache_fsync( &test_reent, &writer ) );
+    /* a close, which leaves nothing parked then: what was written since goes, */
+    reset();
+    open_save( O_TRUNC );
+    card_room = 2;
+    assert( !save( "abc", 3 ) );
+    wine_nx_sd_cache_flush();
+    sd_room_left = SD_ROOM_UNKNOWN;
+    sd_write_find( sd_write_buffers, &writer )->error = 0;
+    assert( !save( "abc", 3 ) );
+    sd_write_find( sd_write_buffers, &writer )->error = ENOSPC;
+    card_room = 200;
+    assert( sd_write_dirty( sd_write_find( sd_write_buffers, &writer ) ) );
+    assert( sd_cache_close( &test_reent, &writer ) == -1 && test_reent._errno == ENOSPC );
+    assert( !sd_parked_count && !sd_write_buffers && !sd_cache_files && card_closes == 1 && data_size == 6 );
+    /* and not by the call of another that sent them out. */
+    reset();
+    open_save( O_TRUNC );
+    card_room = 2;
+    assert( !save( "abc", 3 ) );
+    test_reent._errno = 0;
+    assert( !sd_cache_open( &test_reent, &other, full_save, O_RDONLY, 0 ) && !test_reent._errno );
+    assert( !sd_cache_read_file( &test_reent, &other, &byte, 1 ) );
+    assert( !sd_cache_close( &test_reent, &other ) );
+    /* It would fit, and is refused for the ones before. */
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_SET ) && save( "d", 1 ) && !save( "d", 1 ) );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+
+    /* A file closed by then: the log is all there is. */
+    reset();
+    open_save( O_TRUNC );
+    card_room = 2;
+    assert( !save( "abc", 3 ) && !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    wine_nx_sd_cache_flush();
+    assert( !strcmp( trace_before, "[FS] held writes to sdmc:/saves/slot1.sav failed after it was closed: the card is full" ) );
+    assert( !strcmp( last_trace, "[FS] the card is nearly full, 0 MB left: writes are not held back" ) );
+    /* Any other error is what it is. */
+    reset();
+    open_save( O_TRUNC );
+    assert( !save( "abc", 3 ) );
+    fail_truncate = 1;
+    wine_nx_sd_cache_flush();
+    fail_truncate = 0;
+    assert( !strcmp( last_trace, "[FS] truncating sdmc:/saves/slot1.sav failed after it was opened" ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "d", 1 ) == -1 && test_reent._errno == EIO );
+    assert( !save( "d", 1 ) );
 }
 
 static void test_tiny_reads(void)
@@ -739,6 +1094,10 @@ static void test_fex_code_cache(void)
                 assert( sd_cache_seek( &test_reent, &writer, stored_at[at_end], SEEK_SET ) == stored_at[at_end] );
                 assert( sd_cache_read_file( &test_reent, &writer, buf, sizeof(blob) ) == (ssize_t)sizeof(blob) );
                 assert( buf[0] == stored_byte[at_end] && buf[sizeof(blob) - 1] == stored_byte[at_end] );
+                /* And without the position, which stays where it is. */
+                assert( wine_nx_sd_read_open_file( 5, buf, 100, stored_at[at_end] + 7 ) == 100 );
+                assert( buf[0] == stored_byte[at_end] && buf[99] == stored_byte[at_end] );
+                assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == stored_at[at_end] + (off_t)sizeof(blob) );
                 assert( card_writes == writes );
             }
             stored_at[stored] = (off_t)end;
@@ -1236,8 +1595,8 @@ static void test_deferred_truncation(void)
     assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_END ) && !data_size && !sd_trunc_count );
     assert( !sd_cache_close( &test_reent, &writer ) );
 
-    /* Another open of the path, a rename, fsync, the program's own ftruncate,
-     * or the flusher at the latest. */
+    /* Another open of the path, a rename, fsync, or the flusher at the latest,
+     * and the program's own ftruncate goes along with it (test_deferred_length). */
     data_size = 50;
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
     assert( !sd_cache_open( &test_reent, &reader, cfg, O_RDONLY, 0 ) && !data_size && !sd_trunc_count );
@@ -1255,7 +1614,8 @@ static void test_deferred_truncation(void)
     data_size = 50;
     truncates = card_truncates;
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
-    assert( !sd_cache_ftruncate( &test_reent, &writer, 20 ) && data_size == 20 && card_truncates == truncates + 2 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 20 ) && data_size == 50 && card_truncates == truncates );
+    assert( !sd_cache_flush_fd( &test_reent, &writer ) && data_size == 20 && card_truncates == truncates + 2 );
     assert( !sd_trunc_count && !sd_cache_close( &test_reent, &writer ) );
     data_size = 50;
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
@@ -1290,7 +1650,8 @@ static void test_deferred_truncation(void)
     wine_nx_sd_cache_flush();
     assert( !strcmp( last_trace, "[FS] truncating sdmc:/Roms/Windows/Doom 3/base/DoomConfig.cfg failed after it was opened" ) );
     assert( !sd_cache_close( &test_reent, &writer ) );
-    /* Queued, the flusher's truncation fails, and the bytes stay off the card. */
+    /* Queued, the flusher's truncation fails, and the bytes stay off the card:
+     * the close says so. */
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
     assert( sd_cache_write_file( &test_reent, &writer, (const char *)big, sizeof(big) ) == (ssize_t)sizeof(big) );
     fail_truncate = 1;
@@ -1299,7 +1660,7 @@ static void test_deferred_truncation(void)
     fail_truncate = 0;
     assert( !strcmp( last_trace, "[FS] truncating sdmc:/Roms/Windows/Doom 3/base/DoomConfig.cfg failed after it was opened" ) );
     assert( card_writes == writes && data_size == 50 && !sd_trunc_count && !sd_write_queued );
-    assert( !sd_cache_close( &test_reent, &writer ) );
+    assert( sd_cache_close( &test_reent, &writer ) == -1 );
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_TRUNC, 0 ) );
     fail_truncate = 1;
     assert( sd_cache_close( &test_reent, &writer ) == -1 && data_size == 50 );
@@ -1337,6 +1698,263 @@ static void test_deferred_truncation(void)
     assert( !sd_cache_open( &test_reent, &writer, cfg, O_WRONLY | O_APPEND | O_TRUNC, 0 ) );
     assert( writer.flags == (O_WRONLY | O_APPEND | O_TRUNC) && !sd_cache_close( &test_reent, &writer ) );
     assert( wine_nx_sd_truncs_later == later && !sd_trunc_count );
+}
+
+/* A program empties a file, gives it its length and writes it: the length
+ * waits with the truncation (sd_trunc_length_locked). DiRT does it every few
+ * seconds of a race, and SetEndOfFile was 10 to 25 ms of its thread. */
+static const char sized_save[] = "sdmc:/My Games/DiRT/savegame.bin";
+static volatile int sized_copied;
+static pthread_t sized_reader;
+static char sized_copy[8];
+
+static off_t sized( struct test_file *file )
+{
+    struct stat st, by_path;
+
+    assert( !sd_cache_stat( &test_reent, sized_save, &by_path ) );
+    if (!file) return by_path.st_size;
+    assert( !sd_cache_fstat( &test_reent, file, &st ) && st.st_size == by_path.st_size );
+    return st.st_size;
+}
+
+static void sized_open( int flags, size_t card )
+{
+    data_size = card;
+    assert( !sd_cache_open( &test_reent, &writer, sized_save, flags, 0 ) );
+}
+
+/* The flusher sends a truncation nothing was written after: without the lock,
+ * so none of this waits for it. */
+static void write_while_truncated(void)
+{
+    struct sd_write_buffer *wb = sd_write_find( sd_write_buffers, &writer );
+
+    during_truncate = NULL;
+    assert( !pthread_mutex_trylock( &sd_cache_mutex ) );
+    pthread_mutex_unlock( &sd_cache_mutex );
+    assert( wb && wb->busy && wb->trunc_flight && !wb->flight && data_size == 50 );
+    assert( sized( &writer ) == 30 );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 7 );
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( sd_cache_seek( &test_reent, &writer, 2, SEEK_CUR ) == 12 && sized( &writer ) == 30 );
+}
+
+static void close_while_truncated(void)
+{
+    during_truncate = NULL;
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 && sd_parked->busy && !card_closes );
+}
+
+static void *copy_sized( void *arg )
+{
+    (void)arg;
+    assert( wine_nx_sd_copy_open_file( 5, sized_copy, 8 ) );
+    sized_copied = 1;
+    return NULL;
+}
+
+/* A copy asked for while the flusher sends: with what it sends, and what was
+ * written since, which must not go before it. */
+static void copy_while_sent(void)
+{
+    during_write = NULL;
+    assert( !sd_cache_seek( &test_reent, &writer, 0, SEEK_SET ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "NEW", 3 ) == 3 );
+    sized_copied = 0;
+    assert( !pthread_create( &sized_reader, NULL, copy_sized, NULL ) );
+    usleep( 50000 );
+    assert( !sized_copied && !memcmp( data, "abcde", 5 ) );
+}
+
+static void test_deferred_length(void)
+{
+    static char big[SD_WRITE_DIRECT], back[SD_WRITE_DIRECT + 200];
+    unsigned int truncates, writes, asks;
+    long long room;
+    size_t i;
+
+    /* Emptied, 20 bytes long, written, closed: the card is not asked at all. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sized( &writer ) );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 20 ) && wine_nx_sd_lengths_later == 1 );
+    assert( sized( &writer ) == 20 && sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 0 );
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 && sized( &writer ) == 20 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 && sized( NULL ) == 20 );
+    assert( !card_truncates && !card_writes && !card_closes && data_size == 50 );
+    memset( data, '-', 50 );
+    wine_nx_sd_cache_flush();
+    assert( card_truncates == 2 && card_writes == 1 && card_closes == 1 && data_size == 20 );
+    assert( !memcmp( data, "abc-", 4 ) && !sd_trunc_count && !sd_parked_count && sized( NULL ) == 20 );
+
+    /* The last length counts, also one without anything to add, and so does
+     * the end of what is written past it. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 40 ) && !sd_cache_ftruncate( &test_reent, &writer, 10 ) );
+    assert( sized( &writer ) == 10 && sd_cache_write_file( &test_reent, &writer, "0123456789AB", 12 ) == 12 );
+    assert( sized( &writer ) == 12 && !sd_cache_ftruncate( &test_reent, &writer, 12 ) && sized( &writer ) == 12 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 15 ) && sized( &writer ) == 15 && data_size == 50 );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 12 );
+    truncates = card_truncates;
+    wine_nx_sd_cache_flush();
+    assert( card_truncates == truncates + 2 && data_size == 15 && !memcmp( data, "0123456789AB", 12 ) && !sd_trunc_count );
+    /* From then on the card is asked each time. */
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 30 ) && data_size == 30 && card_truncates == truncates + 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 40 ) && !sd_cache_ftruncate( &test_reent, &writer, 0 ) );
+    truncates = card_truncates;
+    assert( !sized( &writer ) && !sd_cache_close( &test_reent, &writer ) && !data_size && card_truncates == truncates + 1 );
+
+    /* One from before what is held throws that away, the queue too, and the
+     * program stays where it was; one inside it is the card's. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    memset( big, 'b', sizeof(big) );
+    writes = card_writes;
+    assert( sd_cache_seek( &test_reent, &writer, 100, SEEK_SET ) == 100 );
+    assert( sd_cache_write_file( &test_reent, &writer, big, sizeof(big) ) == (ssize_t)sizeof(big) );
+    assert( sd_cache_write_file( &test_reent, &writer, "x", 1 ) == 1 && sd_write_queued );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 100 ) && !sd_write_queued && sized( &writer ) == 100 );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == (off_t)sizeof(big) + 101 && data_size == 50 );
+    assert( sd_cache_write_file( &test_reent, &writer, "tail", 4 ) == 4 && sized( &writer ) == (off_t)sizeof(big) + 105 );
+    truncates = card_truncates;
+    assert( !sd_cache_ftruncate( &test_reent, &writer, (off_t)sizeof(big) + 103 ) );
+    assert( card_truncates == truncates + 3 && card_writes == writes + 1 && data_size == sizeof(big) + 103 );
+    assert( !memcmp( data + sizeof(big) + 101, "ta", 2 ) && !sd_trunc_count && sized( &writer ) == (off_t)data_size );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+
+    /* What shows the file sends it first: a read, a seek from the end, a sync,
+     * another open, a copy, reading beside the program. */
+    for (i = 0; i < 6; i++)
+    {
+        off_t end = -1;
+
+        memset( data, '-', 60 );
+        sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+        assert( !sd_cache_ftruncate( &test_reent, &writer, 60 ) && data_size == 50 && sd_trunc_count == 1 );
+        if (i == 0) assert( sd_cache_read_file( &test_reent, &writer, back, sizeof(back) ) == 60 );
+        if (i == 1) end = sd_cache_seek( &test_reent, &writer, 0, SEEK_END );
+        if (i == 2) assert( !sd_cache_fsync( &test_reent, &writer ) );
+        if (i == 3) assert( !sd_cache_open( &test_reent, &reader, sized_save, O_RDONLY, 0 ) );
+        if (i == 4) assert( wine_nx_sd_copy_open_file( 5, back, 60 ) );
+        if (i == 5) assert( wine_nx_sd_read_open_file( 5, back, sizeof(back), 0 ) == 60 );
+        assert( data_size == 60 && !sd_trunc_count && (i != 1 || end == 60) && sized( &writer ) == 60 );
+        if (i == 3) assert( sized( &reader ) == 60 && !sd_cache_close( &test_reent, &reader ) );
+        assert( !sd_cache_close( &test_reent, &writer ) );
+        sd_kept_close( &test_reent, NULL );
+    }
+
+    /* A close taken back: an open that truncates throws the length away with
+     * the bytes, one that does not has both. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 60 ) && sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    wine_nx_sd_parked_taken = 0;
+    sized_open( O_RDWR | O_CREAT, 50 );
+    assert( wine_nx_sd_parked_taken == 1 && sd_trunc_count == 1 && sized( &writer ) == 60 );
+    assert( sd_cache_write_file( &test_reent, &writer, "Z", 1 ) == 1 && !sd_cache_close( &test_reent, &writer ) );
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( wine_nx_sd_parked_taken == 2 && sd_trunc_count == 1 && !sized( &writer ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "new", 3 ) == 3 && sized( &writer ) == 3 );
+    wine_nx_sd_cache_flush();
+    assert( data_size == 3 && !memcmp( data, "new", 3 ) && !sd_cache_close( &test_reent, &writer ) );
+    /* Taken back beside another open of the path, it goes as the file opens. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 60 ) && sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/other.bin", O_RDONLY, 0 ) );
+    free( sd_cache_find( sd_cache_files, &reader )->path );
+    sd_cache_find( sd_cache_files, &reader )->path = strdup( sized_save );
+    assert( !sd_cache_open( &test_reent, &writer, sized_save, O_RDWR | O_CREAT, 0 ) );
+    assert( wine_nx_sd_parked_taken == 3 && !sd_trunc_count && data_size == 60 && !memcmp( data, "abc", 3 ) );
+    assert( !sd_cache_close( &test_reent, &reader ) && !sd_cache_close( &test_reent, &writer ) );
+    sd_kept_close( &test_reent, NULL );
+
+    /* The card is asked when it may have no room for the length, or it is one
+     * no file can have, and says so at once. */
+    sd_room_left = SD_ROOM_MARGIN + 1000;
+    card_room = 0;
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    truncates = card_truncates;
+    test_reent._errno = 0;
+    assert( sd_cache_ftruncate( &test_reent, &writer, 1001 ) == -1 && test_reent._errno == ENOSPC );
+    assert( card_truncates == truncates + 2 && !data_size && !sd_trunc_count && !sd_cache_close( &test_reent, &writer ) );
+    card_room = 1ull << 38;
+    sd_room_left = SD_ROOM_UNKNOWN;
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( sd_cache_ftruncate( &test_reent, &writer, -1 ) == -1 && !sd_trunc_count );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    /* A length that waits takes the room it will need. */
+    room = sd_room_left = SD_ROOM_MARGIN + 1000;
+    asks = card_asks;
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 600 ) && sd_trunc_count == 1 && sd_room_left == room - 600 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 500 ) && !sd_trunc_count && data_size == 500 && card_asks == asks );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    sd_room_left = SD_ROOM_UNKNOWN;
+
+    /* Refused after all: what follows is not sent either. The program hears it
+     * from its next write, and the log when it closed the file. */
+    card_room = 100;
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 200 ) && sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    writes = card_writes;
+    last_trace[0] = 0;
+    wine_nx_sd_cache_flush();
+    assert( strstr( last_trace, "[FS] truncating " ) && strstr( last_trace, "after it was opened: the card is full" ) );
+    assert( card_writes == writes && !data_size && !sd_trunc_count );
+    test_reent._errno = 0;
+    assert( sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == -1 && test_reent._errno == ENOSPC );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 200 ) );
+    test_reent._errno = 0;
+    assert( sd_cache_close( &test_reent, &writer ) == -1 && test_reent._errno == ENOSPC );
+    wine_nx_sd_cache_flush();
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 200 ) && sd_cache_write_file( &test_reent, &writer, "abc", 3 ) == 3 );
+    assert( !sd_cache_close( &test_reent, &writer ) && sd_parked_count == 1 );
+    last_trace[0] = 0;
+    wine_nx_sd_cache_flush();
+    assert( strstr( last_trace, "after it was closed: the card is full" ) && !sd_parked_count && !sd_trunc_count );
+    card_room = 1ull << 38;
+    sd_room_left = SD_ROOM_UNKNOWN;
+
+    /* The flusher sends a truncation without the lock, also when nothing was
+     * written yet. The program goes on meanwhile. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 30 ) && sd_cache_seek( &test_reent, &writer, 7, SEEK_SET ) == 7 );
+    during_truncate = write_while_truncated;
+    memset( data, '-', 50 );
+    wine_nx_sd_cache_flush();
+    assert( !during_truncate && data_size == 30 && !sd_trunc_count && sized( &writer ) == 30 );
+    assert( sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 12 );
+    assert( sd_cache_write_file( &test_reent, &writer, "Z", 1 ) == 1 && !sd_cache_close( &test_reent, &writer ) );
+    wine_nx_sd_cache_flush();
+    assert( data_size == 30 && !memcmp( data + 6, "-abc--Z-", 8 ) );
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( !sd_cache_ftruncate( &test_reent, &writer, 30 ) );
+    during_truncate = close_while_truncated;
+    card_closes = 0;
+    wine_nx_sd_cache_flush();
+    assert( !during_truncate && data_size == 30 && card_closes == 1 && !sd_trunc_count && !sd_parked_count );
+    /* Nothing was held, and the program's place in the file is still its own. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    assert( sd_cache_seek( &test_reent, &writer, 9, SEEK_SET ) == 9 );
+    wine_nx_sd_cache_flush();
+    assert( !data_size && !sd_trunc_count && sd_cache_seek( &test_reent, &writer, 0, SEEK_CUR ) == 9 );
+    assert( !sd_cache_close( &test_reent, &writer ) );
+
+    /* A copy made while the flusher sends has all of it, in order. */
+    sized_open( O_RDWR | O_CREAT | O_TRUNC, 50 );
+    memset( data, '-', 50 );
+    assert( sd_cache_write_file( &test_reent, &writer, "abcdefgh", 8 ) == 8 );
+    memcpy( data, "abcde", 5 );
+    during_write = copy_while_sent;
+    wine_nx_sd_cache_flush();
+    assert( !pthread_join( sized_reader, NULL ) && sized_copied && !memcmp( sized_copy, "NEWdefgh", 8 ) );
+    wine_nx_sd_cache_flush();
+    assert( data_size == 8 && !memcmp( data, "NEWdefgh", 8 ) && !sd_cache_close( &test_reent, &writer ) );
 }
 
 /* A save written behind the game: the program's thread sends nothing to the
@@ -1462,12 +2080,15 @@ int main( int argc, char **argv )
         { "open-writer", test_open_writer }, { "open-failure", test_open_failure },
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
         { "held-write", test_held_write }, { "shared-write", test_shared_write },
-        { "append", test_append }, { "copy-open-file", test_copy_open_file }, { "tiny-reads", test_tiny_reads },
+        { "append", test_append }, { "copy-open-file", test_copy_open_file },
+        { "read-open-file", test_read_open_file }, { "card-room", test_card_room },
+        { "card-filled", test_card_filled }, { "tiny-reads", test_tiny_reads },
         { "report-files", test_report_files }, { "reopen", test_reopen },
         { "fex-code-cache", test_fex_code_cache }, { "kept-handles", test_kept_handles },
         { "fstat-known", test_fstat_known }, { "parked-closes", test_parked_closes },
         { "stat-refill", test_stat_refill }, { "stat-parked", test_stat_parked },
-        { "deferred-truncation", test_deferred_truncation }, { "written-behind", test_written_behind },
+        { "deferred-truncation", test_deferred_truncation }, { "deferred-length", test_deferred_length },
+        { "written-behind", test_written_behind },
     };
     unsigned int i;
 

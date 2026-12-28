@@ -298,7 +298,16 @@ int main(void)
     entries[client].object->file_fd = -1;
     pfd = (struct pollfd){entries[server].object->file_fd, POLLIN, 0};
     assert(horizon_poll_one(&pfd, 0) && (pfd.revents & POLLHUP));
+    /* A closed end leaves what it wrote; past that there is only its end. */
+    ioctl.code = 0x11400c;
+    ioctl.async.handle = server;
+    ioctl.header.reply_size = 32;
+    assert(!horizon_server_handle_pipe_ioctl(&owner, &ioctl));
+    assert(!u32(last_reply) && u32(pipe_output) == 4 && u32(pipe_output + 4) == 3);
+    assert(!memcmp(pipe_output + 16, "end", 3));
     assert(horizon_byte_pipe_read(a, result, sizeof(result)) == 3 && !memcmp(result, "end", 3));
+    assert(!horizon_server_handle_pipe_ioctl(&owner, &ioctl));
+    assert(u32(last_reply) == HORIZON_STATUS_PIPE_BROKEN);
     assert(horizon_byte_pipe_read(a, result, 1) == -1 && errno == EPIPE);
     assert(horizon_byte_pipe_write(a, data, 1) == -1 && errno == EPIPE);
 

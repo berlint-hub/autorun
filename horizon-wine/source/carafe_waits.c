@@ -7,6 +7,9 @@
 #include "carafe_waits.h"
 
 #define WAIT_SLOTS 256
+/* A slot whose thread has ended: the next new one may have it, and whoever
+ * looks for another thread's slot goes on past it. Never a thread's handle. */
+#define WAIT_SLOT_LEFT 0xffffffffu
 #define WAIT_LINE 900
 #define WAIT_SHOWN 6
 
@@ -25,23 +28,34 @@ void wine_nx_runtime_trace(const char* msg) __attribute__((weak));
 static volatile bool g_enabled;
 static WaitSlot g_slots[WAIT_SLOTS];
 
+/* The calling thread's slot, one it takes now the first time: nobody else looks
+ * for its handle, so it cannot come to have two. */
 static WaitSlot* slotOf(Handle handle) {
     unsigned int start = (unsigned int)(handle * 2654435761u) % WAIT_SLOTS;
-    for (unsigned int i = 0; i < WAIT_SLOTS; i++) {
-        WaitSlot* slot = &g_slots[(start + i) % WAIT_SLOTS];
-        Handle seen = __atomic_load_n(&slot->handle, __ATOMIC_ACQUIRE);
-        if (seen == handle) {
-            return slot;
-        }
-        if (seen == 0) {
-            Handle expected = 0;
-            if (__atomic_compare_exchange_n(&slot->handle, &expected, handle, false, __ATOMIC_ACQ_REL,
-                    __ATOMIC_ACQUIRE) || expected == handle) {
+    for (;;) {
+        WaitSlot* spare = NULL;
+        Handle was = 0;
+        for (unsigned int i = 0; i < WAIT_SLOTS; i++) {
+            WaitSlot* slot = &g_slots[(start + i) % WAIT_SLOTS];
+            Handle seen = __atomic_load_n(&slot->handle, __ATOMIC_ACQUIRE);
+            if (seen == handle) {
                 return slot;
             }
+            if (spare == NULL && (seen == 0 || seen == WAIT_SLOT_LEFT)) {
+                spare = slot;
+                was = seen;
+            }
+            if (seen == 0) {
+                break;
+            }
+        }
+        if (spare == NULL) {
+            return NULL;
+        }
+        if (__atomic_compare_exchange_n(&spare->handle, &was, handle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return spare;
         }
     }
-    return NULL;
 }
 
 void carafeWaitsEnable(void) {
@@ -92,7 +106,16 @@ static unsigned int collect(WaitRow* rows) {
     unsigned int count = 0;
     for (unsigned int i = 0; i < WAIT_SLOTS; i++) {
         Handle handle = __atomic_load_n(&g_slots[i].handle, __ATOMIC_ACQUIRE);
-        if (handle == 0) {
+        s32 priority;
+        if (handle == 0 || handle == WAIT_SLOT_LEFT) {
+            continue;
+        }
+        /* Every new thread has a handle of its own, so without this the slots
+         * would be all taken once so many threads had come and gone, and every
+         * wait of a later one would look through them all for nothing. */
+        if (R_FAILED(svcGetThreadPriority(&priority, handle))) {
+            seen[i].handle = 0;
+            __atomic_store_n(&g_slots[i].handle, WAIT_SLOT_LEFT, __ATOMIC_RELEASE);
             continue;
         }
         WaitRow* row = &rows[count++];

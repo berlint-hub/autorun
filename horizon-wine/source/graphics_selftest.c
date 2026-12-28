@@ -83,7 +83,7 @@ static void environment( void )
     {
         const char *value = getenv( names[i] );
 
-        if (value) len += snprintf( line + len, sizeof(line) - len, " %s=%s", names[i], value );
+        if (value && len < (int)sizeof(line)) len += snprintf( line + len, sizeof(line) - len, " %s=%s", names[i], value );
     }
     step( "%s", len > 12 ? line : "environment: no Mesa variables set" );
 }

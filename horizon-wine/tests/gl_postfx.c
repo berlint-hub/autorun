@@ -643,6 +643,36 @@ static void test_state( struct gl_postfx *fx )
     f.Disable( GLPFX_CULL_FACE );
 }
 
+/* Fixed function's alpha test, left on by the game: none of what is drawn
+ * goes through it, and it is as the game left it afterwards. */
+static void test_alpha_test( struct gl_postfx *fx )
+{
+    void (*glAlphaFunc_)( unsigned int, float ) = get( "glAlphaFunc" );
+    static unsigned char without[H][W][4];
+    float ramp[256 * 4];
+    char error[512];
+
+    assert( gl_postfx_has_alpha_test( f.GetString( GLPFX_VERSION ) ) );
+    for (int i = 0; i < 256 * 4; i++) ramp[i] = sqrtf( i / 4 / 255.0f );
+    for (int pass = 0; pass < 3; pass++)
+        for (int on = 0; on < 2; on++)
+        {
+            draw_edge();
+            glAlphaFunc_( 0x0200 /* GL_NEVER */, 0 );
+            if (on) f.Enable( GLPFX_ALPHA_TEST );
+            if (pass == 2) assert( gl_postfx_gamma( &f, fx, W, H, ramp, error, sizeof(error) ) );
+            else assert( gl_postfx_apply( &f, fx, W, H, pass ? GL_POSTFX_AA_CMAA2 : GL_POSTFX_AA_FXAA,
+                                          gl_postfx_rcas_strength( 0.4f ), error, sizeof(error) ) );
+            assert( f.IsEnabled( GLPFX_ALPHA_TEST ) == on );
+            f.Disable( GLPFX_ALPHA_TEST );
+            no_error();
+            read_back();
+            if (!on) memcpy( without, pixels, sizeof(without) );
+            else assert( !memcmp( without, pixels, sizeof(without) ) );
+        }
+    glAlphaFunc_( 0x0207 /* GL_ALWAYS */, 0 );
+}
+
 /* The storage buffers, image units and indirect buffer a game has bound come
  * back from CMAA2 as they were, ranges and levels included. */
 static void test_compute_state( struct gl_postfx *fx )
@@ -822,6 +852,7 @@ int main( void )
     test_gamma( &fx );
     test_place( &fx, "in the program's context", context, context );
     test_state( &fx );
+    test_alpha_test( &fx );
     test_compute_state( &fx );
     test_names_and_sizes( &fx );
     test_inside_begin( &fx );
@@ -832,9 +863,10 @@ int main( void )
     assert( core != EGL_NO_CONTEXT );
     test_place( &core_fx, "in win32u's own", context, core );
     assert( eglMakeCurrent( display, surface, surface, core ) );
+    assert( !gl_postfx_has_alpha_test( f.GetString( GLPFX_VERSION ) ) );
     test_gamma( &core_fx );
     glFinish_();
-    printf( "gl_postfx: FXAA, CMAA2, EASU over every place, RCAS, a gamma ramp, the program's state and errors, names it deleted, "
-            "a new size and a frame inside glBegin passed\n" );
+    printf( "gl_postfx: FXAA, CMAA2, EASU over every place, RCAS, a gamma ramp, the program's state, alpha test and errors, names it "
+            "deleted, a new size and a frame inside glBegin passed\n" );
     return 0;
 }

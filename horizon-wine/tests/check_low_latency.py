@@ -189,7 +189,8 @@ assert '[INIT] low latency %s (low-latency)' in runtime
 assert 'ADD_ROW( ROW_LOW_LATENCY, SECTION_GRAPHICS, "Low latency",' in launcher
 assert 'p->settings.low_latency = action == UI_ACTION_RESET ? 1 : !p->settings.low_latency;' in launcher
 assert '"low-latency", "program", "low-latency", "now"' in menu
-live = body(settings, 'static void applyLive(')
+live = body(settings, 'static bool followLive(')
+assert 'followLive(' in body(settings, 'static void applyLive(')
 assert 'strcasecmp(setting->key, "low-latency") == 0' in live
 assert '__atomic_store_n(&wine_nx_low_latency, on, __ATOMIC_RELAXED);' in live
 assert 'strcasecmp(key, "low-latency") == 0)' in settings  # "1" is the row that writes nothing

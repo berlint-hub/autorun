@@ -114,6 +114,12 @@ int main(void)
         assert(!horizon_sock_ioctl_poll(0, data, 16 + stride, out, 16 + stride, &size));
         memcpy(&count, out + 8, 4);
         assert(!count && size == 16);
+        /* A socket closed by another thread: told at once, however long the
+         * others were to be waited for. */
+        request(data, stride, 2);
+        memcpy(data, &(long long){0x7fffffffffffffffLL}, 8);
+        memcpy(data + 16 + stride, &(unsigned int){0x81000003}, 4);
+        assert(horizon_sock_ioctl_poll(0, data, bytes, out, bytes, &size) == HORIZON_STATUS_INVALID_HANDLE && !size);
         request(data, stride, 2);
         assert(!horizon_sock_ioctl_poll(0, data, bytes, data, bytes, &size));
         horizon_sock_poll_entry_read(&handle, &flags, &status, data + 16, stride);
