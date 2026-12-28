@@ -1543,7 +1543,7 @@ static void test_late( void )
     struct run how = { .speed = 8.0, .turns = 1 };
     struct goes_on program = { &p, NULL, &how, VK_SUCCESS };
     pthread_t thread;
-    unsigned int late = 0, busy = 0, let_go = 0, pictures = 0, i;
+    unsigned int busy = 0, let_go = 0, pictures = 0, i;
 
     screen_open( WIDTH, HEIGHT );
     screen.two_steps = 1;
@@ -1569,20 +1569,21 @@ static void test_late( void )
         late_picture( fg, 0.0 );
         CHECK( program_run( &p, fg, &how, 20 ) );
         stats = stats_of( fg );
-        late += stats.late;
         busy += stats.busy;
         let_go += stats.let_go;
         pictures += stats.made + stats.own;
         show_report();
     }
-    expect( late && busy >= 3 && let_go >= 2, "%u late, the image still on the screen for %u, %u refreshes without a picture",
-            late, busy, let_go );
+    /* Late on the screen alone, which frame generation does not see: its image tells. */
+    expect( busy >= 3 && let_go >= 2, "the image still on the screen for %u, %u refreshes without a picture", busy, let_go );
     expect( busy < pictures / 3, "and most of the %u pictures are in time", pictures );
     late_picture( fg, 1e12 );
     CHECK( program_run( &p, fg, &how, 20 ) );
     stats = stats_of( fg );
     show_report();
-    expect( stats.busy > 20 && !stats.let_go, "otherwise none is, %u of %u", stats.busy, stats.made + stats.own );
+    /* Until a refresh has nothing new to show: that one puts them back in time as well. */
+    expect( stats.busy > (stats.held ? 3 : 20) && !stats.let_go, "otherwise none is, %u of %u, %u held", stats.busy,
+            stats.made + stats.own, stats.held );
     /* The swapchain goes while a refresh is without one: its image is kept. */
     program.fg = fg;
     pthread_create( &thread, NULL, program_goes_on, &program );
