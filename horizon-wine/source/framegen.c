@@ -59,6 +59,7 @@
 #include "framegen_world.h"
 #include "framegen_depth.h"
 #include "framegen_text.h"
+#include "scanlines.h"
 #include "framegen_spv.h"
 #include "../../dlls/win32u/winnx_fps.h"
 #include "../../dlls/win32u/winnx_egl_presenter.h"
@@ -339,6 +340,7 @@ struct wine_nx_framegen
     uint64_t job_count;
     uint32_t image;                 /* the screen's image a refresh left without a picture has kept, */
     int has_image;                  /* for the next one, with its job's semaphore and fence */
+    int lined;                      /* the scanlines' setting the log knows of */
     double checked_at;
     double second;                  /* the frames shown since then, made ones among them */
     unsigned int second_shown, second_made;
@@ -859,7 +861,8 @@ static VkResult make_scaler( struct wine_nx_framegen *fg )
     VkComputePipelineCreateInfo pipeline = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     VkShaderModuleCreateInfo code = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, info->scale_push_size };
+    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                 info->scale_lines ? info->scale_lines + sizeof(struct scanlines) : info->scale_push_size };
     VkDescriptorSetLayoutBinding bindings[4];
     VkShaderModule module;
     unsigned int i;
@@ -2104,7 +2107,28 @@ static int choose( struct wine_nx_framegen *fg, double vsync, struct choice *cho
     return 1;
 }
 
-static void scale_picture( struct wine_nx_framegen *fg, struct job *job, VkImageView picture, VkImageView screen )
+extern int wine_nx_scanlines __attribute__((weak));         /* win32u's (vulkan.c) */
+
+/* The scanlines a picture gets as it is written into the screen's image, all 0
+ * for none. */
+static struct scanlines screen_lines( struct wine_nx_framegen *fg )
+{
+    const int setting = &wine_nx_scanlines ? __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) : 0;
+    struct scanlines lines = { 0 };
+
+    if (!scanlines_for( setting, fg->info.screen.height, 0, &lines )) memset( &lines, 0, sizeof(lines) );
+    if (setting != fg->lined)
+    {
+        fg->lined = setting;
+        if (lines.period) trace( "[FRAMEGEN] scanlines in the pictures as they are written, %ux%u: a dark line every %d, %d %% "
+                                 "as bright", fg->info.screen.width, fg->info.screen.height, (int)lines.period,
+                                 (int)(lines.dark * 100.0f + 0.5f) );
+    }
+    return lines;
+}
+
+static void scale_picture( struct wine_nx_framegen *fg, struct job *job, VkImageView picture, VkImageView screen,
+                           const struct scanlines *lines )
 {
     const struct funcs *vk = &fg->device->vk;
     const uint32_t across = (fg->info.screen.width + 7) / 8, down = (fg->info.screen.height + 7) / 8;
@@ -2132,6 +2156,8 @@ static void scale_picture( struct wine_nx_framegen *fg, struct job *job, VkImage
     vk->CmdBindDescriptorSets( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale_layout, 0, 1, &job->scale, 0, NULL );
     vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, fg->info.scale_push_size,
                           fg->info.scale_push );
+    if (fg->info.scale_lines)
+        vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, fg->info.scale_lines, sizeof(*lines), lines );
     vk->CmdBindPipeline( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale[0] );
     vk->CmdDispatch( job->cmd, fg->info.scale_groups[0], fg->info.scale_groups[1], 1 );
     if (!fg->scale[1]) return;
@@ -2188,15 +2214,19 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
         { { across, down }, { width, height }, { fg->field[0], fg->field[1] },
           { 1.0f / (fg->size[1][0] * fg->scale_down), 1.0f / (fg->size[1][1] * fg->scale_down) },
           { open[0], open[1] }, { back[0], back[1] }, (float)choice->t };
+    /* The pass that writes the screen's image has the lines. */
+    const struct scanlines lines = screen_lines( fg ), none = { 0 };
     /* Here a place is a pixel's number, half a pixel before its middle. */
-    struct { float px[2], cell[2], cells[2], open[2], open_from[2]; int32_t frame[2]; float t, late; } mix =
+    struct { float px[2], cell[2], cells[2], open[2], open_from[2]; int32_t frame[2]; float t, late, unused[2]; struct scanlines lines; } mix =
         { { 1.0f / width, 1.0f / height }, { (float)across / width, (float)down / height }, { across, down },
           { open[0], open[1] }, { back[0] + 0.5f * open[0], back[1] + 0.5f * open[1] }, { width, height },
-          (float)choice->t, (float)choice->t - 0.5f };
+          (float)choice->t, (float)choice->t - 0.5f, { 0 }, none };
     struct { float size[2], share, most, made; } streak = { { across, down }, choice->smear, FG_SMEAR * width, choice->t > 0.0 };
     struct { float size[2], px[2]; } reach = { { across, down }, { 1.0f / width, 1.0f / height } };
-    struct { float px[2]; int32_t frame[2]; } blur = { { 1.0f / width, 1.0f / height }, { width, height } };
-    struct { float size[2]; } copy = { { width, height } }, check = { { width / 8, height / 8 } };
+    struct { float px[2]; int32_t frame[2]; struct scanlines lines; } blur =
+        { { 1.0f / width, 1.0f / height }, { width, height }, fg->same_size ? lines : none };
+    struct { float size[2], unused[2]; struct scanlines lines; } copy = { { width, height }, { 0 }, lines };
+    struct { float size[2]; } check = { { width / 8, height / 8 } };
     VkImageView plain = earlier->picture.view, light = earlier->linear;
     const int viewed = __atomic_load_n( &fg->viewed, __ATOMIC_RELAXED ), note = viewed && fg->note_across, label = fg->label_across || note;
     struct slot *of = choice->t > 0.0 ? later : earlier;
@@ -2210,6 +2240,7 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
 
     job->checked = choice->t > 0.0 && wine_nx_framegen_now() - fg->checked_at > FG_CHECK;
     direct = fg->same_size && choice->t > 0.0 && !job->checked && !(choice->smear > 0.0f);
+    if (direct) mix.lines = lines;
     if ((res = begin( fg, job->cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ))) return res;
     /* What the program's queue wrote is seen here (its fence has said that it
      * is there), and the picture made last has been read. */
@@ -2284,7 +2315,7 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
                               .width = width, .height = height, PUSH(copy) };
         run( fg, job->cmd, &job->sets[3], &pass );
     }
-    else if (!fg->same_size) scale_picture( fg, job, fg->info.scale_linear ? light : plain, fg->screen_view[image] );
+    else if (!fg->same_size) scale_picture( fg, job, fg->info.scale_linear ? light : plain, fg->screen_view[image], &lines );
     stamp( fg, job->cmd, query + 4 );
     if (viewed)
     {
@@ -2324,12 +2355,15 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     struct sums sums;
     uint32_t image;
     VkResult res = VK_SUCCESS;
-    int show, busy = 0, timed = 0;
+    int show = 1, kept, busy = 0, timed = 0;
     uint32_t waits = 2;
     unsigned int i;
 
+    /* While the screen has one more of its images under way, the one for this
+     * picture comes back at its refresh: what goes into it is chosen then, of
+     * newer frames than there are now. */
     if (!take( fg, &fg->lock )) return;
-    show = choose( fg, vsync, &choice );
+    if (!(kept = fg->ahead.stuck > 0)) show = choose( fg, vsync, &choice );
     pthread_mutex_unlock( &fg->lock );
     if (!show) return;
 
@@ -2347,7 +2381,20 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     {
         /* The screen still has it, and may have until this very refresh. */
         if (!take( fg, &fg->lock )) return;
-        if ((fg->has_image = framegen_ahead_let_go( &fg->ahead, vsync ))) fg->stats.let_go++;
+        if ((fg->has_image = framegen_ahead_let_go( &fg->ahead, vsync )))
+        {
+            fg->stats.let_go++;
+            if (fg->making) framegen_pace_slip( &fg->pace, fg->period );
+        }
+        pthread_mutex_unlock( &fg->lock );
+        if (fg->has_image) return;
+        if (kept) vk->WaitForFences( device, 1, &job->free, VK_TRUE, (uint64_t)(1.5 * fg->period * 1000000.0) );
+    }
+    if (kept && res >= VK_SUCCESS)
+    {
+        if (!take( fg, &fg->lock )) return;
+        /* Nothing new for it: the image is for the next one. */
+        fg->has_image = !choose( fg, vsync, &choice );
         pthread_mutex_unlock( &fg->lock );
         if (fg->has_image) return;
     }
@@ -2414,10 +2461,10 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     fg->shown = choice.number;
     fg->shown_t = choice.t;
     fg->shown_moment = choice.moment;
-    framegen_ahead_done( &fg->ahead, woke, ended, vsync, fg->period, busy );
+    framegen_ahead_done( &fg->ahead, busy ? back : woke, ended, vsync, fg->period, busy );
     if (choice.t > 0.0) fg->stats.made++;
     else fg->stats.own++;
-    fg->stats.late += ended > vsync;
+    fg->stats.late += !busy && ended > vsync;
     if (busy)
     {
         fg->stats.busy++;
@@ -2881,8 +2928,8 @@ int wine_nx_framegen_report( char *line, size_t size )
              spread_part( stats.begun, 0.05 ), spread_part( stats.begun, 0.5 ), spread_part( stats.begun, 0.95 ),
              spread_part( stats.steps, 0.05 ), spread_part( stats.steps, 0.5 ), spread_part( stats.steps, 0.95 ) );
     if (stats.busy)
-        add( line, size, &used, "; the screen still had the image for %u, until %.1f ms after the refresh, %u refreshes went "
-             "without a picture for that", stats.busy, stats.back / stats.busy, stats.let_go );
+        add( line, size, &used, "; %u were shown evenly a refresh later, as the screen had the image until %.1f ms after "
+             "theirs, and %u refreshes went without a picture for that", stats.busy, stats.back / stats.busy, stats.let_go );
     if (late)
         add( line, size, &used, "; late by quarters of a refresh %u+%u+%u+%u+%u, and it kept its images after %u+%u+%u+%u+%u",
              ahead.late[0], ahead.late[1], ahead.late[2], ahead.late[3], ahead.late[4],

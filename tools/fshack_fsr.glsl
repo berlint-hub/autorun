@@ -13,4 +13,7 @@ layout(push_constant) uniform pushConstants {
     /* -2.25 and 0.25. The console's GPU takes a number from here in the
      * instruction that needs it; one in the code is an instruction more. */
     float ring, quarter;
+#ifdef SCANLINES
+    layout(offset = 96) vec4 lines;
+#endif
 } c;

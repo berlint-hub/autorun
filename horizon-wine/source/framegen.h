@@ -88,6 +88,7 @@ struct wine_nx_framegen_info
     size_t scale_size[2];       /* in bytes; the second 0 for one shader */
     uint32_t scale_push[32];    /* their push constants, */
     uint32_t scale_push_size;   /* so many bytes */
+    uint32_t scale_lines;       /* where in them the last shader has the scanlines (scanlines.h), 0 when it has not */
     uint32_t scale_groups[2];   /* the first is run for so many groups; a second for the screen's, of 8x8 pixels */
     int scale_linear;           /* the picture is read as sRGB, as light */
     int scale_nearest;          /* and its nearest pixel, */

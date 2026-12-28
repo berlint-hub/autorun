@@ -61,15 +61,19 @@
  *   is begun earlier shows older frames.
  * - One that is done too late is shown a refresh later, and so are all that
  *   follow: the screen has one more of its images under way then, and gives
- *   each back only at the very refresh the next picture is for, which cannot
- *   be done in time any more. That goes on for as long as every refresh has a
- *   picture: for minutes. So one goes without (framegen_ahead_let_go), and the
- *   next is on time again. Where the next late one is never far, that would
- *   only be uneven, and the picture under way more keeps it even: seldom then.
- *   Where the pictures after it are late again, though they looked early
- *   enough, the start was too late for something not seen here: the next ones
- *   are begun a little earlier, and it is tried again soon, until there is
- *   nothing left to begin earlier. The extra goes again little by little.
+ *   each back only at the very refresh the next picture is for. That is even,
+ *   and nothing is late any more, as the GPU has two refreshes for a picture;
+ *   but it is older. Its frame is therefore chosen when the image is there and
+ *   not before (framegen.c), which leaves it only as much older as a refresh
+ *   is longer than the lead. A game whose pictures need the longest lead stays
+ *   so: leaving gains 4 ms, and the next late picture is seen. For a lighter
+ *   one a refresh goes without a picture (framegen_ahead_let_go), and the next
+ *   is on time again; the world goes on by one refresh there and not by two
+ *   (framegen_pace_slip), as it is shown one refresh sooner from then on.
+ *   Where the pictures after it are late again soon, the start was too late
+ *   for something not seen here: the next ones are begun a little earlier, and
+ *   it is tried again after twice the time. The extra goes again little by
+ *   little.
  *
  * All times are in milliseconds.
  */
@@ -118,10 +122,10 @@
 #define FRAMEGEN_AHEAD_TIMES    8       /* times this */
 #define FRAMEGEN_AHEAD_STUCK    3       /* images in a row the screen still had, and a refresh goes without a picture */
 #define FRAMEGEN_AHEAD_LASTED   300     /* it was worth it when so many in a row were free after that: */
-#define FRAMEGEN_AHEAD_SOON     2000.0  /* the next time is this long after it at least, */
+#define FRAMEGEN_AHEAD_SOON     1000.0  /* the next time is this long after it at least, */
 #define FRAMEGEN_AHEAD_SELDOM   32000.0 /* and up to this long when it was not: twice as long each time */
 #define FRAMEGEN_AHEAD_MORE     1.0     /* begun so much earlier each time it was not */
-#define FRAMEGEN_AHEAD_BACK     0.0001  /* and so much less a picture that had its image */
+#define FRAMEGEN_AHEAD_BACK     0.0002  /* and so much less a picture */
 #define FRAMEGEN_AHEAD_WATCHED  3       /* pictures after a late one that tell whether it did any harm */
 #define FRAMEGEN_AHEAD_PARTS    5       /* late by a quarter of a refresh, a half, three quarters, a whole one, more */
 
@@ -315,6 +319,13 @@ static inline double framegen_pace_hurry( struct framegen_pace *p, double next )
     return p->clock;
 }
 
+/* A refresh went without a picture, and what is shown from here on is so much
+ * sooner on the screen: the clock takes that up at once. */
+static inline void framegen_pace_slip( struct framegen_pace *p, double by )
+{
+    if (p->running) p->clock -= by;
+}
+
 /* The refreshes a frame takes, for a program whose frames have kept to a whole
  * number of them, 0 for any other. held: how many it is held to, 0 when it is
  * not. Asked once a frame. */
@@ -370,16 +381,17 @@ static inline void framegen_ahead_restart( struct framegen_ahead *a )
 static inline int framegen_ahead_let_go( struct framegen_ahead *a, double vsync )
 {
     if (a->stuck < FRAMEGEN_AHEAD_STUCK || vsync < a->again) return 0;
+    /* Next to nothing to gain. */
+    if (a->lead >= FRAMEGEN_AHEAD_MOST * a->period) return 0;
     if (!a->wait || a->lasted >= FRAMEGEN_AHEAD_LASTED) a->wait *= 0.5;
-    else if (a->lead < FRAMEGEN_AHEAD_MOST * a->period)
+    else
     {
-        /* The lead follows at once: hardly any picture says what it takes. */
+        /* The lead follows at once. */
         a->more += FRAMEGEN_AHEAD_MORE;
         a->lead += FRAMEGEN_AHEAD_MORE;
         if (a->lead > FRAMEGEN_AHEAD_MOST * a->period) a->lead = FRAMEGEN_AHEAD_MOST * a->period;
-        a->wait = FRAMEGEN_AHEAD_SOON;
+        a->wait *= 2.0;
     }
-    else a->wait *= 2.0;
     if (a->wait < FRAMEGEN_AHEAD_SOON) a->wait = FRAMEGEN_AHEAD_SOON;
     if (a->wait > FRAMEGEN_AHEAD_SELDOM) a->wait = FRAMEGEN_AHEAD_SELDOM;
     a->again = vsync + a->wait;
@@ -396,7 +408,8 @@ static inline void framegen_ahead_forget( struct framegen_ahead *a )
 }
 
 /* The picture for the refresh at vsync, which was to be begun at woke, was done
- * at ended. busy: the screen still had the image for it then. */
+ * at ended. busy: the screen still had the image for it then, and woke is when
+ * it came back. */
 static inline void framegen_ahead_done( struct framegen_ahead *a, double woke, double ended, double vsync, double period,
                                         int busy )
 {
@@ -412,15 +425,15 @@ static inline void framegen_ahead_done( struct framegen_ahead *a, double woke, d
     else if (a->watched) a->watched--;
     if (busy)
     {
-        /* What it took says when the screen gave the image back, no more. */
+        /* What it takes is worth knowing, but not when it was done. */
         a->stuck++;
         a->lasting = 0;
-        return;
+        if (time > FRAMEGEN_AHEAD_MOST * period) time = FRAMEGEN_AHEAD_MOST * period;
     }
-    a->stuck = 0;
+    else a->stuck = 0;
     if (a->lasting) a->lasted++;
     a->more = a->more > FRAMEGEN_AHEAD_BACK ? a->more - FRAMEGEN_AHEAD_BACK : 0.0;
-    if (ended > vsync)
+    if (!busy && ended > vsync)
     {
         part = ended - vsync < period ? (unsigned int)(4.0 * (ended - vsync) / period) : FRAMEGEN_AHEAD_PARTS - 1;
         a->late[part]++;

@@ -463,15 +463,18 @@ multiplies every second or third line of the screen, or as many more as the
 screen has more lines than 720, by 0.78, 0.58 or 0.38, and the others by a
 little more than one (`horizon-wine/source/scanlines.h`). It is a triangle
 blended over the finished picture, for OpenGL in the swap's hook
-(`winnx_opengl.c`) and for Vulkan, Direct3D and OpenGL through frame generation
-in the screen's own image (`vulkan.c`, `nx_scan_present`).
+(`winnx_opengl.c`) and for Vulkan and Direct3D in the screen's own image
+(`vulkan.c`, `nx_scan_present`). With frame generation there is no such pass:
+whichever of its shaders writes the screen's image multiplies the lines in it
+(`tools/scanlines.glsl`), so the picture is not read and written once more, and
+the game's work cannot come between the two.
 
 What is done to a picture comes in this order: the game's own frame, its
 anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL with
 display mode emulation), frame generation, scanlines, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the
-frame rate it shows is under the scanlines. LSFG-VK works on the upscaled
+frame rate it shows is over the scanlines. LSFG-VK works on the upscaled
 picture, and what goes over a picture is drawn over each one it shows
 (`nx_lsfg_overlay`), not into what it makes them from.
 `tests/vulkan_framegen.c` (`scanlines`) holds the lines to the picture without
@@ -674,11 +677,15 @@ it is much too far behind, and goes on to the next frame when the game waits for
 an image while nothing else does. And a picture that is late for its refresh is
 shown at the next, as all that follow it are, each a refresh later: the screen
 has one of its three images more under way then, and gives each back only at the
-refresh the next picture is for. The fence of the image acquired says so, and
-one refresh goes without a picture, which puts the next ones back in time. Where
-that does not last for five seconds, pictures are begun a millisecond earlier
-and it is tried again, until there is nothing left to begin earlier; from then
-on it is done less and less often, down to twice a minute. How early a picture
+refresh the next picture is for. The fence of the image acquired says so. That
+is even, and the GPU has two refreshes for a picture then, so nothing comes late
+any more; what goes into it is chosen only once the image is there, or it would
+be older for nothing by the 12 ms it waits. A game whose pictures need the
+longest lead there is (DiRT) stays that way. For others one refresh goes without
+a picture, which puts the next ones back in time; the moment shown goes on by
+one refresh there and not by two. Where that does not last for five seconds,
+pictures are begun a millisecond earlier and it is tried again after twice the
+time, down to twice a minute. How early a picture
 is begun is from how long the ones before took, with all that goes over them,
 as scanlines, the menu and the keyboard: the screen waits for those too.
 
