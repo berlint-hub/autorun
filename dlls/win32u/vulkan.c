@@ -384,6 +384,10 @@ struct swapchain
     VkFormat nx_aa_format;
     VkExtent2D nx_aa_extent;
     struct nx_aa *nx_aa;
+#ifdef WINE_NX_MESA_SWITCH
+    BOOL nx_ao_usable;                  /* likewise for ambient occlusion (winnx_ao.h) */
+    struct nx_ao *nx_ao;
+#endif
     struct vulkan_device *nx_device;    /* the program's on the screen, and OpenGL's */
     BOOL nx_displaced;                  /* it has lost the screen, and only its images are left of it */
     BOOL nx_loupe_usable;
@@ -429,6 +433,11 @@ static void nx_aa_free( struct vulkan_device *device, struct nx_aa *aa );
 static void nx_aa_device_features( struct vulkan_instance *instance, VkPhysicalDevice physical_device,
                                    VkPhysicalDeviceFeatures *features );
 static VkImageUsageFlags nx_aa_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
+#ifdef WINE_NX_MESA_SWITCH
+static BOOL nx_ao_on(void);
+static void nx_ao_free( struct vulkan_device *device, struct nx_ao *ao );
+static VkImageUsageFlags nx_ao_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
+#endif
 static void nx_loupe_free( struct vulkan_device *device, struct nx_loupe_overlay *loupe );
 static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain );
 #endif
@@ -561,6 +570,20 @@ static BOOL nx_framegen_add_queue( struct vulkan_physical_device *physical_devic
     return FALSE;
 }
 
+/* The program's calls that tell which its depth buffer is, for frame
+ * generation and for ambient occlusion (framegen_depth.h). */
+static void nx_depth_device_made( struct vulkan_device *device )
+{
+    PFN_vkVoidFunction func;
+
+#define USE_VK_FUNC( name ) \
+    if ((func = wine_nx_framegen_depth_proc( device->host.device, wine_nx_vkGetDeviceProcAddr, #name, \
+                                             (PFN_vkVoidFunction)device->p_##name, FALSE ))) \
+        device->p_##name = (void *)func;
+    ALL_VK_DEVICE_FUNCS
+#undef USE_VK_FUNC
+}
+
 /* The device is made, with that queue. */
 static void nx_framegen_device_made( struct vulkan_device *device, uint32_t family, uint32_t index )
 {
@@ -591,17 +614,6 @@ static void nx_framegen_device_made( struct vulkan_device *device, uint32_t fami
     device->p_vkDeviceWaitIdle = nx_framegen_wait_idle;
     if (device->p_vkReleaseSwapchainImagesKHR) device->p_vkReleaseSwapchainImagesKHR = nx_framegen_release_images;
     if (device->p_vkReleaseSwapchainImagesEXT) device->p_vkReleaseSwapchainImagesEXT = nx_framegen_release_images;
-    if (__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ))
-    {
-        PFN_vkVoidFunction func;
-
-#define USE_VK_FUNC( name ) \
-        if ((func = wine_nx_framegen_depth_proc( device->host.device, wine_nx_vkGetDeviceProcAddr, #name, \
-                                                 (PFN_vkVoidFunction)device->p_##name, FALSE ))) \
-            device->p_##name = (void *)func;
-        ALL_VK_DEVICE_FUNCS
-#undef USE_VK_FUNC
-    }
     pthread_mutex_lock( &nx_framegen_lock );
     list_add_tail( &nx_framegen_devices, &framegen->entry );
     pthread_mutex_unlock( &nx_framegen_lock );
@@ -626,7 +638,11 @@ static void nx_framegen_device_gone( struct vulkan_device *device )
     struct nx_framegen_device *framegen = nx_framegen_find( device->host.device );
     struct swapchain *swapchain, *left;
 
-    if (!framegen) return;
+    if (!framegen)
+    {
+        wine_nx_framegen_depth_device_gone( device->host.device );
+        return;
+    }
     do
     {
         left = NULL;
@@ -635,6 +651,8 @@ static void nx_framegen_device_gone( struct vulkan_device *device )
             if (swapchain->nx_framegen_device == framegen) left = swapchain;
         pthread_mutex_unlock( &nx_framegen_lock );
         if (!left) break;
+        nx_ao_free( device, left->nx_ao );
+        left->nx_ao = NULL;
         nx_aa_free( device, left->nx_aa );
         left->nx_aa = NULL;
         nx_framegen_swapchain_gone( left );
@@ -1494,6 +1512,7 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
         instance->p_insert_object( instance, &queue->obj );
     instance->p_insert_object( instance, &device->obj );
 #ifdef WINE_NX_MESA_SWITCH
+    if ((framegen && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED )) || nx_ao_on()) nx_depth_device_made( device );
     if (framegen) nx_framegen_device_made( device, framegen_family, framegen_index );
 #endif
 
@@ -3894,8 +3913,17 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     else
 #endif
     aa = nx_aa_usage( create_info, swapchain->fshack_dpi ? ~0u : capabilities.supportedUsageFlags );
-    drawn.imageUsage |= aa;
     swapchain->nx_aa_usable = aa != 0;
+#ifdef WINE_NX_MESA_SWITCH
+    {
+        const VkImageUsageFlags ao = nx_ao_usage( create_info, framegen || swapchain->fshack_dpi ? ~0u
+                                                                               : capabilities.supportedUsageFlags );
+
+        swapchain->nx_ao_usable = ao != 0;
+        aa |= ao;
+    }
+#endif
+    drawn.imageUsage |= aa;
     swapchain->nx_aa_format = create_info->imageFormat;
     swapchain->nx_aa_extent = create_info->imageExtent;
     nx_overlay_usage( swapchain, &capabilities, swapchain->fshack_dpi || scaled, &create_info_host );
@@ -4023,6 +4051,9 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
     if (!swapchain) return;
 
+#ifdef WINE_NX_MESA_SWITCH
+    nx_ao_free( device, swapchain->nx_ao );
+#endif
 #ifdef __SWITCH__
     nx_aa_free( device, swapchain->nx_aa );
 #endif
@@ -6091,6 +6122,9 @@ static void nx_loupe_present( struct vulkan_queue *queue, VkPresentInfoKHR *pres
 
 #ifdef __SWITCH__
 #include "winnx_aa.h"
+#ifdef WINE_NX_MESA_SWITCH
+#include "winnx_ao.h"
+#endif
 
 /* All that goes over a finished picture, in its order: nothing after it changes
  * the picture any more. */
@@ -6239,7 +6273,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
 #ifdef __SWITCH__
     /* Before the scaling, frame generation and all that is drawn over it. */
     if (present_info->swapchainCount == 1)
+    {
+#ifdef WINE_NX_MESA_SWITCH
+        nx_ao_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+#endif
         nx_aa_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+    }
 #endif
     if (blit_count)
     {

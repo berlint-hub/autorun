@@ -96,6 +96,90 @@ static const struct opengl_funcs *widescreen_funcs( const struct opengl_funcs *f
     return funcs;
 }
 
+/* Ambient occlusion (gl_ao.h, ambient-occlusion= in the program's settings)
+ * goes over a program's world before its 2D is drawn over that. Its contexts
+ * get another function table, with the functions of gl_scene.h, that say when
+ * that is, over what they would have otherwise. */
+#ifdef __SWITCH__
+extern int wine_nx_ambient_occlusion __attribute__((weak));     /* runtime.c */
+extern void wine_nx_gl_ao_draw( struct opengl_context *ctx, const struct gl_scene *scene, const GLint view[4], float wide,
+                                BOOL last ) __attribute__((weak));     /* win32u's winnx_opengl.c */
+#endif
+static struct opengl_funcs scene_driver_funcs, scene_funcs;
+static BOOL scene_over_wide;
+
+static struct gl_scene *current_scene(void)
+{
+    struct opengl_context *ctx = NtCurrentTeb()->glContext;
+    return ctx ? &ctx->scene : NULL;
+}
+
+static void scene_is_over(void);
+
+#define GL_SCENE_STATE() current_scene()
+#define GL_SCENE_CALL( f ) scene_driver_funcs.p_gl ## f
+#define GL_SCENE_OVER() scene_is_over()
+#include "../../horizon-wine/source/gl_scene.h"
+
+static const struct opengl_funcs *shaded_funcs( const struct opengl_funcs *funcs )
+{
+#ifdef __SWITCH__
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static const struct opengl_funcs *from;
+
+    if (!&wine_nx_ambient_occlusion || !wine_nx_ambient_occlusion || !wine_nx_gl_ao_draw || !funcs->p_glLoadMatrixf) return funcs;
+    pthread_mutex_lock( &lock );
+    if (!from)
+    {
+        from = funcs;
+        scene_over_wide = funcs == &wide_funcs;
+        scene_driver_funcs = scene_funcs = *funcs;
+#define X( f ) if (scene_funcs.p_gl ## f) scene_funcs.p_gl ## f = gl_scene_ ## f;
+        GL_SCENE_HOOKS( X )
+#undef X
+    }
+    if (from == funcs) funcs = &scene_funcs;
+    pthread_mutex_unlock( &lock );
+#endif
+    return funcs;
+}
+
+/* The current program's world is finished, seen as its scene says: shaded, if
+ * it is most of the picture. Before the call that ended it is the driver's. */
+static void shade_scene( struct opengl_context *ctx, BOOL known, BOOL last )
+{
+#ifdef __SWITCH__
+    const GLint *view = known ? ctx->scene.view : ctx->viewport;
+    GLint rect[4], width, height;
+
+    /* Not a shadow's picture, or a mirror's, in a framebuffer of its own. */
+    if (ctx->draw_fbo || !ctx->draw) return;
+    width = ctx->scaled_to.cx ? ctx->scaled_to.cx : ctx->draw->virtual_size.cx;
+    height = ctx->scaled_to.cx ? ctx->scaled_to.cy : ctx->draw->virtual_size.cy;
+    program_rect_in_effect( ctx, view, rect );
+    if (2 * rect[2] < width || 2 * rect[3] < height) return;
+    ctx->scene.done = 1;
+    wine_nx_gl_ao_draw( ctx, known ? &ctx->scene : NULL, rect, ctx->wide.k, last );
+#endif
+}
+
+static void scene_is_over(void)
+{
+    struct opengl_context *ctx = NtCurrentTeb()->glContext;
+
+    if (ctx) shade_scene( ctx, TRUE, FALSE );
+}
+
+/* The frame is about to be shown. A program that never drew its 2D without a
+ * perspective is shaded as it is, one that has its matrices in shaders of its
+ * own through a lens nobody told: if it drew into the window with depth. */
+static void shade_last( TEB *teb, struct opengl_context *ctx )
+{
+    if (teb->glTable != &scene_funcs) return;
+    if (gl_scene_last( &ctx->scene )) shade_scene( ctx, TRUE, TRUE );
+    else if (!ctx->scene.ever && ctx->scene.cleared) shade_scene( ctx, FALSE, TRUE );
+}
+
 static BOOL is_wow64(void)
 {
     return !!NtCurrentTeb()->WowTebOffset;
@@ -889,7 +973,10 @@ void wrap_glFlush( TEB *teb, PFN_glFlush p_glFlush )
 
 void wrap_glClear( TEB *teb, GLbitfield mask, PFN_glClear p_glClear )
 {
+    struct opengl_context *ctx;
+
     flush_context( teb, NULL );
+    if ((mask & GL_DEPTH_BUFFER_BIT) && (ctx = teb->glContext) && !ctx->draw_fbo) ctx->scene.cleared = 1;
     p_glClear( mask );
 }
 
@@ -918,6 +1005,11 @@ void wrap_glViewport( TEB *teb, GLint x, GLint y, GLsizei width, GLsizei height,
         ctx->viewport[1] = y;
         ctx->viewport[2] = width;
         ctx->viewport[3] = height;
+        if (teb->glTable == &scene_funcs)
+        {
+            if (gl_scene_viewport( &ctx->scene, x, y, width, height )) scene_is_over();
+            gl_scene_settle( &ctx->scene );
+        }
         if (update_program_rects( teb, ctx )) return;
         program_rect_in_effect( ctx, ctx->viewport, rect );
         x = rect[0];
@@ -935,6 +1027,7 @@ BOOL wrap_wglSwapBuffers( TEB *teb, HDC hdc )
 
     if (!funcs->p_wglSwapBuffers) return FALSE;
 
+    if (teb->glContext) shade_last( teb, teb->glContext );
     resolve_default_fbo( teb, FALSE );
 
     if (!(ret = funcs->p_wglSwapBuffers( hdc )))
@@ -951,6 +1044,7 @@ BOOL wrap_wglSwapBuffers( TEB *teb, HDC hdc )
 
         if ((ctx = get_current_context( teb, NULL, NULL, NULL )))
         {
+            gl_scene_frame( &ctx->scene );
             update_program_rects( teb, ctx );
             if (ctx->wide.k > 0.0f)
                 gl_wide_clear_sides( &ctx->wide, ctx->scaled_to.cx ? ctx->scaled_to.cx : ctx->draw->virtual_size.cx,
@@ -995,7 +1089,7 @@ BOOL wrap_wglMakeContextCurrentARB( TEB *teb, HDC draw_hdc, HDC read_hdc, HGLRC 
         if (!funcs->p_make_current( draw_hdc, read_hdc, ctx )) return FALSE;
         teb->glReserved1[0] = draw_hdc;
         teb->glReserved1[1] = read_hdc;
-        teb->glTable = (void *)widescreen_funcs( funcs );
+        teb->glTable = (void *)shaded_funcs( widescreen_funcs( funcs ) );
         if (!client->major_version)
         {
             init_client_context( teb, client, ctx );
@@ -1005,6 +1099,7 @@ BOOL wrap_wglMakeContextCurrentARB( TEB *teb, HDC draw_hdc, HDC read_hdc, HGLRC 
             ctx->viewport[3] = ctx->scissor[3] = ctx->draw->virtual_size.cy;
             ctx->scaled_from.cx = ctx->scaled_from.cy = ctx->scaled_to.cx = ctx->scaled_to.cy = 0;
             memset( &ctx->wide, 0, sizeof(ctx->wide) );
+            gl_scene_init( &ctx->scene );
         }
         pop_default_fbo_buffers( teb );
         update_program_rects( teb, ctx );
@@ -1125,7 +1220,7 @@ static BOOL update_program_wide( TEB *teb, struct opengl_context *ctx )
     int width = ctx->draw ? ctx->draw->virtual_size.cx : 0;
     float k = 0.0f;
 
-    if (teb->glTable != &wide_funcs) return FALSE;
+    if (teb->glTable != &wide_funcs && !(teb->glTable == &scene_funcs && scene_over_wide)) return FALSE;
     /* A core context has no matrices to put it in. */
     if (!ctx->draw_fbo && ctx->draw && ctx->draw->wide > 0.0f)
     {

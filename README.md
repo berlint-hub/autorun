@@ -195,7 +195,8 @@ The touchscreen works everywhere too.
   Stretched), a wider view for an old OpenGL game that only knows 4:3
   (**Widescreen 16:9**), anti-aliasing over an OpenGL, Vulkan or Direct3D game's picture
   (FXAA, with its quality preset, or CMAA2, with its edge threshold, colour edge
-  detection and extra sharpening), FSR's sharpening, a render resolution forced on a
+  detection and extra sharpening), soft shadows in corners that old games do not draw
+  (**Ambient occlusion**), FSR's sharpening, a render resolution forced on a
   game whatever its own menu says (640 x 360 up to 1024 x 576, enlarged again,
   best by FSR 1.0: fewer pixels to draw), for an OpenGL game and, through its
   swapchain, a Direct3D one on DXVK or VKD3D,
@@ -376,6 +377,26 @@ drawing a frame between each two the game draws. It needs Lossless Scaling's
 installation to `switch/wine/lsfg/Lossless.dll`, then turn on **LSFG-VK (2x)** in
 the game's **Frame Generation** options. With both on, LSFG-VK makes a Vulkan or
 Direct3D game's frames.
+
+### Ambient occlusion
+
+**Ambient occlusion** (Off, Low or Medium; off until you turn it on) puts soft
+shadows in corners, under things and where they meet, which older games do not draw
+themselves. It works from the game's depth buffer (GTAO), in OpenGL (Zink and nvc0),
+Vulkan and Direct3D games. Medium has finer shadows and costs the GPU a little more
+than Low; the log says how much. Leave it off for a game that keeps the GPU busy
+already.
+
+An old OpenGL game gets it before its own status bar and menus, which stay clean.
+Over the finished picture of the others it can show through smoke, glass and what lies
+over the game's world. A game that clears its depth before the frame is shown, or a
+Direct3D one with MSAA, goes on without.
+
+Turn it on before the game starts; then the settings menu switches it at once, to
+compare. **Ambient occlusion: show it** in that menu puts the shadows alone on the
+screen, or how far away things are (near is black, far is white). If that is not what
+the game shows, the **Depth buffer** rows below it choose another buffer, turn it upside
+down or reverse it, for ambient occlusion as for frame generation.
 
 ### FPSLocker
 

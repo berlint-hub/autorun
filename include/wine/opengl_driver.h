@@ -132,6 +132,9 @@ struct opengl_drawable;
 #define GL_WIDE_ARITHMETIC_ONLY
 #include "../../horizon-wine/source/gl_widescreen.h"
 #undef GL_WIDE_ARITHMETIC_ONLY
+#define GL_SCENE_STATE_ONLY
+#include "../../horizon-wine/source/gl_scene.h"
+#undef GL_SCENE_STATE_ONLY
 
 struct opengl_context
 {
@@ -156,6 +159,8 @@ struct opengl_context
     GLuint                      scale_rb;           /* its colour */
     SIZE                        scale_rb_size;      /* the colour's size */
     struct gl_wide              wide;               /* its picture widened (horizon-wine/source/gl_widescreen.h) */
+    struct gl_scene             scene;              /* where its 3D ends, for ambient occlusion (horizon-wine/source/gl_scene.h) */
+    void                       *shade;              /* what win32u needs for that (winnx_opengl.c, wine_nx_gl_ao_draw) */
 };
 
 static inline struct opengl_context *opengl_context_from_handle( HGLRC client_context )

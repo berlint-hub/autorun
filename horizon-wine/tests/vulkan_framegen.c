@@ -200,6 +200,9 @@ void wine_nx_loupe_drawable_add( int delta ) { loupes += delta; }
 /* The DXVK HUD setting. */
 int wine_nx_fps_counter;
 
+/* "Ambient occlusion" and what to show of it. */
+int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view;
+
 /* "Picture of another mode" and "Render resolution". */
 int wine_nx_picture_mode, wine_nx_render_width, wine_nx_render_height;
 
@@ -1084,6 +1087,15 @@ struct program
         void *mapped;
         int used;
     } turns[TURNS];
+    /* What the depth buffer is, when there is one, and a picture to go with it. */
+    struct
+    {
+        VkExtent2D extent;
+        VkImage image, color;
+        VkImageView view, color_view;
+        VkDeviceMemory memory, color_memory, buffer_memory;
+        VkBuffer buffer;
+    } depth;
     unsigned int turn, recreated, frames;
     double shift;
     pthread_mutex_t lock;                               /* its queue */
@@ -1190,6 +1202,100 @@ static struct host_swapchain *host_swapchain_of( struct program *p )
     return (struct host_swapchain *)(uintptr_t)swapchain_of( p )->obj.host.swapchain;
 }
 
+/* How near things are, for a program that draws with a depth buffer: a value
+ * for each pixel of it. */
+static const float *drawn_depth;
+static VkExtent2D drawn_depth_extent;
+
+static VkImageView program_attachment( struct program *p, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                                       VkImage *image, VkDeviceMemory *memory )
+{
+    VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
+                               .extent = { p->depth.extent.width, p->depth.extent.height, 1 }, .mipLevels = 1, .arrayLayers = 1,
+                               .samples = VK_SAMPLE_COUNT_1_BIT, .usage = usage };
+    VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                        .format = format, .subresourceRange = { aspect, 0, 1, 0, 1 } };
+    VkMemoryRequirements need;
+    VkImageView view;
+
+    CHECK( p->device->p_vkCreateImage( driver.device, &info, NULL, image ) );
+    host.vkGetImageMemoryRequirements( driver.device, *image, &need );
+    *memory = memory_for( need, 0 );
+    CHECK( host.vkBindImageMemory( driver.device, *image, *memory, 0 ) );
+    view_info.image = *image;
+    CHECK( p->device->p_vkCreateImageView( driver.device, &view_info, NULL, &view ) );
+    return view;
+}
+
+static void program_depth_open( struct program *p )
+{
+    const size_t size = sizeof(float) * drawn_depth_extent.width * drawn_depth_extent.height;
+
+    p->depth.extent = drawn_depth_extent;
+    p->depth.view = program_attachment( p, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &p->depth.image, &p->depth.memory );
+    p->depth.color_view = program_attachment( p, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                              VK_IMAGE_ASPECT_COLOR_BIT, &p->depth.color, &p->depth.color_memory );
+    memcpy( staging_make( size, &p->depth.buffer, &p->depth.buffer_memory ), drawn_depth, size );
+}
+
+/* The program is done with it, which is all it knows of. */
+static void program_depth_close( struct program *p )
+{
+    unsigned int i;
+
+    for (i = 0; i < TURNS; i++) turn_wait( p, i );
+    p->device->p_vkDestroyImageView( driver.device, p->depth.view, NULL );
+    p->device->p_vkDestroyImageView( driver.device, p->depth.color_view, NULL );
+    p->device->p_vkDestroyImage( driver.device, p->depth.image, NULL );
+    p->device->p_vkDestroyImage( driver.device, p->depth.color, NULL );
+    host.vkFreeMemory( driver.device, p->depth.memory, NULL );
+    host.vkFreeMemory( driver.device, p->depth.color_memory, NULL );
+    host.vkDestroyBuffer( driver.device, p->depth.buffer, NULL );
+    host.vkFreeMemory( driver.device, p->depth.buffer_memory, NULL );
+    memset( &p->depth, 0, sizeof(p->depth) );
+}
+
+/* A pass as DXVK has it, after which the depth is what was to be drawn. */
+static void program_depth_draw( struct program *p, VkCommandBuffer cmd )
+{
+    VkImageMemoryBarrier barriers[2] = { { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER } };
+    VkRenderingAttachmentInfo color = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = p->depth.color_view,
+                                        .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+    VkRenderingAttachmentInfo depth = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = p->depth.view,
+                                        .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+    VkRenderingInfo info = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { .extent = p->depth.extent },
+                             .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color, .pDepthAttachment = &depth };
+    VkBufferImageCopy copy = whole_copy( p->depth.extent );
+
+    /* The end of the world is what the picture's first corner shows. */
+    depth.clearValue.depthStencil.depth = drawn_depth[0];
+    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barriers[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barriers[0].srcQueueFamilyIndex = barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].subresourceRange.levelCount = barriers[0].subresourceRange.layerCount = 1;
+    barriers[1] = barriers[0];
+    barriers[0].image = p->depth.image;
+    barriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    barriers[1].image = p->depth.color;
+    barriers[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    host.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 2,
+                               barriers );
+    p->device->p_vkCmdBeginRendering( cmd, &info );
+    p->device->p_vkCmdEndRendering( cmd );
+    barriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    host.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                               barriers );
+    p->device->p_vkCmdCopyBufferToImage( cmd, p->depth.buffer, p->depth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy );
+    /* as if it had been drawn */
+    host.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1,
+                               barriers );
+}
+
 static void program_open( struct program *p, uint32_t width, uint32_t height, VkFormat format )
 {
     static const float priority = 0.5f;
@@ -1226,7 +1332,7 @@ static void program_open( struct program *p, uint32_t width, uint32_t height, Vk
     queue_info.pQueuePriorities = &priority;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    features13.synchronization2 = VK_TRUE;
+    features13.synchronization2 = features13.dynamicRendering = VK_TRUE;
     CHECK( vk->p_vkCreateDevice( &p->instance.physical_device[0], &device_info, NULL, &device ) );
     p->device = vulkan_device_from_handle( device );
     vk->p_vkGetDeviceQueue( device, 0, 0, &p->queue );
@@ -1247,6 +1353,7 @@ static void program_open( struct program *p, uint32_t width, uint32_t height, Vk
         p->turns[i].unix_cmd.device = p->device;
         p->turns[i].mapped = staging_make( 4 * width * height, &p->turns[i].buffer, &p->turns[i].memory );
     }
+    if (drawn_depth) program_depth_open( p );
 }
 
 static VkResult program_acquire( struct program *p )
@@ -1276,7 +1383,15 @@ static void program_draw( struct program *p )
 
     if (drawn_picture) memcpy( p->turns[t].mapped, drawn_picture, 4 * p->extent.width * p->extent.height );
     else scene_draw( &p->extent, p->shift, p->turns[t].mapped );
-    cmd_begin( cmd );
+    if (p->depth.image)
+    {
+        static const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+
+        CHECK( p->device->p_vkBeginCommandBuffer( cmd, &begin ) );
+        program_depth_draw( p, cmd );
+    }
+    else cmd_begin( cmd );
     layout_change( cmd, p->images[p->image], p->drawn[p->image] ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED, 0,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT );
     p->device->p_vkCmdCopyBufferToImage( cmd, p->turns[t].buffer, p->images[p->image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
@@ -1357,6 +1472,7 @@ static void program_close( struct program *p, int leave_swapchain )
 
     for (i = 0; i < TURNS; i++) turn_wait( p, i );
     p->device->p_vkDeviceWaitIdle( p->device->host.device );
+    if (p->depth.image) program_depth_close( p );
     if (p->swapchain && !leave_swapchain) vk->p_vkDestroySwapchainKHR( device, p->swapchain, NULL );
     for (i = 0; i < TURNS; i++)
     {
@@ -1991,6 +2107,8 @@ static void jagged_draw( unsigned int width, unsigned int height, unsigned char 
 
 int postfx_reference( unsigned char *pixels, int width, int height, int blue_first, int aa, float threshold,
                       int color_edges, int sharpening, int fxaa_preset );
+int ao_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int mode, int show,
+                  int turned, int values, float far_plane );
 
 /* What the screen shows of picture, still, with the settings as they are. */
 static void smooth_shown( unsigned int width, unsigned int height, VkFormat format, const unsigned char *picture, int recreate,
@@ -2112,6 +2230,164 @@ static void test_smooth( void )
     free( smooth );
     free( shown );
     free( want );
+}
+
+/* Things on a floor before a wall, and the sky over that: how near they are,
+ * 1 at the near plane, and how that is written. */
+static void depth_draw( unsigned int width, unsigned int height, int turned, int flipped, float *values )
+{
+    static const float boxes[][6] =     /* from and to, in near planes: to the right, up and away */
+    {
+        { -14.0f, -10.0f, 30.0f, -6.0f, -3.0f, 38.0f }, { -4.0f, -10.0f, 44.0f, 3.0f, 2.0f, 50.0f },
+        { 6.0f, -10.0f, 24.0f, 9.0f, -7.0f, 27.0f }, { 9.0f, -10.0f, 26.0f, 16.0f, 0.0f, 40.0f },
+        { -40.0f, -10.0f, 60.0f, 40.0f, 14.0f, 61.0f }, { -3.0f, -10.0f, 22.0f, 0.0f, -8.5f, 25.0f },
+    };
+    unsigned int x, y, i, k;
+
+    for (y = 0; y < height; y++)
+        for (x = 0; x < width; x++)
+        {
+            const float ray[3] = { ((x + 0.5f) / width * 2.0f - 1.0f) * 0.5f * width / height, 0.5f - (y + 0.5f) / height, 1.0f };
+            float away = ray[1] < 0.0f ? -10.0f / ray[1] : 1e9f, near;
+
+            for (i = 0; i < ARRAY_SIZE(boxes); i++)
+            {
+                float from = 1.0f, to = 1e9f;
+
+                for (k = 0; k < 3; k++)
+                {
+                    const float a = boxes[i][k] / ray[k], b = boxes[i][k + 3] / ray[k];
+
+                    from = max( from, min( a, b ));
+                    to = min( to, max( a, b ));
+                }
+                if (from < to) away = min( away, from );
+            }
+            near = away < 1000.0f ? 1.0f / away : 0.001f;
+            near = (near - 0.001f) / 0.999f;    /* 1000 near planes away is the end */
+            values[(flipped ? height - 1 - y : y) * width + x] = turned ? near : 1.0f - near;
+        }
+}
+
+/* Ambient occlusion over the program's picture before all else, out of the
+ * depth buffer it drew with: what is shown is what would be of a picture
+ * OpenGL's had darkened before it was drawn. */
+static void test_occlusion( void )
+{
+    static const struct
+    {
+        unsigned int width, height, larger;     /* the depth buffer, than the picture */
+        VkFormat format;
+        int mode, show, turned, flipped, framegen, aa, upscaling;
+        double mean;
+        const char *what;
+    } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, 0, 0, 0, 0.05, "low" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 2, 0, 1, 0, 0, 0, 0, 0.05, "medium, 0 far away" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_SRGB, 2, 0, 1, 0, 0, 0, 0, 1.2, "medium, sRGB" },
+        { WIDTH, HEIGHT, 2, VK_FORMAT_R8G8B8A8_UNORM, 1, 0, 0, 0, 0, 0, 1, 0.05, "low, a larger buffer, red first, then FSR" },
+        { WIDTH, HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 2, 0, 1, 1, 0, 1, 0, 0.05, "medium, upside down, then FXAA" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 2, 0, 1, 0, 1, 0, 0, 0.05, "medium, then frame generation" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 2, 1, 1, 0, 1, 0, 0, 0.05, "medium, alone" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 1, 2, 0, 0, 0, 0, 0, 0.05, "how far away things are" },
+    };
+    const unsigned int bytes = 4 * SCREEN_WIDTH * SCREEN_HEIGHT;
+    unsigned char *picture = malloc( bytes ), *darker = malloc( bytes ), *shown = malloc( bytes ), *want = malloc( bytes );
+    float *depth = malloc( bytes ), *larger = malloc( 4 * bytes );
+    unsigned int c, i, x, y, most, steady, changed, reference = 1;
+    struct program p;
+    double mean;
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        const unsigned int width = cases[c].width, height = cases[c].height, pixels = width * height, by = cases[c].larger;
+        const VkExtent2D extent = { width, height };
+
+        scene_draw( &extent, 0.0, picture );
+        for (i = 0; i < 4 * pixels; i++) picture[i] = picture[i] * 3 / 4 + 20;
+        depth_draw( width, height, cases[c].turned, cases[c].flipped, depth );
+        for (y = 0; y < height * by; y++)
+            for (x = 0; x < width * by; x++) larger[y * width * by + x] = depth[y / by * width + x / by];
+        drawn_depth = larger;
+        drawn_depth_extent.width = width * by;
+        drawn_depth_extent.height = height * by;
+        nx_upscaling_mode = cases[c].upscaling;
+        wine_nx_framegen_configure( cases[c].framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_framegen_depth_configure( cases[c].framegen );
+        wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_FLIP, cases[c].flipped ? 2 : 0 );
+        wine_nx_vk_aa_configure( cases[c].aa, 0.07f, 0, 0, 12 );
+        wine_nx_ambient_occlusion = cases[c].mode;
+        wine_nx_ambient_occlusion_view = cases[c].show;
+        smooth_shown( width, height, cases[c].format, picture, c & 1, shown, &steady );
+        expect( steady <= 1, "%s: %u of 255 between its frames", cases[c].what, steady );
+        expect( logged( "ambient occlusion (" ), "%s: and it is said", cases[c].what );
+        wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = 0;
+        drawn_depth = NULL;
+
+        memcpy( darker, picture, 4 * pixels );
+        if (cases[c].flipped) depth_draw( width, height, cases[c].turned, 0, depth );
+        if (reference && !ao_reference( darker, depth, width, height, nx_aa_plain( cases[c].format ) == VK_FORMAT_B8G8R8A8_UNORM,
+                                        cases[c].mode, cases[c].show, cases[c].turned, 0, 0.0f ))
+        {
+            printf( "        no OpenGL here to compare with\n" );
+            reference = 0;
+        }
+        if (!reference) continue;
+        for (i = changed = 0; i < pixels; i++) changed += abs( darker[4 * i + 1] - picture[4 * i + 1] ) > 6;
+        expect( changed > pixels / 30, "%s: OpenGL's changes %u of %u pixels", cases[c].what, changed, pixels );
+        smooth_shown( width, height, cases[c].format, darker, 0, want, &steady );
+        mean = apart( shown, want, &most );
+        for (i = changed = 0; i < bytes; i++) changed += abs( shown[i] - want[i] ) > (cases[c].mean > 1.0 ? 12 : 2);
+        expect( changed <= SCREEN_WIDTH * SCREEN_HEIGHT / 1000 && mean < cases[c].mean,
+                "%s: %u of 255 off OpenGL's at most, %.4f on average, %u values more than a few", cases[c].what, most, mean, changed );
+    }
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    wine_nx_framegen_depth_configure( 0 );
+    wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_FLIP, 0 );
+    wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
+    nx_upscaling_mode = 0;
+
+    /* Off and on again while it runs, and the depth buffer goes and comes. */
+    depth_draw( WIDTH, HEIGHT, 1, 0, depth );
+    drawn_depth = depth;
+    drawn_depth_extent.width = WIDTH;
+    drawn_depth_extent.height = HEIGHT;
+    surface_extent = drawn_depth_extent;
+    wine_nx_ambient_occlusion = GL_AO_MEDIUM;
+    program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+    program_swapchain( &p, 0 );
+    for (i = 0; i < 5; i++)
+    {
+        const struct wine_nx_framegen_depth none = {0};
+        struct wine_nx_framegen_depth last;
+        unsigned int before = p.frames;
+
+        wine_nx_ambient_occlusion = i == 1 ? GL_AO_OFF : i & 1 ? GL_AO_LOW : GL_AO_MEDIUM;
+        if (i == 3) program_depth_close( &p );
+        if (i == 4) program_depth_open( &p );
+        while (p.frames < before + 8) program_frame( &p, 0.0 );
+        /* the answer of the last frame's is there until the next */
+        last = none;
+        if (i != 1)
+        {
+            const int found = wine_nx_framegen_depth_begin( driver.device, WIDTH, HEIGHT, -1, &last );
+
+            wine_nx_framegen_depth_end( VK_NULL_HANDLE );
+            expect( found == (i != 3) && (!found || (last.image == p.depth.image && last.turned && !last.coarse)),
+                    "step %u: a depth buffer %s", i, found ? "is found" : "is not found" );
+        }
+    }
+    expect( swapchain_of( &p )->nx_ao && !swapchain_of( &p )->nx_ao->failed && !p.recreated, "all with one swapchain" );
+    program_close( &p, 0 );
+    drawn_depth = NULL;
+    wine_nx_ambient_occlusion = 0;
+    free( picture );
+    free( darker );
+    free( shown );
+    free( want );
+    free( depth );
+    free( larger );
 }
 
 /* The frame rate counter, when DXVK's is on: the program's rate and the one
@@ -3536,6 +3812,7 @@ int main( int argc, char **argv )
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
         { "over", test_over }, { "scanlines", test_scanlines }, { "smooth", test_smooth },
+        { "occlusion", test_occlusion },
         { "counter", test_counter }, { "displaced", test_displaced }, { "taken", test_taken }, { "unmade", test_unmade },
         { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },

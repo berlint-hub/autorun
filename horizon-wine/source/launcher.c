@@ -1835,7 +1835,7 @@ enum program_row
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
-    ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
+    ROW_AMBIENT_OCCLUSION, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
@@ -2986,6 +2986,18 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             row->on = p->settings.auto_refresh;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
 
+            ADD_ROW( ROW_AMBIENT_OCCLUSION, SECTION_GRAPHICS, "Ambient occlusion",
+                     "Soft shadows in corners, under things and where they meet, which older games do not draw "
+                     "themselves (GTAO, from the game's depth buffer). For OpenGL, Vulkan and Direct3D games. An old "
+                     "OpenGL game gets it before its own status bar and menus; over other games' finished picture it "
+                     "can show through smoke and other transparent things. Low costs the GPU less, Medium has finer "
+                     "shadows; leave it off where the GPU is busy already. A game that clears its depth before it "
+                     "shows the frame, or a Direct3D one with multisampling (MSAA), goes on without; the log says "
+                     "which. Carafe's menu changes it as the game runs, if the game was started with it on." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_ambient_occlusion_labels[p->settings.ambient_occlusion] );
+            row->choices = LAUNCHER_AMBIENT_OCCLUSION_COUNT;
+
             ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",
                      "Smooths jagged edges of an OpenGL, Vulkan or Direct3D game's picture, before upscaling and frame "
                      "generation. FXAA costs about a millisecond of the GPU a frame and softens the picture slightly. "
@@ -3782,6 +3794,24 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_MOTION_BLUR_COUNT, p->settings.motion_blur );
                 if (selected < 0) break;
                 p->settings.motion_blur = selected;
+            }
+            else break;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_AMBIENT_OCCLUSION:
+            if (action == UI_ACTION_RESET) p->settings.ambient_occlusion = 0;
+            else if (action == UI_ACTION_CHOOSE)
+            {
+                struct ui_row items[LAUNCHER_AMBIENT_OCCLUSION_COUNT] = {0};
+                int selected;
+
+                for (i = 0; i < LAUNCHER_AMBIENT_OCCLUSION_COUNT; i++)
+                    snprintf( items[i].label, sizeof(items[i].label), "%s", launcher_ambient_occlusion_labels[i] );
+                selected = ui_settings_dropdown( ui, &list, items, LAUNCHER_AMBIENT_OCCLUSION_COUNT,
+                                                 p->settings.ambient_occlusion );
+                if (selected < 0) break;
+                p->settings.ambient_occlusion = selected;
             }
             else break;
             save_program_settings( l, p );

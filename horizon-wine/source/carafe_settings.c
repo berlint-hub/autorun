@@ -74,6 +74,10 @@ extern void wine_nx_framegen_blur_configure(int strength) __attribute__((weak));
 extern void wine_nx_framegen_depth_configure(int on) __attribute__((weak));
 extern void wine_nx_framegen_depth_adjust(int what, int value) __attribute__((weak));
 extern void wine_nx_scanlines_configure(int strength, int coarse) __attribute__((weak));
+/* Ambient occlusion (runtime.c), read at each frame, and whether the game began with it. */
+extern int wine_nx_ambient_occlusion __attribute__((weak));
+extern int wine_nx_ambient_occlusion_view __attribute__((weak));
+extern int wine_nx_ambient_occlusion_began __attribute__((weak));
 extern int wine_nx_framegen_active(void) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
@@ -1076,10 +1080,36 @@ int carafeCatalogFindKey(const CarafeCatalog* catalog, CarafeFile file, const ch
     return -1;
 }
 
+/* "setting=0,2": which one, or -1, and a bit for each of its values. What follows is in *after. */
+static int parseWhenOne(const CarafeCatalog* catalog, const char* body, uint32_t* values, const char** after) {
+    *values = 0;
+    *after = body + strlen(body);
+    const char* equals = strchr(body, '=');
+    if (equals == NULL) {
+        return -1;
+    }
+    char id[KEY_SIZE];
+    snprintf(id, sizeof(id), "%.*s", (int)(equals - body), body);
+    const char* at = equals + 1;
+    while (*at != '\0') {
+        char* end = NULL;
+        long index = strtol(at, &end, 10);
+        if (end == at) {
+            break;
+        }
+        if (index >= 0 && index < 32) {
+            *values |= 1u << index;
+        }
+        at = *end == ',' ? end + 1 : end;
+    }
+    *after = at;
+    return carafeCatalogFind(catalog, id);
+}
+
 static void parseWhen(const CarafeCatalog* catalog, const char* text, CarafeWhen* when) {
     when->kind = CarafeWhenAlways;
-    when->setting = -1;
-    when->values = 0;
+    when->setting = when->or_setting = -1;
+    when->values = when->or_values = 0;
     if (text == NULL || strcmp(text, "-") == 0) {
         return;
     }
@@ -1088,32 +1118,18 @@ static void parseWhen(const CarafeCatalog* catalog, const char* text, CarafeWhen
     if (kind == CarafeWhenAlways) {
         return;
     }
-    const char* body = strchr(text, ':') + 1;
-    const char* equals = strchr(body, '=');
-    if (equals == NULL) {
-        return;
-    }
-    char id[KEY_SIZE];
-    snprintf(id, sizeof(id), "%.*s", (int)(equals - body), body);
-    int setting = carafeCatalogFind(catalog, id);
+    const char* after = NULL;
+    uint32_t values = 0;
+    int setting = parseWhenOne(catalog, strchr(text, ':') + 1, &values, &after);
     if (setting < 0) {
         return;
-    }
-    uint32_t values = 0;
-    for (const char* at = equals + 1; *at != '\0';) {
-        char* end = NULL;
-        long index = strtol(at, &end, 10);
-        if (end == at) {
-            break;
-        }
-        if (index >= 0 && index < 32) {
-            values |= 1u << index;
-        }
-        at = *end == ',' ? end + 1 : end;
     }
     when->kind = kind;
     when->setting = setting;
     when->values = values;
+    if (*after == '|') {
+        when->or_setting = parseWhenOne(catalog, after + 1, &when->or_values, &after);
+    }
 }
 
 static const char* normalizeAliasValue(const CarafeSetting* setting, const char* text) {
@@ -1147,6 +1163,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
     } else if ((strcasecmp(key, "lsfg") == 0 || strcasecmp(key, "gl-framegen") == 0
                    || strcasecmp(key, "auto-refresh") == 0 || strcasecmp(key, "scanlines") == 0
                    || strcasecmp(key, "motion-blur") == 0 || strcasecmp(key, "framegen-depth") == 0
+                   || strcasecmp(key, "ambient-occlusion") == 0
                    || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
         && (strcmp(text, "0") == 0 || strcasecmp(text, "off") == 0)) {
@@ -1780,12 +1797,16 @@ void carafeCatalogFree(CarafeCatalog* catalog) {
     }
 }
 
+static bool settingAmong(const CarafeCatalog* catalog, int setting, uint32_t values) {
+    int value = setting < 0 ? -1 : catalog->settings[setting].current;
+    return value >= 0 && value < 32 && (values & (1u << value)) != 0;
+}
+
 bool carafeWhenHolds(const CarafeCatalog* catalog, const CarafeWhen* when, CarafeWhenKind kind) {
     if (when->kind != kind || when->setting < 0) {
         return true;
     }
-    int value = catalog->settings[when->setting].current;
-    return value >= 0 && value < 32 && (when->values & (1u << value)) != 0;
+    return settingAmong(catalog, when->setting, when->values) || settingAmong(catalog, when->or_setting, when->or_values);
 }
 
 bool carafeSettingVisible(const CarafeCatalog* catalog, const CarafeSetting* setting) {
@@ -1942,6 +1963,21 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
                 note("[CARAFE] settings menu: %s %s while the game runs", framegen_depth_keys[i].key, val);
             }
         }
+    } else if (strcasecmp(setting->key, "ambient-occlusion") == 0) {
+        /* The game's next frame has it, unless the game began without what it needs. */
+        int mode = strcasecmp(val, "low") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2 : 0;
+        bool later = mode && &wine_nx_ambient_occlusion_began != NULL && !wine_nx_ambient_occlusion_began;
+        if (&wine_nx_ambient_occlusion != NULL && !later) {
+            __atomic_store_n(&wine_nx_ambient_occlusion, mode, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: ambient occlusion %s%s", mode ? val : "off",
+             later ? ", from this game's next start" : " while the game runs");
+    } else if (strcasecmp(setting->key, "ambient-occlusion-view") == 0) {
+        int view = strcasecmp(val, "shade") == 0 ? 1 : strcasecmp(val, "distance") == 0 ? 2 : 0;
+        if (&wine_nx_ambient_occlusion_view != NULL) {
+            __atomic_store_n(&wine_nx_ambient_occlusion_view, view, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: ambient occlusion shows %s", view ? val : "the picture");
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
         /* The next frame of the screen follows it; "-" is off, "1" locked. A
          * Vulkan or Direct3D program that began with it off, whose device was

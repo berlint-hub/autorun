@@ -474,8 +474,46 @@ whichever of its shaders writes the screen's image multiplies the lines in it
 (`tools/scanlines.glsl`), so the picture is not read and written once more, and
 the game's work cannot come between the two.
 
-What is done to a picture comes in this order: the game's own frame, its
-anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
+The Ambient occlusion setting (`ambient-occlusion=low` or `medium`, also in
+Carafe's menu) darkens places that little light from around can reach, out of
+nothing but the game's depth buffer. It is GTAO (Jimenez and others, "Practical
+Realtime Strategies for Accurate Indirect Occlusion", 2016), at half the
+picture's size in each direction: along one line through a pixel (Low) or two
+(Medium) the highest angle at which something stands is looked for on both
+sides, a mean over four by four pixels that lie on the same surface takes the
+pattern out, and the picture is multiplied by it at its full size
+(`horizon-wine/source/gl_ao.h`). Only what rises above the surface itself counts,
+so a road or a floor seen at a slant keeps its light. It fades out with distance,
+as fog would show it there, is less on what is bright, and leaves out what is
+nearer than two or three near planes, the player's own hands.
+
+An OpenGL game's goes over the world before its status bar and menus are drawn
+(`horizon-wine/source/gl_scene.h`). opengl32 follows the projection matrix: where a
+perspective gives way to none, or to a much smaller view, the world is finished,
+and the same matrix says how wide the view is and what the depth's values mean.
+Only a game with the setting on gets the function table that does so
+(`shaded_funcs` in `dlls/opengl32/unix_wgl.c`). One that draws its world to the end
+gets it as the frame is shown, and so does one that has its matrices in shaders of
+its own, through a guessed lens and with what it drew over the world.
+Between a game's calls everything touched is put back; `[NXGL] ambient occlusion`
+says where it goes, through what lens, and what it costs the GPU.
+
+Vulkan and Direct3D do not say where the 2D begins, so theirs goes over the
+finished picture as it is presented (`dlls/win32u/winnx_ao.h`), with the depth
+buffer frame generation would take (below; its keys said by hand hold for both),
+which is chosen once a frame for the two. The shaders are the same,
+in `postfx_spv.h`. The device and the swapchain get what it needs only if it was on
+as they were made, so switching it on in a game that began without waits for its
+next start. `[NXVK] ambient occlusion` names the depth buffer each time it is
+another, and the cost. `ambient-occlusion-view=shade` shows the shadows alone and
+`distance` how far away things are (near is black, far is white); the picture as it
+is means there is no depth buffer to go by.
+`tests/gl_ao.c` draws a room and holds where there are shadows and where none may
+be, and that every state of the program's is as it was; `tests/vulkan_framegen.c`
+(`occlusion`) holds Vulkan's to OpenGL's picture.
+
+What is done to a picture comes in this order: the game's own frame, its ambient
+occlusion, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
 frame generation, scanlines, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the
@@ -1295,6 +1333,7 @@ Autorun is built from these projects; each keeps its own copyright and license.
 | [libpng](http://www.libpng.org), [zlib](https://zlib.net), [bzip2](https://sourceware.org/bzip2/) | Their authors | libpng, zlib, BSD-style | Program icons and compressed data |
 | [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) | Martin Storsjö; LLVM and mingw-w64 authors | Apache-2.0 with LLVM exception, mingw-w64's licenses | Building Wine's and DXVK's Windows DLLs |
 | [CMAA2](https://github.com/GameTechDev/CMAA2) | Intel Corporation | Apache-2.0 | The Anti-aliasing setting's CMAA2 over a game's picture, ported from `CMAA2.hlsl` to GLSL (`horizon-wine/source/gl_postfx.h`, for Vulkan compiled to `horizon-wine/source/postfx_spv.h`, license in `horizon-wine/licenses/CMAA2-Apache-2.0.txt`) |
+| [XeGTAO](https://github.com/GameTechDev/XeGTAO) | Filip Strugar, Intel Corporation | MIT | The Ambient occlusion setting's order of steps and how its samples are spread and fade with distance (`horizon-wine/source/gl_ao.h`, written anew after it and the GTAO paper) |
 | [FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Advanced Micro Devices | MIT | The Upscaling setting's FSR 1.0 (EASU and RCAS, `tools/fsr1`, whose arithmetic `tools/fshack_*.comp` have), which isrmicha brought to the launcher; EASU and RCAS also enlarge and sharpen an OpenGL game's picture (`horizon-wine/source/gl_postfx.h`) |
 | [dolphin-nx](https://github.com/NaGaa95/dolphin-nx) | NaGaa95 | GPL-2.0-or-later | The launcher's look (icon grid, program menu, settings and themes) follows its launcher; Autorun's launcher is its own code |
 | [Carafe](https://github.com/carafe-nx/carafe) | The Carafe authors | LGPL-2.1-or-later for its runtime overlay and Autorun patches; GPL-3.0-or-later for the thread orchestrator (`horizon-wine/source/orchestrator.c`, `orchestrator_policy.c`, `orchestrator_policy.h`, its tests `tests/orchestrator.c` and `tools/orchestrator_replay.c`) and for the settings menu's texts in fourteen languages (`horizon-wine/tools/carafe-menu-texts.json`, which the menu's catalog is built with) | The in-game settings menu, the loading and error screens and the registry overlay (`horizon-wine/source/carafe_*.c`), the thread orchestrator behind the **Thread orchestrator** setting, DirectShow and Windows Media playback through FFmpeg (`source/media_unix.c`) and runtime fixes; what was taken and what is still to come is in [carafe/integration/PORTING.md](../carafe/integration/PORTING.md) |

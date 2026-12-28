@@ -11,7 +11,21 @@
 #include <stddef.h>
 #include <strings.h>
 
-#define FRAMEGEN_DEPTH_KEYS     6
+/* What can be said of the buffer by hand, for a game where what framegen_depth.c
+ * finds out is wrong, as ReShade has it said; 0 has it found out, or is the usual.
+ * Followed from the next frame on. */
+enum
+{
+    WINE_NX_DEPTH_BUFFER,       /* which one, from 1, in the order the game made them */
+    WINE_NX_DEPTH_FLIP,         /* 1 it is as the picture, 2 upside down */
+    WINE_NX_DEPTH_REVERSED,     /* 1 what is far away is 1 in it, 2 it is 0 */
+    WINE_NX_DEPTH_VALUES,       /* 0 as a projection makes them, 1 logarithms, 2 in proportion to the distance */
+    WINE_NX_DEPTH_FAR,          /* the far plane, in near ones; 0 is 1000 */
+    WINE_NX_DEPTH_VIEW,         /* shown instead of the picture: 1 how far away things are, 2 what is made of it */
+    WINE_NX_DEPTH_ADJUSTS
+};
+
+#define FRAMEGEN_DEPTH_KEYS     WINE_NX_DEPTH_ADJUSTS
 #define FRAMEGEN_DEPTH_CHOICES  9
 
 static const struct framegen_depth_key

@@ -592,6 +592,25 @@ static void test_settings( const char *dir )
     settings.motion_blur = 3;
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.motion_blur = 0;
+    /* Ambient occlusion: likewise, and what of it is shown stays while it is off. */
+    load_text( &kv, "" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.ambient_occlusion && !settings.ambient_occlusion_view );
+    settings.ambient_occlusion = 1;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "ambient-occlusion=low\n" ) &&
+            !strstr( kv.text, "ambient-occlusion-view" ) );
+    load_text( &kv, "ambient-occlusion=Medium\nambient-occlusion-view=distance\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.ambient_occlusion == 2 && settings.ambient_occlusion_view == 2 );
+    settings.ambient_occlusion = 0;
+    settings.ambient_occlusion_view = 1;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "ambient-occlusion=" ) &&
+            strstr( kv.text, "ambient-occlusion-view=shade\n" ) );
+    settings.ambient_occlusion = 3;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.ambient_occlusion = 0;
+    settings.ambient_occlusion_view = 3;
+    assert( !launcher_settings_write( &kv, &settings ) );
     /* The game's depth buffer: off without a line. */
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
