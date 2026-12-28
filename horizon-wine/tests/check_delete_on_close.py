@@ -32,7 +32,9 @@ def function(name):
 # it has a handle, as when the check walked the handles. An object leaves the
 # list when it is freed.
 create_file = function('static int horizon_server_handle_create_file(')
-sharing = create_file[create_file.index('Windows refuses what the handles'):create_file.index('horizon_file_sharing_violation(')]
+sharing = function('static int horizon_server_file_not_shared(')
+assert create_file.index('\n    ask:\n') < create_file.index('horizon_server_file_not_shared( filename, access, request->sharing )') < \
+    create_file.index('open( filename, flags, 0666 )')
 assert 'horizon_server_shared_files' in sharing and 'horizon_server_handles' not in sharing
 assert '!object->handle_count' in sharing
 assert create_file.index('object->shared_file_pprev = &horizon_server_shared_files;') > \

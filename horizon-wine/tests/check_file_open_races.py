@@ -2,14 +2,13 @@
 """Threads of a program that use the same files at the same time, on a card that
 refuses to open, to rename and to delete a file that is open (FS result 0xe02,
 EIO in libnx), has one open while it says how large it is, and puts one in the
-place of another in two steps. Windows refuses
-the program nothing here, and neither may Autorun, whatever another thread is in
-the middle of: closing the file's last handle, opening it, asking for its size,
-holding a handle for its attributes. The actual create_file, set_fd_name_info
-and close handlers of dlls/ntdll/unix/horizon.c and horizon_stat_file run
-on thirteen threads against host files for two seconds. A file made after
-another thread closed the one it deletes stays, too, and one that is replaced
-leaves nothing behind."""
+place of another in two steps. Windows refuses the program nothing here, and
+neither may Autorun, whatever another thread is in the middle of: closing the
+file's last handle, opening it, asking for its size, holding a handle for its
+attributes. The actual create_file, set_fd_name_info and close handlers of
+dlls/ntdll/unix/horizon.c and horizon_stat_file run on thirteen threads against
+host files for two seconds. A file made after another thread closed the one it
+deletes stays, too, and one that is replaced leaves nothing behind."""
 from pathlib import Path
 import re
 import subprocess
@@ -601,6 +600,18 @@ static void *maker( void *arg )
     return NULL;
 }
 
+/* Whether each of them had its turn often enough to say something. */
+static int enough( void )
+{
+    const struct { unsigned int *count, least; } counts[] =
+        { { &written, 20 }, { &read_whole, 100 }, { &looked, 200 }, { &moved, 20 }, { &deleted, 20 }, { &stayed, 20 }, { &refusals, 50 } };
+    size_t i;
+
+    for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
+        if (__atomic_load_n( counts[i].count, __ATOMIC_RELAXED ) <= counts[i].least) return 0;
+    return 1;
+}
+
 int main( int argc, char **argv )
 {
     void *(*const work[])( void * ) = { writer, reader, reader, looker, looker, looker, saver, deleter, looker,
@@ -625,7 +636,8 @@ int main( int argc, char **argv )
     {
         usleep( 10000 );
         clock_gettime( CLOCK_MONOTONIC, &now );
-    } while ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 < 2000);
+        i = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+    } while (i < 2000 || (i < 30000 && !enough()));  /* a slow machine takes longer */
     __atomic_store_n( &stop, 1, __ATOMIC_RELAXED );
     for (i = 0; i < sizeof(work) / sizeof(work[0]); i++) pthread_join( threads[i], NULL );
     assert( !horizon_server_handles && !horizon_server_closing_files && !horizon_server_closing_waiters && !horizon_server_shared_files );
@@ -637,7 +649,7 @@ int main( int argc, char **argv )
     fprintf( stderr, "seed %s: written %u times (%u in use), read %u (%u copies), looked at %u, moved %u, deleted %u; "
              "made %u (%u watched), listed %u; the card refused %u\n", argv[2], written, in_use, read_whole, copies, looked, moved,
              deleted, made, stayed, listed, refusals );
-    assert( written > 20 && read_whole > 100 && looked > 200 && moved > 20 && deleted > 20 && stayed > 20 && refusals > 50 );
+    assert( enough() );
 
     /* What something other than the program has open stays refused, soon enough. */
     patience = HORIZON_CARD_ASK_AGAIN;
@@ -667,6 +679,7 @@ body = horizon[horizon.index('struct horizon_closing_file\n{'):
                            'static unsigned int horizon_server_file_open_flags('))) + \
     horizon[copy:horizon.index('static int horizon_open_file_copy', copy)] + \
     ''.join(map(function, ('static int horizon_open_file_copy(',
+                           'static int horizon_server_file_not_shared(',
                            'static int horizon_server_handle_create_file(',
                            'static unsigned int horizon_server_rename_errno_status(',
                            'static unsigned int horizon_server_rename_over(',

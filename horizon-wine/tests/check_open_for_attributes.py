@@ -325,10 +325,27 @@ static void another_writes( void )
     horizon_server_handles = &elsewhere_entry;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 }
+/* The same, by a handle that shares nothing. */
+static void another_writes_alone( void )
+{
+    another_writes();
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    elsewhere_object.file_shared = elsewhere_object.handle_count = 1;
+    elsewhere_object.shared_file_next = horizon_server_shared_files;
+    horizon_server_shared_files = &elsewhere_object;
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+}
 static void deleted( void )
 {
     assert( !unlink( writing ) );
     writing[0] = 0;
+}
+/* The file is there again, and written, as soon as somebody was told that it is gone. */
+static void made_anew( void )
+{
+    snprintf( writing, sizeof(writing), "%s", replaced_file );
+    assert( !link( "kept", writing ) );
+    another_writes();
 }
 /* The new file, once somebody waits for it or without. */
 static void replaced( void )
@@ -509,6 +526,19 @@ int main( int argc, char **argv )
         once_refused = deleted;
         assert( create( file, FILE_READ_ATTRIBUTES, 7, FILE_OPEN, NULL ) == 0xc0000034u );
         missing = 0;
+        /* Or it is made anew by then: who writes it is in nobody's way who
+         * asks for the attributes. */
+        replaced_file = file;
+        assert( !link( "kept", file ) );
+        snprintf( writing, sizeof(writing), "%s", file );
+        once_refused = deleted;
+        once_missing = made_anew;
+        opens = stats = 0;
+        assert( !create( file, FILE_READ_ATTRIBUTES, 7, FILE_OPEN, NULL ) && opens == 2 && stats == 1 && !missing );
+        horizon_server_handles = NULL;
+        horizon_server_shared_files = NULL;
+        writing[0] = 0;
+        assert( !unlink( file ) );
 
         /* While another file takes its place there is none for a moment. Who
          * looks then waits for the new one, also when it is there just after the
@@ -577,7 +607,15 @@ int main( int argc, char **argv )
         once_refused = for_a_moment;
         opens = copies = 0;
         assert( !create( file, GENERIC_READ, 7, FILE_OPEN, NULL ) && opens == 3 && copies == 2 );
+        horizon_server_handles = NULL;
+        horizon_server_shared_files = NULL;
+        /* What a handle shares that came meanwhile counts like any other's. */
+        snprintf( writing, sizeof(writing), "%s", file );
+        once_refused = another_writes_alone;
+        opens = copies = 0;
+        assert( create( file, GENERIC_READ, 7, FILE_OPEN, NULL ) == HORIZON_STATUS_SHARING_VIOLATION && opens == 1 && copies == 1 );
         nobody_writes = 0;
+        writing[0] = 0;
         horizon_server_handles = NULL;
         horizon_server_shared_files = NULL;
         /* A reader's copy is not the file: it says how long that was when the
@@ -667,6 +705,7 @@ body = horizon[horizon.index('struct horizon_closing_file\n{'):horizon.index('/*
     function(horizon, 'static struct horizon_server_handle_entry *horizon_server_find_file_handle_locked(') + \
     function(horizon, 'static int horizon_server_stat_file(') + \
     function(horizon, 'int horizon_stat_file(') + \
+    function(horizon, 'static int horizon_server_file_not_shared(') + \
     function(horizon, 'static int horizon_server_handle_create_file(') + \
     function(horizon, 'static int horizon_server_handle_get_handle_fd(')
 

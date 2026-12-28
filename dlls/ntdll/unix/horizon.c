@@ -14487,6 +14487,31 @@ static int horizon_open_file_copy( const char *path, int *gone )
     return fd;
 }
 
+/* Windows refuses what the handles already open on the file do not share,
+ * before the file system is asked. Only the files create_file opened are looked
+ * at, not every handle of the program. */
+static int horizon_server_file_not_shared( const char *filename, unsigned int access, unsigned int sharing )
+{
+    unsigned int existing_access = 0, existing_sharing = 7;
+    const struct horizon_server_object *object;
+
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    for (object = horizon_server_shared_files; object; object = object->shared_file_next)
+    {
+        if (!object->handle_count || object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||
+            (object->file_fd == -1 && !object->file_moving) || !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
+            continue;
+        /* What a handle for the attributes alone shares says nothing (server/fd.c):
+         * a program that asks for a file's size through one names no sharing,
+         * and nobody could open the file while it was there. */
+        if (horizon_file_attributes_only( object->file_access )) continue;
+        existing_access |= object->file_access;
+        existing_sharing &= object->file_sharing;
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    return horizon_file_sharing_violation( existing_access, existing_sharing, access, sharing );
+}
+
 static int horizon_server_handle_create_file( struct horizon_server_connection *connection,
                                               const unsigned char *message,
                                               const unsigned char *data, unsigned int data_size )
@@ -14542,40 +14567,16 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
     }
     else if (!reply.header.error)
     {
-        /* Windows refuses what the handles already open on the file do not
-         * share, before the file system is asked. Only the files create_file
-         * opened are looked at, not every handle of the program. */
-        unsigned int existing_access = 0, existing_sharing = 7;
-        const struct horizon_server_object *object;
-
-        pthread_mutex_lock( &horizon_server_objects_mutex );
-        for (object = horizon_server_shared_files; object; object = object->shared_file_next)
-        {
-            if (!object->handle_count || object->type != HORIZON_SERVER_OBJECT_FILE || !object->file_shared ||
-                (object->file_fd == -1 && !object->file_moving) || !object->file_name || !horizon_unix_path_equal( object->file_name, filename ))
-                continue;
-            /* What a handle for the attributes alone shares says nothing (server/fd.c):
-             * a program that asks for a file's size through one names no sharing,
-             * and nobody could open the file while it was there. */
-            if (horizon_file_attributes_only( object->file_access )) continue;
-            existing_access |= object->file_access;
-            existing_sharing &= object->file_sharing;
-        }
-        pthread_mutex_unlock( &horizon_server_objects_mutex );
-        if (horizon_file_sharing_violation( existing_access, existing_sharing,
-                                            horizon_file_map_access( request->access ), request->sharing ))
-            reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
-    }
-    if (!reply.header.error && !is_dir)
-    {
         const unsigned int access = horizon_file_map_access( request->access );
         const int reads = (flags & O_ACCMODE) == O_RDONLY && !(flags & O_TRUNC);
+        const int attributes = horizon_file_attributes_only( access ) && !(flags & O_TRUNC);
         unsigned int asked = 0, replacements;
 
     ask:
         replacements = __atomic_load_n( &horizon_server_replacements, __ATOMIC_SEQ_CST );
-        fd = open( filename, flags, 0666 );
-        if (fd == -1)
+        if (horizon_server_file_not_shared( filename, access, request->sharing ))
+            reply.header.error = HORIZON_STATUS_SHARING_VIOLATION;
+        else if ((fd = open( filename, flags, 0666 )) == -1)
         {
             /* The SD card refuses to open a file again while it is open for
              * writing, where Windows might share. */
@@ -14590,8 +14591,7 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
              * answered by name, from the handle that writes. OpenAL Soft
              * lists the program's folder, asks about each file in it this
              * way and gave up at the first the game was writing. */
-            if (refused && horizon_file_attributes_only( access ) && !(flags & O_TRUNC) &&
-                !horizon_server_stat_file( filename, &st, &asked ) && S_ISREG( st.st_mode ))
+            if (refused && attributes && !horizon_server_stat_file( filename, &st, &asked ) && S_ISREG( st.st_mode ))
             {
                 if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
             }
@@ -14601,9 +14601,10 @@ static int horizon_server_handle_create_file( struct horizon_server_connection *
             {
                 if (!(stored_name = strdup( filename ))) reply.header.error = HORIZON_STATUS_NO_MEMORY;
             }
-            /* What was in the way is not any more, or another handle is. */
+            /* What was in the way is not any more, or another handle is. None
+             * is in that of the attributes: the file was gone, and is made anew. */
             else if (refused && (horizon_server_ask_again( filename, NULL, reads, NULL, &asked ) ||
-                                 (gone && asked < HORIZON_CARD_ASK_AGAIN)))
+                                 ((gone || attributes) && asked < HORIZON_CARD_ASK_AGAIN)))
                 goto ask;
             else if (open_errno == ENOENT && horizon_server_replaced_since( replacements )) goto ask;
             /* libnx cannot open() a directory, but NT opens an existing one
