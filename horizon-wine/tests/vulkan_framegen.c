@@ -1856,6 +1856,7 @@ static void test_scanlines( void )
         { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 0, 0, 0, "sRGB" },
         { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, "after frame generation" },
         { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 1, "after frame generation and FSR" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, "after frame generation and the plain scaler" },
         { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 1, 0, "left by LSFG-VK" },
         { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 2, 0, "shown by LSFG-VK" },
     };
@@ -1910,6 +1911,7 @@ static void test_scanlines( void )
         if (cases[c].lsfg) expect( !!lsfg.taken == lsfg_takes, "%u frames shown by LSFG-VK", lsfg.taken );
         lsfg.taken = 0;
         expect( !logged( "could not" ), "%s: all of it could be set up", cases[c].what );
+        expect( !swapchain_of( &p )->nx_scan == !!cases[c].framegen, "%s: no pass of their own with frame generation", cases[c].what );
         /* it goes with a swapchain that has them */
         wine_nx_scanlines_configure( 2, 0 );
         for (i = 0; i < 4; i++) program_frame( &p, 0.0 );
@@ -1917,28 +1919,34 @@ static void test_scanlines( void )
         for (i = 0; i < 4; i++) program_frame( &p, 4.0 );
         program_close( &p, 0 );
     }
-    /* moving, over pictures frame generation made: the lines stay where they are */
-    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
-    wine_nx_scanlines_configure( 3, 0 );
-    lsfg_on = lsfg_takes = nx_upscaling_mode = 0;
-    program_open( &p, SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
-    program_swapchain( &p, 0 );
-    for (i = 0; i < 16; i++) program_frame( &p, 6.0 );
-    record_shots( 1 );
-    for (i = 0; i < 12; i++) program_frame( &p, 6.0 );
-    record_shots( 0 );
-    for (i = checked = 0, most = 0; i < screen.shot_count; i++)
+    /* moving, over pictures frame generation made: the lines stay where they are;
+     * with motion blur too, which writes the screen's image itself */
+    for (k = 0; k < 2; k++)
     {
-        double sum[2] = { 0.0, 0.0 };
-        unsigned int n;
+        wine_nx_framegen_blur_configure( k ? WINE_NX_FRAMEGEN_BLUR_MEDIUM : 0 );
+        wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
+        wine_nx_scanlines_configure( 3, 0 );
+        lsfg_on = lsfg_takes = nx_upscaling_mode = 0;
+        program_open( &p, SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 16; i++) program_frame( &p, 6.0 );
+        record_shots( 1 );
+        for (i = 0; i < 12; i++) program_frame( &p, 6.0 );
+        record_shots( 0 );
+        for (i = checked = 0, most = 0; i < screen.shot_count; i++)
+        {
+            double sum[2] = { 0.0, 0.0 };
+            unsigned int n;
 
-        if (!screen.shots[i].fresh) continue;
-        for (n = 0; n < SCREEN_WIDTH * SCREEN_HEIGHT; n++) sum[n / SCREEN_WIDTH % 2] += screen.shots[i].pixels[4 * n + 1];
-        most += fabs( sum[0] / sum[1] - 0.38 / 1.16 ) < 0.03;
-        checked++;
+            if (!screen.shots[i].fresh) continue;
+            for (n = 0; n < SCREEN_WIDTH * SCREEN_HEIGHT; n++) sum[n / SCREEN_WIDTH % 2] += screen.shots[i].pixels[4 * n + 1];
+            most += fabs( sum[0] / sum[1] - 0.38 / 1.16 ) < 0.03;
+            checked++;
+        }
+        expect( checked > 12 && most == checked, "in motion %u of %u pictures have them", most, checked );
+        program_close( &p, 0 );
     }
-    expect( checked > 12 && most == checked, "in motion %u of %u pictures have them", most, checked );
-    program_close( &p, 0 );
+    wine_nx_framegen_blur_configure( 0 );
     wine_nx_scanlines_configure( 0, 0 );
     free( without );
 }

@@ -3648,17 +3648,18 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
     struct fs_hack_scaler scaler;
     VkResult res;
 
-    C_ASSERT( sizeof(scaler.constants) <= sizeof(info.scale_push) );
+    C_ASSERT( sizeof(scaler.constants) <= 96 );     /* the scanlines are from there on */
     get_fs_hack_scaler( swapchain, &swapchain->nx_extent, &scaler );
     memcpy( info.scale_push, &scaler.constants, scaler.size );
     info.scale_push_size = scaler.size;
     memcpy( info.scale_groups, scaler.groups, sizeof(info.scale_groups) );
     /* As init_blit_images and create_descriptor_set have it for the blit: it
      * reads light from a view in sRGB, the FSR passes what is stored. */
-    info.scale_code[0] = fsr ? easu_comp_spv : blit_comp_spv;
-    info.scale_size[0] = fsr ? sizeof(easu_comp_spv) : sizeof(blit_comp_spv);
-    info.scale_code[1] = fsr ? rcas_comp_spv : NULL;
-    info.scale_size[1] = fsr ? sizeof(rcas_comp_spv) : 0;
+    info.scale_code[0] = fsr ? easu_comp_spv : blit_lines_comp_spv;
+    info.scale_size[0] = fsr ? sizeof(easu_comp_spv) : sizeof(blit_lines_comp_spv);
+    info.scale_code[1] = fsr ? rcas_lines_comp_spv : NULL;
+    info.scale_size[1] = fsr ? sizeof(rcas_lines_comp_spv) : 0;
+    info.scale_lines = 96;
     info.scale_linear = !fsr;
     info.scale_nearest = swapchain->nx_picture.whole_steps;
     info.scale_border[0] = !fsr && swapchain->nx_picture.bars[0];
@@ -6096,7 +6097,9 @@ static void nx_loupe_present( struct vulkan_queue *queue, VkPresentInfoKHR *pres
 static void nx_overlays_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info,
                                  const VkSwapchainKHR *client_swapchains, struct mempool *pool )
 {
-    nx_scan_present( queue, present_info, client_swapchains, pool );
+    /* Frame generation writes its pictures with the lines in them. */
+    if (present_info->swapchainCount && !swapchain_from_handle( client_swapchains[0] )->nx_framegen)
+        nx_scan_present( queue, present_info, client_swapchains, pool );
     nx_loupe_present( queue, present_info, client_swapchains, pool );
     nx_osk_present( queue, present_info, client_swapchains, pool );
 }

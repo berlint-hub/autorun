@@ -1,0 +1,25 @@
+/* win32u's plain scaler (blit_comp_spv in dlls/win32u/vulkan.c) for frame
+ * generation, which has the scanlines in it. */
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D source;
+layout(binding = 1) uniform writeonly image2D outImage;
+layout(push_constant) uniform pushConstants {
+    vec2 offset;        /* both in the screen's pixels */
+    vec2 extents;
+    layout(offset = 96) vec4 lines;
+} c;
+#include "scanlines.glsl"
+
+void main()
+{
+    ivec2 id = ivec2( gl_GlobalInvocationID.xy );
+    vec3 light = textureLod( source, (vec2( id ) - c.offset) / c.extents, 0.0 ).rgb;
+    /* from light to sRGB */
+    vec3 o = mix( pow( light, vec3( 5.0 / 12.0 ) ) * 1.055 - 0.055, light * 12.92, lessThanEqual( light, vec3( 0.0031308 ) ) );
+
+    imageStore( outImage, id, vec4( o * scanline( c.lines, id.y ), 1.0 ) );
+}
