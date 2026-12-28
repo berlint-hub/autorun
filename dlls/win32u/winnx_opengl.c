@@ -748,8 +748,9 @@ BOOL wine_nx_gl_easu_takes( struct opengl_drawable *base, SIZE surface, GLuint f
     return TRUE;
 }
 
-/* Display mode emulation swaps a frame the program's gamma ramp goes over
- * (opengl.c, blit_framebuffer_surface). The swapping thread's. */
+/* This frame has the program's gamma ramp over it: said by opengl.c's
+ * blit_framebuffer_surface with display mode emulation, by the swap itself
+ * without. The swapping thread's. */
 static BOOL nx_gamma_wanted;
 
 void wine_nx_gl_gamma_over(void)
@@ -1525,6 +1526,8 @@ static BOOL nx_drawable_swap( struct opengl_drawable *base )
             __atomic_store_n( &wine_nx_gl_frame_work_us, (unsigned int)(nx_frame_work / 10), __ATOMIC_RELAXED );
         }
     }
+    /* Quake II's engine leaves its picture dark for the ramp to brighten. */
+    if (!emulate_modeset && !use_default_gamma_ramp()) wine_nx_gl_gamma_over();
     nx_osk_draw( base );
     interval = nx_fps_lock_frame( base );
     start = horizon_interrupt_time();

@@ -3102,12 +3102,13 @@ BOOL update_display_cache( BOOL force )
 static WORD gamma_ramp_i[GAMMA_RAMP_SIZE * 3];
 static float gamma_ramp[GAMMA_RAMP_SIZE * 4];
 static LONG gamma_serial;
+static BOOL gamma_plain = TRUE;  /* a ramp that changes nothing: there is none to put over a picture */
 
 BOOL use_default_gamma_ramp(void)
 {
     BOOL ret;
     pthread_mutex_lock( &display_lock );
-    ret = !gamma_serial;
+    ret = gamma_plain;
     pthread_mutex_unlock( &display_lock );
     return ret;
 }
@@ -3148,6 +3149,10 @@ BOOL set_global_gamma_ramp( void *data )
         gamma_ramp[i * 4 + 2] = ramp[i + 2 * GAMMA_RAMP_SIZE] / 65535.f;
     }
     memcpy( gamma_ramp_i, ramp, sizeof(gamma_ramp_i) );
+    /* Programs make the plain one in steps of 256 as well as of 257. */
+    gamma_plain = TRUE;
+    for (i = 0; i < GAMMA_RAMP_SIZE * 3 && gamma_plain; ++i)
+        gamma_plain = abs( ramp[i] - (i % GAMMA_RAMP_SIZE) * 257 ) <= 256;
     if (!++gamma_serial) gamma_serial = 1;
     TRACE( "new gamma serial: %u\n", gamma_serial );
 

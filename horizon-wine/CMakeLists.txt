@@ -953,6 +953,11 @@ if(WINE_NX_SWAP_POC)
             svcWaitProcessWideKeyAtomic svcSignalProcessWideKey)
         target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
     endforeach()
+else()
+    # A native thread whose stack Horizon refuses gets another; the paging build
+    # has a threadCreate of its own (source/fex_exceptions.c).
+    target_sources(wine-nx-runtime PRIVATE source/thread_stack.c)
+    target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=threadCreate)
 endif()
 target_link_options(wine-nx-runtime PRIVATE -Wl,--gc-sections -Wl,--wrap=svcCreateThread
     -Wl,--wrap=svcSetThreadCoreMask

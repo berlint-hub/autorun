@@ -1424,8 +1424,7 @@ static void log_gamma_ramp( const WORD *ramp, BOOL taken )
     if (!&wine_nx_runtime_trace || InterlockedExchange( &last, key ) == key) return;
     snprintf( text, sizeof(text), "[GAMMA] the program sets a gamma ramp: red %u %u %u, green %u %u %u, blue %u %u %u of 65535 "
               "at a quarter, a half and full; %s", ramp[64], ramp[128], ramp[255], ramp[320], ramp[384], ramp[511],
-              ramp[576], ramp[640], ramp[767], !taken ? "refused, as Windows does" : emulate_modeset ? "used" :
-              "not used, display mode emulation is off" );
+              ramp[576], ramp[640], ramp[767], !taken ? "refused, as Windows does" : "used over an OpenGL picture" );
     wine_nx_runtime_trace( text );
 }
 #endif
