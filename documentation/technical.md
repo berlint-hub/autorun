@@ -205,6 +205,17 @@ runtime; the full package now ships the Mesa 26 one.
   `source/thread_profile.c` and refreshed every second) share `source/osk.c`'s
   overlay surface to display active bindings or live thread/core/memory/SD/FPS
   telemetry while suppressing controller input to the game.
+- **Hotbar.** `input_hotbar_step` in `source/input_profile.c`, before the
+  shortcuts in `wine_nx_pointer_poll`: 32 slots, `hotbar.1` to `hotbar.32` in
+  the controls' files as `0xa2+0x31:Name` (`none` empties one the global
+  controls have), eight for each of ZL, ZR, ZL then ZR and ZR then ZL
+  (`hotbar=1`; 2 is L and R), in the order D-pad left, up, right, down, Y, X,
+  A, B. What it takes is kept from the pad XInput reports through the
+  shortcuts' `wine_nx_input_shortcut_hidden`. `hotbar-show` is 0 while held,
+  1 always, 2 never, `hotbar-opacity` 25 to 100. Its picture is `osk.c`'s too
+  (`wine_nx_hotbar_*`), but not an overlay that takes the game's input: win32u's
+  presenters blend it beside the cursor, over made frames as well, and the
+  compositor has it as a blended layer.
 - **On-screen keyboard.** `source/osk.c` is a 6-row (including F1–F12) keyboard
   drawn over the program that sends virtual keys as held/released physical
   keyboard events with scan codes through the display driver (Minus + B, or

@@ -76,6 +76,7 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     }
     p->keyboard_auto = !!keyboard_auto;
     p->keyboard_opacity = 100;
+    p->hotbar_opacity = INPUT_HOTBAR_OPACITY_DEFAULT;
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
     {
         if (i < INPUT_PAD_TARGET_COUNT) p->pad[i] = (struct input_binding){ { i + 1 }, 1 };
@@ -458,6 +459,211 @@ void input_shortcuts_step( const struct input_profile *p, struct input_shortcut_
     s->last_held = held;
 }
 
+const unsigned char input_hotbar_sources[INPUT_HOTBAR_BUTTONS] = { 14, 12, 15, 13, 3, 2, 0, 1 };
+
+void input_hotbar_name( char out[INPUT_HOTBAR_NAME_MAX], const char *text )
+{
+    size_t len = 0;
+
+    while (*text && len < INPUT_HOTBAR_NAME_MAX - 1)
+    {
+        unsigned char c = (unsigned char)*text++;
+
+        if (c < 0x20 || c == 0x7f || (!len && c == ' ')) continue;
+        out[len++] = (char)c;
+    }
+    /* Cut inside a character: all of that one goes. */
+    if (((unsigned char)*text & 0xc0) == 0x80)
+    {
+        while (len && ((unsigned char)out[len - 1] & 0xc0) == 0x80) len--;
+        if (len) len--;
+    }
+    while (len && out[len - 1] == ' ') len--;
+    out[len] = 0;
+}
+
+int input_hotbar_parse( struct input_hotbar_slot *slot, const char *text )
+{
+    struct input_hotbar_slot parsed = {0};
+    const char *colon = strchr( text, ':' );
+    char keys[80];
+    size_t len = colon ? (size_t)(colon - text) : strlen( text );
+
+    if (len >= sizeof(keys)) return 0;
+    memcpy( keys, text, len );
+    keys[len] = 0;
+    if (!input_binding_parse( &parsed.keys, keys, 0 )) return 0;
+    for (unsigned int i = 0; i < parsed.keys.count; i++)   /* the pointer is the sticks' */
+        if (parsed.keys.code[i] >= INPUT_MOUSE_UP && parsed.keys.code[i] < INPUT_MOUSE_END) return 0;
+    if (colon && parsed.keys.count) input_hotbar_name( parsed.name, colon + 1 );
+    *slot = parsed;
+    return 1;
+}
+
+int input_hotbar_save( struct launcher_kv *kv, unsigned int slot, const struct input_hotbar_slot *value )
+{
+    char key[32], text[128] = "none", name[INPUT_HOTBAR_NAME_MAX];
+    size_t len = 0;
+
+    if (slot >= INPUT_HOTBAR_SLOTS || (value && value->keys.count > INPUT_CHORD_MAX)) return 0;
+    snprintf( key, sizeof(key), "hotbar.%u", slot + 1 );
+    if (!value) return launcher_kv_set( kv, key, NULL );
+    for (unsigned int i = 0; i < value->keys.count; i++)
+        len += snprintf( text + len, sizeof(text) - len, "%s0x%x", i ? "+" : "", value->keys.code[i] );
+    if (value->keys.count)
+    {
+        struct input_hotbar_slot check;
+
+        input_hotbar_name( name, value->name );
+        if (name[0]) snprintf( text + len, sizeof(text) - len, ":%s", name );
+        if (!input_hotbar_parse( &check, text )) return 0;
+    }
+    return launcher_kv_set( kv, key, text );
+}
+
+static const char *hotbar_key_label( unsigned int code )
+{
+    static const char *const mouse[] = { "Click", "R click", "M click", "Mouse 4", "Mouse 5",
+                                         "Wheel up", "Wheel down", "Wheel left", "Wheel right" };
+
+    switch (code)
+    {
+    case 0x10: case 0xa0: case 0xa1: return "Shift";
+    case 0x11: case 0xa2: case 0xa3: return "Ctrl";
+    case 0x12: case 0xa4: case 0xa5: return "Alt";
+    case 0x5b: case 0x5c: return "Win";
+    }
+    if (code >= INPUT_MOUSE_LEFT && code < INPUT_MOUSE_UP) return mouse[code - INPUT_MOUSE_LEFT];
+    return input_key_label( code );
+}
+
+void input_hotbar_label( const struct input_hotbar_slot *slot, char *out, size_t size )
+{
+    size_t len = 0;
+
+    if (!size) return;
+    out[0] = 0;
+    if (slot->keys.count && slot->name[0])
+    {
+        snprintf( out, size, "%s", slot->name );
+        return;
+    }
+    for (unsigned int i = 0; i < slot->keys.count && len < size; i++)
+    {
+        const char *label = hotbar_key_label( slot->keys.code[i] );
+        char number[16];
+
+        snprintf( number, sizeof(number), "0x%02x", slot->keys.code[i] );
+        len += snprintf( out + len, size - len, "%s%s", i ? "+" : "", label ? label : number );
+    }
+}
+
+static const unsigned char hotbar_trigger_sources[2][2] = { { 6, 7 }, { 4, 5 } };   /* ZL ZR, L R */
+
+void input_hotbar_set_label( int mode, unsigned int set, const char *between, char *out, size_t size )
+{
+    const unsigned char *t = hotbar_trigger_sources[mode == INPUT_HOTBAR_L_R];
+    const char *left = input_sources[t[0]].label, *right = input_sources[t[1]].label;
+
+    if (set < 2) snprintf( out, size, "%s", set ? right : left );
+    else snprintf( out, size, "%s%s%s", set == 2 ? left : right, between, set == 2 ? right : left );
+}
+
+static int hotbar_set_used( const struct input_profile *p, unsigned int set )
+{
+    for (unsigned int i = 0; i < INPUT_HOTBAR_BUTTONS; i++)
+        if (p->hotbar_slots[set * INPUT_HOTBAR_BUTTONS + i].keys.count) return 1;
+    return 0;
+}
+
+void input_hotbar_triggers( const struct input_profile *p, uint64_t triggers[2] )
+{
+    int both;
+
+    triggers[0] = triggers[1] = 0;
+    if (p->hotbar <= INPUT_HOTBAR_OFF || p->hotbar >= INPUT_HOTBAR_MODE_COUNT) return;
+    both = hotbar_set_used( p, 2 ) || hotbar_set_used( p, 3 );
+    for (unsigned int t = 0; t < 2; t++)
+        if (both || hotbar_set_used( p, t ))
+            triggers[t] = input_sources[hotbar_trigger_sources[p->hotbar == INPUT_HOTBAR_L_R][t]].button;
+}
+
+void input_hotbar_step( const struct input_profile *p, struct input_hotbar_state *s, uint64_t held,
+                        uint64_t now, uint64_t keys[INPUT_KEY_WORDS], unsigned int *mouse, unsigned int *wheels,
+                        uint64_t *hidden, uint64_t *taken, uint64_t *extra, struct input_hotbar_view *view )
+{
+    const uint64_t others = held & (SHORTCUT_MINUS | SHORTCUT_PLUS);
+    uint64_t triggers[2], pressed = held & ~s->last_held, down = 0, slots = 0;
+    int set = -1;
+
+    *view = (struct input_hotbar_view){ 0, -1, 0 };
+    *hidden = *taken = *extra = 0;
+    input_hotbar_triggers( p, triggers );
+    if (!(triggers[0] | triggers[1]))
+    {
+        memset( s, 0, sizeof(*s) );
+        s->last_held = held;
+        return;
+    }
+    view->sides = (triggers[0] ? 1 : 0) | (triggers[1] ? 2 : 0);
+    if (others) s->used = 1;
+    for (int t = 0; t < 2; t++)
+    {
+        if (!triggers[t] || !(pressed & triggers[t]) || others) continue;
+        s->mine |= triggers[t];
+        s->used = s->first != 0;
+        if (!s->first) s->first = t + 1, s->since = now;
+    }
+    /* Tapped alone: the game gets it, briefly, as the shortcuts' - and +. */
+    if ((s->mine & ~held) && !s->used && now - s->since < INPUT_HOTBAR_TAP_NS)
+    {
+        s->pulse |= s->mine & ~held;
+        s->pulse_until = now + INPUT_SHORTCUT_PULSE_NS;
+    }
+    s->mine &= held & (triggers[0] | triggers[1]);
+    if (s->first && !(s->mine & triggers[s->first - 1]))
+        s->first = triggers[2 - s->first] & s->mine ? 3 - s->first : 0;
+    if (s->first && !others)
+    {
+        set = s->first - 1;
+        /* Both held, and nothing on that pair: the one pressed last. */
+        if (s->mine == (triggers[0] | triggers[1]) && triggers[0] && triggers[1])
+            set = hotbar_set_used( p, 1 + s->first ) ? 1 + s->first : 2 - s->first;
+    }
+    for (unsigned int i = 0; i < INPUT_HOTBAR_BUTTONS; i++)
+    {
+        const uint64_t button = input_sources[input_hotbar_sources[i]].button;
+
+        slots |= button;
+        if (!(held & button) || (pressed & button)) s->slot[i] = 0;
+        if ((pressed & button) && set >= 0)
+        {
+            s->slot[i] = set * INPUT_HOTBAR_BUTTONS + i + 1;
+            s->used = 1;
+        }
+        if (!s->slot[i]) continue;
+        /* Down until its own button is let go, whatever the trigger does. */
+        const struct input_binding *binding = &p->hotbar_slots[s->slot[i] - 1].keys;
+        down |= button;
+        view->pressed |= 1u << (s->slot[i] - 1);
+        input_shortcut_emit_binding( binding, keys, mouse );
+        for (unsigned int k = 0; k < binding->count; k++)
+            if (binding->code[k] >= INPUT_WHEEL_UP && binding->code[k] < INPUT_MOUSE_UP)
+                *wheels |= 1u << (binding->code[k] - INPUT_WHEEL_UP);
+    }
+    if (s->pulse && now >= s->pulse_until) s->pulse = 0;
+    view->set = set;
+    *taken = down | (others ? 0 : s->mine);
+    /* The game's own look at the controller may come before the next poll:
+     * what would be the hotbar's then is kept from it already, and what the
+     * game holds stays its own until let go. */
+    *hidden = down | s->mine;
+    if (!others) *hidden |= (triggers[0] | triggers[1]) & ~held;
+    if (set >= 0) *hidden |= slots & ~held;
+    *extra = s->pulse & ~held;
+    s->last_held = held;
+}
+
 void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv )
 {
     char name[64], value[128];
@@ -532,6 +738,14 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
         if (!launcher_kv_get( kv, name, value, sizeof(value) )) continue;
         if (!strcasecmp( value, "none" )) memset( &p->shortcuts[i], 0, sizeof(p->shortcuts[i]) );
         else input_shortcut_parse( &p->shortcuts[i], value );
+    }
+    p->hotbar = setting( kv, "hotbar", p->hotbar, 0, INPUT_HOTBAR_MODE_COUNT - 1 );
+    p->hotbar_show = setting( kv, "hotbar-show", p->hotbar_show, 0, INPUT_HOTBAR_SHOW_COUNT - 1 );
+    p->hotbar_opacity = setting( kv, "hotbar-opacity", p->hotbar_opacity, INPUT_KEYBOARD_OPACITY_MIN, 100 );
+    for (unsigned int i = 0; i < INPUT_HOTBAR_SLOTS; i++)
+    {
+        snprintf( name, sizeof(name), "hotbar.%u", i + 1 );
+        if (launcher_kv_get( kv, name, value, sizeof(value) )) input_hotbar_parse( &p->hotbar_slots[i], value );
     }
 }
 

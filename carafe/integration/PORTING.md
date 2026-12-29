@@ -1007,11 +1007,11 @@ fork has it in its own form, which the last column names.
 | 0038 | horizon refused threads are noted for the error screen | 2 | 50 % | in the fork, with one more condition: only once a program's threads exist |
 | 0039 | horizon a runtime fault ends the program for the error screen | 17 | 100 % | in the fork |
 | 0041 | runtime settings menu buttons | 3 | 66 % | in the fork; its quit test is now the latched one of stage 8's `0198` |
-| 0042 | vulkan menu over the frame | 461 | 90 % | in the fork, grown since: one routine records the upload of the menu's and the pointer's picture, and the pointer has a descriptor set of its own |
+| 0042 | vulkan menu over the frame | 461 | 88 % | in the fork, grown since: one routine records the upload of the menu's and the pointer's picture, and the pointer has a descriptor set of its own |
 | 0043 | winnx opengl menu over the frame | 155 | 95 % | in the fork, with the call made weak |
 | 0044 | compositor gl quad blends | 0 | 100 % | in the fork |
 | 0045 | compositor gl draws blended quads | 8 | 100 % | in the fork |
-| 0046 | compositor menu layer blends | 3 | 100 % | in the fork |
+| 0046 | compositor menu layer blends | 3 | 66 % | in the fork |
 | 0049 | registry tells carafe when loaded and can be changed | 77 | 100 % | in the fork |
 | 0050 | profiler names the x86 code fex runs | 71 | 91 % | taken (stage 3); the lines not found were replaced by later patches and by the `[PROF]` labels that name Mesa's threads |
 | 0051 | fex options carry the disk cache | 8 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |

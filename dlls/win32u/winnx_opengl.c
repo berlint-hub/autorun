@@ -291,6 +291,7 @@ struct nx_osk_gl
     BOOL scan_failed;
     int width, height;
     unsigned int generation;
+    BOOL bar;               /* the texture holds the hotbar, not the keyboard, a panel or the menu */
     void *pixels;
     struct gl_postfx postfx;  /* the program's own names for its post-processing */
     struct gl_framegen framegen;  /* and for frame generation, with the frames it keeps */
@@ -331,6 +332,7 @@ static PFN_glUniform4f p_glUniform4f;
 static BOOL nx_menu_gl_loaded, nx_menu_gl_usable, nx_menu_gl_logged;
 #define NX_SCREEN_CLEARS 8
 static BOOL nx_osk_shown;
+static BOOL nx_bar_shown;       /* the hotbar, on a thread the program's need not wait for */
 static unsigned int nx_screen_clears;
 
 static const char nx_menu_gl_vertex[] =
@@ -679,6 +681,7 @@ struct nx_osk_target
     int framegen;  /* NX_FRAME_KEPT: kept for frame generation; NX_FRAME_MADE: a frame made goes first */
     struct gl_depth_own own;  /* where the program's world and its depth are, if not in the window */
     BOOL no_depth;  /* they are nowhere that is known */
+    pthread_t thread;  /* the program's */
 };
 
 /* win32u's opengl.c: the render resolution forced on the program (gl_render_scale.h). */
@@ -1310,6 +1313,7 @@ static void nx_osk_draw( struct opengl_drawable *base )
     BOOL scan_on = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED );
     int framegen = nx_framegen_wanted();
     BOOL depth_on = framegen == NX_FRAME_PACED && nx_depth_wanted(), zink = !nx_swap_interval_kept();
+    BOOL bar_on = !overlay_visible && wine_nx_hotbar_visible();
 
     nx_framegen_frame = NX_FRAME_PLAIN;
     if (framegen == NX_FRAME_PACED)
@@ -1319,8 +1323,14 @@ static void nx_osk_draw( struct opengl_drawable *base )
     }
     target.gamma = nx_gamma_wanted;
     nx_gamma_wanted = FALSE;
-    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted() && !base->render_size.cx &&
-        !framegen && !target.gamma && (!depth_on || zink))
+    /* Gone, and still where a program does not draw: cleared as the keyboard's
+     * place is. Not with Mesa's GL thread, which that would wait for, in the
+     * middle of a fight: the engines it is for draw all of the window. */
+    if (!bar_on && __atomic_exchange_n( &nx_bar_shown, FALSE, __ATOMIC_ACQ_REL ))
+        __atomic_store_n( &nx_osk_shown, TRUE, __ATOMIC_RELEASE );
+    target.thread = pthread_self();
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted() &&
+        !base->render_size.cx && !framegen && !target.gamma && (!depth_on || zink))
     {
         if (depth_on) nx_depth_part( &target );
         return;
@@ -1409,6 +1419,41 @@ static BOOL nx_grain_draw( struct nx_osk_gl *osk, int strength, struct scanlines
     return TRUE;
 }
 
+/* The keyboard's picture, a panel's or the menu's, or the hotbar's, in the
+ * overlay's texture, which stays bound; osk->generation is 0 without one. The
+ * unpacking is as a texture's of 32 bits a pixel. */
+static void nx_overlay_gl_texture( struct nx_osk_gl *osk, const struct wine_nx_osk_frame *frame, EGLint width, EGLint height,
+                                   BOOL bar )
+{
+    /* Names the program deleted, or a context that took an old one's place. */
+    if (!osk->texture || !funcs->p_glIsTexture( osk->texture ) || !p_glIsFramebuffer( osk->framebuffer ))
+    {
+        funcs->p_glGenTextures( 1, &osk->texture );
+        p_glGenFramebuffers( 1, &osk->framebuffer );
+        osk->width = osk->height = 0;
+    }
+    if (osk->bar != bar) osk->generation = 0;
+    osk->bar = bar;
+    funcs->p_glBindTexture( GL_TEXTURE_2D, osk->texture );
+    if (osk->width != frame->width || osk->height != frame->height)
+    {
+        free( osk->pixels );
+        osk->pixels = malloc( (size_t)frame->width * frame->height * 4 );
+        funcs->p_glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, frame->width, frame->height, 0, GL_BGRA,
+                               GL_UNSIGNED_BYTE, NULL );
+        funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+        funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+        osk->width = frame->width;
+        osk->height = frame->height;
+        osk->generation = 0;
+    }
+    if (osk->pixels && osk->generation != frame->generation &&
+        (osk->generation = bar ? wine_nx_hotbar_copy( width, height, osk->pixels, frame->width * 4, 0 )
+                               : wine_nx_osk_copy( width, height, osk->pixels, frame->width * 4, 0 )))
+        funcs->p_glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, frame->width, frame->height, GL_BGRA, GL_UNSIGNED_BYTE,
+                                  osk->pixels );
+}
+
 static void nx_osk_draw_gl( const struct nx_osk_target *target )
 {
     struct wine_nx_osk_frame frame;
@@ -1427,6 +1472,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL cursor_on = !paced && !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = !paced && &wine_nx_fps_counter && wine_nx_fps_counter;
+    BOOL bar_on = !paced && !overlay_visible && wine_nx_hotbar_frame( width, height, &frame );
     struct scanlines lines = { 0 };
     BOOL scan_on = !paced && scanlines_for( __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ), height, 0, &lines );
     int grain = paced ? 0 : __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED );
@@ -1438,8 +1484,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma && !framegen &&
-        !depth_on)
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma &&
+        !framegen && !depth_on)
         return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
     {
@@ -1447,8 +1493,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma && !framegen &&
-        !depth_on)
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma &&
+        !framegen && !depth_on)
         return;
     /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
      * name of ours would look deleted. This frame goes without; the next is as
@@ -1542,30 +1588,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
 
         if (overlay_visible)
         {
-            /* Names the program deleted, or a context that took an old one's place. */
-            if (!osk->texture || !funcs->p_glIsTexture( osk->texture ) || !p_glIsFramebuffer( osk->framebuffer ))
-            {
-                funcs->p_glGenTextures( 1, &osk->texture );
-                p_glGenFramebuffers( 1, &osk->framebuffer );
-                osk->width = osk->height = 0;
-            }
-            funcs->p_glBindTexture( GL_TEXTURE_2D, osk->texture );
-            if (osk->width != frame.width || osk->height != frame.height)
-            {
-                free( osk->pixels );
-                osk->pixels = malloc( (size_t)frame.width * frame.height * 4 );
-                funcs->p_glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, frame.width, frame.height, 0, GL_BGRA,
-                                       GL_UNSIGNED_BYTE, NULL );
-                funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
-                funcs->p_glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
-                osk->width = frame.width;
-                osk->height = frame.height;
-                osk->generation = 0;
-            }
-            if (osk->pixels && osk->generation != frame.generation &&
-                (osk->generation = wine_nx_osk_copy( width, height, osk->pixels, frame.width * 4, 0 )))
-                funcs->p_glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, frame.width, frame.height, GL_BGRA, GL_UNSIGNED_BYTE,
-                                          osk->pixels );
+            nx_overlay_gl_texture( osk, &frame, width, height, FALSE );
             if (osk->generation)
             {
                 BOOL drawn;
@@ -1585,7 +1608,18 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
                 __atomic_store_n( &nx_osk_shown, TRUE, __ATOMIC_RELEASE );
             }
         }
-        else if (cursor_on)
+        if (bar_on)
+        {
+            nx_overlay_gl_texture( osk, &frame, width, height, TRUE );
+            p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
+            if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );
+            if (srgb) funcs->p_glDisable( GL_FRAMEBUFFER_SRGB );
+            if (osk->generation && nx_menu_gl_draw( osk, &frame, height ) && pthread_equal( target->thread, pthread_self() ))
+                __atomic_store_n( &nx_bar_shown, TRUE, __ATOMIC_RELEASE );
+            if (scissor) funcs->p_glEnable( GL_SCISSOR_TEST );
+            if (srgb) funcs->p_glEnable( GL_FRAMEBUFFER_SRGB );
+        }
+        if (!overlay_visible && cursor_on)
         {
             p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
             if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );

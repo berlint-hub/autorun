@@ -182,6 +182,38 @@ unsigned int wine_nx_osk_copy( int width, int height, void *pixels, int stride, 
     return generation;
 }
 
+/* The hotbar, white in its upper part and nothing in its lower one, and the
+ * cursor, white too, which can be there together. */
+static _Atomic int bar, cursor;
+
+int wine_nx_hotbar_visible(void) { return bar; }
+int wine_nx_hotbar_frame( int width, int height, struct wine_nx_osk_frame *frame )
+{
+    if (!bar || panel) return 0;
+    *frame = (struct wine_nx_osk_frame){ 64, 200, 200, 100, bar };
+    return 1;
+}
+unsigned int wine_nx_hotbar_copy( int width, int height, void *pixels, int stride, int rgba )
+{
+    int x, y;
+
+    if (!bar || panel) return 0;
+    for (y = 0; y < 100; y++)
+        for (x = 0; x < 200; x++) ((uint32_t *)((char *)pixels + y * stride))[x] = y < 60 ? 0xffffffff : 0;
+    return bar;
+}
+int wine_nx_cursor_state( int *x, int *y, int *visible )
+{
+    *x = 700;
+    *y = 400;
+    *visible = cursor;
+    return cursor;
+}
+void wine_nx_cursor_bitmap( uint32_t *pixels )
+{
+    for (int i = 0; i < 12 * 19; i++) pixels[i] = 0xffffffff;
+}
+
 /* The magnifier, over the middle of the screen. */
 static _Atomic int finger;
 static int loupes;
@@ -1872,16 +1904,24 @@ static void test_place( void )
     free( picture );
 }
 
-/* What goes over the frames: the keyboard, a see-through one, the magnifier. */
+static BOOL white_at( const unsigned char *picture, int x, int y )
+{
+    const unsigned char *pixels = picture + 4 * (y * SCREEN_WIDTH + x);
+
+    return pixels[0] == 255 && pixels[1] == 255 && pixels[2] == 255;
+}
+
+/* What goes over the frames: the keyboard, a see-through one, the magnifier,
+ * the hotbar with the cursor. */
 static void test_over( void )
 {
     struct program p;
-    unsigned int i, kind, white, inside, fresh, changed;
+    unsigned int i, kind, white, inside, fresh, changed, beside;
     const unsigned char *pixels;
     unsigned char *without = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
 
     wine_nx_framegen_configure( WINE_NX_FRAMEGEN_LOCKED );
-    for (kind = 0; kind < 3; kind++)
+    for (kind = 0; kind < 4; kind++)
     {
         /* the magnifier is for a picture of the screen's size */
         program_open( &p, kind == 2 ? SCREEN_WIDTH : WIDTH, kind == 2 ? SCREEN_HEIGHT : HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
@@ -1896,14 +1936,17 @@ static void test_over( void )
         panel_clear = kind == 1;
         panel = kind < 2;
         finger = kind == 2;
+        bar = kind == 3;
+        cursor = kind == 3;
         for (i = 0; i < 5; i++) program_frame( &p, 0.0 );
         record_shots( 1 );
         for (i = 0; i < 6; i++) program_frame( &p, 0.0 );
         /* its picture changes, while it is shown */
         panel += kind < 2;
+        bar += kind == 3;
         for (i = 0; i < 4; i++) program_frame( &p, 0.0 );
         record_shots( 0 );
-        for (i = fresh = white = changed = 0; i < screen.shot_count; i++)
+        for (i = fresh = white = changed = beside = 0; i < screen.shot_count; i++)
         {
             if (!screen.shots[i].fresh) continue;
             fresh++;
@@ -1912,12 +1955,36 @@ static void test_over( void )
             pixels = screen.shots[i].pixels + 4 * (190 * SCREEN_WIDTH + 160);
             white += inside && !memcmp( pixels, without + 4 * (190 * SCREEN_WIDTH + 160), 3 );
             changed += apart( screen.shots[i].pixels, without, &inside ) > 0.5;
+            beside += white_at( screen.shots[i].pixels, 64, 200 ) && white_at( screen.shots[i].pixels, 263, 259 ) &&
+                      white_at( screen.shots[i].pixels, 351, 201 ) &&
+                      !memcmp( screen.shots[i].pixels + 4 * (290 * SCREEN_WIDTH + 160), without + 4 * (290 * SCREEN_WIDTH + 160), 3 ) &&
+                      !memcmp( screen.shots[i].pixels + 4 * (250 * SCREEN_WIDTH + 270), without + 4 * (250 * SCREEN_WIDTH + 270), 3 );
         }
         if (kind < 2) expect( fresh > 10 && white == fresh, "the keyboard%s is over %u of %u pictures",
                               kind ? ", see-through," : "", white, fresh );
+        else if (kind == 3) expect( fresh > 10 && white == fresh && beside == fresh,
+                                    "the hotbar and the cursor are over %u and %u of %u pictures", white, beside, fresh );
         else expect( fresh > 10 && changed == fresh, "the magnifier is over %u of %u pictures", changed, fresh );
         expect( !logged( "could not" ), "all of it could be set up" );
-        panel = panel_clear = finger = 0;
+        if (kind == 3)
+        {
+            /* the see-through keyboard takes its place, and gives it back */
+            panel = panel_clear = 1;
+            for (i = 0; i < 6; i++) program_frame( &p, 0.0 );
+            record_shots( 1 );
+            while (shots() < 3) program_frame( &p, 0.0 );
+            record_shots( 0 );
+            expect( white_at( screen.shots[2].pixels, 160, 290 ) && !white_at( screen.shots[2].pixels, 351, 201 ),
+                    "the keyboard is there without them" );
+            panel = panel_clear = 0;
+            for (i = 0; i < 6; i++) program_frame( &p, 0.0 );
+            record_shots( 1 );
+            while (shots() < 3) program_frame( &p, 0.0 );
+            record_shots( 0 );
+            expect( white_at( screen.shots[2].pixels, 160, 250 ) && white_at( screen.shots[2].pixels, 351, 201 ) &&
+                    !white_at( screen.shots[2].pixels, 160, 290 ), "and they again without it" );
+        }
+        panel = panel_clear = finger = bar = cursor = 0;
         for (i = 0; i < 6; i++) program_frame( &p, 0.0 );
         record_shots( 1 );
         while (shots() < 3) program_frame( &p, 0.0 );

@@ -40,6 +40,7 @@ assert 'if (down & OSK_X) {\n            g_shortcuts = true;' in pad
 items = menu_c[menu_c.index('static int buildItems(Item* items) {'):]
 items = items[:items.index('\n}\n')]
 assert '"vibration-button", "vibration-type"' in items and 'ItemShortcut, i, 0' in items
+assert '"hotbar", "hotbar-show", "hotbar-opacity"' in items and 'ItemHotbar, i, 0' in items
 # The controller page's strip of settings can lose its rows while it has the
 # focus: the focus is put right before any button acts, so with no rows left A
 # and Y go to the columns, never to strip[] past its last row.

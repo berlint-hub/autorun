@@ -547,6 +547,25 @@ the settings menu (**−**, **+**, **L** and **R** together) sets them too: in
 its **Controls** tab, **X** opens **Shortcuts and vibration**, where a slot
 takes its buttons and then its keys, at once, with the vibration buttons.
 
+**Hotbar** in the same Controls menu is for a game with more keys than the
+controller has buttons, a cross hotbar as console MMOs have. While you hold
+**ZL** or **ZR**, the D-pad and **A**, **B**, **X** and **Y** are eight keys
+of its own each; holding one and then the other gives another eight, 32 in
+all. It is off until turned on, in **ZL and ZR** or **L and R**:
+
+- **Hotbar keys** fills it, on a screen with every place as the hotbar has it:
+  **A** gives one a key, a combination (Ctrl + 1), a mouse button or a wheel
+  turn, **Y** a name of its own, "Potion" instead of F5, and **X** empties it.
+- **Show the hotbar**: its keys, over the bottom of the game, only **While
+  held**, **Always** or **Never**. The game goes on under it, and it stays off
+  the screen while the on-screen keyboard, a panel or the settings menu is up.
+  **Hotbar opacity** lets the game show through it.
+- A trigger with nothing set for it stays the game's: with keys only on **ZL**,
+  **ZR** still fires. A trigger of the hotbar tapped alone reaches the game too.
+
+In a running game it is on the same page as the shortcuts, under **X** in the
+settings menu's **Controls** tab; names are given in the launcher.
+
 **Vibration** in the same Controls menu makes the controller vibrate while a
 button is held: up to four buttons (**Vibration 1** to **4**), each with its
 own type, a pulse, a low-frequency rumble or a higher-frequency one. Of

@@ -1,4 +1,5 @@
 #include <math.h>
+#include "launcher.h"
 #include "launcher_input.h"
 #include "input_presets.h"
 #include "launcher_image.h"
@@ -541,6 +542,13 @@ static const struct
     { NULL, "Shortcuts",
       "Two buttons together type keys, or double-press a D-pad direction within 250 ms. The first direction is "
       "delayed briefly and passed through if there is no second press." },
+    { "hotbar", "Hotbar",
+      "While you hold one of the two buttons, the D-pad and A, B, X and Y are eight more keys each, shown over the "
+      "bottom of the game. Holding one and then the other gives another eight, 32 in all. A button with no keys "
+      "set for it stays the game's." },
+    { NULL, "Hotbar keys", "The key, combination or mouse button of each hotbar place, and a name to show for it." },
+    { "hotbar-show", "Show the hotbar", "While held: only while you hold one of its two buttons." },
+    { "hotbar-opacity", "Hotbar opacity", "Below 100% the game shows through the hotbar; its text stays clear." },
 #define VIBRATION_HELP "The controller vibrates while this button is held: a pulse, a low-frequency rumble or a " \
     "higher-frequency one. Up to four buttons, each with its own; of several held, the last pressed plays."
     { NULL, "Vibration 1", VIBRATION_HELP },
@@ -569,11 +577,14 @@ static void vibration_label( const struct input_profile *p, unsigned int slot, c
 
 static int option_count( int row )
 {
-    if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS || row == INPUT_ROW_PRESET || row == INPUT_ROW_SHORTCUTS) return 0;
+    if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS || row == INPUT_ROW_PRESET || row == INPUT_ROW_SHORTCUTS ||
+        row == INPUT_ROW_HOTBAR_SLOTS) return 0;
     if (vibration_row( row )) return 0;
     if (row == INPUT_ROW_MODE || row == INPUT_ROW_BUTTON_LAYOUT || row == INPUT_ROW_KEYBOARD ||
         row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_PAD_ALWAYS) return 2;
-    if (row == INPUT_ROW_KEYBOARD_OPACITY) return INPUT_KEYBOARD_OPACITY_COUNT;
+    if (row == INPUT_ROW_HOTBAR) return INPUT_HOTBAR_MODE_COUNT;
+    if (row == INPUT_ROW_HOTBAR_SHOW) return INPUT_HOTBAR_SHOW_COUNT;
+    if (row == INPUT_ROW_KEYBOARD_OPACITY || row == INPUT_ROW_HOTBAR_OPACITY) return INPUT_KEYBOARD_OPACITY_COUNT;
     if (row == INPUT_ROW_MOUSE_SPEED) return INPUT_MOUSE_SPEED_COUNT;
     return 6;
 }
@@ -591,6 +602,15 @@ static int option_value( int row, const struct input_profile *p )
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
     case INPUT_ROW_MOUSE_ACCEL: return p->mouse_acceleration;
+    case INPUT_ROW_HOTBAR: return p->hotbar;
+    case INPUT_ROW_HOTBAR_SHOW: return p->hotbar_show;
+    case INPUT_ROW_HOTBAR_OPACITY: return p->hotbar_opacity;
+    case INPUT_ROW_HOTBAR_SLOTS:
+    {
+        int set = 0;
+        for (unsigned int i = 0; i < INPUT_HOTBAR_SLOTS; i++) set += p->hotbar_slots[i].keys.count != 0;
+        return set;
+    }
     case INPUT_ROW_SHORTCUTS:
     {
         int set = 0;
@@ -607,10 +627,14 @@ static int option_choice_value( int row, int item )
 {
     if (row == INPUT_ROW_MODE) return item + INPUT_CONTROLLER;
     if (row == INPUT_ROW_MOUSE_SPEED) return input_mouse_speed_values[item];
-    if (row == INPUT_ROW_KEYBOARD_OPACITY) return INPUT_KEYBOARD_OPACITY_MIN + item * INPUT_KEYBOARD_OPACITY_STEP;
+    if (row == INPUT_ROW_KEYBOARD_OPACITY || row == INPUT_ROW_HOTBAR_OPACITY)
+        return INPUT_KEYBOARD_OPACITY_MIN + item * INPUT_KEYBOARD_OPACITY_STEP;
     if (row == INPUT_ROW_LEFT_ZONE || row == INPUT_ROW_RIGHT_ZONE) return item * 5;
     return item;
 }
+
+static const char *const hotbar_mode_labels[INPUT_HOTBAR_MODE_COUNT] = { "Off", "ZL and ZR", "L and R" };
+static const char *const hotbar_show_labels[INPUT_HOTBAR_SHOW_COUNT] = { "While held", "Always", "Never" };
 
 static void option_label( int row, int value, char *out, size_t size )
 {
@@ -620,7 +644,9 @@ static void option_label( int row, int value, char *out, size_t size )
     else if (row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_PAD_ALWAYS) snprintf(out, size, "%s", value ? "On" : "Off");
     else if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) snprintf(out, size, "Configure");
     else if (row == INPUT_ROW_PRESET) snprintf(out, size, "Choose");
-    else if (row == INPUT_ROW_SHORTCUTS) snprintf(out, size, value ? "%d set" : "None", value);
+    else if (row == INPUT_ROW_HOTBAR) snprintf(out, size, "%s", hotbar_mode_labels[value]);
+    else if (row == INPUT_ROW_HOTBAR_SHOW) snprintf(out, size, "%s", hotbar_show_labels[value]);
+    else if (row == INPUT_ROW_SHORTCUTS || row == INPUT_ROW_HOTBAR_SLOTS) snprintf(out, size, value ? "%d set" : "None", value);
     else snprintf(out, size, "%d%%", value);
 }
 
@@ -715,6 +741,171 @@ static void edit_shortcuts( struct ui *ui, struct ui_list *list, const char *roo
         if (!changed) ui_message(ui, "Controls", "The settings file is full.");
         else if (!input_profile_save(&kv, path)) ui_message(ui, "Controls", "The control settings could not be saved.");
     }
+}
+
+/* The keys a slot types; the pointer does not move from a button. */
+static int hotbar_keys( struct ui *ui, const char *heading, struct input_binding *keys )
+{
+    struct input_art art;
+    int applied;
+
+    load_art( ui, &art, 0 );
+    applied = binding_dialog( ui, &art, heading, 0, 0, keys, NULL );
+    free_art( &art );
+    if (!applied || !keys->count) return applied;
+    for (unsigned int i = 0; i < keys->count; i++)
+        if (keys->code[i] >= INPUT_MOUSE_UP && keys->code[i] <= INPUT_MOUSE_MOVE_RIGHT)
+        {
+            ui_message( ui, "Hotbar", "Choose keys, mouse buttons or the wheel. The hotbar cannot move the pointer." );
+            return 0;
+        }
+    return 1;
+}
+
+/* Where a slot is on the hotbar's screen: four panels, one for each way to hold
+ * the triggers, with the D-pad's cross and the face buttons' in each, as the
+ * hotbar has them over a game. */
+#define HOTBAR_PANEL_W 580
+#define HOTBAR_PANEL_H 224
+static SDL_Rect hotbar_panel( unsigned int set )
+{
+    return (SDL_Rect){ 52 + (int)(set % 2)*(HOTBAR_PANEL_W + 16), 112 + (int)(set / 2)*(HOTBAR_PANEL_H + 14),
+                       HOTBAR_PANEL_W, HOTBAR_PANEL_H };
+}
+
+static SDL_Rect hotbar_cell( unsigned int slot )
+{
+    static const unsigned char column[] = {0, 1, 2, 1}, row[] = {1, 0, 1, 2};   /* left, up, right, down */
+    unsigned int button = slot % INPUT_HOTBAR_BUTTONS, at = button % 4;
+    SDL_Rect panel = hotbar_panel( slot / INPUT_HOTBAR_BUTTONS );
+
+    return (SDL_Rect){ panel.x + 14 + (int)(button / 4)*282 + column[at]*90, panel.y + 42 + row[at]*58, 86, 54 };
+}
+
+/* The hotbar's slots (input_profile.h) as they are over a game: A for one's
+ * keys, Y for its name, X empties it. A game's own file empties a slot the
+ * global controls have with "none"; emptied once more it has theirs again. */
+static void edit_hotbar( struct ui *ui, const char *root, const char *program, const char *title, int keyboard_auto )
+{
+    static const struct ui_hint hints[] = { {UI_A,"Keys"}, {UI_Y,"Name"}, {UI_X,"Clear"}, {UI_B,"Back"} };
+    struct input_profile p, global;
+    struct launcher_kv kv, global_kv;
+    struct input_art art;
+    struct ui_input input;
+    SDL_Rect cells[INPUT_HOTBAR_SLOTS];
+    char path[768], global_path[768], held[32], label[192], text[256];
+    int selected = 0;
+
+    for (unsigned int i = 0; i < INPUT_HOTBAR_SLOTS; i++) cells[i] = hotbar_cell( i );
+    load_art( ui, &art, 1 );
+    ui_start_screen( ui );
+    for (;;)
+    {
+        int edit = 0, name = 0, clear = 0, changed;
+        struct input_hotbar_slot slot;
+
+        if (!load_profile( root, program, keyboard_auto, &p, &kv, path, sizeof(path) ) ||
+            (program && !input_profile_global( root, keyboard_auto, &global, &global_kv, global_path, sizeof(global_path) )))
+        { ui_message( ui, "Controls", "The control settings could not be read." ); break; }
+        while (ui_begin_frame( ui ))
+        {
+            while (ui_poll( ui, &input ))
+            {
+                if (input.button == UI_B || input.button == UI_PLUS) goto done;
+                if (input.button == UI_LEFT || input.button == UI_RIGHT || input.button == UI_UP || input.button == UI_DOWN)
+                {
+                    int next = neighbour( cells, INPUT_HOTBAR_SLOTS, selected, input.button );
+                    if (next != selected) ui_sound( ui, LAUNCHER_SOUND_MOVE );
+                    selected = next;
+                }
+                if (input.button == UI_A) edit = 1;
+                if (input.button == UI_Y) name = 1;
+                if (input.button == UI_X) clear = 1;
+                if (input.touch == UI_TOUCH_TAP)
+                {
+                    if (input.y < UI_HEADER_HEIGHT) goto done;
+                    for (int i = 0; i < INPUT_HOTBAR_SLOTS; i++)
+                        if (inside( cells[i], input.x, input.y )) { selected = i; edit = 1; }
+                }
+            }
+            if (edit || name || clear || !ui->running) break;
+            ui_background( ui );
+            ui_header_back( ui, "Hotbar keys", title );
+            for (unsigned int i = 0; i < INPUT_HOTBAR_SETS; i++)
+            {
+                SDL_Rect panel = hotbar_panel( i );
+
+                ui_rounded( ui, panel.x, panel.y, panel.w, panel.h, 18, ui->panel );
+                input_hotbar_set_label( p.hotbar, i, ", then ", held, sizeof(held) );
+                snprintf( text, sizeof(text), "Hold %s", held );
+                ui_text_centered( ui, ui->small, panel.x + panel.w/2, panel.y + 12, text,
+                                  selected / INPUT_HOTBAR_BUTTONS == (int)i ? ui->value : ui->dim );
+            }
+            for (int i = 0; i < INPUT_HOTBAR_SLOTS; i++)
+            {
+                SDL_Rect r = cells[i], icon = { r.x + r.w/2 - 12, r.y + 3, 24, 24 };
+
+                input_hotbar_label( &p.hotbar_slots[i], label, sizeof(label) );
+                ui_rounded( ui, r.x, r.y, r.w, r.h, 9, label[0] ? ui->selection : ui->card );
+                if (i == selected) ui_outline( ui, r.x - 3, r.y - 3, r.w + 6, r.h + 6, 12, 3, ui->value );
+                glyph( ui, art.pad[input_hotbar_sources[i % INPUT_HOTBAR_BUTTONS]], icon,
+                       label[0] ? ui->background : ui->dim );
+                if (label[0])
+                {
+                    int width = ui_text_width( ui, ui->small, label );
+
+                    if (width <= r.w - 8) ui_text( ui, ui->small, r.x + (r.w - width)/2, r.y + 28, label, ui->background );
+                    else ui_text_fit( ui, ui->small, r.x + 4, r.y + 28, r.w - 8, label, ui->background, i == selected );
+                }
+            }
+            /* What is chosen, whole. */
+            input_hotbar_set_label( p.hotbar, selected / INPUT_HOTBAR_BUTTONS, ", then ", held, sizeof(held) );
+            input_binding_label( &p.hotbar_slots[selected].keys, 0, label, sizeof(label) );
+            snprintf( text, sizeof(text), "Hold %s, press %s:  %s%s%s", held,
+                      input_sources[input_hotbar_sources[selected % INPUT_HOTBAR_BUTTONS]].label,
+                      p.hotbar_slots[selected].name, p.hotbar_slots[selected].name[0] ? " - " : "", label );
+            ui_text_fit( ui, ui->normal, 60, 590, 1140, text, ui->value, 1 );
+            ui_footer( ui, hints, sizeof(hints)/sizeof(hints[0]) );
+            ui_fade( ui ); ui_present( ui ); ui_wait( ui );
+        }
+        if (!ui->running) break;
+        slot = p.hotbar_slots[selected];
+        if (edit)
+        {
+            input_hotbar_set_label( p.hotbar, selected / INPUT_HOTBAR_BUTTONS, ", then ", held, sizeof(held) );
+            snprintf( text, sizeof(text), "Hold %s: %s", held,
+                      input_sources[input_hotbar_sources[selected % INPUT_HOTBAR_BUTTONS]].label );
+            changed = hotbar_keys( ui, text, &slot.keys );
+            ui_start_screen( ui );
+            if (!changed) continue;
+            clear = !slot.keys.count;
+        }
+        else if (name)
+        {
+            char given[INPUT_HOTBAR_NAME_MAX] = "";
+
+            if (!slot.keys.count) { ui_toast( ui, "Give it keys first", 1800 ); continue; }
+            if (!launcher_platform_prompt( "Name (blank: show the keys)", slot.name, given, sizeof(given) )) continue;
+            input_hotbar_name( slot.name, given );
+        }
+        if (clear)
+        {
+            char key[32], own[128];
+
+            snprintf( key, sizeof(key), "hotbar.%d", selected + 1 );
+            memset( &slot, 0, sizeof(slot) );
+            changed = program && global.hotbar_slots[selected].keys.count &&
+                      (p.hotbar_slots[selected].keys.count || !launcher_kv_get( &kv, key, own, sizeof(own) ));
+            changed = input_hotbar_save( &kv, selected, changed ? &slot : NULL );
+        }
+        else changed = input_hotbar_save( &kv, selected, &slot );
+        if (!changed) ui_message( ui, "Controls", "The settings file is full." );
+        else if (!input_profile_save( &kv, path )) ui_message( ui, "Controls", "The control settings could not be saved." );
+        else if (!p.hotbar && slot.keys.count && edit) ui_toast( ui, "Saved. Turn the hotbar on to use it.", 2500 );
+    }
+done:
+    free_art( &art );
+    ui_start_screen( ui );
 }
 
 /* A preset (input_presets.h) for every key.* binding of the profile shown. */
@@ -859,6 +1050,11 @@ void launcher_input_edit( struct ui *ui, struct ui_list *list, int row, enum ui_
     if (row == INPUT_ROW_SHORTCUTS)
     {
         if (action == UI_ACTION_CHOOSE) edit_shortcuts(ui, list, root, program, keyboard_auto);
+        return;
+    }
+    if (row == INPUT_ROW_HOTBAR_SLOTS)
+    {
+        if (action == UI_ACTION_CHOOSE) edit_hotbar( ui, root, program, title, keyboard_auto );
         return;
     }
     if (vibration_row( row ))

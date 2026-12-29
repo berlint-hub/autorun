@@ -139,7 +139,46 @@ int main( int argc, char **argv )
     set.keys.count = 0;
     assert( carafeShortcutSet( catalog, 1, &set ) && !catalog->shortcuts[1].buttons );
 
+    /* The hotbar's slots: off until its setting is on, then named by the
+     * buttons that setting says; a slot keeps the name the launcher gave it
+     * when its keys change, and a pointer's move is refused. */
+    {
+        const CarafeChord f5 = { { 0x74 }, 1 }, ctrl_1 = { { 0xa2, 0x31 }, 2 }, move = { { INPUT_MOUSE_UP }, 1 };
+        int mode = carafeCatalogFindKey( catalog, CarafeFileKeys, "hotbar" );
+        char path[600];
+        FILE *file;
+
+        assert( mode >= 0 && !carafeHotbarOn( catalog ) );
+        carafeHotbarButtonsLabel( catalog, 0, label, sizeof(label) );
+        assert( !strcmp( label, "ZL · ←" ) );
+        assert( carafeSettingSet( catalog, mode, 2 ) && carafeHotbarOn( catalog ) && wine_nx_input_profile.hotbar == 2 );
+        carafeHotbarButtonsLabel( catalog, 2 * 8 + 7, label, sizeof(label) );
+        assert( !strcmp( label, "L > R · B" ) );
+        assert( carafeHotbarSet( catalog, 31, &f5 ) );
+        assert( (text = keys_file()) != NULL && strstr( text, "hotbar.32" ) && strstr( text, "0x74" ) );
+        free( text );
+        assert( catalog->hotbar[31].keys.count == 1 && catalog->hotbar[31].keys.code[0] == 0x74 );
+        assert( wine_nx_input_profile.hotbar_slots[31].keys.code[0] == 0x74 );
+        carafeCatalogFree( catalog );
+
+        snprintf( path, sizeof(path), "%s/game.keys.txt", game_dir );
+        assert( (file = fopen( path, "a" )) != NULL );
+        fputs( "hotbar.2=0x74:Quick save\n", file );
+        fclose( file );
+        assert( (catalog = carafeCatalogLoad()) != NULL && !strcmp( catalog->hotbar[1].name, "Quick save" ) );
+        assert( carafeHotbarSet( catalog, 1, &ctrl_1 ) );
+        assert( (text = keys_file()) != NULL && strstr( text, "0xa2+0x31:Quick save" ) );
+        free( text );
+        assert( catalog->hotbar[1].keys.count == 2 && !strcmp( wine_nx_input_profile.hotbar_slots[1].name, "Quick save" ) );
+        assert( !carafeHotbarKey( INPUT_MOUSE_UP ) && !carafeHotbarKey( INPUT_MOUSE_MOVE_RIGHT ) &&
+                carafeHotbarKey( INPUT_MOUSE_LEFT ) && carafeHotbarKey( INPUT_WHEEL_UP ) && carafeHotbarKey( 0x74 ) );
+        assert( !carafeHotbarSet( catalog, 1, &move ) && catalog->hotbar[1].keys.count == 2 );
+        assert( !carafeHotbarSet( catalog, CARAFE_HOTBAR_SLOTS, &f5 ) && !carafeHotbarSet( NULL, 0, &f5 ) );
+        assert( carafeHotbarSet( catalog, 1, NULL ) && !catalog->hotbar[1].keys.count && !catalog->hotbar[1].name[0] );
+        assert( !wine_nx_input_profile.hotbar_slots[1].keys.count );
+    }
+
     carafeCatalogFree( catalog );
-    puts( "Carafe menu shortcuts: choices, labels, set, emptied and refused, in the file and the running game passed" );
+    puts( "Carafe menu shortcuts and hotbar: choices, labels, set, emptied and refused, in the file and the running game passed" );
     return 0;
 }
