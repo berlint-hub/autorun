@@ -630,7 +630,11 @@ half). A judge counts the patches that fit nothing and the neighbours that
 disagree: with many of both the pair is a change of scene, and nothing is made
 between its frames. A picture is made in two passes: which of the motions goes
 through a place at that moment, and which of the two frames shows it, is chosen
-at a quarter of the width and height, and each pixel then reads both frames
+at a quarter of the width and height (`choose.comp` looks where the motions found here
+come from, and what they are there; both from half way between the two frames' where
+they say much the same, as with a long way each alone would look past the place, and
+what only one frame shows at the picture's edges was taken from the other), and each
+pixel then reads both frames
 once, a little nearer to the texel next to it than it is: halfway between two a
 picture loses its finest detail, and made ones would look softer than the
 game's own. Where two motions meet and what they bring together does not fit, a
@@ -685,14 +689,35 @@ sees and no other pass is to change after. `nearness.comp` reads either.
 
 A depth buffer's value goes with 1/z, so a camera that turns and moves takes every
 place `p` with nearness `n` to `(A p + e n) / (c p + 1 + e3 n)`. `camera.comp` finds
-those eleven numbers from the finest level's patches by least squares, in six rounds
-that leave out more of what does not fit, from the frame before's on. What keeps its
+those eleven numbers from the finest level's patches by least squares, in four rounds
+that leave out more of what does not fit. What keeps its
 place counts for a twentieth of what moves: a car the camera follows, the dials, the
 sky and all that is far away do so in every race, and would have the camera stand
 still. Each round only corrects the numbers it has (Gauss-Newton's method), which
 single precision can do where all of a picture is as near, as before a wall, and
 what that leaves open goes to a camera that neither turns nor goes ahead. The motion
-is taken when half of what was looked at goes that way. All of it is one group of
+is taken when half of what was looked at goes that way.
+
+Such rounds end where they begin to: from the frame before's motion on, as the
+first version had it, they came to rest at one that a quarter of the patches agreed
+with though there was one for sixty in a hundred, at every other frame of a race, and
+with a third of the patches going elsewhere they found nothing. So each of 128
+threads first works out the motion that three patches of its own make, of a camera whose lens
+is as wide as is usual, and counts how many of 128 patches go so too. Two of the
+threads take the frame before's motion and none at all instead. The best of them is
+where the rounds begin, and that is right at the first frame there is.
+
+A wall that fills the picture leaves one more thing open. How near it is is then a
+sum of `x`, `y` and 1 itself, and the numbers of a camera that goes far slower take
+each place to the same other one; but how many times as far away it is by then comes
+out of them too, and with that how motion speeds up and all of the way back. It wandered
+off by half within some frames, and what is made from the later frame went wrong. Now
+each patch also has the nearness at the other end of its way, and what that says
+counts for a little (`DISTANCE`), enough where nothing else says anything. The
+equations are solved with how near things are last, by elimination: the shading
+language's `inverse()` makes more noise of what such a wall leaves than that little is.
+
+All of it is one group of
 128 threads: each reads eight patches, once, keeps them in registers and adds up what
 they say in each round, and the first of them solves for the numbers. Of every other
 row of patches, that takes as many as there is room for, 900 of a picture of 1280x720,
@@ -702,8 +727,13 @@ they took half a millisecond by the sum below and more by the logs, and this tak
 twentieth of it. `dense.comp` then has it for
 each place where it fits the two frames as well as the motion the search found, or
 nearly so where the two say much the same, but not for what is very near, the
-player's hands, and not for the overlay. On frames recorded with their depth the made
-ones are 0.6 dB nearer to the true ones in shooters and 0.2 dB in races, where
+player's hands, and not for the overlay. Where the other frame does not show a place,
+past its edge or behind the player's hands, which the nearness there gives away, the
+patches can only have taken it for something else, and the camera's motion is believed
+if anything moves at all. (To believe it more wherever the patches fit badly makes the
+edges of things sharper still, and people who run across the picture worse.) On frames
+recorded with their depth the made
+ones are 1.3 dB nearer to the true ones in shooters and 0.1 dB in races, where
 without the car's and the sky's lesser weight they were 0.9 dB further away. Motion
 blur has it from the same motions. A buffer that is cleared before the frame is shown, or multisampled,
 is not to be had, and the search is what it is without; the report says so.
@@ -889,7 +919,8 @@ log2.
 games that keep their time in sixteen ways, `tests/framegen_turn.c` the turns, with a
 game, a GPU and a screen that take their time, `tests/check_gpu_priority.py` which
 channel gets the priority, `tests/framegen.c` the module over
-Mesa's lavapipe with the depth buffers, `tests/gl_depth.c` what a frame of nvc0's
+Mesa's lavapipe with the depth buffers and, by itself (`camera`), the search for the
+camera's motion before walls, in a room of which up to nearly half goes elsewhere, and in a row of frames, `tests/gl_depth.c` what a frame of nvc0's
 says of its own, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
 or nvc0's EGL does and a driver made to look like the console's.

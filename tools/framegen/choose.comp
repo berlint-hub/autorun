@@ -45,6 +45,9 @@ void main()
     /* What is here itself goes nowhere if it fits nothing in the other frame, either way; nor does a digit that changes,
      * but an icon among the overlay may well slide by a pixel or two. */
     lost = 0.2 * smoothstep(0.5, 0.75, min(a.b, b.b)); swings = 0.1 * near * on.b;
+    /* If the frames say much the same, from half way between: one that is off by a twentieth of a long way would look past the
+     * place, and twice would not be enough to get there. */
+    vec2 differ = a.xy - b.xy, both = a.xy + b.xy; if (dot(differ, differ) < 0.12 * dot(both, both)) a = b = 0.5 * (a + b);
     a = A(p - way(a.a) * a.xy); b = B(p + (1.0 - way(b.a)) * b.xy);
     if (length(a.xy - b.xy) < 0.5) consider(p, 0.5 * (a + b));
     else { consider(p, a); consider(p, b); }

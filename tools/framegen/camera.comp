@@ -1,17 +1,22 @@
-/* The motion of the camera, out of that of the patches and how near they are: least squares that count what goes another
- * way less and less, from the motion of the frame before on. All of it in one group, which does the rounds by itself. A
- * read takes the GPU a thousand clocks, and one group is all there is to do meanwhile: so each thread reads its few patches
- * once and keeps them, and every sum is one of all threads (all_of). */
+/* The motion of the camera, out of that of the patches and how near they are. Each thread works out what motion three of the
+ * patches make and how many others go so too; the best of these is where least squares start that count what goes another
+ * way less and less. From anywhere else they would often come to rest at a motion that is not the camera's, above all where
+ * the player's own car or gun, people and what the search got wrong are half of the picture. All of it in one group, which
+ * does the rounds by itself. A read takes the GPU a thousand clocks, and one group is all there is to do meanwhile: so each
+ * thread reads its few patches once and keeps them, and every sum is one of all threads (all_of). */
 layout(local_size_x = 128) in;
 layout(binding = 0) uniform sampler2D found;    /* the finest level's patches, from the frame before to this one */
-layout(binding = 1) uniform sampler2D near;     /* of the frame before */
+layout(binding = 1) uniform sampler2D near;     /* the nearness of the frame before */
+layout(binding = 2) uniform sampler2D near_now; /* and of this one */
 #include "camera.glsl"
 PARAMS { vec2 cells; vec2 frame; float scale; float again; };
 #define EACH 8              /* patches a thread has */
-const int SUMS = 52, ROUNDS = 6; const float HELD = 2e-5, PRIOR = 1e-5;
+#define AT_ONCE 16          /* of those that a guess is judged by */
+const int SUMS = 55, ROUNDS = 4; const float HANDS = 12.0, HELD = 2e-5, PRIOR = 1e-5, DISTANCE = 6e-4, FAR_OFF = 0.1;
 shared float parts[SUMS * 128], total[SUMS];
 shared vec4 m[3];
 shared float per, tol;
+shared uint best;
 /* The four symmetric matrices: of p p', and of it times u, times v and times u u + v v; (u, v) is where p goes. */
 mat4 whole(int at)
 {
@@ -33,21 +38,25 @@ void main()
     int me = int(gl_LocalInvocationIndex); float half_ = 0.5 * frame.x, logs = 0.0, seen = 0.0, sums[SUMS];
     /* Of every other row as many patches, evenly spread, as there are threads for; and from row to row other columns. */
     float rows = floor(0.5 * cells.y), every = max(2.0, ceil(cells.x * rows / float(128 * EACH))), across = max(floor(cells.x / every), 1.0), count_all = across * rows;
-    /* where a patch is, in halves of the width from the middle; where it goes, how near it is, and what it counts */
-    vec2 from[EACH]; vec4 go[EACH], f[EACH]; float n[EACH];
+    /* where a patch is, in halves of the width from the middle; where it goes, how near it is, and what it counts; and how
+     * many times as far away it is by then */
+    vec2 from[EACH], middle[EACH]; vec4 go[EACH], f[EACH]; float n[EACH], away[EACH];
     UNROLL for (int k = 0; k < EACH; k++)
     {
         float which = float(me + 128 * k), row = floor((which + 0.5) / across), shift = row - floor((row + 0.5) / every) * every;
         vec2 at = vec2((which - row * across) * every + shift, 2.0 * row); ivec2 cell = ivec2(min(at, cells - 1.0));
         from[k] = ((at * 4.0 + 2.0) * scale - 0.5 * frame) / half_; go[k].w = float(which < count_all);
-        f[k] = texelFetch(found, cell, 0); n[k] = texelFetch(near, cell * 2 + 1, 0).r;
+        f[k] = texelFetch(found, cell, 0); n[k] = texelFetch(near, cell * 2 + 1, 0).r; middle[k] = vec2(cell * 2) + 1.5;
     }
+    vec2 one = 1.0 / vec2(textureSize(near_now, 0)); float per_texel = 0.5 / scale;
+    UNROLL for (int k = 0; k < EACH; k++) away[k] = textureLod(near_now, (middle[k] + f[k].xy * per_texel) * one, 0.0).r;
     UNROLL for (int k = 0; k < EACH; k++)
     {
         /* What keeps its place says little: far things do so wherever the camera goes, and so do the player's own car and the
          * dials, which would have it stand still while the road goes by. */
         float w = go[k].w * step(f[k].b, 0.35) * step(0.2, f[k].a) * float(n[k] > 0.0) * clamp(0.25 * dot(f[k].xy, f[k].xy), 0.05, 1.0), c = step(0.01, w);
         go[k] = vec4(from[k] + f[k].xy / half_, n[k], w); logs += c * log2(max(n[k], 1e-20)); seen += c;
+        away[k] = away[k] > 0.0 ? n[k] / away[k] : 0.0;     /* 0: not known */
     }
     parts[me] = logs; parts[128 + me] = seen; barrier();
     if (me < 2) total[me] = all_of(me);
@@ -55,13 +64,65 @@ void main()
     if (me == 0)
     {
         per = total[1] > 0.0 ? exp2(-total[0] / total[1]) : 1.0; all = uint(total[1]);
-        /* from where the one before left off, if that said anything: found or not, it was on its way */
-        bool on = again > 0.5 && unit > 0.0; mat4 still = mat4(1.0); vec4 s = vec4(1.0, 1.0, 1.0, unit / per);
-        for (int i = 0; i < 3; i++) m[i] = on ? its[i] * s : still[i];
-        tol = on && sure > 0.5 ? 24.0 : 96.0;
+        best = 0u; tol = 8.0;
     }
     barrier();
     float by = per; UNROLL for (int k = 0; k < EACH; k++) go[k].z = min(go[k].z * by, 1e6);
+    {
+        /* One of the thread's patches is for all to look at: any, but rather one that goes somewhere, and none of the player's
+         * own hands, which are far nearer than the rest. */
+        vec4 to = vec4(0.0); vec2 at = vec2(0.0); float most = 0.0; int mine = 8 * me;
+        UNROLL for (int k = 0; k < EACH; k++)
+        {
+            float lot = go[k].w * float(go[k].z < HANDS) * (0.05 + fract(0.7548776662 * float(me) + 0.569840291 * float(k))); bool it = lot > most;
+            to = it ? go[k] : to; at = it ? from[k] : at; most = max(most, lot);
+        }
+        /* where it is, how near, what it counts; where it goes; and how far off a motion may take it that it still goes by:
+         * six pixels and a twentieth of its way, squared */
+        parts[mine] = at.x; parts[mine + 1] = at.y; parts[mine + 2] = to.z; parts[mine + 3] = to.w; parts[mine + 4] = to.x; parts[mine + 5] = to.y;
+        at -= to.xy; parts[mine + 6] = 36.0 / (half_ * half_) + 0.0025 * dot(at, at);
+    }
+    barrier();
+    {
+        /* The motion that three of them make: six equations for the turn (r, s) and the way gone (t, q) of a camera whose lens is
+         * as wide as is usual. As it is only a guess, that need not be right. */
+        mat3 turn = mat3(1e-4), both = mat3(0.0), gone = mat3(1e-4); vec3 turned = vec3(0.0), went = vec3(0.0); const int others[3] = int[3](0, 37, 83);
+        UNROLL for (int i = 0; i < 3; i++)
+        {
+            int at = 8 * ((me + others[i]) & 127); vec4 is = four(at), goes = four(at + 4); vec2 p = is.xy, to = goes.xy, off = to - p; float w = float(is.w > 0.0);
+            vec3 r = w * vec3(1.0 + p.x * to.x, p.y * to.x, p.y), s = w * vec3(p.x * to.y, 1.0 + p.y * to.y, -p.x), t = w * is.z * vec3(1.0, 0.0, to.x), q = w * is.z * vec3(0.0, 1.0, to.y);
+            turn += outerProduct(r, r) + outerProduct(s, s); both += outerProduct(r, t) + outerProduct(s, q); gone += outerProduct(t, t) + outerProduct(q, q);
+            turned += r * off.x + s * off.y; went += t * off.x + q * off.y;
+        }
+        mat3 back = inverse(turn), k = transpose(both) * back; went = inverse(gone - k * both) * (went - k * turned); turned = back * (turned - both * went);
+        vec4 a = vec4(1.0, turned.z, turned.x, went.x), b = vec4(-turned.z, 1.0, turned.y, went.y), c = vec4(-turned.x, -turned.y, 1.0, -went.z);
+        if (me < 2)
+        {
+            /* and two others: that of the frame before, if that search said anything, and none at all */
+            bool on = me == 0 && again > 0.5 && unit > 0.0; vec4 s = vec4(1.0, 1.0, 1.0, unit / by);
+            a = on ? its[0] * s : vec4(1.0, 0.0, 0.0, 0.0); b = on ? its[1] * s : vec4(0.0, 1.0, 0.0, 0.0); c = on ? its[2] * s : vec4(0.0, 0.0, 1.0, 0.0);
+        }
+        /* How many go so. One step after the other for all of them at once: a warp waits for each result as long as six others
+         * would take, and there are no others. */
+        float so[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        for (int i = 0; i < 128; i += AT_ONCE)
+        {
+            vec4 is[AT_ONCE], goes[AT_ONCE]; vec3 q[AT_ONCE]; vec2 off[AT_ONCE];
+            UNROLL for (int j = 0; j < AT_ONCE; j++) { int at = 8 * i + 8 * j; is[j] = four(at); goes[j] = four(at + 4); }
+            UNROLL for (int j = 0; j < AT_ONCE; j++) q[j] = vec3(a.x, b.x, c.x) * is[j].x + vec3(a.z, b.z, c.z);
+            UNROLL for (int j = 0; j < AT_ONCE; j++) q[j] += vec3(a.y, b.y, c.y) * is[j].y;
+            UNROLL for (int j = 0; j < AT_ONCE; j++) q[j] += vec3(a.w, b.w, c.w) * is[j].z;
+            UNROLL for (int j = 0; j < AT_ONCE; j++) { off[j] = q[j].xy - goes[j].xy * q[j].z; goes[j].z *= q[j].z; q[j].z = max(q[j].z, 0.0); }
+            UNROLL for (int j = 0; j < AT_ONCE; j++) { off[j].x *= off[j].x; goes[j].z *= q[j].z; }
+            UNROLL for (int j = 0; j < AT_ONCE; j++) off[j].x += off[j].y * off[j].y;
+            UNROLL for (int j = 0; j < AT_ONCE; j++) so[j & 3] += is[j].w * float(off[j].x < goes[j].z);
+        }
+        /* the best of them, and of two as good the first */
+        uint mine = uint(((so[0] + so[1]) + (so[2] + so[3])) * 65536.0) * 128u + uint(127 - me);
+        atomicMax(best, mine); barrier();
+        if (best == mine) { m[0] = a; m[1] = b; m[2] = c; }
+        barrier();
+    }
     for (int round = 0; round < ROUNDS; round++)
     {
         vec4 a = m[0], b = m[1], c = m[2]; float per_tol = half_ / tol;
@@ -71,7 +132,7 @@ void main()
             vec4 p = vec4(from[t], 1.0, go[t].z); float over = dot(c, p), under = 1.0 / max(over, 0.05);
             vec2 to = vec2(dot(a, p), dot(b, p)) * under, off = go[t].xy - to, far = off * per_tol; float r = 1.0 / (1.0 + dot(far, far));
             /* not what is far nearer than the rest, which is the player's own hands, or a car; nor what would be behind the camera */
-            float w = float(p.w < 12.0) * float(over > 0.05) * go[t].w * r * r * under;
+            float w = float(p.w < HANDS) * float(over > 0.05) * go[t].w * r * r * under;
             /* p goes to to by now, over times as far away, and its patch off further: the matrices, and what they are to make up for */
             vec4 o = p * w, q = o * under; float k[4] = float[4](1.0, to.x, to.y, dot(to, to)); vec3 by = vec3(off, -dot(off, to));
             UNROLL for (int i = 0; i < 4; i++)
@@ -81,6 +142,8 @@ void main()
                 sums[at + 5] += s.y; sums[at + 6] += s.y * p.w; sums[at + 7] += s.z; sums[at + 8] += s.z * p.w; sums[at + 9] += s.w * p.w;
             }
             UNROLL for (int i = 0; i < 3; i++) { int at = 40 + 4 * i; sums[at] += o.x * by[i]; sums[at + 1] += o.y * by[i]; sums[at + 2] += o.z * by[i]; sums[at + 3] += o.w * by[i]; }
+            /* and how far off over is, by the nearness of the other frame, which need not be that of the same thing */
+            float farther = float(away[t] > 0.0) * clamp(away[t] - over, -FAR_OFF * over, FAR_OFF * over); sums[52] += q.x * farther; sums[53] += q.y * farther; sums[54] += q.w * farther;
         }
         UNROLL for (int i = 0; i < SUMS; i++) parts[128 * i + me] = sums[i];
         barrier();
@@ -90,14 +153,30 @@ void main()
         {
             /* What to add to the three: a step held back a little, which keeps what the picture does not tell as it was, and
              * lets single precision do it: all of a wall is as near. What it does not tell about c goes back to that of a
-             * camera that neither turns nor goes ahead. */
-            float held = HELD * total[7] + 1e-6; mat4 one = whole(0), u = whole(10), v = whole(20), both = whole(30), back;
-            vec4 a = column(40), b = column(44), c = column(48);
-            for (int i = 0; i < 4; i++) one[i][i] += held;
-            back = inverse(one); both -= u * back * u + v * back * v; c += u * (back * a) + v * (back * b) - PRIOR * total[7] * m[2];
-            mat3 left = mat3(both[0].xyw, both[1].xyw, both[3].xyw); for (int i = 0; i < 3; i++) left[i][i] += held + PRIOR * total[7];
-            vec3 r = inverse(left) * c.xyw; c = vec4(r.xy, 0.0, r.z);
-            m[0] += back * (a + u * c); m[1] += back * (b + v * c); m[2] += c; tol = max(0.5 * tol, 1.0);
+             * camera that neither turns nor goes ahead. But where all there is to see is one wall, the picture does not tell
+             * a, b and c times anything from a, b and c: the nearness does, and little is enough. */
+            float held = HELD * total[7] + 1e-6, prior = PRIOR * total[7]; mat4 one = whole(0), u = whole(10), v = whole(20), both = whole(30) + DISTANCE * one;
+            vec4 a = column(40), b = column(44), c = column(48) - prior * m[2] + DISTANCE * vec4(total[52], total[53], 0.0, total[54]), under;
+            UNROLL for (int i = 0; i < 4; i++) one[i][i] += held;
+            /* First a and b out of it, a row after the other, how near things are last: what a wall leaves of that is as good as
+             * nothing, which inverse() would make anything of. */
+            UNROLL for (int j = 0; j < 4; j++)
+            {
+                under[j] = 1.0 / one[j][j];
+                UNROLL for (int i = 1; i < 4; i++) if (i > j)
+                {
+                    float f = one[j][i] * under[j]; one[i] -= f * one[j]; u[i] -= f * u[j]; v[i] -= f * v[j]; a[i] -= f * a[j]; b[i] -= f * b[j];
+                }
+                both -= outerProduct(u[j], under[j] * u[j]) + outerProduct(v[j], under[j] * v[j]); c += under[j] * (a[j] * u[j] + b[j] * v[j]);
+            }
+            mat3 left = mat3(both[0].xyw, both[1].xyw, both[3].xyw); UNROLL for (int i = 0; i < 3; i++) left[i][i] += held + prior;
+            vec3 r = inverse(left) * c.xyw; c = vec4(r.xy, 0.0, r.z); a += c * u; b += c * v;
+            UNROLL for (int j = 3; j >= 0; j--)
+            {
+                UNROLL for (int k = 1; k < 4; k++) if (k > j) { a[j] -= one[j][k] * a[k]; b[j] -= one[j][k] * b[k]; }
+                a[j] *= under[j]; b[j] *= under[j];
+            }
+            m[0] += a; m[1] += b; m[2] += c; tol = max(0.5 * tol, 1.0);
         }
         barrier();
     }

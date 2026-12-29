@@ -1533,7 +1533,8 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     if (dense.camera)
     {
         /* at the same time: the one has all of the picture to do, the other so many rounds in one group */
-        pass = (struct pass){ .which = PASS_CAMERA, .sampled = { fg->patch[1][0].view, before->near.view }, .exact = 3,
+        pass = (struct pass){ .which = PASS_CAMERA, .exact = 3,
+                              .sampled = { fg->patch[1][0].view, before->near.view, slot->near.view },
                               .camera = 1, .width = 1, .height = 1, PUSH(camera) };
         run( fg, slot->work, set++, &pass );
     }
@@ -1546,9 +1547,10 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     for (d = 0; d < 2; d++)
     {
         dense.way = d ? -1.0f : 1.0f;
-        pass = (struct pass){ .which = PASS_DENSE, .stored = { slot->field[d].view }, .border = 2,
+        pass = (struct pass){ .which = PASS_DENSE, .stored = { slot->field[d].view }, .border = 2, .exact = 1 << 6,
                               .sampled = { level[d], level[!d], fg->patch[1][d].view, fg->grow[1][d][1].view,
-                                           before->field[1].view, d ? slot->near.view : before->near.view },
+                                           before->field[1].view, d ? slot->near.view : before->near.view,
+                                           d ? before->near.view : slot->near.view },
                               .counts = counts, .camera = 1, .width = (fg->size[1][0] + 1) / 2, .height = (fg->size[1][1] + 1) / 2,
                               PUSH(dense) };
         run( fg, slot->work, set++, &pass );

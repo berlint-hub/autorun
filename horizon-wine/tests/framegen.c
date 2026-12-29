@@ -2618,6 +2618,281 @@ static void depth_test( int zink )
     screen_close();
 }
 
+/* ------------------------------------------------------------------------- */
+/* The camera's motion (camera.comp) by itself */
+
+/* Flat walls, each as near at (x, y) as wall . (x, y, 1), places counted from the
+ * middle in halves of the width; the nearest is what is seen. Below low, if there
+ * is one, all is far away. */
+struct world { unsigned int count; double walls[6][3], low; };
+
+/* A camera that turns (left and right, up and down, over; in degrees) and goes
+ * (aside, down, ahead), as camera.glsl has it: a, b and c. */
+static void camera_truth( const double turn[3], const double go[3], double wide, double m[3][4] )
+{
+    const double a = turn[0] * M_PI / 180, b = turn[1] * M_PI / 180, c = turn[2] * M_PI / 180;
+    const double yaw[3][3] = { { cos( a ), 0, sin( a ) }, { 0, 1, 0 }, { -sin( a ), 0, cos( a ) } };
+    const double pitch[3][3] = { { 1, 0, 0 }, { 0, cos( b ), -sin( b ) }, { 0, sin( b ), cos( b ) } };
+    const double roll[3][3] = { { cos( c ), -sin( c ), 0 }, { sin( c ), cos( c ), 0 }, { 0, 0, 1 } };
+    double r[3][3] = { { 0 } };
+    unsigned int i, j, k, l;
+
+    for (i = 0; i < 3; i++) for (j = 0; j < 3; j++) for (k = 0; k < 3; k++) for (l = 0; l < 3; l++) r[i][j] += roll[i][k] * pitch[k][l] * yaw[l][j];
+    for (i = 0; i < 3; i++)
+    {
+        const double lens = i < 2 ? wide : 1;
+
+        m[i][0] = r[i][0] * lens / wide;
+        m[i][1] = r[i][1] * lens / wide;
+        m[i][2] = r[i][2] * lens;
+        m[i][3] = -(r[i][0] * go[0] + r[i][1] * go[1] + r[i][2] * go[2]) * lens;
+    }
+}
+
+/* Where a place goes, and how many times as far away it is then. */
+static double camera_goes( const double m[3][4], double x, double y, double near, double to[2] )
+{
+    const double p[4] = { x, y, 1, near };
+    double q[3] = { 0 };
+    unsigned int i, j;
+
+    for (i = 0; i < 3; i++) for (j = 0; j < 4; j++) q[i] += m[i][j] * p[j];
+    to[0] = q[0] / q[2];
+    to[1] = q[1] / q[2];
+    return q[2];
+}
+
+/* How near the world is at a place: of the frame before without m, of this one with it. */
+static double world_near( const struct world *w, const double m[3][4], double x, double y )
+{
+    double most = 0;
+    unsigned int i, j, k;
+
+    if (w->low && y > w->low) return 0;
+    for (i = 0; i < w->count; i++)
+    {
+        const double *wall = w->walls[i];
+        double h[3][4], p[3], over;
+
+        if (!m) { most = fmax( most, wall[0] * x + wall[1] * y + wall[2] ); continue; }
+        /* the place of the frame before that comes here: Gauss' elimination */
+        for (j = 0; j < 3; j++) for (k = 0; k < 3; k++) h[j][k] = m[j][k] + m[j][3] * wall[k];
+        h[0][3] = x; h[1][3] = y; h[2][3] = 1;
+        for (j = 0; j < 3; j++)
+        {
+            unsigned int l, n;
+
+            for (l = j, n = j + 1; n < 3; n++) if (fabs( h[n][j] ) > fabs( h[l][j] )) l = n;
+            for (k = 0; k < 4; k++) { const double t = h[j][k]; h[j][k] = h[l][k]; h[l][k] = t; }
+            for (n = 0; n < 3; n++)
+            {
+                const double f = n == j ? 0 : h[n][j] / h[j][j];
+                for (k = 0; k < 4; k++) h[n][k] -= f * h[j][k];
+            }
+        }
+        for (j = 0; j < 3; j++) p[j] = h[j][3] / h[j][j];
+        if (p[2] <= 0) continue;
+        over = 1 / p[2];        /* (x, y, 1) is where (p, 1) goes, over that */
+        most = fmax( most, (wall[0] * p[0] + wall[1] * p[1] + wall[2] * p[2]) / p[2] / over );
+    }
+    return most;
+}
+
+static uint16_t to_half( double value )
+{
+    float f = value;
+    uint32_t bits;
+    int e;
+
+    memcpy( &bits, &f, sizeof(bits) );
+    e = (int)(bits >> 23 & 255) - 112;
+    return (bits >> 16 & 0x8000) | (e <= 0 ? 0 : e << 10 | (bits >> 13 & 0x3ff));
+}
+
+/* A search for it: what the patches say, by hand, and the pass. */
+struct search
+{
+    const char *what;
+    struct world world;
+    double turn[3], go[3];
+    double other;               /* so many of the patches go anywhere else */
+    int again;                  /* the frame before went: another way (1), as this one (2) */
+    int found;
+    double off, over;           /* pixels a place may be off, there and back, and parts of the distance */
+    unsigned int frames;        /* in a row, each from the one before on */
+};
+
+/* What the frame'th of them is off by, at most: there, back, and in parts of the distance. */
+static int camera_search( struct wine_nx_framegen *fg, const struct search *t, unsigned int frame, double off[3] )
+{
+    const uint32_t cells = fg->cells[1][0], rows = fg->cells[1][1], across = (fg->size[1][0] + 1) / 2, down = (fg->size[1][1] + 1) / 2;
+    const double width = fg->info.extent.width, height = fg->info.extent.height, half = width / 2, wide = 1.1, scale = fg->scale_down;
+    const VkDeviceSize near_at = 8 * cells * rows, now_at = near_at + 4 * across * down;
+    const struct { float cells[2], frame[2], scale, again; } push = { { cells, rows }, { width, height }, scale, t->again || frame };
+    const struct pass pass = { .which = PASS_CAMERA, .exact = 3, .camera = 1, .width = 1, .height = 1, PUSH(push),
+                               .sampled = { fg->patch[1][0].view, fg->slots[0].near.view, fg->slots[1].near.view } };
+    const VkImage images[3] = { fg->patch[1][0].image, fg->slots[0].near.image, fg->slots[1].near.image };
+    const uint32_t sizes[3][2] = { { cells, rows }, { across, down }, { across, down } };
+    struct camera *camera = (struct camera *)fg->camera;
+    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkDeviceMemory staging_memory;
+    VkBuffer staging;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    double m[3][4], to[2];
+    unsigned int x, y, i, j, seed = 11 + 20 * frame;
+    char *data;
+
+    camera_truth( t->turn, t->go, wide, m );
+    data = staging_make( now_at + 4 * across * down, &staging, &staging_memory );
+    for (y = 0; y < rows; y++)
+        for (x = 0; x < cells; x++)
+        {
+            const double px = ((4 * x + 2) * scale - width / 2) / half, py = ((4 * y + 2) * scale - height / 2) / half;
+            uint16_t *patch = (uint16_t *)data + 4 * (cells * y + x);
+
+            camera_goes( m, px, py, world_near( &t->world, NULL, px, py ), to );
+            to[0] = (to[0] - px) * half + noise( seed, x, y ) - 0.5;       /* it is found to half a pixel */
+            to[1] = (to[1] - py) * half + noise( seed + 1, x, y ) - 0.5;
+            if (noise( seed + 2, x, y ) < t->other) for (i = 0; i < 2; i++) to[i] = 120 * noise( seed + 3 + i, x, y ) - 60;
+            patch[0] = to_half( to[0] );
+            patch[1] = to_half( to[1] );
+            patch[2] = to_half( 0.05 );
+            patch[3] = to_half( 1 );
+        }
+    for (y = 0; y < down; y++)
+        for (x = 0; x < across; x++)
+        {
+            const double px = ((2 * x + 0.5) * scale - width / 2) / half, py = ((2 * y + 0.5) * scale - height / 2) / half;
+
+            ((float *)(data + near_at))[across * y + x] = 0.01 * world_near( &t->world, NULL, px, py );
+            ((float *)(data + now_at))[across * y + x] = 0.01 * world_near( &t->world, m, px, py );
+        }
+    if (!frame) memset( camera, 0, sizeof(*camera) );
+    if (!frame && t->again)
+    {
+        const double turn[3] = { -4, 3, 0 }, go[3] = { 0.3, 0, -0.4 };
+        double had[3][4];
+
+        if (t->again == 1) camera_truth( turn, go, wide, had );
+        else memcpy( had, m, sizeof(had) );
+        for (i = 0; i < 3; i++) for (j = 0; j < 4; j++) camera->its[4 * i + j] = had[i][j] / had[2][2];
+        camera->unit = 100;     /* and near is a hundredth of what it goes by here */
+        camera->sure = 1;
+    }
+
+    pthread_mutex_lock( &queue_lock );
+    cmd = cmd_make( pool );
+    fence = fence_make();
+    cmd_begin( cmd );
+    for (i = 0; i < 3; i++)
+    {
+        VkBufferImageCopy copy = whole_copy( sizes[i][0], sizes[i][1] );
+
+        copy.bufferOffset = i == 0 ? 0 : i == 1 ? near_at : now_at;
+        test.CmdCopyBufferToImage( cmd, staging, images[i], VK_IMAGE_LAYOUT_GENERAL, 1, &copy );
+    }
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    real.CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL );
+    run( fg, cmd, &fg->slots[0].sets[0], &pass );
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    real.CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL );
+    CHECK( real.EndCommandBuffer( cmd ) );
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    CHECK( real.QueueSubmit( queue, 1, &submit, fence ) );
+    CHECK( real.WaitForFences( device, 1, &fence, VK_TRUE, UINT64_MAX ) );
+    pthread_mutex_unlock( &queue_lock );
+
+    /* Any place that is not far away goes where it does and comes back, and is as much further away. */
+    for (y = 0; camera->sure && y < 9; y++)
+        for (x = 0; x < 16; x++)
+        {
+            const double px = (x - 7.5) / 8, py = (y - 4.0) / 4.2 * height / width, near = world_near( &t->world, NULL, px, py );
+            double had[3][4], home[3][4], went[2], came[2], far, truth = camera_goes( m, px, py, near, to );
+
+            if (near <= 0) continue;        /* what is far away may as well go as if the camera turned */
+            for (i = 0; i < 3; i++) for (j = 0; j < 4; j++)
+            {
+                had[i][j] = camera->its[4 * i + j] * (j == 3 ? camera->unit * 0.01 : 1);
+                home[i][j] = camera->its[12 + 4 * i + j] * (j == 3 ? camera->unit * 0.01 : 1);
+            }
+            far = camera_goes( (const double (*)[4])had, px, py, near, went );
+            off[0] = fmax( off[0], half * hypot( went[0] - to[0], went[1] - to[1] ) );
+            off[2] = fmax( off[2], fabs( far / truth - 1 ) );
+            camera_goes( (const double (*)[4])home, to[0], to[1], near / truth, came );
+            off[1] = fmax( off[1], half * hypot( came[0] - px, came[1] - py ) );
+        }
+    real.DestroyFence( device, fence, NULL );
+    real.DestroyBuffer( device, staging, NULL );
+    real.FreeMemory( device, staging_memory, NULL );
+    return camera->sure > 0.5;
+}
+
+static void camera_searches( uint32_t width, uint32_t height, const struct search *t, unsigned int count )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    unsigned int frame;
+
+    screen_open( width, height );
+    dev = fg_device();
+    info = fg_info();
+    info.extent = info.screen;
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    for (; count; count--, t++)
+    {
+        double off[3] = { 0, 0, 0 };
+        unsigned int found = 0;
+
+        for (frame = 0; frame < t->frames; frame++) found += camera_search( fg, t, frame, off );
+        if (verbose) printf( "    %-50s found in %u of %u; %.2f pixels off, %.2f back, %.1f %% of the distance\n", t->what, found, t->frames,
+                             off[0], off[1], 100 * off[2] );
+        expect( found == (t->found ? t->frames : 0), "%s: found in %u of %u", t->what, found, t->frames );
+        if (t->found) expect( off[0] < t->off && off[1] < t->off && off[2] < t->over, "%s: %.2f pixels off, %.2f on the way back, %.1f %% of the distance",
+                              t->what, off[0], off[1], 100 * off[2] );
+    }
+    wine_nx_framegen_destroy( fg );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+static void test_camera( void )
+{
+#define WALL(...) { 1, { { __VA_ARGS__ } }, 0 }
+#define ROOM { 5, { { 0, 0, 0.12 }, { 0.6, 0, 0 }, { -0.7, 0, 0 }, { 0, 0.9, 0 }, { 0, -1.1, 0 } }, 0 }
+#define TOP { 1, { { 0, 0, 0.5 } }, -0.1875 }
+    static const struct search large[] =
+    {
+        { "a wall across the way", WALL( 0, 0, 0.5 ), { 0.5, 0.2, 0 }, { 0.05, 0.02, 0.25 }, 0.0, 0, 1, 1.0, 0.01, 1 },
+        { "a wall on the left", WALL( -0.35, 0, 0.5 ), { 1.5, 0, 0 }, { 0.02, 0, 0.2 }, 0.0, 0, 1, 1.0, 0.01, 6 },
+        { "a wall that goes by", WALL( 0.4, 0.1, 0.45 ), { -0.5, 0.5, 0.5 }, { 0.2, 0, 0.05 }, 0.1, 0, 1, 1.0, 0.01, 1 },
+        { "a room", ROOM, { 1, -0.5, 0 }, { 0.05, 0, 0.4 }, 0.0, 0, 1, 2.0, 0.02, 1 },
+        { "a room, and a third goes elsewhere", ROOM, { 2, 0, 0.5 }, { 0, 0.05, 0.5 }, 0.33, 0, 1, 3.0, 0.02, 6 },
+        { "a room, and nearly half goes elsewhere", ROOM, { -3, 1, 0 }, { 0.1, 0, 0.6 }, 0.45, 0, 1, 4.0, 0.02, 1 },
+        { "the same after another motion", ROOM, { -3, 1, 0 }, { 0.1, 0, 0.6 }, 0.45, 1, 1, 4.0, 0.02, 1 },
+        { "the same after the same", ROOM, { -3, 1, 0 }, { 0.1, 0, 0.6 }, 0.45, 2, 1, 4.0, 0.02, 1 },
+        { "a quick turn", ROOM, { 9, -2, 1 }, { 0, 0, 0.1 }, 0.2, 0, 1, 3.0, 0.03, 1 },
+        { "nothing but what goes elsewhere", ROOM, { 0, 0, 0 }, { 0, 0, 0 }, 1.0, 0, 0, 0, 0, 6 },
+    },
+    /* which leaves single precision little to go by, and would drift away from frame to frame */
+    small[] =
+    {
+        { "a wall in the top third of a small picture", TOP, { 0, 0, 0 }, { 0.08, 0, 0 }, 0.0, 0, 1, 1.0, 0.02, 40 },
+        { "a wall that fills a small picture", WALL( 0.1, 0.2, 0.5 ), { 0.5, 0, 0 }, { 0.05, 0, 0.1 }, 0.0, 0, 1, 1.0, 0.02, 20 },
+    };
+#undef TOP
+#undef ROOM
+#undef WALL
+
+    camera_searches( 1280, 720, large, sizeof(large) / sizeof(large[0]) );
+    camera_searches( WIDTH, HEIGHT, small, sizeof(small) / sizeof(small[0]) );
+}
+
 static void test_depth( void ) { depth_test( 0 ); }
 static void test_depth_zink( void ) { depth_test( 1 ); }
 
@@ -2860,7 +3135,7 @@ int main( int argc, char **argv )
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain }, { "blurplain", test_blur_plain },
 #endif
-        { "depth", test_depth }, { "depthzink", test_depth_zink }, { "depthgl", test_depth_gl },
+        { "camera", test_camera }, { "depth", test_depth }, { "depthzink", test_depth_zink }, { "depthgl", test_depth_gl },
         { "end", test_end },
     };
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;
