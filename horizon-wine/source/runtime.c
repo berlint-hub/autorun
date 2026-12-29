@@ -3408,6 +3408,40 @@ static void runtime_mouse_acceleration( int on )
               on ? "its usual pointer acceleration" : "none", status ? " (the registry refused it)" : "" );
 }
 
+/* What Wine starts for a program that crashed: winedbg, which AeDebug names and
+ * kernelbase takes without it. On the console that is a process of its own and
+ * some 9 MB more to read and map between the crash and the end of the program,
+ * whose crash kernelbase has already put into the log. An empty command makes
+ * kernelbase's CreateProcess fail at once and the program end as it would
+ * without a debugger. A debugger somebody set themselves stays. */
+extern int wine_nx_registry_get( int hive, const unsigned short *path, unsigned int path_len,
+                                 const unsigned short *name, unsigned int name_len,
+                                 unsigned int *type, const unsigned char **data, unsigned int *size )
+    __attribute__((weak));
+
+static void runtime_no_crash_debugger( void )
+{
+    static const unsigned short path[] = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug";
+    static const unsigned short debugger[] = u"Debugger", automatic[] = u"Auto", winedbg[] = u"winedbg";
+    const unsigned int path_len = sizeof(path) - 2;
+    const unsigned char *data;
+    unsigned int type, size, status;
+
+    if (!&wine_nx_registry_lock || !&wine_nx_registry_set || !&wine_nx_registry_get || wine_nx_registry_lock()) return;
+    if (!wine_nx_registry_get( 0 /* HKEY_LOCAL_MACHINE */, path, path_len, debugger, sizeof(debugger) - 2,
+                               &type, &data, &size ) &&
+        (size < sizeof(winedbg) - 2 || memcmp( data, winedbg, sizeof(winedbg) - 2 )))
+    {
+        wine_nx_registry_unlock();
+        return;
+    }
+    /* Auto first: with 0 kernelbase asks in a message box. */
+    if (!(status = wine_nx_registry_set( 0, path, path_len, automatic, sizeof(automatic) - 2, 1 /* REG_SZ */, u"1", 4 )))
+        status = wine_nx_registry_set( 0, path, path_len, debugger, sizeof(debugger) - 2, 1 /* REG_SZ */, u"", 2 );
+    wine_nx_registry_unlock();
+    if (status) log_line( "[EXIT] winedbg could not be turned off for crashes: status 0x%x", status );
+}
+
 static NTSTATUS runtime_patch_image( void *module, size_t rva, const void *data, SIZE_T size )
 {
     void *address = (char *)module + rva, *protect_base = address;
@@ -3646,6 +3680,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
                                    &profile, &kv, input_path, sizeof(input_path) );
         wine_nx_input_profile_set( &profile );
         runtime_mouse_acceleration( profile.mouse_acceleration );
+        runtime_no_crash_debugger();
         if (!loaded) log_line( "[INPUT] could not read controller settings" );
         __atomic_store_n( &wine_nx_swkbd_auto_enabled, profile.keyboard_auto, __ATOMIC_RELEASE );
     }

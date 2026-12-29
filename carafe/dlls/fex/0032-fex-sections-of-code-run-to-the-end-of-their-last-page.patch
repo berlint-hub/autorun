@@ -1,0 +1,26 @@
+Autorun: a section of code is executable to the end of its last page, as the loader maps it, and one
+without a VirtualSize is as large as its raw data. Programs patched later (cracks, fixes, translations)
+keep code of their own behind VirtualSize in that page, and FEX refused to run it. Seen by Carafe in
+Max Payne's e2mfc.dll (its FEX patch 0033, which also takes SizeOfRawData where it is the larger: that
+could reach into the data section behind, which is not executable). MIT, as the file it changes.
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -155,12 +155,14 @@
+       std::unique_lock Lock(IntervalsLock);
+ 
+       uint64_t SectionBase = Address + Section->VirtualAddress;
+-      uint64_t SectionEnd = SectionBase + Section->Misc.VirtualSize;
++      // The section is mapped, and executable, to the end of its last page. Patched programs keep code of theirs behind VirtualSize there.
++      const uint64_t SectionSize = Section->Misc.VirtualSize ? Section->Misc.VirtualSize : Section->SizeOfRawData;
++      const uint64_t SectionEnd = (SectionBase + SectionSize + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+       XIntervals.Insert({SectionBase, SectionEnd});
+       LastExecutableSectionEnd = std::max(LastExecutableSectionEnd, SectionEnd);
+       if (Section->Characteristics & IMAGE_SCN_MEM_WRITE) {
+-        LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionBase + Section->Misc.VirtualSize);
+-        RWXIntervals.Insert({SectionBase, SectionBase + Section->Misc.VirtualSize});
++        LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionEnd);
++        RWXIntervals.Insert({SectionBase, SectionEnd});
+       }
+     }
+   }

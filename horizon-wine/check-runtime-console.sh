@@ -80,6 +80,7 @@ python3 "$root/horizon-wine/tests/check_horizon_thread_tls.py"
     "$root/horizon-wine/tests/horizon_virtmem.c" -o "$build/virtmem"
 "$build/virtmem"
 python3 "$root/horizon-wine/tests/check_commit_chunks.py"
+python3 "$root/horizon-wine/tests/check_commit_failure.py"
 python3 "$root/horizon-wine/tests/check_waitable_timer.py"
 "${CC:-clang}" $flags -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
     -I"$root/horizon-wine/tests/xinput-shims" -I"$root/include" \
