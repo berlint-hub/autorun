@@ -279,7 +279,7 @@ static int has_line( const char *path, const char *line )
 
 int main( int argc, char **argv )
 {
-    const u64 menu_chord = HidNpadButton_Minus | HidNpadButton_Plus | HidNpadButton_L | HidNpadButton_R;
+    const u64 menu_chord = HidNpadButton_StickL | HidNpadButton_StickR;
     struct wine_nx_osk_frame frame;
     uint32_t *pixels;
     unsigned int gen0, gen1, copied;
@@ -394,6 +394,20 @@ int main( int argc, char **argv )
     assert( !wine_nx_osk_visible() );
     assert( !wine_nx_osk_translucent() );
 
+    /* The sticks not clicked together, and the four buttons it was once. */
+    controls_test_tick = 19200000ull;
+    wine_nx_menu_poll( HidNpadButton_StickL );
+    controls_test_tick += 19200000ull / 2;
+    wine_nx_menu_poll( menu_chord );
+    wine_nx_menu_poll( HidNpadButton_StickR );
+    wine_nx_menu_poll( menu_chord );
+    assert( !carafeMenuVisible() );
+    wine_nx_menu_poll( 0 );
+    wine_nx_menu_poll( HidNpadButton_Minus | HidNpadButton_Plus | HidNpadButton_L | HidNpadButton_R );
+    assert( !carafeMenuVisible() );
+    wine_nx_menu_poll( 0 );
+    wine_nx_menu_poll( HidNpadButton_StickL );
+    controls_test_tick += 19200000ull / 10;
     wine_nx_menu_poll( menu_chord );
     assert( carafeMenuVisible() );
     assert( wine_nx_osk_visible() );
@@ -412,6 +426,17 @@ int main( int argc, char **argv )
     assert( copied != 0 );
     assert( pixels[0] != 0 );
     free( pixels );
+
+    /* Its background as opaque as the profile says, at once. */
+    for (int i = 0; i < 2; i++)
+    {
+        const int percent = i ? 85 : 40;
+        uint32_t *shown = calloc( (size_t)CARAFE_SCREEN_WIDTH * CARAFE_SCREEN_HEIGHT, 4 );
+        carafeMenuSetOpacity( percent );
+        assert( shown && wine_nx_osk_copy( CARAFE_SCREEN_WIDTH, CARAFE_SCREEN_HEIGHT, shown, CARAFE_SCREEN_WIDTH * 4, 1 ) );
+        assert( shown[0] >> 24 == (unsigned int)percent * 255 / 100 );
+        free( shown );
+    }
 
     /* Docked 1920x1080 and smaller swapchains (800x600) also render and scale. */
     memset( &frame, 0, sizeof(frame) );

@@ -517,7 +517,7 @@ once for a kind of game, with the mouse buttons on the triggers:
 **Autorun default** there brings back the table above.
 
 **Input mode** switches between the controller and keyboard and mouse, also
-from the settings menu (**−**, **+**, **L** and **R** together) while a game
+from the settings menu (**L3** and **R3**: both sticks clicked at once) while a game
 runs. A game that looks for a controller only as it starts finds none in
 keyboard and mouse mode; **Gamepad always connected**, set before it starts,
 shows it an idle one, so that the switch works there too.
@@ -545,7 +545,7 @@ game, such as **− + X** for F5 to quick-save and **− + D-pad right** for F9 
 load, or a D-pad direction pressed twice. The game does not see a shortcut's
 buttons, and **−** or **+** pressed alone still reaches it, a moment later.
 The runtime's own combinations below cannot be shortcuts. In a running game
-the settings menu (**−**, **+**, **L** and **R** together) sets them too: in
+the settings menu (**L3** and **R3** at once) sets them too: in
 its **Controls** tab, **X** opens **Shortcuts and vibration**, where a slot
 takes its buttons and then its keys, at once, with the vibration buttons.
 
@@ -573,9 +573,14 @@ button is held: up to four buttons (**Vibration 1** to **4**), each with its
 own type, a pulse, a low-frequency rumble or a higher-frequency one. Of
 several held, the one pressed last plays.
 
-**Hold + and − together for a second** to close a game. With **L** and **R**
-they open the settings menu instead, and letting go of L and R first does not
-close the game: let go of + and − too before holding them to quit.
+**Click both sticks at once (L3 + R3)** to open the settings menu over a game,
+and again to close it. One stick held and the other clicked later does not open
+it, as a game may use the two so. **Settings menu opacity** in the Controls menu
+(**Menu opacity** in the settings menu's **System** tab) says how much of the
+game it covers.
+
+**Hold + and − together for a second** to close a game, with neither **L** nor
+**R** held.
 
 **Minus + B** opens the on-screen keyboard over the game (it
 also opens by itself when a text field is selected; **Settings -> On-screen

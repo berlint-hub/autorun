@@ -23,5 +23,6 @@ int carafeMenuHandleInput(unsigned int held, int stick_x, int stick_y, int touch
     uint64_t now_ns);
 void carafeMenuRender(CarafeImage* picture);
 void carafeMenuClose(void);
+void carafeMenuSetOpacity(int percent);
 
 #endif
