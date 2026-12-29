@@ -2463,6 +2463,9 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     }
     if (fg->shown) spread_add( fg->stats.steps, choice.moment - fg->shown_moment );
     fg->shown = choice.number;
+    /* One fewer waits (free_slot). Told only when a picture is chosen, which is
+     * before this, the program found as many as before and slept on for a refresh. */
+    pthread_cond_broadcast( &fg->freed );
     fg->shown_t = choice.t;
     fg->shown_moment = choice.moment;
     framegen_ahead_done( &fg->ahead, busy ? back : woke, ended, vsync, fg->period, busy );
