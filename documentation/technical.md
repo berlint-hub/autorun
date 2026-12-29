@@ -347,6 +347,7 @@ the first time a newer build starts.
 | `hand-the-process-back-anyway` | false | Return through the Homebrew loader on exit (`loader-anyway.txt`) |
 | `vulkan-probe` | false | Vulkan self-test at startup (`vulkan-probe.txt`) |
 | `sd-readahead` | true | Files on the card are read ahead of the program, folders it asks for missing files in are listed once, and a file is opened once to answer a question about it. `false` asks the card as the program asks |
+| `gpu-cache-el0` | true | The CPU's cached copy of what the GPU wrote is dropped by the process itself (`source/gpu_cache.c`). `false` leaves that to the kernel, as Mesa has it |
 
 The controls every program uses are in `config/keys.txt`. A program's own
 files sit next to its executable, named after it:

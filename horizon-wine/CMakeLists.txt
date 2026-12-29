@@ -632,6 +632,7 @@ add_executable(wine-nx-runtime
     source/fex_build.c
     source/runtime_platform.c
     source/sd_cache.c
+    source/gpu_cache.c
     source/wow64_box64_bridge.c
     source/ntdll_pe_compat.c
     source/ws2_32_unix_stub.c
@@ -968,6 +969,8 @@ target_link_options(wine-nx-runtime PRIVATE -Wl,--gc-sections -Wl,--wrap=svcCrea
 # Low latency (source/low_latency.c): the display libnx opens, for its vsync
 # event, and each frame queued for the screen, with its GPU fence.
 target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=viOpenDisplay -Wl,--wrap=nwindowQueueBuffer)
+# What the GPU wrote is made visible to the CPU without the kernel (source/gpu_cache.c).
+target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=svcInvalidateProcessDataCache)
 # Carafe's diagnostics (source/carafe_diag.c, carafe_waits.c): the stall report
 # also prints the server's last events and the alertable waits, the thread
 # report the frame rate, the clocks and, with the profiler on, what each thread
