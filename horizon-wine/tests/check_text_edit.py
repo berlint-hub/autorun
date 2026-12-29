@@ -176,7 +176,9 @@ assert '".wine-nx.txt"' in edit
 # A line is too long for the keyboard by its characters, and what the keyboard
 # gives back has room for 500 of any kind.
 assert 'launcher_text_utf16_length( text ) <= TEXT_EDIT_PROMPT' in edit
-assert edit.count('[TEXT_EDIT_BUFFER]') == 3 and 'TEXT_EDIT_PROMPT + 1]' not in edit
+# What the AI is asked goes through a buffer of the same size (launcher_ai.c).
+assert '#define AI_REQUEST_MAX (500 * 3 + 1)' in (source / 'launcher_ai.c').read_text()
+assert edit.count('[TEXT_EDIT_BUFFER]') == 2 and 'TEXT_EDIT_PROMPT + 1]' not in edit
 # Saved beside the file first, then put in its place.
 assert '%s.autorun-new' in edit and 'rename( fresh, path )' in edit
 

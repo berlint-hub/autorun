@@ -108,7 +108,7 @@ clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-
     "$horizon_wine/source/fex_build.c" \
     "$horizon_wine/source/launcher_forwarder.c" "$horizon_wine/source/launcher_image.c" \
     "$horizon_wine/source/launcher_setup.c" "$horizon_wine/source/setup_boot.c" \
-    "$horizon_wine/source/steamgriddb.c" "$horizon_wine/source/ai_edit.c" "$horizon_wine/source/launcher_artwork.c" \
+    "$horizon_wine/source/steamgriddb.c" "$horizon_wine/source/ai_edit.c" "$horizon_wine/source/launcher_ai.c" "$horizon_wine/source/launcher_artwork.c" \
     "$horizon_wine/source/launcher_svg.c" \
     "$build/forwarder-icon.c" \
     $(sdl2-config --libs) -L/opt/homebrew/lib -lSDL2_ttf -lpng -lturbojpeg -lcurl -L/opt/homebrew/opt/openssl/lib -lcrypto -lm -o "$build/launcher_host"
@@ -388,6 +388,59 @@ grep -q "launcher returned 1 target 'sdmc:/switch/wine/drive_c/Vanguard/Game.exe
     cat "$build/carousel-out.txt"; exit 1;
 }
 echo "launcher host run: Home history row, taps, swipes, boundaries, header focus and Y Options passed"
+
+# The AI help, asking tests/ai_server.py: what comes back over the network, then
+# a game's file changed and its controls mapped, and the controls put back.
+export no_proxy=127.0.0.1 NO_PROXY=127.0.0.1
+python3 "$horizon_wine/tests/ai_server.py" "$build/ai-port" "$build/ai-log.txt" &
+ai_server=$!
+trap 'kill $ai_server 2>/dev/null; rm -rf "$build"' EXIT HUP INT TERM
+for i in $(seq 100); do [ -f "$build/ai-port" ] && break; sleep 0.1; done
+ai_url="http://127.0.0.1:$(cat "$build/ai-port")"
+clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -DAI_EDIT_DEFAULT_URL="\"$ai_url/openai\"" -DAI_EDIT_ANTHROPIC_URL="\"$ai_url/anthropic\"" \
+    -I "$horizon_wine/source" "$horizon_wine/tests/ai_ask.c" "$horizon_wine/source/ai_edit.c" \
+    -lcurl -lpthread -o "$build/ai_ask"
+"$build/ai_ask" > "$build/ai-ask-out.txt" || { cat "$build/ai-ask-out.txt"; exit 1; }
+tail -1 "$build/ai-ask-out.txt"
+for run in map back; do
+    aicard="$build/card-ai-$run/sdmc:/switch/wine"
+    mkdir -p "$aicard/drive_c/Game"
+    printf 'version=3\nnext-id=2\n\n[game 1]\npath=sdmc:/switch/wine/drive_c/Game/a.exe\ntitle=A game\nadded-order=1\nlaunched-order=1\nfavorite=0\n' \
+        > "$aicard/launcher-library-v2.ini"
+    printf '[Video]\r\nWidth=1920\r\nHeight=1080\r\nMotionBlur=1\r\nShadows=3\r\nPassword=hush\r\n' > "$aicard/drive_c/Game/a.ini"
+    printf 'frame-limit=30\nkey.B=0x42\n' > "$aicard/drive_c/Game/a.wine-nx.txt"
+    cp "$aicard/drive_c/Game/a.ini" "$build/ai-before.ini"
+    cp "$aicard/drive_c/Game/a.wine-nx.txt" "$build/ai-before.txt"
+    printf 'ai-key=k\nai-language=Czech\nai-url=%s/openai\n' "$ai_url" > "$aicard/launcher.txt"
+    {
+        echo "wait 20"
+        # Options, Edit a text file, a.ini; Y, the AI, More FPS, its note, apply; leave, save.
+        for key in y right down down a a y a a; do printf 'key %s\nwait 5\n' $key; done
+        printf 'wait 40\nkey a\nwait 5\nshot %s/ai-file.png\nkey a\nwait 5\nkey b\nwait 5\nkey a\nwait 10\n' "$shots"
+        # Controls, Map the controls with AI, from what it knows, everything.
+        for key in left down down down down right a a a; do printf 'key %s\nwait 5\n' $key; done
+        printf 'wait 40\nkey a\nwait 5\nshot %s/ai-controls.png\nkey a\nwait 10\n' "$shots"
+        [ $run = map ] || printf 'key a\nwait 5\nkey down\nwait 5\nkey down\nwait 5\nkey a\nwait 10\n'
+    } > "$build/ai-script-$run.txt"
+    ( cd "$build/card-ai-$run" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/ai-script-$run.txt" \
+        > "$build/ai-out.txt" 2>&1 ) || { cat "$build/ai-out.txt"; exit 1; }
+    printf '[Video]\r\nWidth=1280\r\nHeight=720\r\nShadows=3\r\nDetail=0\r\nPassword=hush\r\n' | cmp - "$aicard/drive_c/Game/a.ini" || {
+        cat "$build/ai-out.txt" "$aicard/drive_c/Game/a.ini"; exit 1; }
+    cmp "$build/ai-before.ini" "$aicard/drive_c/Game/a.ini.before-ai"
+done
+grep -qx 'frame-limit=30' "$build/card-ai-map/sdmc:/switch/wine/drive_c/Game/a.wine-nx.txt"
+mapped="$(grep '^key\|^hotbar\|^input' "$build/card-ai-map/sdmc:/switch/wine/drive_c/Game/a.wine-nx.txt" | sort | tr '\n' ' ')"
+[ "$mapped" = "hotbar.1=0x74:Quicksave hotbar=2 input-mode=2 key.A=0x20 key.B=0x42 key.LUP=0x57 key.PLUS=0x1b key.RUP=0x109 key.ZR=0x100 " ] || {
+    cat "$build/ai-out.txt"; echo "controls: $mapped"; exit 1; }
+sort "$build/ai-before.txt" > "$build/ai-sorted.txt"
+sort "$build/card-ai-back/sdmc:/switch/wine/drive_c/Game/a.wine-nx.txt" | cmp - "$build/ai-sorted.txt" || {
+    cat "$build/ai-out.txt" "$build/card-ai-back/sdmc:/switch/wine/drive_c/Game/a.wine-nx.txt"; exit 1; }
+if grep -q hush "$build/ai-log.txt"; then echo "a password went to the service"; exit 1; fi
+grep -q 'Language of the NOTE: Czech' "$build/ai-log.txt"
+kill $ai_server
+trap 'rm -rf "$build"' EXIT HUP INT TERM
+echo "launcher host run: the AI changes a game's file, keeps the one before, maps its controls and puts them back"
 
 # Settings -> Controls -> Hotbar: turned on, its first place given F2 and a
 # name, another given a key too and emptied again.

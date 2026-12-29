@@ -54,7 +54,7 @@
 #include "launcher_dxvk.h"
 #include "launcher_game_settings.h"
 #include "launcher_text_edit.h"
-#include "ai_edit.h"
+#include "launcher_ai.h"
 #include "autorun_install.h"
 #include "steamgriddb.h"
 #include "dxvk_releases.h"
@@ -1838,7 +1838,7 @@ enum program_row
     ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
-    ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
+    ROW_AI_CONTROLS, ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
     ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
 };
 
@@ -1948,30 +1948,52 @@ static int artwork_installed( struct program *p, enum steamgriddb_kind kind )
     return file_exists( sibling );
 }
 
-/* The text editor's "Change with AI": the key, the model and the service from
- * the look file (ai-key, ai-model, ai-url), and a key asked for when none is
- * set, kept there. */
-static int text_edit_ai_ask_key( void *data, char *key, size_t size )
+/* The AI help (launcher_ai.h): the key, the model and the service from the look
+ * file (ai-key, ai-model, ai-url), and a key asked for when none is set, kept
+ * there. */
+static int ai_ask_key( void *data, char *key, size_t size )
 {
     struct launcher *l = data;
 
     key[0] = 0;
-    if (!launcher_platform_prompt( "AI API key (from openrouter.ai)", "", key, size ) || !key[0]) return 0;
+    if (!launcher_platform_prompt( "AI API key (openrouter.ai or Claude's)", "", key, size ) || !key[0]) return 0;
     launcher_kv_set( &l->look, "ai-key", key );
     save_look( l );
     return 1;
 }
 
-static void text_edit_ai_config( struct launcher *l )
+static void ai_config( struct launcher *l, const struct program *p )
 {
-    char key[256] = "", model[160] = "", url[300] = "";
-    struct launcher_text_edit_ai ai;
+    char key[256] = "", model[160] = "", url[300] = "", language[60] = "", game[160];
+    struct launcher_ai ai;
 
     launcher_kv_get( &l->look, "ai-key", key, sizeof(key) );
     launcher_kv_get( &l->look, "ai-model", model, sizeof(model) );
     launcher_kv_get( &l->look, "ai-url", url, sizeof(url) );
-    ai = (struct launcher_text_edit_ai){ url, key, model, text_edit_ai_ask_key, l };
-    launcher_text_edit_set_ai( &ai );
+    launcher_kv_get( &l->look, "ai-language", language, sizeof(language) );
+    /* A game's name and its program's: the title may be the user's own. */
+    snprintf( game, sizeof(game), "%s (%.40s)", p->title, file_name( p->path ) );
+    ai = (struct launcher_ai){ url, key, model, game, language, ai_ask_key, l };
+    launcher_ai_set( &ai );
+}
+
+/* The models offered by name; OpenRouter's names, which ai_edit.c makes
+ * Anthropic's for a key of theirs. */
+static const struct { const char *label, *model; } ai_models[] =
+{
+    { "Automatic", "" },
+    { "Claude Haiku 5.5 (cheap)", "anthropic/claude-haiku-5.5" },
+    { "Claude Opus 5.6 (best)", "anthropic/claude-opus-5.6" },
+};
+#define AI_MODEL_COUNT ((int)(sizeof(ai_models) / sizeof(ai_models[0])))
+
+static int ai_model_choice( struct launcher *l, char *model, size_t size )
+{
+    int i;
+
+    if (!launcher_kv_get( &l->look, "ai-model", model, size ) || !strcmp( model, "openrouter/free" )) model[0] = 0;
+    for (i = 0; i < AI_MODEL_COUNT; i++) if (!strcmp( model, ai_models[i].model )) break;
+    return i;
 }
 
 static int artwork_key( struct launcher *l, char *key, size_t size )
@@ -2630,7 +2652,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                  "settings and stays out of the library." );
         ADD_ROW( ROW_EDIT_FILE, SECTION_GENERAL, "Edit a text file",
                  "Opens one of the game's .ini, .cfg or other text files from its folder. A changes a line, or "
-                 "the value of a setting; Y adds and removes lines. Leaving asks whether to save." );
+                 "the value of a setting; Y adds and removes lines, or has an AI change the file, for more FPS or as you "
+                 "ask. Leaving asks whether to save." );
         ADD_ROW( ROW_FAVORITE, SECTION_GENERAL, "Favorite", "Keeps the game in the Favorites filter of the library." );
         row->kind = UI_ROW_SWITCH;
         row->on = p->favorite;
@@ -3255,6 +3278,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->choices = 3;
 #endif
 
+        ADD_ROW( ROW_AI_CONTROLS, SECTION_CONTROLS, "Map the controls with AI",
+                 "An AI maps the keyboard and mouse keys of this game to the controller, and the hotbar if you like. It "
+                 "shows you what it would change first. Needs an AI API key (Settings); the game's name, these "
+                 "controls and the settings file you choose go to that service." );
+
         {
             launcher_input_rows( rows + count, l->options->runtime_dir, p->path, l->options->swkbd_auto );
             for (i = 0; i < INPUT_ROW_COUNT; i++, count++)
@@ -3375,8 +3403,34 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
             if (action != UI_ACTION_CHOOSE) break;
             if (!file_browser_from( l, dir, BROWSE_TEXT, "Edit a text file", picked, sizeof(picked) )) break;
-            text_edit_ai_config( l );
+            ai_config( l, p );
             launcher_text_edit( ui, picked, file_name( picked ) );
+            break;
+        }
+
+        case ROW_AI_CONTROLS:
+        {
+            static const char *const items[] = { "From what the AI knows of the game", "From the game's settings file...",
+                                                 "Put back the controls from before the AI" };
+            const char *root = l->options->runtime_dir;
+            int keyboard_auto = l->options->swkbd_auto, choice;
+            struct launcher_text binds;
+            char picked[512];
+
+            if (action != UI_ACTION_CHOOSE) break;
+            choice = ui_menu( ui, "Map the controls with AI", items,
+                              launcher_ai_controls_kept( root, p->path, keyboard_auto ) ? 3 : 2, 0 );
+            if (choice < 0) break;
+            ai_config( l, p );
+            if (choice == 2) launcher_ai_controls_restore( ui, root, p->path, keyboard_auto );
+            else if (!choice) launcher_ai_controls( ui, root, p->path, keyboard_auto, NULL );
+            else if (file_browser_from( l, dir, BROWSE_TEXT, "The file with the game's keys", picked, sizeof(picked) ) &&
+                     launcher_text_edit_load( ui, picked, &binds ))
+            {
+                launcher_ai_controls( ui, root, p->path, keyboard_auto, &binds );
+                launcher_text_free( &binds );
+            }
+            load_program_settings( l, p );
             break;
         }
 
@@ -4208,7 +4262,7 @@ enum settings_row
     SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS, SET_PICTURE, SET_MODE_EMULATION,
     SET_AUTO_AUDIO_PROFILE, SET_HEADPHONE_CROSSFEED, SET_HANDHELD_SPEAKER,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
-    SET_AI_KEY, SET_AI_MODEL, SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
+    SET_AI_KEY, SET_AI_MODEL, SET_AI_LANGUAGE, SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
 #ifdef WINE_NX_SWAP_POC
     SET_SWAP_SIZE,
 #endif
@@ -4417,6 +4471,7 @@ static void settings_menu( struct launcher *l )
             [SET_DOWNLOAD_COVERS] = SET_SECTION_ARTWORK,
             [SET_AI_KEY] = SET_SECTION_SYSTEM,
             [SET_AI_MODEL] = SET_SECTION_SYSTEM,
+            [SET_AI_LANGUAGE] = SET_SECTION_SYSTEM,
             [SET_REOPEN] = SET_SECTION_SYSTEM,
             [SET_DLLS] = SET_SECTION_SYSTEM,
             [SET_UPDATE] = SET_SECTION_SYSTEM,
@@ -4526,17 +4581,23 @@ static void settings_menu( struct launcher *l )
         snprintf( rows[SET_AI_KEY].label, sizeof(rows[0].label), "AI API key" );
         snprintf( rows[SET_AI_KEY].value, sizeof(rows[0].value), "%s",
                   launcher_kv_get( &l->look, "ai-key", path, sizeof(path) ) && path[0] ? "Configured" : "Not set" );
-        rows[SET_AI_KEY].help = "For Change the file with AI in the text editor (Y on a line): an OpenRouter key "
-                                "from openrouter.ai, or another OpenAI-style service's with ai-url in the "
-                                "launcher's look file. The file and what you ask go to that service.";
+        rows[SET_AI_KEY].help = "For the AI help in a game's settings: Edit a text file, and Map the controls with "
+                                "AI. A key from openrouter.ai, which has free models, or one from "
+                                "platform.claude.com (sk-ant-...) for Claude, which is paid. What you ask, the game's "
+                                "name and the file or the controls go to that service.";
         rows[SET_AI_KEY].adjustable = 0;
         snprintf( rows[SET_AI_MODEL].label, sizeof(rows[0].label), "AI model" );
-        if (!launcher_kv_get( &l->look, "ai-model", path, sizeof(path) ) || !path[0])
-            snprintf( path, sizeof(path), "%s", AI_EDIT_DEFAULT_MODEL );
-        snprintf( rows[SET_AI_MODEL].value, sizeof(rows[0].value), "%s", path );
-        rows[SET_AI_MODEL].help = "The model the text editor asks. openrouter/free picks one of OpenRouter's free "
-                                  "models; a name such as google/gemma-4-31b-it:free asks that one.";
+        i = ai_model_choice( l, path, sizeof(path) );
+        snprintf( rows[SET_AI_MODEL].value, sizeof(rows[0].value), "%s", i < AI_MODEL_COUNT ? ai_models[i].label : path );
+        snprintf( rows[SET_AI_LANGUAGE].label, sizeof(rows[0].label), "AI language" );
+        rows[SET_AI_LANGUAGE].help = "The language the AI explains its changes in, such as Czech.";
+        snprintf( rows[SET_AI_LANGUAGE].value, sizeof(rows[0].value), "%s",
+                  launcher_kv_get( &l->look, "ai-language", path, sizeof(path) ) && path[0] ? path : "English" );
+        rows[SET_AI_MODEL].help = "Automatic: with an OpenRouter key its larger free models, one after another until "
+                                  "one answers; with a Claude key, Claude Opus. The Claude models are paid with "
+                                  "either key.";
         rows[SET_AI_MODEL].adjustable = 0;
+        rows[SET_AI_LANGUAGE].adjustable = 0;
         {
             int tone;
 
@@ -4671,17 +4732,32 @@ static void settings_menu( struct launcher *l )
             }
             break;
         }
+        case SET_AI_LANGUAGE:
+        {
+            char language[60] = "";
+
+            launcher_kv_get( &l->look, "ai-language", language, sizeof(language) );
+            if (action != UI_ACTION_CHOOSE ||
+                !launcher_platform_prompt( "Language the AI answers in (blank: English)", language, language, sizeof(language) ))
+                break;
+            launcher_kv_set( &l->look, "ai-language", language[0] ? language : NULL );
+            save_look( l );
+            break;
+        }
         case SET_AI_MODEL:
         {
+            const char *items[AI_MODEL_COUNT + 1];
             char model[160] = "";
-            if (!launcher_kv_get( &l->look, "ai-model", model, sizeof(model) ) || !model[0])
-                snprintf( model, sizeof(model), "%s", AI_EDIT_DEFAULT_MODEL );
-            if (action == UI_ACTION_CHOOSE &&
-                launcher_platform_prompt( "AI model (blank: openrouter/free)", model, model, sizeof(model) ))
-            {
-                launcher_kv_set( &l->look, "ai-model", model[0] && strcmp( model, AI_EDIT_DEFAULT_MODEL ) ? model : NULL );
-                save_look( l );
-            }
+            int choice = ai_model_choice( l, model, sizeof(model) );
+
+            if (action != UI_ACTION_CHOOSE) break;
+            for (int m = 0; m < AI_MODEL_COUNT; m++) items[m] = ai_models[m].label;
+            items[AI_MODEL_COUNT] = "Another, by its name...";
+            if ((choice = ui_menu( ui, "AI model", items, AI_MODEL_COUNT + 1, choice )) < 0) break;
+            if (choice < AI_MODEL_COUNT) snprintf( model, sizeof(model), "%s", ai_models[choice].model );
+            else if (!launcher_platform_prompt( "AI model, as the service names it", model, model, sizeof(model) )) break;
+            launcher_kv_set( &l->look, "ai-model", model[0] ? model : NULL );
+            save_look( l );
             break;
         }
         case SET_DOWNLOAD_COVERS:

@@ -1,29 +1,32 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later.
  *
- * The parts of the editor's "Change with AI" (ai_edit.c, launcher_text_edit.c)
- * that need neither the network nor the screen, so tests/check_ai_edit.py runs
- * them on a computer: the request's JSON, the answer's text out of an
- * OpenAI-style chat completion (OpenRouter's, and every service that speaks
- * its format), and which lines of the file the answer changes.
+ * The parts of the launcher's AI help (ai_edit.c, launcher_ai.c) that need
+ * neither the network nor the screen, so tests/check_ai_edit.py runs them on a
+ * computer: the request's JSON, the answer's text out of an OpenAI-style chat
+ * completion (OpenRouter's) or Anthropic's Messages API, and the lines the
+ * model answers with.
  *
- * The model is asked for the whole file back. What it changed is found by the
- * longest run of lines the two have in common, in order (an LCS over lines):
- * a line it kept is kept as the file had it, byte for byte and in its
- * encoding, and only the lines it changed, added or left out are shown and,
- * once the user agrees, put in (launcher_text_set, _insert, _delete).
+ * A model is sent a file with its lines numbered and answers with only the
+ * lines it changes, not the file: small models do not manage to give back a
+ * long one, and it takes them minutes.
+ *
+ *     NOTE: a sentence for the user
+ *     12| Width=1280        line 12 becomes this
+ *     +12| Shadows=0        a new line after line 12
+ *     -14|                  line 14 goes
  */
 #ifndef WINE_NX_AI_EDIT_CORE_H
 #define WINE_NX_AI_EDIT_CORE_H
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
-/* A file larger than this is not sent: a game's settings are a few kilobytes,
- * and a free model's answer is limited. */
-#define AI_EDIT_MAX_FILE   (48u * 1024u)
-/* The lines the LCS compares at most, each side; its table is their product. */
-#define AI_EDIT_MAX_LINES  1500
+/* A file larger than this is not sent. */
+#define AI_EDIT_MAX_FILE   (128u * 1024u)
+#define AI_NOTE_MAX 600
 
 /* Appends text to a JSON string's inside, escaped. Returns the new length of
  * out, or -1 when it does not fit (out is left terminated). */
@@ -134,108 +137,212 @@ static inline char *ai_json_string( const char *p, const char *end, const char *
     return out;
 }
 
-/* The value of "name": a string, after from, before end; NULL for none. Only
- * what these answers need: the first such key, a string value. */
-static inline char *ai_json_field( const char *from, const char *end, const char *name, const char **after )
+
+/* A walk over JSON: each takes a value's first character and the text's end. */
+static inline const char *ai_js_space( const char *p, const char *end )
 {
-    size_t len = strlen( name );
-    const char *p = from;
+    while (p && p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p && p < end ? p : NULL;
+}
 
-    while (p && p + len + 2 < end)
+/* What follows the value at p, or NULL when it does not end. */
+static inline const char *ai_js_skip( const char *p, const char *end )
+{
+    int depth = 0, quoted = 0;
+
+    for (; p < end; p++)
     {
-        const char *q = memchr( p, '"', (size_t)(end - p) );
-
-        if (!q || q + len + 2 >= end) return NULL;
-        if (!memcmp( q + 1, name, len ) && q[len + 1] == '"')
+        if (quoted)
         {
-            const char *v = q + len + 2;
-
-            while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')) v++;
-            if (v < end && *v == ':')
-            {
-                for (v++; v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n'); v++) {}
-                if (v < end && *v == '"') return ai_json_string( v, end, after );
-                p = v;
-                continue;
-            }
+            if (*p == '\\') p++;
+            else if (*p == '"') { quoted = 0; if (!depth) return p + 1; }
         }
-        p = q + 1;
+        else if (*p == '"') quoted = 1;
+        else if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']')
+        {
+            if (!depth) return p;            /* a number's or a word's end */
+            if (!--depth) return p + 1;
+        }
+        else if (*p == ',' && !depth) return p;
     }
     return NULL;
 }
 
-/* The answer's text: choices[0].message.content. NULL for an answer without
- * one; then *error has the service's own message, if it gave one. */
-static inline char *ai_answer_text( const char *json, size_t size, char **error )
+/* An object's member called name, or an array's item at index (name NULL). */
+static inline const char *ai_js_get( const char *p, const char *end, const char *name, int index )
 {
-    const char *end = json + size, *choices, *message;
+    size_t len = name ? strlen( name ) : 0;
 
-    if (error) *error = NULL;
-    choices = NULL;
-    for (const char *p = json; p + 9 <= end; p++)
-        if (!memcmp( p, "\"choices\"", 9 )) { choices = p; break; }
-    if (choices)
+    if (!(p = ai_js_space( p, end )) || *p != (name ? '{' : '[')) return NULL;
+    p++;
+    for (int i = 0; (p = ai_js_space( p, end )); i++)
     {
-        message = NULL;
-        for (const char *p = choices; p + 9 <= end; p++)
-            if (!memcmp( p, "\"message\"", 9 )) { message = p; break; }
-        if (message)
+        int found = !name && i == index;
+
+        if (*p == '}' || *p == ']') return NULL;
+        if (name)
         {
-            char *content = ai_json_field( message, end, "content", NULL );
-            if (content) return content;
+            const char *key = p;
+
+            if (*p != '"' || !(p = ai_js_skip( p, end ))) return NULL;
+            found = (size_t)(p - key) == len + 2 && !memcmp( key + 1, name, len );
+            if (!(p = ai_js_space( p, end )) || *p != ':' || !(p = ai_js_space( p + 1, end ))) return NULL;
         }
-    }
-    if (error)
-    {
-        for (const char *p = json; p + 7 <= end; p++)
-            if (!memcmp( p, "\"error\"", 7 )) { *error = ai_json_field( p, end, "message", NULL ); break; }
+        if (found) return p;
+        if (!(p = ai_js_skip( p, end )) || !(p = ai_js_space( p, end )) || *p != ',') return NULL;
+        p++;
     }
     return NULL;
 }
 
-/* What a model puts around the file although it was asked not to: a
- * reasoning model's <think>...</think> first, and Markdown's ``` fences. */
-static inline void ai_answer_clean( char *text )
+static inline char *ai_js_text( const char *object, const char *end, const char *name )
 {
-    char *p, *start = text, *close;
-    size_t len;
+    const char *p = ai_js_get( object, end, name, 0 );
 
-    if ((p = strstr( text, "<think>" )) && (close = strstr( p, "</think>" )))
-        start = close + 8;
-    while (*start == '\n' || *start == '\r') start++;
-    if (!strncmp( start, "```", 3 ))
-    {
-        char *nl = strchr( start, '\n' );
-        start = nl ? nl + 1 : start + strlen( start );
-    }
-    len = strlen( start );
-    while (len && (start[len - 1] == '\n' || start[len - 1] == '\r' || start[len - 1] == ' ')) len--;
-    if (len >= 3 && !strncmp( start + len - 3, "```", 3 ))
-    {
-        len -= 3;
-        while (len && (start[len - 1] == '\n' || start[len - 1] == '\r')) len--;
-    }
-    memmove( text, start, len );
-    text[len] = 0;
+    return p ? ai_json_string( p, end, NULL ) : NULL;
 }
 
-/* The answer's lines, split at its line ends (\r\n, \n or \r), pointing into
- * text, which is cut there. *count of them; NULL for no memory. */
-static inline char **ai_answer_lines( char *text, int *count )
+/* The text of a list of blocks: those of type "text", one after another. */
+static inline char *ai_js_blocks( const char *list, const char *end )
 {
-    int n = 1, i = 0;
-    char **lines, *p;
+    char *out = NULL;
+    const char *block;
 
-    for (p = text; *p; p++) if (*p == '\n' || (*p == '\r' && p[1] != '\n')) n++;
-    if (!(lines = malloc( (size_t)n * sizeof(*lines) ))) return NULL;
-    lines[i++] = text;
-    for (p = text; *p; p++)
+    for (int i = 0; (block = ai_js_get( list, end, NULL, i )); i++)
     {
-        if (*p == '\r' && p[1] == '\n') { *p = 0; continue; }
-        if (*p == '\n' || *p == '\r') { *p = 0; lines[i++] = p + 1; }
+        char *type = ai_js_text( block, end, "type" ), *text = NULL, *grown;
+
+        if (type && !strcmp( type, "text" )) text = ai_js_text( block, end, "text" );
+        free( type );
+        if (!text) continue;
+        if ((grown = realloc( out, (out ? strlen( out ) : 0) + strlen( text ) + 1 )))
+        {
+            if (!out) grown[0] = 0;
+            out = grown;
+            strcat( out, text );
+        }
+        free( text );
     }
-    *count = i;
-    return lines;
+    return out;
+}
+
+enum ai_stop { AI_STOP_DONE, AI_STOP_LENGTH, AI_STOP_REFUSED };
+
+/* The answer's text, and how it ended. NULL for an answer without one; then
+ * *error has the service's own message, if it gave one. */
+static inline char *ai_answer_text( const char *json, size_t size, enum ai_stop *stop, char **error )
+{
+    const char *end = json + size, *choice, *message, *content, *failed;
+    char *reason, *text = NULL;
+
+    *error = NULL;
+    *stop = AI_STOP_DONE;
+    if ((choice = ai_js_get( ai_js_get( json, end, "choices", 0 ), end, NULL, 0 )))
+    {
+        reason = ai_js_text( choice, end, "finish_reason" );
+        message = ai_js_get( choice, end, "message", 0 );
+        content = ai_js_get( message, end, "content", 0 );
+    }
+    else
+    {
+        reason = ai_js_text( json, end, "stop_reason" );
+        content = ai_js_get( json, end, "content", 0 );
+    }
+    if (reason)
+    {
+        if (!strcmp( reason, "length" ) || !strcmp( reason, "max_tokens" )) *stop = AI_STOP_LENGTH;
+        if (!strcmp( reason, "refusal" ) || !strcmp( reason, "content_filter" )) *stop = AI_STOP_REFUSED;
+        free( reason );
+    }
+    if (content) text = *content == '[' ? ai_js_blocks( content, end ) : ai_json_string( content, end, NULL );
+    if (text && text[0]) return text;
+    free( text );
+    if ((failed = ai_js_get( json, end, "error", 0 )) || (failed = ai_js_get( choice, end, "error", 0 )))
+        *error = *failed == '"' ? ai_json_string( failed, end, NULL ) : ai_js_text( failed, end, "message" );
+    return NULL;
+}
+
+/* What a model puts around its answer although asked not to: a reasoning
+ * model's <think>...</think>. Markdown's fences are lines of no meaning. */
+static inline char *ai_answer_start( char *text )
+{
+    char *close = strstr( text, "</think>" );
+
+    return close ? close + 8 : text;
+}
+
+/* The next line of *text, cut there; NULL after the last. */
+static inline char *ai_next_line( char **text )
+{
+    char *line = *text, *p;
+
+    if (!line || !*line) return NULL;
+    for (p = line; *p && *p != '\n' && *p != '\r'; p++) {}
+    if (*p == '\r' && p[1] == '\n') *p++ = 0;
+    if (*p) *p++ = 0;
+    *text = p;
+    return line;
+}
+
+/* "NOTE: ..." into note, one after another. */
+static inline int ai_note( const char *line, char *note, size_t size )
+{
+    size_t used = strlen( note );
+
+    while (*line == ' ' || *line == '*') line++;
+    if (strncasecmp( line, "note:", 5 )) return 0;
+    for (line += 5; *line == ' ' || *line == '*'; line++) {}
+    if (used + 1 < size) snprintf( note + used, size - used, "%s%s", used ? "\n" : "", line );
+    /* Not cut inside a character. */
+    if (strlen( note ) == size - 1)
+    {
+        size_t len = size - 1;
+        while (len && ((unsigned char)note[len - 1] & 0xc0) == 0x80) len--;
+        if (len) note[len - 1] = 0;
+    }
+    return 1;
+}
+
+static inline int ai_has( const char *line, const char *word )
+{
+    for (; *line; line++) if (!strncasecmp( line, word, strlen( word ) )) return 1;
+    return 0;
+}
+
+/* Whether a line may hold what is nobody else's: it is not sent, and an
+ * answer does not change it. */
+static inline int ai_private_line( const char *line )
+{
+    static const char *const names[] = { "password", "passwd", "cdkey", "cd_key", "cd-key", "serial", "token",
+                                         "apikey", "api_key", "api-key", "email", "e-mail" };
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (ai_has( line, names[i] )) return 1;
+    return 0;
+}
+
+/* Lines as they are sent: "12| text", all of them, or only those that bind a
+ * key when enough do. NULL for no memory; the caller frees it. */
+static inline char *ai_number_lines( const char *const *lines, int count, int binds_only )
+{
+    size_t size = 64, used = 0;
+    int binds = 0;
+    char *out;
+
+    for (int i = 0; i < count; i++)
+    {
+        size += strlen( lines[i] ) + 48;
+        binds += ai_has( lines[i], "bind" );
+    }
+    if (!(out = malloc( size ))) return NULL;
+    out[0] = 0;
+    for (int i = 0; i < count; i++)
+    {
+        if (binds_only && binds >= 8 && !ai_has( lines[i], "bind" )) continue;
+        used += snprintf( out + used, size - used, "%d| %s\n", i + 1,
+                          ai_private_line( lines[i] ) ? "(private, not shown)" : lines[i] );
+    }
+    return out;
 }
 
 enum ai_edit_kind { AI_EDIT_CHANGE, AI_EDIT_ADD, AI_EDIT_REMOVE };
@@ -245,61 +352,80 @@ enum ai_edit_kind { AI_EDIT_CHANGE, AI_EDIT_ADD, AI_EDIT_REMOVE };
 struct ai_edit
 {
     enum ai_edit_kind kind;
-    int at;           /* where, in the file as it is when this one is made */
-    int old_line;     /* the file's line before any change (CHANGE, REMOVE), or -1 */
-    int new_line;     /* the answer's line (CHANGE, ADD), or -1 */
+    int at;
+    int old_line;       /* the file's line before any change; for ADD the one it comes after, or -1 */
+    const char *text;   /* the new line, in the answer; NULL for REMOVE */
 };
 
-/* The changes that make old into new: an LCS of the lines, and in each run
- * between two common lines the old lines changed into the new ones, one for
- * one, the rest removed or added. Returns the number of changes in *edits
- * (allocated, the caller frees), or -1 for files too long or no memory. */
-static inline int ai_edit_diff( const char *const *old, int old_count, const char *const *new_lines, int new_count,
-                                struct ai_edit **edits )
+/* The changes in an answer, which is cut up and pointed into. Returns their
+ * number in *edits (the caller frees them), or -1 for no memory. *understood is
+ * whether the answer was of the form asked for at all. */
+static inline int ai_edit_parse( char *answer, const char *const *lines, int count, struct ai_edit **edits,
+                                 char *note, size_t note_size, int *understood )
 {
-    uint16_t *table;
-    struct ai_edit *out;
-    int i, j, n = 0, at = 0;
+    struct ai_edit *found = NULL, *out;
+    int n = 0, room = 0, used = 0, at = 0;
+    char *line, *rest = ai_answer_start( answer );
 
     *edits = NULL;
-    if (old_count > AI_EDIT_MAX_LINES || new_count > AI_EDIT_MAX_LINES) return -1;
-    if (!(table = calloc( (size_t)(old_count + 1) * (size_t)(new_count + 1), sizeof(*table) ))) return -1;
-#define AI_T( a, b ) table[(size_t)(a) * (size_t)(new_count + 1) + (size_t)(b)]
-    for (i = old_count - 1; i >= 0; i--)
-        for (j = new_count - 1; j >= 0; j--)
-            AI_T( i, j ) = !strcmp( old[i], new_lines[j] ) ? AI_T( i + 1, j + 1 ) + 1
-                         : AI_T( i + 1, j ) > AI_T( i, j + 1 ) ? AI_T( i + 1, j ) : AI_T( i, j + 1 );
-    if (!(out = malloc( (size_t)(old_count + new_count + 1) * sizeof(*out) ))) { free( table ); return -1; }
-    i = j = 0;
-    while (i < old_count || j < new_count)
+    *understood = 0;
+    note[0] = 0;
+    while ((line = ai_next_line( &rest )))
     {
-        int i0 = i, j0 = j, k;
+        enum ai_edit_kind kind = AI_EDIT_CHANGE;
+        struct ai_edit *grown;
+        char *p = line, *after;
+        long number;
 
-        if (i < old_count && j < new_count && !strcmp( old[i], new_lines[j] ))
+        if (ai_note( line, note, note_size )) { *understood = 1; continue; }
+        while (*p == ' ') p++;
+        if (*p == '+' || *p == '-') kind = *p++ == '+' ? AI_EDIT_ADD : AI_EDIT_REMOVE;
+        if (*p < '0' || *p > '9') continue;
+        number = strtol( p, &after, 10 );
+        while (*after == ' ') after++;
+        if (kind == AI_EDIT_REMOVE ? *after && *after != '|' : *after != '|') continue;
+        if (*after) after++;
+        if (*after == ' ') after++;
+        if (number > count || number < (kind == AI_EDIT_ADD ? 0 : 1)) continue;
+        *understood = 1;
+        if (kind != AI_EDIT_ADD && ai_private_line( lines[number - 1] )) continue;
+        if (kind == AI_EDIT_CHANGE && !strcmp( lines[number - 1], after )) continue;
+        if (n == room)
         {
-            i++; j++; at++;
-            continue;
+            if (!(grown = realloc( found, (size_t)(room = room ? room * 2 : 64) * sizeof(*found) )))
+            {
+                free( found );
+                return -1;
+            }
+            found = grown;
         }
-        /* The run up to the next common line. */
-        while (i < old_count || j < new_count)
-        {
-            if (i < old_count && j < new_count && !strcmp( old[i], new_lines[j] ) &&
-                AI_T( i, j ) == AI_T( i + 1, j + 1 ) + 1)
-                break;
-            if (j >= new_count || (i < old_count && AI_T( i + 1, j ) >= AI_T( i, j + 1 ))) i++;
-            else j++;
-        }
-        for (k = 0; i0 + k < i && j0 + k < j; k++)
-            out[n++] = (struct ai_edit){ AI_EDIT_CHANGE, at++, i0 + k, j0 + k };
-        for (int r = i0 + k; r < i; r++)
-            out[n++] = (struct ai_edit){ AI_EDIT_REMOVE, at, r, -1 };
-        for (int a = j0 + k; a < j; a++)
-            out[n++] = (struct ai_edit){ AI_EDIT_ADD, at++, -1, a };
+        found[n++] = (struct ai_edit){ kind, 0, (int)number - 1, kind == AI_EDIT_REMOVE ? NULL : after };
     }
-#undef AI_T
-    free( table );
+    if (!n) return 0;
+    if (!(out = malloc( (size_t)n * sizeof(*out) ))) { free( found ); return -1; }
+    /* In the file's order: a line's own change, the last one said, then what
+     * comes after it. */
+    for (int i = -1; i < count; i++)
+    {
+        int own = -1;
+
+        for (int j = 0; j < n; j++) if (found[j].old_line == i && found[j].kind != AI_EDIT_ADD) own = j;
+        if (own >= 0)
+        {
+            out[used] = found[own];
+            out[used++].at = at;
+        }
+        if (i >= 0 && (own < 0 || found[own].kind == AI_EDIT_CHANGE)) at++;
+        for (int j = 0; j < n; j++)
+            if (found[j].old_line == i && found[j].kind == AI_EDIT_ADD)
+            {
+                out[used] = found[j];
+                out[used++].at = at++;
+            }
+    }
+    free( found );
     *edits = out;
-    return n;
+    return used;
 }
 
 #endif
