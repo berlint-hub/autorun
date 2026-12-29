@@ -60,6 +60,29 @@ unsigned int wine_nx_osk_copy( int screen_width, int screen_height, void *pixels
     return __atomic_load_n( &keyboard_generation, __ATOMIC_ACQUIRE );
 }
 
+/* And its hotbar, of one colour in its upper half and see-through below;
+ * not with the keyboard, as osk.c has it. */
+static int hotbar_shown;
+
+int wine_nx_hotbar_frame( int screen_width, int screen_height, struct wine_nx_osk_frame *frame )
+{
+    if (!__atomic_load_n( &hotbar_shown, __ATOMIC_ACQUIRE ) || __atomic_load_n( &keyboard_shown, __ATOMIC_ACQUIRE ) ||
+        screen_width != SCREEN_W || screen_height != SCREEN_H)
+        return 0;
+    *frame = (struct wine_nx_osk_frame){ 110, 120, 60, 40, 1 };
+    return 1;
+}
+
+unsigned int wine_nx_hotbar_copy( int screen_width, int screen_height, void *pixels, int stride, int rgba )
+{
+    int x, y;
+
+    (void)screen_width; (void)screen_height; (void)rgba;
+    for (y = 0; y < 40; y++)
+        for (x = 0; x < 60; x++) ((uint32_t *)((char *)pixels + y * stride))[x] = y < 20 ? 0xff102030 : 0;
+    return 1;
+}
+
 static void show_keyboard( int shown, uint32_t color )
 {
     keyboard_color = color;
@@ -319,6 +342,18 @@ int main(void)
     wait_pixel( "keyboard redrawn", 130, 130, 0x445566 );
     show_keyboard( 0, 0 );
     wait_pixel( "keyboard gone", 130, 130, 0xff0000 );
+    /* The hotbar is blended over them, away while the keyboard is there. */
+    __atomic_store_n( &hotbar_shown, 1, __ATOMIC_RELEASE );
+    wine_nx_compositor_redraw();
+    wait_pixel( "hotbar over a window", 130, 130, 0x102030 );
+    wait_pixel( "the window under the hotbar", 130, 150, 0xff0000 );
+    show_keyboard( 1, 0x00aabbcc );
+    wait_pixel( "keyboard in the hotbar's place", 130, 130, 0xaabbcc );
+    show_keyboard( 0, 0 );
+    wait_pixel( "hotbar again", 130, 130, 0x102030 );
+    __atomic_store_n( &hotbar_shown, 0, __ATOMIC_RELEASE );
+    wine_nx_compositor_redraw();
+    wait_pixel( "hotbar gone", 130, 130, 0xff0000 );
 
     /* Suspended: the screen is given up at once, and nothing is drawn until the
      * resume, which brings the changes made meanwhile. */

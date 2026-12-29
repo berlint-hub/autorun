@@ -610,9 +610,170 @@ static void shortcuts(void)
     r = step(&p, &st, 0, 13150);
 }
 
+struct bar_result { uint64_t keys[INPUT_KEY_WORDS], hidden, taken, extra; unsigned int mouse, wheels; struct input_hotbar_view view; };
+static struct bar_result bar( const struct input_profile *p, struct input_hotbar_state *s, uint64_t held, uint64_t now_ms )
+{
+    struct bar_result r = {0};
+    input_hotbar_step(p, s, held, now_ms * MS, r.keys, &r.mouse, &r.wheels, &r.hidden, &r.taken, &r.extra, &r.view);
+    return r;
+}
+static int idle( const struct bar_result *r )
+{
+    return !(r->keys[0] | r->keys[1] | r->keys[2] | r->keys[3] | r->mouse | r->wheels);
+}
+static void hotbar(void)
+{
+    const uint64_t zl = 1ull << 8, zr = 1ull << 9, a = 1ull << 0, x = 1ull << 2;
+    struct input_profile p;
+    struct input_hotbar_state st = {0};
+    struct input_hotbar_slot slot;
+    struct launcher_kv kv = {0};
+    struct bar_result r;
+    char text[128], name[INPUT_HOTBAR_NAME_MAX];
+    uint64_t triggers[2];
+
+    /* In a file: keys, then a name, which may hold anything but a line's end. */
+    assert(input_hotbar_parse(&slot, "0xa2+0x31:L\xc3\xa9k\xc3\xa1rna: 2") && slot.keys.count == 2 &&
+           slot.keys.code[1] == 0x31 && !strcmp(slot.name, "L\xc3\xa9k\xc3\xa1rna: 2"));
+    input_hotbar_label(&slot, text, sizeof(text));
+    assert(!strcmp(text, "L\xc3\xa9k\xc3\xa1rna: 2"));
+    slot.name[0] = 0;
+    input_hotbar_label(&slot, text, sizeof(text));
+    assert(!strcmp(text, "Ctrl+1"));
+    assert(input_hotbar_parse(&slot, "none:x") && !slot.keys.count && !slot.name[0]);
+    input_hotbar_label(&slot, text, sizeof(text));
+    assert(!text[0]);
+    assert(input_hotbar_parse(&slot, "0x31") && !slot.name[0]);
+    assert(!input_hotbar_parse(&slot, "0x31+:a") && !input_hotbar_parse(&slot, ":a") && !input_hotbar_parse(&slot, "0x109"));
+    assert(slot.keys.count == 1);
+    input_hotbar_name(name, "  Quick\tsave\n ");
+    assert(!strcmp(name, "Quicksave"));
+    /* Thirty bytes and a letter of two: it does not fit and goes whole. */
+    input_hotbar_name(name, "123456789012345678901234567890\xc3\xa9");
+    assert(!strcmp(name, "123456789012345678901234567890"));
+    input_hotbar_name(name, "12345678901234567890123456789\xc3\xa9z");
+    assert(!strcmp(name, "12345678901234567890123456789\xc3\xa9"));
+
+    /* Off, as it is until turned on: nothing is its own. */
+    input_profile_defaults(&p, 1);
+    assert(p.hotbar == INPUT_HOTBAR_OFF && p.hotbar_show == INPUT_HOTBAR_SHOW_HELD);
+    launcher_kv_set(&kv, "hotbar.1", "0x31");
+    input_profile_apply(&p, &kv);
+    r = bar(&p, &st, zl | (1ull << 12), 1000);
+    assert(!r.hidden && !r.taken && idle(&r) && !r.view.sides && r.view.set == -1);
+    memset(&st, 0, sizeof(st));
+
+    /* D-pad left types 1 with ZL held. ZR has nothing and stays the game's. */
+    launcher_kv_set(&kv, "hotbar", "1");
+    launcher_kv_set(&kv, "hotbar-show", "1");
+    launcher_kv_set(&kv, "hotbar-opacity", "40");
+    input_profile_apply(&p, &kv);
+    assert(p.hotbar_show == INPUT_HOTBAR_SHOW_ALWAYS && p.hotbar_opacity == 40);
+    input_hotbar_triggers(&p, triggers);
+    assert(triggers[0] == zl && !triggers[1]);
+    r = bar(&p, &st, 0, 1000);
+    assert(r.hidden == zl && r.view.sides == 1 && r.view.set == -1);
+    r = bar(&p, &st, zr | a, 1010);
+    assert(!(r.hidden & (zr | a)) && !r.taken && r.view.set == -1);
+    r = bar(&p, &st, zr | a | zl, 1020);
+    assert(r.view.set == 0 && r.taken == zl && !(r.hidden & (zr | a)) && (r.hidden & x));   /* A held before is the game's */
+    r = bar(&p, &st, zl | B_UP, 1030);                       /* an empty slot: nobody's */
+    assert(idle(&r) && r.view.pressed == 1u << 1 && (r.hidden & B_UP) && (r.taken & B_UP));
+    r = bar(&p, &st, zl | (1ull << 12), 1040);
+    assert(held(r.keys, 0x31) && r.view.pressed == 1);
+    r = bar(&p, &st, 1ull << 12, 1050);                      /* the trigger let go first: down until its own button is */
+    assert(held(r.keys, 0x31) && r.view.set == -1 && (r.hidden & (1ull << 12)) && !r.extra);
+    r = bar(&p, &st, 0, 1060);
+    assert(idle(&r) && !r.extra && !r.view.pressed);
+    r = bar(&p, &st, 1ull << 12, 1070);
+    assert(idle(&r) && !(r.hidden & (1ull << 12)) && !r.taken);
+    r = bar(&p, &st, 0, 1080);
+
+    /* ZL tapped alone is the game's; held longer, or with - , it is not. */
+    r = bar(&p, &st, zl, 2000);
+    r = bar(&p, &st, 0, 2100);
+    assert(r.extra == zl);
+    r = bar(&p, &st, 0, 2170);
+    assert(r.extra == zl);
+    r = bar(&p, &st, 0, 2180);
+    assert(!r.extra);
+    r = bar(&p, &st, zl, 3000);
+    r = bar(&p, &st, 0, 3250);
+    assert(!r.extra);
+    r = bar(&p, &st, zl, 4000);
+    r = bar(&p, &st, zl | B_MINUS, 4010);                    /* a shortcut may have both */
+    assert(r.view.set == -1 && !r.taken && (r.hidden & zl));
+    r = bar(&p, &st, zl | B_MINUS | (1ull << 12), 4020);
+    assert(idle(&r) && !r.taken);
+    r = bar(&p, &st, 0, 4030);
+    assert(!r.extra);
+    r = bar(&p, &st, B_MINUS, 5000);
+    r = bar(&p, &st, B_MINUS | zl, 5010);
+    assert(!(r.hidden & zl) && !r.taken);
+    r = bar(&p, &st, zl, 5020);
+    assert(r.view.set == -1 && !(r.hidden & zl));
+    r = bar(&p, &st, 0, 5030);
+    assert(!r.extra);
+
+    /* Four sets: which trigger came first tells the last two apart. */
+    launcher_kv_set(&kv, "hotbar.15", "0x101+0xa0");         /* ZR and A */
+    launcher_kv_set(&kv, "hotbar.23", "0x106:Next");         /* ZL, then ZR, and A */
+    input_profile_apply(&p, &kv);
+    memset(&st, 0, sizeof(st));
+    r = bar(&p, &st, 0, 5900);
+    assert(r.view.sides == 3 && r.hidden == (zl | zr));
+    r = bar(&p, &st, zr | a, 6000);
+    assert(r.view.set == 1 && r.view.pressed == 1u << 14 && r.mouse == 2 && held(r.keys, 0xa0));
+    r = bar(&p, &st, 0, 6010);
+    r = bar(&p, &st, zl, 6100);
+    r = bar(&p, &st, zl | zr, 6110);
+    assert(r.view.set == 2);
+    r = bar(&p, &st, zl | zr | a, 6120);
+    assert(r.wheels == 2 && r.view.pressed == 1u << 22);
+    r = bar(&p, &st, zr, 6130);                              /* the first let go: the other's own set */
+    assert(r.view.set == 1 && !r.extra);
+    r = bar(&p, &st, zl | zr, 6140);                         /* nothing on ZR, then ZL: ZL's own */
+    assert(r.view.set == 0);
+    r = bar(&p, &st, 0, 6150);
+    assert(!r.extra && r.view.set == -1);
+    launcher_kv_set(&kv, "hotbar.25", "0x32");
+    input_profile_apply(&p, &kv);
+    r = bar(&p, &st, zr, 6200);
+    r = bar(&p, &st, zr | zl, 6210);
+    assert(r.view.set == 3);
+    r = bar(&p, &st, zr | zl | (1ull << 12), 6220);
+    assert(held(r.keys, 0x32) && !held(r.keys, 0x31));
+
+    /* L and R instead, and the names of the sets. */
+    p.hotbar = INPUT_HOTBAR_L_R;
+    input_hotbar_triggers(&p, triggers);
+    assert(triggers[0] == B_L && triggers[1] == (1ull << 7));
+    input_hotbar_set_label(INPUT_HOTBAR_ZL_ZR, 3, " > ", text, sizeof(text));
+    assert(!strcmp(text, "ZR > ZL"));
+    input_hotbar_set_label(INPUT_HOTBAR_L_R, 0, " > ", text, sizeof(text));
+    assert(!strcmp(text, "L"));
+
+    /* A slot saved, one emptied over the controls of every game, one dropped. */
+    memset(&kv, 0, sizeof(kv));
+    assert(input_hotbar_parse(&slot, "0x74:Quicksave") && input_hotbar_save(&kv, 0, &slot));
+    assert(launcher_kv_get(&kv, "hotbar.1", text, sizeof(text)) && !strcmp(text, "0x74:Quicksave"));
+    slot.keys.count = 0;
+    assert(input_hotbar_save(&kv, 14, &slot) && launcher_kv_get(&kv, "hotbar.15", text, sizeof(text)) && !strcmp(text, "none"));
+    input_profile_apply(&p, &kv);
+    assert(p.hotbar_slots[0].keys.code[0] == 0x74 && !strcmp(p.hotbar_slots[0].name, "Quicksave") && !p.hotbar_slots[14].keys.count);
+    assert(input_hotbar_save(&kv, 14, NULL) && !launcher_kv_get(&kv, "hotbar.15", text, sizeof(text)));
+    slot = (struct input_hotbar_slot){ { { 0x109 }, 1 }, "" };
+    assert(!input_hotbar_save(&kv, 0, &slot) && !input_hotbar_save(&kv, INPUT_HOTBAR_SLOTS, NULL));
+    /* All thirty-two with four keys and a long name each fit a settings file. */
+    memset(&kv, 0, sizeof(kv));
+    slot = (struct input_hotbar_slot){ { { 0xa2, 0xa0, 0xa4, 0x31 }, 4 }, "1234567890123456789012345678901" };
+    for (unsigned int i = 0; i < INPUT_HOTBAR_SLOTS; i++) assert(input_hotbar_save(&kv, i, &slot));
+    assert(kv.size < sizeof(kv.text) / 3);
+}
+
 int main(void)
 {
-    mapping(); transitions(); repeats(); repeat_flag(); persistence(); presets(); shortcuts();
-    puts("Input profiles: mapping, transitions, key repeats, inheritance, double-press shortcuts, and vibration settings passed");
+    hotbar(); mapping(); transitions(); repeats(); repeat_flag(); persistence(); presets(); shortcuts();
+    puts("Input profiles: mapping, transitions, key repeats, inheritance, double-press shortcuts, hotbar, and vibration settings passed");
     return 0;
 }

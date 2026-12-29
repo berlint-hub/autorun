@@ -46,6 +46,7 @@ typedef enum {
     ItemSuggest,
     ItemRegistry,
     ItemShortcut,
+    ItemHotbar,
 } ItemKind;
 
 typedef struct {
@@ -143,6 +144,7 @@ typedef struct {
     const char* shortcut_row;     /* "Shortcut %d" */
     const char* shortcut_hint;
     const char* pick_buttons;
+    const char* hotbar_hint;
 } Strings;
 
 static const Strings STRINGS[] = {
@@ -169,6 +171,7 @@ static const Strings STRINGS[] = {
         "Сочетания и вибрация", "Сочетания", "Сочетание %d",
         "Две кнопки вместе или направление крестовины, нажатое дважды, вводят выбранные клавиши — например, F5 для сохранения и F9 для загрузки. Игра не видит кнопок сочетания. A — изменить, Y — очистить.",
         "Выберите кнопки: − или + вместе с другой кнопкой либо направление крестовины, нажатое дважды (↑ ↑). Затем выберите клавиши.",
+        "Пока вы держите первые кнопки, последняя вводит выбранные клавиши. Имя для показа вместо клавиш задаётся в лаунчере. Кнопка, для которой ничего не задано, остаётся у игры. A — изменить, Y — очистить.",
     },
     {
         "Back", "Restart", "Restart · %d", "Back to game", "Back", "Change", "Reset", "Open", "Sections", "Pages",
@@ -193,6 +196,7 @@ static const Strings STRINGS[] = {
         "Shortcuts and vibration", "Shortcuts", "Shortcut %d",
         "Two buttons together, or a D-pad direction pressed twice, type the keys you choose — F5 to save and F9 to load, say. The game does not see the shortcut's buttons. A changes it, Y clears it.",
         "Choose the buttons: − or + with another button, or a D-pad direction pressed twice (↑ ↑). Then choose the keys.",
+        "While you hold the first buttons, the last one types the keys you choose. A name to show instead of the keys is set in the launcher. A trigger with nothing set for it stays the game's. A changes it, Y clears it.",
     },
     {
         "返回", "重新启动", "重新启动 · %d", "回到游戏", "返回", "更改", "重置", "打开", "分区", "页面",
@@ -212,6 +216,7 @@ static const Strings STRINGS[] = {
         "快捷键与振动", "快捷键", "快捷键 %d",
         "同时按两个按钮，或连按两次十字键的一个方向，即可输入所选按键——例如 F5 存档、F9 读档。游戏不会收到快捷键所用的按钮。A 更改，Y 清除。",
         "选择按钮：− 或 + 加另一个按钮，或连按两次的十字键方向（↑ ↑）。然后选择按键。",
+        "按住前面的按钮时，最后一个按钮会输入所选按键。可在启动器中设置代替按键显示的名称。没有设置任何内容的扳机键仍归游戏使用。A 更改，Y 清除。",
     },
     {
         "もどる", "再起動", "再起動 · %d", "ゲームに戻る", "もどる", "変更", "リセット", "開く", "カテゴリー", "ページ",
@@ -236,6 +241,7 @@ static const Strings STRINGS[] = {
         "ショートカットと振動", "ショートカット", "ショートカット %d",
         "2つのボタンの同時押し、または十字ボタンの方向を2回押すと、選んだキーを入力します（例：F5でセーブ、F9でロード）。ショートカットのボタンはゲームに送られません。Aで変更、Yで消去。",
         "ボタンを選んでください：− か + と別のボタン、または2回押す十字ボタンの方向（↑ ↑）。次にキーを選びます。",
+        "前のボタンを押している間、最後のボタンが選んだキーを入力します。キーの代わりに表示する名前はランチャーで設定します。何も設定していないトリガーはゲームのままです。Aで変更、Yで消去。",
     },
     {
         "뒤로", "다시 시작", "다시 시작 · %d", "게임으로", "뒤로", "변경", "초기화", "열기", "분류", "페이지",
@@ -261,6 +267,7 @@ static const Strings STRINGS[] = {
         "단축키와 진동", "단축키", "단축키 %d",
         "두 버튼을 함께 누르거나 방향 버튼을 두 번 누르면 선택한 키가 입력됩니다(예: F5 저장, F9 불러오기). 단축키에 쓰인 버튼은 게임에 전달되지 않습니다. A로 변경, Y로 지우기.",
         "버튼을 고르세요: − 또는 + 와 다른 버튼, 또는 두 번 누르는 방향 버튼(↑ ↑). 그다음 키를 고릅니다.",
+        "앞의 버튼을 누르고 있는 동안 마지막 버튼이 고른 키를 입력합니다. 키 대신 표시할 이름은 런처에서 정합니다. 아무것도 정하지 않은 트리거는 게임이 그대로 씁니다. A로 변경, Y로 지움.",
     },
     {
         "返回", "重新啟動", "重新啟動 · %d", "回到遊戲", "返回", "變更", "重設", "開啟", "分類", "頁面",
@@ -280,6 +287,7 @@ static const Strings STRINGS[] = {
         "快捷鍵與震動", "快捷鍵", "快捷鍵 %d",
         "同時按兩個按鈕，或連按兩次十字鍵的一個方向，即可輸入所選按鍵——例如 F5 存檔、F9 讀檔。遊戲不會收到快捷鍵所用的按鈕。A 變更，Y 清除。",
         "選擇按鈕：− 或 + 加另一個按鈕，或連按兩次的十字鍵方向（↑ ↑）。然後選擇按鍵。",
+        "按住前面的按鈕時，最後一個按鈕會輸入所選按鍵。可在啟動器中設定代替按鍵顯示的名稱。沒有設定任何內容的扳機鍵仍歸遊戲使用。A 變更，Y 清除。",
     },
     {
         "Retour", "Redémarrer", "Redémarrer · %d", "Reprendre", "Retour", "Modifier", "Rétablir", "Ouvrir",
@@ -310,6 +318,7 @@ static const Strings STRINGS[] = {
         "Raccourcis et vibration", "Raccourcis", "Raccourci %d",
         "Deux boutons ensemble, ou une direction de la croix pressée deux fois, tapent les touches choisies — F5 pour sauvegarder et F9 pour charger, par exemple. Le jeu ne voit pas les boutons du raccourci. A pour modifier, Y pour effacer.",
         "Choisissez les boutons : − ou + avec un autre bouton, ou une direction de la croix pressée deux fois (↑ ↑). Puis choisissez les touches.",
+        "Tant que vous maintenez les premiers boutons, le dernier tape les touches choisies. Un nom à afficher à la place des touches se donne dans le lanceur. Une gâchette sans rien de défini reste au jeu. A pour changer, Y pour effacer.",
     },
     {
         "Retour", "Redémarrer", "Redémarrer · %d", "Reprendre", "Retour", "Modifier", "Rétablir", "Ouvrir",
@@ -340,6 +349,7 @@ static const Strings STRINGS[] = {
         "Raccourcis et vibration", "Raccourcis", "Raccourci %d",
         "Deux boutons ensemble, ou une direction de la croix directionnelle pressée deux fois, tapent les touches choisies — F5 pour sauvegarder et F9 pour charger, par exemple. Le jeu ne voit pas les boutons du raccourci. A pour modifier, Y pour effacer.",
         "Choisissez les boutons : − ou + avec un autre bouton, ou une direction de la croix directionnelle pressée deux fois (↑ ↑). Puis choisissez les touches.",
+        "Tant que vous maintenez les premiers boutons, le dernier tape les touches choisies. Un nom à afficher à la place des touches se donne dans le lanceur. Une gâchette sans rien de défini reste au jeu. A pour changer, Y pour effacer.",
     },
     {
         "Zurück", "Neustart", "Neustart · %d", "Zum Spiel", "Zurück", "Ändern", "Zurücksetzen", "Öffnen", "Bereiche",
@@ -367,6 +377,7 @@ static const Strings STRINGS[] = {
         "Tastenkürzel und Vibration", "Kürzel", "Kürzel %d",
         "Zwei Tasten zusammen oder eine Steuerkreuz-Richtung zweimal gedrückt tippen die gewählten Tasten – etwa F5 zum Speichern und F9 zum Laden. Das Spiel sieht die Tasten des Kürzels nicht. A ändert, Y löscht.",
         "Wählen Sie die Tasten: − oder + mit einer anderen Taste, oder eine Steuerkreuz-Richtung zweimal gedrückt (↑ ↑). Danach die Tasten der Tastatur.",
+        "Solange Sie die ersten Tasten halten, tippt die letzte die gewählten Tasten. Ein Name, der statt der Tasten erscheint, wird im Launcher vergeben. Eine Schultertaste ohne Belegung bleibt dem Spiel. A ändert, Y leert.",
     },
     {
         "Indietro", "Riavvia", "Riavvia · %d", "Al gioco", "Indietro", "Cambia", "Ripristina", "Apri", "Sezioni",
@@ -392,6 +403,7 @@ static const Strings STRINGS[] = {
         "Scorciatoie e vibrazione", "Scorciatoie", "Scorciatoia %d",
         "Due pulsanti insieme, o una direzione della croce premuta due volte, digitano i tasti scelti — ad esempio F5 per salvare e F9 per caricare. Il gioco non vede i pulsanti della scorciatoia. A per cambiare, Y per cancellare.",
         "Scegli i pulsanti: − o + con un altro pulsante, oppure una direzione della croce premuta due volte (↑ ↑). Poi scegli i tasti.",
+        "Mentre tieni premuti i primi pulsanti, l'ultimo digita i tasti scelti. Un nome da mostrare al posto dei tasti si imposta nel launcher. Un grilletto senza nulla di impostato resta al gioco. A cambia, Y svuota.",
     },
     {
         "Atrás", "Reiniciar", "Reiniciar · %d", "Al juego", "Volver", "Cambiar", "Restablecer", "Abrir", "Secciones",
@@ -421,6 +433,7 @@ static const Strings STRINGS[] = {
         "Atajos y vibración", "Atajos", "Atajo %d",
         "Dos botones a la vez, o una dirección de la cruceta pulsada dos veces, escriben las teclas elegidas: F5 para guardar y F9 para cargar, por ejemplo. El juego no ve los botones del atajo. A para cambiar, Y para borrar.",
         "Elige los botones: − o + con otro botón, o una dirección de la cruceta pulsada dos veces (↑ ↑). Después elige las teclas.",
+        "Mientras mantienes los primeros botones, el último escribe las teclas elegidas. El nombre que se muestra en lugar de las teclas se pone en el lanzador. Un gatillo sin nada asignado sigue siendo del juego. A cambia, Y vacía.",
     },
     {
         "Atrás", "Reiniciar", "Reiniciar · %d", "Volver al juego", "Volver", "Cambiar", "Restablecer", "Abrir",
@@ -448,6 +461,7 @@ static const Strings STRINGS[] = {
         "Atajos y vibración", "Atajos", "Atajo %d",
         "Dos botones a la vez, o una dirección de la cruceta presionada dos veces, escriben las teclas elegidas: F5 para guardar y F9 para cargar, por ejemplo. El juego no ve los botones del atajo. A para cambiar, Y para borrar.",
         "Elige los botones: − o + con otro botón, o una dirección de la cruceta presionada dos veces (↑ ↑). Después elige las teclas.",
+        "Mientras mantienes los primeros botones, el último escribe las teclas elegidas. El nombre que se muestra en lugar de las teclas se pone en el lanzador. Un gatillo sin nada asignado sigue siendo del juego. A cambia, Y vacía.",
     },
     {
         "Terug", "Herstarten", "Herstarten · %d", "Naar game", "Terug", "Wijzigen", "Resetten", "Openen", "Onderdelen",
@@ -476,6 +490,7 @@ static const Strings STRINGS[] = {
         "Sneltoetsen en trillen", "Sneltoetsen", "Sneltoets %d",
         "Twee knoppen tegelijk, of een richting van de D-pad twee keer ingedrukt, typen de gekozen toetsen — F5 om op te slaan en F9 om te laden, bijvoorbeeld. Het spel ziet de knoppen van de sneltoets niet. A wijzigt, Y wist.",
         "Kies de knoppen: − of + met een andere knop, of een richting van de D-pad twee keer ingedrukt (↑ ↑). Kies daarna de toetsen.",
+        "Zolang je de eerste knoppen vasthoudt, typt de laatste de gekozen toetsen. Een naam in plaats van de toetsen geef je in de launcher. Een trigger waar niets op staat blijft van het spel. A wijzigt, Y wist.",
     },
     {
         "Voltar", "Reiniciar", "Reiniciar · %d", "Voltar ao jogo", "Voltar", "Alterar", "Repor", "Abrir", "Secções",
@@ -504,6 +519,7 @@ static const Strings STRINGS[] = {
         "Atalhos e vibração", "Atalhos", "Atalho %d",
         "Dois botões juntos, ou uma direção do direcional premida duas vezes, escrevem as teclas escolhidas — F5 para guardar e F9 para carregar, por exemplo. O jogo não vê os botões do atalho. A altera, Y apaga.",
         "Escolha os botões: − ou + com outro botão, ou uma direção do direcional premida duas vezes (↑ ↑). Depois escolha as teclas.",
+        "Enquanto mantém os primeiros botões, o último escreve as teclas escolhidas. O nome mostrado em vez das teclas define-se no iniciador. Um gatilho sem nada definido continua a ser do jogo. A altera, Y limpa.",
     },
     {
         "Voltar", "Reiniciar", "Reiniciar · %d", "Voltar ao jogo", "Voltar", "Alterar", "Redefinir", "Abrir", "Seções",
@@ -531,6 +547,7 @@ static const Strings STRINGS[] = {
         "Atalhos e vibração", "Atalhos", "Atalho %d",
         "Dois botões juntos, ou uma direção do direcional pressionada duas vezes, digitam as teclas escolhidas — F5 para salvar e F9 para carregar, por exemplo. O jogo não vê os botões do atalho. A altera, Y apaga.",
         "Escolha os botões: − ou + com outro botão, ou uma direção do direcional pressionada duas vezes (↑ ↑). Depois escolha as teclas.",
+        "Enquanto você segura os primeiros botões, o último digita as teclas escolhidas. O nome mostrado no lugar das teclas é definido no launcher. Um gatilho sem nada definido continua sendo do jogo. A altera, Y limpa.",
     },
 };
 
@@ -961,12 +978,14 @@ static int g_group_scroll;
 static int g_pad_focus = STRIP_MAX;
 static bool g_picker;
 static int g_picker_source;
-/* The Controls tab's page of shortcuts and vibration (X), and the shortcut
- * the picker edits: first its buttons (g_picker_combo), then its keys. */
+/* The Controls tab's page of the hotbar, shortcuts and vibration (X), and the
+ * shortcut the picker edits, first its buttons (g_picker_combo) and then its
+ * keys, or the hotbar's slot. */
 static bool g_shortcuts;
 static int g_shortcuts_focus;
 static int g_shortcuts_scroll;
 static int g_picker_slot = -1;
+static int g_picker_hotbar = -1;
 static bool g_picker_combo;
 static CarafeShortcut g_picker_shortcut;
 static CarafeShortcut g_combos[32];
@@ -1072,12 +1091,23 @@ static bool groupVisible(const CarafeGroup* group) {
 static int buildItems(Item* items) {
     int count = 0;
     if (g_shortcuts) {
-        /* Vibration works in both input modes: its rows are here whatever
-         * the mode, then a row for each slot. */
+        /* The hotbar, with a row for each slot while there is one. Vibration
+         * works in both input modes: its rows are here whatever the mode, then
+         * a row for each shortcut. */
+        static const char* const HOTBAR[] = { "hotbar", "hotbar-show", "hotbar-opacity" };
         static const char* const VIBRATION[] = {
             "vibration-button", "vibration-type", "vibration-button-2", "vibration-type-2",
             "vibration-button-3", "vibration-type-3", "vibration-button-4", "vibration-type-4",
         };
+        for (size_t i = 0; i < sizeof(HOTBAR) / sizeof(HOTBAR[0]); i++) {
+            int index = carafeCatalogFindKey(g_catalog, CarafeFileKeys, HOTBAR[i]);
+            if (index >= 0 && carafeSettingVisible(g_catalog, &g_catalog->settings[index])) {
+                items[count++] = (Item){ ItemSetting, index, 0 };
+            }
+        }
+        for (int i = 0; i < CARAFE_HOTBAR_SLOTS && carafeHotbarOn(g_catalog); i++) {
+            items[count++] = (Item){ ItemHotbar, i, 0 };
+        }
         for (size_t i = 0; i < sizeof(VIBRATION) / sizeof(VIBRATION[0]); i++) {
             int index = carafeCatalogFindKey(g_catalog, CarafeFileKeys, VIBRATION[i]);
             if (index >= 0) {
@@ -1147,6 +1177,7 @@ static int* scrollRef(void) {
 }
 
 static void openShortcut(int slot);
+static void openHotbar(int slot);
 
 static int defaultIndex(const CarafeSetting* setting) {
     if (setting->base >= 0 && setting->base < setting->value_count) {
@@ -1456,12 +1487,21 @@ static void activateItem(const Item* item, int delta) {
             openShortcut(item->index);
         }
         break;
+    case ItemHotbar:
+        if (delta > 0) {
+            openHotbar(item->index);
+        }
+        break;
     }
 }
 
 static void resetItem(const Item* item) {
     if (item->kind == ItemShortcut) {
         carafeShortcutSet(g_catalog, item->index, NULL);
+        return;
+    }
+    if (item->kind == ItemHotbar) {
+        carafeHotbarSet(g_catalog, item->index, NULL);
         return;
     }
     if (item->kind == ItemSetting) {
@@ -1510,6 +1550,7 @@ static CarafeChord* chordOf(int source, bool pad) {
 static void openPicker(int source) {
     g_picker = true;
     g_picker_slot = -1;
+    g_picker_hotbar = -1;
     g_picker_combo = false;
     g_picker_source = source;
     g_picker_pad = !keyboardMode();
@@ -1523,6 +1564,7 @@ static void openShortcut(int slot) {
     const CarafeShortcut* current = &g_catalog->shortcuts[slot];
     g_picker = true;
     g_picker_slot = slot;
+    g_picker_hotbar = -1;
     g_picker_combo = true;
     g_picker_pad = false;
     g_combo_count = carafeShortcutChoices(g_combos, (int)(sizeof(g_combos) / sizeof(g_combos[0])));
@@ -1534,6 +1576,17 @@ static void openShortcut(int slot) {
             g_picker_focus = i + 1;
         }
     }
+}
+
+/* A slot of the hotbar: its keys. */
+static void openHotbar(int slot) {
+    g_picker = true;
+    g_picker_slot = -1;
+    g_picker_hotbar = slot;
+    g_picker_combo = false;
+    g_picker_pad = false;
+    g_picker_chord = g_catalog->hotbar[slot].keys;
+    g_picker_focus = 0;
 }
 
 /* Another slot has these buttons already. */
@@ -1579,6 +1632,9 @@ static void pickerToggle(int index) {
         return;
     }
     unsigned int code = pickerCode(index);
+    if (g_picker_hotbar >= 0 && !carafeHotbarKey(code)) {
+        return;
+    }
     if (g_picker_pad) {
         g_picker_chord.count = 1;
         g_picker_chord.code[0] = (uint16_t)code;
@@ -1605,6 +1661,9 @@ static void pickerDone(void) {
         g_picker_shortcut.keys = g_picker_chord;
         carafeShortcutSet(g_catalog, g_picker_slot, g_picker_chord.count > 0 ? &g_picker_shortcut : NULL);
         g_picker_slot = -1;
+    } else if (g_picker_hotbar >= 0) {
+        carafeHotbarSet(g_catalog, g_picker_hotbar, &g_picker_chord);
+        g_picker_hotbar = -1;
     } else {
         carafeBindingSet(g_catalog, g_picker_pad, g_picker_source, &g_picker_chord);
     }
@@ -1650,6 +1709,7 @@ static bool openLocked(bool error_mode) {
     g_group = -1;
     g_picker = false;
     g_picker_slot = -1;
+    g_picker_hotbar = -1;
     g_picker_combo = false;
     g_shortcuts = false;
     g_confirm = false;
@@ -2407,6 +2467,8 @@ static void drawHeader(CarafeImage* picture) {
             snprintf(title, sizeof(title), "%s", reg()->title);
         } else if (g_picker && g_picker_slot >= 0) {
             snprintf(title, sizeof(title), s->shortcut_row, g_picker_slot + 1);
+        } else if (g_picker && g_picker_hotbar >= 0) {
+            carafeHotbarButtonsLabel(g_catalog, g_picker_hotbar, title, sizeof(title));
         } else if (g_picker) {
             snprintf(title, sizeof(title), s->button, carafe_source_names[g_picker_source]);
         } else {
@@ -2476,6 +2538,11 @@ static const char* itemName(const Item* item) {
         snprintf(names[item->index], sizeof(names[0]), text()->shortcut_row, item->index + 1);
         return names[item->index];
     }
+    case ItemHotbar: {
+        static char names[CARAFE_HOTBAR_SLOTS][32];
+        carafeHotbarButtonsLabel(g_catalog, item->index, names[item->index], sizeof(names[0]));
+        return names[item->index];
+    }
     }
     return "";
 }
@@ -2491,6 +2558,17 @@ static void shortcutLabel(const CarafeShortcut* shortcut, char* out, size_t size
     carafeShortcutButtonsLabel(shortcut, buttons, sizeof(buttons));
     carafeChordLabel(g_catalog, false, &shortcut->keys, keys, sizeof(keys));
     snprintf(out, size, "%s: %s", buttons, keys);
+}
+
+/* As "Potion: F5", "F5", or the language's "None". */
+static void hotbarLabel(const CarafeHotbarSlot* slot, char* out, size_t size) {
+    char keys[TEXT_SIZE];
+    carafeChordLabel(g_catalog, false, &slot->keys, keys, sizeof(keys));
+    if (slot->keys.count > 0 && slot->name[0]) {
+        snprintf(out, size, "%s: %s", slot->name, keys);
+    } else {
+        snprintf(out, size, "%s", keys);
+    }
 }
 
 static void itemValue(const Item* item, char* out, size_t size) {
@@ -2517,6 +2595,9 @@ static void itemValue(const Item* item, char* out, size_t size) {
         break;
     case ItemShortcut:
         shortcutLabel(&g_catalog->shortcuts[item->index], out, size);
+        break;
+    case ItemHotbar:
+        hotbarLabel(&g_catalog->hotbar[item->index], out, size);
         break;
     }
 }
@@ -2642,10 +2723,11 @@ static void drawCard(CarafeImage* picture, const Item* item, int top) {
             y = carafeDrawWrapped(picture, pick(section->presets[i].hint),
                     &(CarafeTextStyle){ 13, CarafeRegular, 18, CARAFE_COLOR_LABEL, false }, x + 28, y, width - 28) + 6;
         }
-    } else if (item->kind == ItemShortcut) {
+    } else if (item->kind == ItemShortcut || item->kind == ItemHotbar) {
         char label[TEXT_SIZE];
-        y = carafeDrawWrapped(picture, s->shortcut_hint, &body, x, y, width) + 12;
-        shortcutLabel(&g_catalog->shortcuts[item->index], label, sizeof(label));
+        y = carafeDrawWrapped(picture, item->kind == ItemHotbar ? s->hotbar_hint : s->shortcut_hint, &body, x, y, width)
+            + 12;
+        itemValue(item, label, sizeof(label));
         int cw = carafeTextWidth(label, 16, CarafeBold) + 28;
         carafeDrawRound(picture, x, y, cw > width ? width : cw, 34, 17, CARAFE_COLOR_FOCUS, 41);
         CarafeTextStyle chip = { 16, CarafeBold, 34, CARAFE_COLOR_CHIP, true };
@@ -2954,7 +3036,9 @@ static void drawPicker(CarafeImage* picture) {
         while (size > 9 && carafeTextWidth(label, size, CarafeBold) > cell_w - 6) {
             size--;
         }
-        CarafeTextStyle style = { size, CarafeBold, cell_h, focus ? CARAFE_COLOR_PRIMARY_INK : CARAFE_COLOR_VALUE, true };
+        bool refused = g_picker_hotbar >= 0 && !carafeHotbarKey(code);
+        CarafeTextStyle style = { size, CarafeBold, cell_h,
+            focus ? CARAFE_COLOR_PRIMARY_INK : refused ? CARAFE_COLOR_DIM : CARAFE_COLOR_VALUE, true };
         carafeDrawLine(picture, label, &style, x, y, cell_w);
         addHit(HitKey, i, x, y, cell_w, cell_h);
     }
@@ -2965,6 +3049,8 @@ static void drawPicker(CarafeImage* picture) {
     char title[TEXT_SIZE];
     if (g_picker_slot >= 0) {
         carafeShortcutButtonsLabel(&g_picker_shortcut, title, sizeof(title));
+    } else if (g_picker_hotbar >= 0) {
+        carafeHotbarButtonsLabel(g_catalog, g_picker_hotbar, title, sizeof(title));
     } else {
         snprintf(title, sizeof(title), s->button, carafe_source_names[g_picker_source]);
     }

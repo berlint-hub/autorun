@@ -154,6 +154,14 @@ typedef struct {
     CarafeChord keys;
 } CarafeShortcut;
 
+/* A slot of the hotbar (input_profile.h): the keys it types, and the name
+ * shown for them, given in the launcher. No keys is an empty slot. */
+#define CARAFE_HOTBAR_SLOTS 32
+typedef struct {
+    CarafeChord keys;
+    char name[32];
+} CarafeHotbarSlot;
+
 typedef struct {
     char* text;
     uint32_t api;
@@ -174,6 +182,7 @@ typedef struct {
     CarafeChord pad_start[CARAFE_SOURCES];
     CarafeChord pad_current[CARAFE_SOURCES];
     CarafeShortcut shortcuts[CARAFE_SHORTCUTS];
+    CarafeHotbarSlot hotbar[CARAFE_HOTBAR_SLOTS];
 } CarafeCatalog;
 
 extern const char* const carafe_source_names[CARAFE_SOURCES];
@@ -204,6 +213,15 @@ void carafeShortcutButtonsLabel(const CarafeShortcut* shortcut, char* out, size_
 /* Sets slot (0 to CARAFE_SHORTCUTS - 1) to shortcut, or empties it for NULL or
  * one without buttons or keys, written to the game's controls at once. */
 bool carafeShortcutSet(CarafeCatalog* catalog, int slot, const CarafeShortcut* shortcut);
+/* Whether the game has a hotbar, and the buttons of a slot of it, held and then
+ * pressed, by their glyphs: "ZL > ZR · ←". */
+bool carafeHotbarOn(const CarafeCatalog* catalog);
+void carafeHotbarButtonsLabel(const CarafeCatalog* catalog, int slot, char* out, size_t size);
+/* Whether a slot may type a key: the pointer does not move from a button. */
+bool carafeHotbarKey(unsigned int code);
+/* Sets the keys of slot (0 to CARAFE_HOTBAR_SLOTS - 1), which keeps its name,
+ * or empties it for NULL or none, written to the game's controls at once. */
+bool carafeHotbarSet(CarafeCatalog* catalog, int slot, const CarafeChord* keys);
 bool carafeUndoPending(CarafeCatalog* catalog);
 bool carafeResetAll(CarafeCatalog* catalog, bool live);
 bool carafeSaveChanges(void);

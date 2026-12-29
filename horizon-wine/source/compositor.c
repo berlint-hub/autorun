@@ -362,6 +362,64 @@ static void upload_layer( struct compositor_gl *gl, struct wine_nx_layer *layer 
     pthread_mutex_unlock( &layer->pixels_lock );
 }
 
+static void release_own_layer( struct compositor_gl *gl, struct wine_nx_layer **own )
+{
+    struct wine_nx_layer *layer = *own;
+
+    if (!layer) return;
+    compositor_gl_release( gl, &layer->texture );
+    pthread_mutex_destroy( &layer->pixels_lock );
+    free( layer->pixels );
+    free( layer );
+    *own = NULL;
+}
+
+/* A layer of the presenter's own, for a picture of osk.c's over the windows:
+ * the keyboard or the hotbar. generation is of the picture it last took.
+ * Returns whether there is one to draw, with its quad. */
+static int own_layer( struct compositor_gl *gl, struct wine_nx_layer **own, unsigned int *generation,
+                      const struct wine_nx_osk_frame *frame,
+                      unsigned int (*copy)( int, int, void *, int, int ), int blend, struct compositor_gl_quad *quad )
+{
+    struct wine_nx_layer *layer = *own;
+
+    if (layer && (layer->width != frame->width || layer->height != frame->height))
+    {
+        release_own_layer( gl, own );
+        layer = NULL;
+    }
+    if (!layer)
+    {
+        if (!(layer = calloc( 1, sizeof(*layer) ))) return 0;
+        if (!(layer->pixels = malloc( (size_t)frame->width * frame->height * 4 )))
+        {
+            free( layer );
+            return 0;
+        }
+        layer->width = frame->width;
+        layer->height = frame->height;
+        pthread_mutex_init( &layer->pixels_lock, NULL );
+        *own = layer;
+        *generation = 0;
+    }
+    if (*generation != frame->generation &&
+        (*generation = copy( comp.width, comp.height, layer->pixels, layer->width * 4, 0 )))
+    {
+        layer->dirty_left = layer->dirty_top = 0;
+        layer->dirty_right = layer->width;
+        layer->dirty_bottom = layer->height;
+    }
+    if (!*generation) return 0;
+    quad->texture = &layer->texture;
+    quad->x = frame->x;
+    quad->y = frame->y;
+    quad->width = quad->src_width = layer->width;
+    quad->height = quad->src_height = layer->height;
+    quad->src_x = quad->src_y = 0;
+    quad->blend = blend;
+    return 1;
+}
+
 static void *presenter_thread( void *arg )
 {
     const struct compositor_backend *backend = comp.backend;
@@ -369,10 +427,9 @@ static void *presenter_thread( void *arg )
     struct wine_nx_layer **drawn = NULL, *layer, *dead;
     struct compositor_gl_quad *quads = NULL;
     struct compositor_gl gl;
-    /* The floating keyboard (osk.c): a layer of the presenter's own, drawn
-     * over the windows, and the picture it last took. */
-    struct wine_nx_layer *keyboard = NULL;
-    unsigned int keyboard_generation = 0;
+    /* The floating keyboard, and the hotbar without it (osk.c). */
+    struct wine_nx_layer *keyboard = NULL, *hotbar = NULL;
+    unsigned int keyboard_generation = 0, hotbar_generation = 0;
     struct wine_nx_osk_frame osk;
     int capacity = 0, attached, attach_failed = 0, count, cursor_x, cursor_y, cursor_visible, i, j;
     char error[256] = "";
@@ -458,7 +515,7 @@ static void *presenter_thread( void *arg )
             if (layer->visible_width && layer->visible_height) count++;
             link = &layer->next;
         }
-        if (count + 1 > capacity)  /* and the keyboard */
+        if (count + 1 > capacity)  /* and the keyboard or the hotbar */
         {
             struct compositor_gl_quad *new_quads = realloc( quads, sizeof(*quads) * (count + 1) * 2 );
             struct wine_nx_layer **new_drawn = realloc( drawn, sizeof(*drawn) * (count + 1) * 2 );
@@ -503,50 +560,17 @@ static void *presenter_thread( void *arg )
             }
             quads[i].blend = 0;
         }
-        if (count < capacity && wine_nx_osk_frame( comp.width, comp.height, &osk ))
+        if (count < capacity)
         {
-            if (keyboard && (keyboard->width != osk.width || keyboard->height != osk.height))
+            if (wine_nx_osk_frame( comp.width, comp.height, &osk ))
             {
-                compositor_gl_release( &gl, &keyboard->texture );
-                pthread_mutex_destroy( &keyboard->pixels_lock );
-                free( keyboard->pixels );
-                free( keyboard );
-                keyboard = NULL;
+                if (own_layer( &gl, &keyboard, &keyboard_generation, &osk, wine_nx_osk_copy,
+                               wine_nx_osk_translucent && wine_nx_osk_translucent(), &quads[count] ))
+                    drawn[count++] = keyboard;
             }
-            if (!keyboard && (keyboard = calloc( 1, sizeof(*keyboard) )))
-            {
-                keyboard->width = osk.width;
-                keyboard->height = osk.height;
-                pthread_mutex_init( &keyboard->pixels_lock, NULL );
-                if (!(keyboard->pixels = malloc( (size_t)osk.width * osk.height * 4 )))
-                {
-                    pthread_mutex_destroy( &keyboard->pixels_lock );
-                    free( keyboard );
-                    keyboard = NULL;
-                }
-                keyboard_generation = 0;
-            }
-            if (keyboard && keyboard_generation != osk.generation &&
-                (keyboard_generation = wine_nx_osk_copy( comp.width, comp.height, keyboard->pixels,
-                                                         keyboard->width * 4, 0 )))
-            {
-                keyboard->dirty_left = keyboard->dirty_top = 0;
-                keyboard->dirty_right = keyboard->width;
-                keyboard->dirty_bottom = keyboard->height;
-            }
-            if (keyboard && keyboard_generation)
-            {
-                quads[count].texture = &keyboard->texture;
-                quads[count].x = osk.x;
-                quads[count].y = osk.y;
-                quads[count].width = keyboard->width;
-                quads[count].height = keyboard->height;
-                quads[count].src_x = quads[count].src_y = 0;
-                quads[count].src_width = keyboard->width;
-                quads[count].src_height = keyboard->height;
-                quads[count].blend = wine_nx_osk_translucent && wine_nx_osk_translucent();
-                drawn[count++] = keyboard;
-            }
+            else if (wine_nx_hotbar_frame( comp.width, comp.height, &osk ) &&
+                     own_layer( &gl, &hotbar, &hotbar_generation, &osk, wine_nx_hotbar_copy, 1, &quads[count] ))
+                drawn[count++] = hotbar;
         }
         cursor_x = comp.cursor_x;
         cursor_y = comp.cursor_y;
@@ -576,13 +600,8 @@ stopped:
     comp.state = STATE_STOPPED;
     pthread_cond_broadcast( &comp.idle );
     pthread_mutex_unlock( &comp.lock );
-    if (keyboard)
-    {
-        compositor_gl_release( &gl, &keyboard->texture );
-        pthread_mutex_destroy( &keyboard->pixels_lock );
-        free( keyboard->pixels );
-        free( keyboard );
-    }
+    release_own_layer( &gl, &keyboard );
+    release_own_layer( &gl, &hotbar );
     free( quads );
     free( drawn );
     compositor_gl_destroy( &gl );

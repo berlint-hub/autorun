@@ -4594,17 +4594,25 @@ struct nx_osk_image
     unsigned int generation;
 };
 
+/* What a frame has over it: the menu or the see-through keyboard, which take
+ * the screen, or beside each other the hotbar and the cursor. */
+#define NX_DRAW_MENU   1
+#define NX_DRAW_CURSOR 2
+#define NX_DRAW_BAR    4
+
 struct nx_menu_draw_state
 {
     int mode;
     int cx, cy, cw, ch;
+    int bx, by, bw, bh;
 };
 
 struct nx_menu_gpu
 {
     BOOL ready, failed, uploading, cursor_uploaded;
     uint32_t family;
-    unsigned int generation;
+    unsigned int generation, bar_generation;    /* the texture holds one of the two, the hotbar in its corner */
+    int bar_width, bar_height;                  /* what bar_upload copies */
     VkCommandPool pool;
     VkRenderPass pass;
     VkImageView *views;
@@ -4627,6 +4635,7 @@ struct nx_menu_gpu
     VkDeviceMemory cursor_staging_memory;
     VkCommandBuffer upload;
     VkCommandBuffer cursor_upload;
+    VkCommandBuffer bar_upload;
     VkFence upload_fence;
     VkDescriptorSetLayout set_layout;
     VkDescriptorPool descriptor_pool;
@@ -4932,40 +4941,47 @@ static BOOL nx_menu_memory( struct vulkan_device *device, VkMemoryRequirements *
     return !device->p_vkAllocateMemory( device->host.device, &alloc, NULL, memory );
 }
 
+static void nx_menu_record_draw( struct vulkan_device *device, struct nx_menu_gpu *menu, VkCommandBuffer cmd,
+                                 const VkDescriptorSet *set, int x, int y, int width, int height, const VkRect2D *scissor )
+{
+    VkViewport viewport = {x, y, width, height, 0.0f, 1.0f};
+
+    device->p_vkCmdSetViewport( cmd, 0, 1, &viewport );
+    device->p_vkCmdSetScissor( cmd, 0, 1, scissor );
+    device->p_vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, menu->layout, 0, 1, set, 0, NULL );
+    device->p_vkCmdDraw( cmd, 3, 1, 0, 0 );
+}
+
 static VkResult nx_menu_record( struct vulkan_device *device, struct swapchain *swapchain, struct nx_menu_gpu *menu,
-                                uint32_t i, int mode, int cx, int cy, int cw, int ch )
+                                uint32_t i, const struct nx_menu_draw_state *state )
 {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    VkViewport viewport = {0};
-    VkDescriptorSet *set = mode == 2 ? &menu->cursor_set : &menu->set;
+    const VkRect2D screen = {{0, 0}, swapchain->nx_extent};
+    VkCommandBuffer cmd = menu->draws[i];
 
     begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
-    if (device->p_vkBeginCommandBuffer( menu->draws[i], &begin )) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (device->p_vkBeginCommandBuffer( cmd, &begin )) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pass.renderPass = menu->pass;
     pass.framebuffer = menu->framebuffers[i];
-    pass.renderArea.extent = swapchain->nx_extent;
-    if (mode == 2)
+    pass.renderArea = screen;
+    device->p_vkCmdBeginRenderPass( cmd, &pass, VK_SUBPASS_CONTENTS_INLINE );
+    device->p_vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, menu->pipeline );
+    if (state->mode & NX_DRAW_MENU)
+        nx_menu_record_draw( device, menu, cmd, &menu->set, 0, 0, screen.extent.width, screen.extent.height, &screen );
+    if (state->mode & NX_DRAW_BAR)
     {
-        viewport.x = (float)cx;
-        viewport.y = (float)cy;
-        viewport.width = (float)cw;
-        viewport.height = (float)ch;
+        /* In the corner of a texture as large as the screen: that corner goes
+         * to its place, and nothing else of the texture is drawn. */
+        const VkRect2D bar = {{state->bx, state->by}, {state->bw, state->bh}};
+
+        nx_menu_record_draw( device, menu, cmd, &menu->set, state->bx, state->by, screen.extent.width,
+                             screen.extent.height, &bar );
     }
-    else
-    {
-        viewport.width = (float)swapchain->nx_extent.width;
-        viewport.height = (float)swapchain->nx_extent.height;
-    }
-    viewport.maxDepth = 1.0f;
-    device->p_vkCmdBeginRenderPass( menu->draws[i], &pass, VK_SUBPASS_CONTENTS_INLINE );
-    device->p_vkCmdBindPipeline( menu->draws[i], VK_PIPELINE_BIND_POINT_GRAPHICS, menu->pipeline );
-    device->p_vkCmdSetViewport( menu->draws[i], 0, 1, &viewport );
-    device->p_vkCmdBindDescriptorSets( menu->draws[i], VK_PIPELINE_BIND_POINT_GRAPHICS, menu->layout, 0, 1, set,
-                                       0, NULL );
-    device->p_vkCmdDraw( menu->draws[i], 3, 1, 0, 0 );
-    device->p_vkCmdEndRenderPass( menu->draws[i] );
-    return device->p_vkEndCommandBuffer( menu->draws[i] );
+    if (state->mode & NX_DRAW_CURSOR)
+        nx_menu_record_draw( device, menu, cmd, &menu->cursor_set, state->cx, state->cy, state->cw, state->ch, &screen );
+    device->p_vkCmdEndRenderPass( cmd );
+    return device->p_vkEndCommandBuffer( cmd );
 }
 
 static VkResult nx_menu_record_image_upload( struct vulkan_device *device, VkCommandBuffer cmd,
@@ -5022,7 +5038,7 @@ static BOOL nx_menu_pipeline( struct vulkan_device *device, struct swapchain *sw
     VkPipelineMultisampleStateCreateInfo multisample = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blend = {0};
     VkPipelineColorBlendStateCreateInfo blend_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT };
+    VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
     VkPipelineDynamicStateCreateInfo dyn_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     VkGraphicsPipelineCreateInfo info = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     VkViewport viewport = {0};
@@ -5051,7 +5067,7 @@ static BOOL nx_menu_pipeline( struct vulkan_device *device, struct swapchain *sw
     viewport_state.pViewports = &viewport;
     viewport_state.scissorCount = 1;
     viewport_state.pScissors = &scissor;
-    dyn_state.dynamicStateCount = 1;
+    dyn_state.dynamicStateCount = ARRAY_SIZE(dyn_states);
     dyn_state.pDynamicStates = dyn_states;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = VK_CULL_MODE_NONE;
@@ -5288,6 +5304,7 @@ static BOOL nx_menu_prepare( struct vulkan_device *device, struct swapchain *swa
     cmd_info.commandBufferCount = 1;
     if (device->p_vkAllocateCommandBuffers( device->host.device, &cmd_info, &menu->upload ) ||
         device->p_vkAllocateCommandBuffers( device->host.device, &cmd_info, &menu->cursor_upload ) ||
+        device->p_vkAllocateCommandBuffers( device->host.device, &cmd_info, &menu->bar_upload ) ||
         nx_menu_record_image_upload( device, menu->upload, menu->staging, menu->texture,
                                      swapchain->nx_extent.width, swapchain->nx_extent.height ) ||
         nx_menu_record_image_upload( device, menu->cursor_upload, menu->cursor_staging, menu->cursor_texture, 12, 19 ) ||
@@ -5323,17 +5340,26 @@ failed:
     return FALSE;
 }
 
+/* The staging buffer and the uploads are free to be used again. */
+static void nx_menu_uploaded( struct vulkan_device *device, struct nx_menu_gpu *menu )
+{
+    if (!menu->uploading) return;
+    device->p_vkWaitForFences( device->host.device, 1, &menu->upload_fence, VK_TRUE, 1000000000ull );
+    device->p_vkResetFences( device->host.device, 1, &menu->upload_fence );
+    menu->uploading = FALSE;
+}
+
+/* frame is the menu's, or the hotbar's: what want says is over the image. */
 static BOOL nx_menu_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info, struct swapchain *swapchain,
-                             int want_mode, const struct wine_nx_osk_frame *frame,
-                             int cx, int cy, int cw, int ch, struct mempool *pool )
+                             const struct nx_menu_draw_state *want, const struct wine_nx_osk_frame *frame, struct mempool *pool )
 {
     struct vulkan_device *device = queue->device;
     VkSubmitInfo submits[2] = {{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO}, {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO}};
+    VkCommandBuffer uploads[2];
     struct nx_menu_gpu *menu;
-    struct nx_menu_draw_state *st;
     VkPipelineStageFlags *stages;
-    uint32_t index, i, count = 0;
-    VkFence fence = VK_NULL_HANDLE;
+    uint32_t index, i, count = 0, upload_count = 0;
+    BOOL cursor = FALSE;
 
     if (!nx_menu_prepare( device, swapchain, queue->info.queueFamilyIndex )) return FALSE;
     menu = &swapchain->nx_osk->menu;
@@ -5341,47 +5367,59 @@ static BOOL nx_menu_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     if (index >= swapchain->nx_osk->count) return FALSE;
     if (device->p_vkWaitForFences( device->host.device, 1, &menu->draw_fences[index], VK_TRUE, 1000000000ull ))
         return FALSE;
-    st = &menu->draw_state[index];
-    if (st->mode != want_mode || (want_mode == 2 && (st->cx != cx || st->cy != cy || st->cw != cw || st->ch != ch)))
+    if (memcmp( &menu->draw_state[index], want, sizeof(*want) ))
     {
-        if (nx_menu_record( device, swapchain, menu, index, want_mode, cx, cy, cw, ch ))
-            return FALSE;
-        st->mode = want_mode;
-        st->cx = cx;
-        st->cy = cy;
-        st->cw = cw;
-        st->ch = ch;
+        memset( &menu->draw_state[index], 0, sizeof(*want) );
+        if (nx_menu_record( device, swapchain, menu, index, want )) return FALSE;
+        menu->draw_state[index] = *want;
     }
-    if (want_mode == 1 && menu->generation != frame->generation)
+    if ((want->mode & NX_DRAW_MENU) && menu->generation != frame->generation)
     {
-        if (menu->uploading)
-        {
-            device->p_vkWaitForFences( device->host.device, 1, &menu->upload_fence, VK_TRUE, 1000000000ull );
-            device->p_vkResetFences( device->host.device, 1, &menu->upload_fence );
-            menu->uploading = FALSE;
-        }
+        nx_menu_uploaded( device, menu );
+        menu->bar_generation = 0;
         if (!(menu->generation = wine_nx_osk_copy( swapchain->nx_extent.width, swapchain->nx_extent.height,
                                                    menu->pixels, swapchain->nx_extent.width * 4, 0 )))
             return FALSE;
-        submits[count].commandBufferCount = 1;
-        submits[count].pCommandBuffers = &menu->upload;
-        count++;
-        fence = menu->upload_fence;
+        uploads[upload_count++] = menu->upload;
     }
-    else if (want_mode == 2 && !menu->cursor_uploaded)
+    if ((want->mode & NX_DRAW_BAR) && menu->bar_generation != frame->generation)
     {
-        if (menu->uploading)
+        nx_menu_uploaded( device, menu );
+        menu->generation = 0;
+        if (!(menu->bar_generation = wine_nx_hotbar_copy( swapchain->nx_extent.width, swapchain->nx_extent.height,
+                                                          menu->pixels, frame->width * 4, 0 )))
+            return FALSE;
+        if (menu->bar_width != frame->width || menu->bar_height != frame->height)
         {
-            device->p_vkWaitForFences( device->host.device, 1, &menu->upload_fence, VK_TRUE, 1000000000ull );
-            device->p_vkResetFences( device->host.device, 1, &menu->upload_fence );
-            menu->uploading = FALSE;
+            menu->bar_width = menu->bar_height = 0;
+            if (nx_menu_record_image_upload( device, menu->bar_upload, menu->staging, menu->texture, frame->width,
+                                             frame->height ))
+            {
+                menu->bar_generation = 0;
+                return FALSE;
+            }
+            menu->bar_width = frame->width;
+            menu->bar_height = frame->height;
         }
-        submits[count].commandBufferCount = 1;
-        submits[count].pCommandBuffers = &menu->cursor_upload;
-        count++;
-        fence = menu->upload_fence;
+        uploads[upload_count++] = menu->bar_upload;
     }
-    if (!(stages = mem_alloc( pool, sizeof(*stages) * (present_info->waitSemaphoreCount + 1) ))) return FALSE;
+    if ((want->mode & NX_DRAW_CURSOR) && !menu->cursor_uploaded)
+    {
+        nx_menu_uploaded( device, menu );
+        uploads[upload_count++] = menu->cursor_upload;
+        cursor = TRUE;
+    }
+    if (upload_count)
+    {
+        submits[count].commandBufferCount = upload_count;
+        submits[count].pCommandBuffers = uploads;
+        count++;
+    }
+    if (!(stages = mem_alloc( pool, sizeof(*stages) * (present_info->waitSemaphoreCount + 1) )))
+    {
+        if (upload_count) menu->generation = menu->bar_generation = 0;
+        return FALSE;
+    }
     for (i = 0; i < present_info->waitSemaphoreCount; i++) stages[i] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     submits[count].waitSemaphoreCount = present_info->waitSemaphoreCount;
     submits[count].pWaitSemaphores = present_info->pWaitSemaphores;
@@ -5391,15 +5429,15 @@ static BOOL nx_menu_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     submits[count].signalSemaphoreCount = 1;
     submits[count].pSignalSemaphores = &menu->done[index];
     count++;
-    if (fence != VK_NULL_HANDLE)
+    if (upload_count)
     {
-        if (device->p_vkQueueSubmit( queue->host.queue, 1, &submits[0], fence ))
+        if (device->p_vkQueueSubmit( queue->host.queue, 1, &submits[0], menu->upload_fence ))
         {
-            if (want_mode == 1) menu->generation = 0;
+            menu->generation = menu->bar_generation = 0;
             return FALSE;
         }
         menu->uploading = TRUE;
-        if (want_mode == 2) menu->cursor_uploaded = TRUE;
+        if (cursor) menu->cursor_uploaded = TRUE;
         if (device->p_vkResetFences( device->host.device, 1, &menu->draw_fences[index] ) ||
             device->p_vkQueueSubmit( queue->host.queue, 1, &submits[1], menu->draw_fences[index] ))
         {
@@ -5431,7 +5469,8 @@ static void nx_osk_present( struct vulkan_queue *queue, VkPresentInfoKHR *presen
     VkPipelineStageFlags *stages;
     uint32_t index, i;
     BOOL overlay_visible, has_frame = FALSE;
-    int want_mode = 0, cx = 0, cy = 0, cw = 12, ch = 19, cvis = 0;
+    struct nx_menu_draw_state want = {0};
+    int cx, cy, cvis = 0;
 
     if (present_info->swapchainCount != 1) return;
     swapchain = swapchain_from_handle( client_swapchains[0] );
@@ -5443,20 +5482,33 @@ static void nx_osk_present( struct vulkan_queue *queue, VkPresentInfoKHR *presen
         !frame.x && !frame.y && frame.width == (int)swapchain->nx_extent.width &&
         frame.height == (int)swapchain->nx_extent.height)
     {
-        want_mode = 1;
+        want.mode = NX_DRAW_MENU;
     }
-    else if (!overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
-             wine_nx_cursor_state( &cx, &cy, &cvis ) && cvis)
+    else if (!overlay_visible)
     {
-        want_mode = 2;
-        cw = swapchain->nx_extent.width > 1280 ? (12 * (int)swapchain->nx_extent.width + 640) / 1280 : 12;
-        ch = swapchain->nx_extent.height > 720 ? (19 * (int)swapchain->nx_extent.height + 360) / 720 : 19;
-        cx = cx * (int)swapchain->nx_extent.width / 1280;
-        cy = cy * (int)swapchain->nx_extent.height / 720;
+        const int width = swapchain->nx_extent.width, height = swapchain->nx_extent.height;
+
+        if (swapchain->nx_menu_drawable && wine_nx_hotbar_frame( width, height, &frame ) && frame.width > 0 && frame.height > 0 &&
+            frame.x >= 0 && frame.y >= 0 && frame.x + frame.width <= width && frame.y + frame.height <= height)
+        {
+            want.mode |= NX_DRAW_BAR;
+            want.bx = frame.x;
+            want.by = frame.y;
+            want.bw = frame.width;
+            want.bh = frame.height;
+        }
+        if (wine_nx_cursor_state && wine_nx_cursor_bitmap && wine_nx_cursor_state( &cx, &cy, &cvis ) && cvis)
+        {
+            want.mode |= NX_DRAW_CURSOR;
+            want.cw = width > 1280 ? (12 * width + 640) / 1280 : 12;
+            want.ch = height > 720 ? (19 * height + 360) / 720 : 19;
+            want.cx = cx * width / 1280;
+            want.cy = cy * height / 720;
+        }
     }
-    if (swapchain->nx_menu_drawable && want_mode)
+    if (swapchain->nx_menu_drawable && want.mode)
     {
-        if (nx_menu_present( queue, present_info, swapchain, want_mode, &frame, cx, cy, cw, ch, pool )) return;
+        if (nx_menu_present( queue, present_info, swapchain, &want, &frame, pool )) return;
     }
     else if (overlay_visible && swapchain->nx_osk && swapchain->nx_osk->menu.ready)
     {

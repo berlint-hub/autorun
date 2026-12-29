@@ -127,6 +127,50 @@ static void save( const char *dir, const char *name, int screen_w, int screen_h 
     free( pixels );
 }
 
+/* The hotbar over a picture with light and dark in it, as a presenter blends it. */
+static void save_bar( const char *dir, const char *name, int screen_w, int screen_h )
+{
+    struct wine_nx_osk_frame frame;
+    char path[512];
+    uint32_t *screen, *copied;
+    png_image image;
+
+    assert( wine_nx_hotbar_frame( screen_w, screen_h, &frame ) );
+    screen = malloc( (size_t)screen_w * screen_h * 4 );
+    copied = malloc( (size_t)frame.width * frame.height * 4 );
+    assert( screen && copied );
+    assert( wine_nx_hotbar_copy( screen_w, screen_h, copied, frame.width * 4, 0 ) == frame.generation );
+    for (int y = 0; y < screen_h; y++)
+        for (int x = 0; x < screen_w; x++)
+        {
+            unsigned int v = (unsigned int)(x * 255 / screen_w);
+
+            screen[y * screen_w + x] = 0xff000000u | v << 16 | ((x / 40 + y / 40) & 1 ? v : v / 2) << 8 | (255 - v);
+        }
+    for (int y = 0; y < frame.height; y++)
+        for (int x = 0; x < frame.width; x++)
+        {
+            uint32_t over = copied[y * frame.width + x], *under = &screen[(y + frame.y) * screen_w + x + frame.x];
+            unsigned int a = over >> 24, out = 0xff;
+
+            for (int shift = 16; shift >= 0; shift -= 8)
+                out = out << 8 | ((over >> shift & 0xff) * a + (*under >> shift & 0xff) * (255 - a)) / 255;
+            *under = out;
+        }
+    if (dir)
+    {
+        memset( &image, 0, sizeof(image) );
+        image.version = PNG_IMAGE_VERSION;
+        image.width = screen_w;
+        image.height = screen_h;
+        image.format = PNG_FORMAT_BGRA;
+        snprintf( path, sizeof(path), "%s/%s", dir, name );
+        assert( png_image_write_to_file( &image, path, 0, screen, 0, NULL ) );
+    }
+    free( screen );
+    free( copied );
+}
+
 int main( int argc, char **argv )
 {
     const char *dir = argc > 2 ? argv[2] : NULL;
@@ -562,8 +606,71 @@ int main( int argc, char **argv )
         wine_nx_osk_reset();
     }
 
+    /* The hotbar: up beside the game, not over it, so nothing that asks for the
+     * keyboard sees it; see-through but for the text; gone while a panel or
+     * the keyboard is up; a new picture only when what it shows changes. */
+    {
+        struct wine_nx_hotbar bar = { .opacity = 85, .title = { "ZL", "ZR", "ZL > ZR", "ZR > ZL" } };
+        static const char *const slots[] = { "1", "Ctrl+1", "L\xc3\xa9k\xc3\xa1rna", "F5", "R click", "Inventory of the ship", "", "Quicksave" };
+        uint32_t *pixels, *rgba;
+        int clear = 0, solid = 0, between = 0;
+
+        for (int i = 0; i < 24; i++) snprintf( bar.label[i], sizeof(bar.label[0]), "%s", slots[i % 8] );
+        assert( !wine_nx_hotbar_frame( 1280, 720, &frame ) );
+        wine_nx_hotbar_set( &bar );
+        assert( !wine_nx_hotbar_frame( 1280, 720, &frame ) );
+        wine_nx_hotbar_show( 1, 3, 0, 1u << 1 );
+        assert( !wine_nx_osk_visible() && !wine_nx_osk_map_visible() );
+        assert( wine_nx_hotbar_frame( 1280, 720, &frame ) );
+        assert( frame.x > 0 && frame.y > 540 && frame.x + frame.width < 1280 && frame.y + frame.height <= 720 );
+        before = wine_nx_hotbar_generation();
+        assert( frame.generation == before );
+        wine_nx_hotbar_set( &bar );
+        wine_nx_hotbar_show( 1, 3, 0, 1u << 1 );
+        assert( wine_nx_hotbar_generation() == before );
+        pixels = malloc( (size_t)frame.width * frame.height * 4 );
+        rgba = malloc( (size_t)frame.width * frame.height * 4 );
+        assert( pixels && rgba );
+        assert( !wine_nx_hotbar_copy( 1280, 720, pixels, frame.width * 4 + 4, 0 ) );   /* another size's room */
+        assert( wine_nx_hotbar_copy( 1280, 720, pixels, frame.width * 4, 0 ) == before );
+        assert( wine_nx_hotbar_copy( 1280, 720, rgba, frame.width * 4, 1 ) == before );
+        for (int i = 0; i < frame.width * frame.height; i++)
+        {
+            unsigned int alpha = pixels[i] >> 24;
+
+            clear += !alpha;
+            solid += alpha == 255;
+            between += alpha > 100 && alpha < 230;
+            assert( (pixels[i] & 0xff00ff00u) == (rgba[i] & 0xff00ff00u) && (pixels[i] & 0xff) == (rgba[i] >> 16 & 0xff) );
+        }
+        assert( clear > frame.width * frame.height / 5 && between > frame.width * frame.height / 5 && solid > 1000 );
+        free( pixels );
+        free( rgba );
+        save_bar( dir, "hotbar-held-720.png", 1280, 720 );
+        wine_nx_hotbar_show( 1, 3, 2, 0 );
+        assert( wine_nx_hotbar_generation() != before );
+        save_bar( dir, "hotbar-both-1080.png", 1920, 1080 );
+        wine_nx_hotbar_show( 1, 3, -1, 0 );
+        save_bar( dir, "hotbar-always-720.png", 1280, 720 );
+        /* One side the hotbar's: its half alone, in the middle. */
+        wine_nx_hotbar_show( 1, 1, 0, 0 );
+        assert( wine_nx_hotbar_frame( 1280, 720, &frame ) && frame.width < 640 &&
+                abs( 2 * frame.x + frame.width - 1280 ) <= 1 );
+        save_bar( dir, "hotbar-one-720.png", 1280, 720 );
+        assert( wine_nx_hotbar_frame( 640, 480, &frame ) && frame.x >= 0 && frame.x + frame.width <= 640 );
+        assert( !wine_nx_hotbar_frame( 64, 48, &frame ) );
+        wine_nx_osk_show( 1, 0 );
+        assert( !wine_nx_hotbar_frame( 1280, 720, &frame ) );
+        save( dir, "keyboard-after-hotbar-720.png", 1280, 720 );
+        wine_nx_osk_show( 0, 0 );
+        assert( wine_nx_hotbar_frame( 1280, 720, &frame ) );
+        wine_nx_hotbar_show( 1, 0, -1, 0 );
+        assert( !wine_nx_hotbar_frame( 1280, 720, &frame ) );
+        wine_nx_osk_reset();
+    }
+
     printf( "osk: keys held and let go, function keys, two keys at once, Shift held and "
             "sticky, Caps, repeats, closing, placement, the picture at 720p and 1080p, "
-            "the controls panel and the tasks panel\n" );
+            "the controls panel, the tasks panel and the hotbar\n" );
     return 0;
 }

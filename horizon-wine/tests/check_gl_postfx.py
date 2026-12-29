@@ -136,6 +136,11 @@ order = [overlays.index(step) for step in (
     'nx_scan_gl_draw( osk, &lines, width, height );', 'nx_menu_gl_draw( osk, &frame, height );',
     'nx_cursor_gl_draw( osk, cursor_x', 'nx_fps_gl_draw( osk, height );')]
 assert order == sorted(order), order
+# The hotbar, under the cursor, never with the menu or the keyboard; not where
+# Vulkan's frame generation draws it over what it shows.
+bar = overlays.index('nx_overlay_gl_texture( osk, &frame, width, height, TRUE );')
+assert overlays.index('nx_overlay_gl_texture( osk, &frame, width, height, FALSE );') < bar < order[-2]
+assert 'BOOL bar_on = !paced && !overlay_visible && wine_nx_hotbar_frame( width, height, &frame );' in overlays
 # Frame generation of Vulkan's draws them itself, over what it shows.
 assert 'BOOL scan_on = !paced && scanlines_for(' in overlays
 assert 'int grain = paced ? 0 : ' in overlays

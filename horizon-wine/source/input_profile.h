@@ -70,6 +70,37 @@ struct input_shortcut_state
     uint64_t double_since[INPUT_SHORTCUT_MAX], double_output_until[INPUT_SHORTCUT_MAX];
     int fired;
 };
+/* The hotbar, a cross one: while a trigger is held the D-pad and the face
+ * buttons are eight slots, each of which types its keys (or clicks, or turns
+ * the wheel). Four sets of them: the left trigger, the right one, the left
+ * one held and then the right one, and the right one and then the left. A
+ * slot may have a name of its own, shown in place of its keys. A trigger none
+ * of whose sets has a slot stays the game's. */
+#define INPUT_HOTBAR_SETS 4
+#define INPUT_HOTBAR_BUTTONS 8
+#define INPUT_HOTBAR_SLOTS (INPUT_HOTBAR_SETS * INPUT_HOTBAR_BUTTONS)
+#define INPUT_HOTBAR_NAME_MAX 32   /* bytes of UTF-8, with the end */
+#define INPUT_HOTBAR_OPACITY_DEFAULT 85
+/* A trigger let go this soon, with nothing pressed, was meant for the game. */
+#define INPUT_HOTBAR_TAP_NS 250000000ull
+enum input_hotbar_mode { INPUT_HOTBAR_OFF, INPUT_HOTBAR_ZL_ZR, INPUT_HOTBAR_L_R, INPUT_HOTBAR_MODE_COUNT };
+enum input_hotbar_show
+{
+    INPUT_HOTBAR_SHOW_HELD, INPUT_HOTBAR_SHOW_ALWAYS, INPUT_HOTBAR_SHOW_NEVER, INPUT_HOTBAR_SHOW_COUNT
+};
+struct input_hotbar_slot { struct input_binding keys; char name[INPUT_HOTBAR_NAME_MAX]; };
+/* input_sources indices of a set's slots: the D-pad left, up, right and down,
+ * then the face button on the left, at the top, on the right and at the bottom. */
+extern const unsigned char input_hotbar_sources[INPUT_HOTBAR_BUTTONS];
+struct input_hotbar_state
+{
+    uint64_t last_held, mine, pulse, pulse_until, since;
+    int first, used;                       /* the trigger pressed first, 1 or 2; not a tap */
+    unsigned char slot[INPUT_HOTBAR_BUTTONS];   /* the slot (from 1) each button holds down */
+};
+/* What a poll says of it, for the picture: the triggers that are its own (bit
+ * 0 the left, 1 the right), the set held or -1, and the slots down. */
+struct input_hotbar_view { unsigned int sides; int set; uint32_t pressed; };
 struct input_profile
 {
     struct input_binding pad[INPUT_SOURCE_COUNT], keys[INPUT_SOURCE_COUNT];
@@ -90,6 +121,9 @@ struct input_profile
     int vibration_button[INPUT_VIBRATION_SLOTS]; /* input_sources index, or INPUT_VIBRATION_BUTTON_NONE */
     int vibration_type[INPUT_VIBRATION_SLOTS];   /* enum input_vibration_type */
     struct input_shortcut shortcuts[INPUT_SHORTCUT_MAX];
+    int hotbar, hotbar_show;   /* enum input_hotbar_mode, enum input_hotbar_show */
+    int hotbar_opacity;        /* percent, of its picture over the game */
+    struct input_hotbar_slot hotbar_slots[INPUT_HOTBAR_SLOTS];
 };
 /* Vibration latches on a fresh press and stays active until release or an
  * inactive poll; last_buttons prevents a held button returning from a menu
@@ -147,6 +181,27 @@ void input_vibration_key( unsigned int slot, int type, char *out, size_t size );
 void input_shortcuts_step( const struct input_profile *profile, struct input_shortcut_state *state, uint64_t held,
                            uint64_t now, uint64_t keys[INPUT_KEY_WORDS], unsigned int *mouse,
                            uint64_t *hidden, uint64_t *extra );
+/* "0xa2+0x31:Pharmacy": the keys as key.* has them, then the name if any. */
+int input_hotbar_parse( struct input_hotbar_slot *slot, const char *text );
+/* Slot 0 to INPUT_HOTBAR_SLOTS - 1: hotbar.1 on. NULL drops it, so that the
+ * controls of every game show; one with no keys is "none", which empties it. */
+int input_hotbar_save( struct launcher_kv *kv, unsigned int slot, const struct input_hotbar_slot *value );
+/* text without control characters and spaces around it, cut to fit whole characters. */
+void input_hotbar_name( char out[INPUT_HOTBAR_NAME_MAX], const char *text );
+/* What the slot shows: its name, or its keys shortly ("Ctrl+1"); "" when empty. */
+void input_hotbar_label( const struct input_hotbar_slot *slot, char *out, size_t size );
+/* The buttons that hold a set, as "ZL" or "ZL > ZR" with between " > ". */
+void input_hotbar_set_label( int mode, unsigned int set, const char *between, char *out, size_t size );
+/* The triggers that are the hotbar's, left and right; 0 for the game's. */
+void input_hotbar_triggers( const struct input_profile *profile, uint64_t triggers[2] );
+/* One poll, before input_shortcuts_step: the keys, mouse buttons and wheel
+ * turns (bits as input_output's) of the slots down, the buttons the game must
+ * not see, those the shortcuts must not (*taken), and a trigger tapped alone,
+ * which the game gets briefly (*extra). - and + are the runtime's and the
+ * shortcuts': with one of them held no slot goes down. */
+void input_hotbar_step( const struct input_profile *profile, struct input_hotbar_state *state, uint64_t held,
+                        uint64_t now, uint64_t keys[INPUT_KEY_WORDS], unsigned int *mouse, unsigned int *wheels,
+                        uint64_t *hidden, uint64_t *taken, uint64_t *extra, struct input_hotbar_view *view );
 unsigned int input_key_repeats( const uint64_t held[INPUT_KEY_WORDS], const uint64_t repeat[INPUT_KEY_WORDS],
                                 uint64_t now_ns, uint64_t due[INPUT_KEY_WORDS * 64],
                                 struct input_key_event events[INPUT_KEY_EVENT_MAX], unsigned int count );

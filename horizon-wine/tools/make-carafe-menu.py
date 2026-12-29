@@ -429,6 +429,26 @@ def build_menu(horizon_wine: Path) -> str:
         "Below 100% the game shows through the floating keyboard; its letters stay clear.",
         [("25", "25%"), ("40", "40%"), ("55", "55%"), ("70", "70%"), ("85", "85%"), ("100", "100%")],
     )
+    # On the page of shortcuts and vibration (carafe_menu.c), with its slots.
+    emit_setting(
+        lines, "hotbar", "keys", "hotbar", "now", 0, "-", "-",
+        "Hotbar",
+        "While you hold one of the two buttons, the D-pad and A, B, X and Y are eight more keys each, shown over the "
+        "game. Holding one and then the other gives another eight. The places to fill are listed below once it is on.",
+        [("0", "Off"), ("1", "ZL and ZR"), ("2", "L and R")],
+    )
+    emit_setting(
+        lines, "hotbar-show", "keys", "hotbar-show", "now", 0, "show:hotbar=1,2", "-",
+        "Show the hotbar",
+        "While held: only while you hold one of its two buttons.",
+        [("0", "While held"), ("1", "Always"), ("2", "Never")],
+    )
+    emit_setting(
+        lines, "hotbar-opacity", "keys", "hotbar-opacity", "now", 4, "show:hotbar=1,2", "-",
+        "Hotbar opacity",
+        "Below 100% the game shows through the hotbar; its text stays clear.",
+        [("25", "25%"), ("40", "40%"), ("55", "55%"), ("70", "70%"), ("85", "85%"), ("100", "100%")],
+    )
     emit_setting(
         lines, "gamepad-always", "keys", "gamepad-always", "restart", 0, "-", "-",
         "Gamepad always connected",

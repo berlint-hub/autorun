@@ -1322,6 +1322,12 @@ static void applyTextToProfile(struct input_profile* p, const char* text) {
             input_shortcut_parse(&p->shortcuts[i], value);
         }
     }
+    for (unsigned int i = 0; i < INPUT_HOTBAR_SLOTS; i++) {
+        snprintf(name, sizeof(name), "hotbar.%u", i + 1);
+        if (textValue(text, name, value, sizeof(value))) {
+            input_hotbar_parse(&p->hotbar_slots[i], value);
+        }
+    }
     if (textValue(text, "button-layout", value, sizeof(value))) {
         if (!strcasecmp(value, "switch") || !strcasecmp(value, "nintendo") || !strcasecmp(value, "bayx")) {
             p->face_layout = 1;
@@ -1455,6 +1461,10 @@ static void loadBindings(CarafeCatalog* catalog, const char* keys) {
         catalog->shortcuts[i].buttons = current->shortcuts[i].buttons;
         catalog->shortcuts[i].double_tap = current->shortcuts[i].double_tap != 0;
         copyBindingToChord(&current->shortcuts[i].keys, &catalog->shortcuts[i].keys);
+    }
+    for (int i = 0; i < CARAFE_HOTBAR_SLOTS; i++) {
+        copyBindingToChord(&current->hotbar_slots[i].keys, &catalog->hotbar[i].keys);
+        memcpy(catalog->hotbar[i].name, current->hotbar_slots[i].name, sizeof(catalog->hotbar[i].name));
     }
     free(base);
     free(current);
@@ -2244,6 +2254,67 @@ bool carafeShortcutSet(CarafeCatalog* catalog, int slot, const CarafeShortcut* s
     carafeSaveChanges();
     applyKeysLive(catalog);
     note("[CARAFE] settings menu: shortcut %d is %s", slot + 1, value);
+    return true;
+}
+
+_Static_assert(CARAFE_HOTBAR_SLOTS == INPUT_HOTBAR_SLOTS, "a slot of the menu for every one of the hotbar");
+_Static_assert(sizeof(((CarafeHotbarSlot*)0)->name) == INPUT_HOTBAR_NAME_MAX, "a slot's name fits");
+/* "0x10c+0x10c+0x10c+0x10c:" and the name. */
+_Static_assert(6 * INPUT_CHORD_MAX + INPUT_HOTBAR_NAME_MAX <= CARAFE_VALUE_SIZE, "a slot's value fits");
+
+static int hotbarMode(const CarafeCatalog* catalog) {
+    int index = carafeCatalogFindKey(catalog, CarafeFileKeys, "hotbar");
+    const CarafeSetting* setting = index >= 0 ? &catalog->settings[index] : NULL;
+    return setting != NULL && setting->current >= 0 ? atoi(setting->values[setting->current].text) : INPUT_HOTBAR_OFF;
+}
+
+bool carafeHotbarOn(const CarafeCatalog* catalog) {
+    return hotbarMode(catalog) != INPUT_HOTBAR_OFF;
+}
+
+void carafeHotbarButtonsLabel(const CarafeCatalog* catalog, int slot, char* out, size_t size) {
+    /* In the order of input_hotbar_sources. */
+    static const char* const GLYPHS[INPUT_HOTBAR_BUTTONS] = { "←", "↑", "→", "↓", "Y", "X", "A", "B" };
+    char held[32];
+    out[0] = '\0';
+    if (slot < 0 || slot >= CARAFE_HOTBAR_SLOTS) {
+        return;
+    }
+    input_hotbar_set_label(hotbarMode(catalog), (unsigned int)slot / INPUT_HOTBAR_BUTTONS, " > ", held, sizeof(held));
+    snprintf(out, size, "%s · %s", held, GLYPHS[slot % INPUT_HOTBAR_BUTTONS]);
+}
+
+bool carafeHotbarKey(unsigned int code) {
+    return code < INPUT_MOUSE_UP || code > INPUT_MOUSE_MOVE_RIGHT;
+}
+
+bool carafeHotbarSet(CarafeCatalog* catalog, int slot, const CarafeChord* keys) {
+    if (catalog == NULL || slot < 0 || slot >= CARAFE_HOTBAR_SLOTS) {
+        return false;
+    }
+    char key[KEY_SIZE];
+    char value[CARAFE_VALUE_SIZE];
+    struct input_hotbar_slot in = { 0 };
+    struct launcher_kv* kv = calloc(1, sizeof(*kv));
+    snprintf(key, sizeof(key), "hotbar.%d", slot + 1);
+    if (keys != NULL && keys->count > 0) {
+        int count = keys->count > INPUT_CHORD_MAX ? INPUT_CHORD_MAX : keys->count;
+        for (int i = 0; i < count; i++) {
+            in.keys.code[i] = keys->code[i];
+        }
+        in.keys.count = (unsigned int)count;
+        memcpy(in.name, catalog->hotbar[slot].name, sizeof(in.name));
+    }
+    /* An empty one is "none", as an empty shortcut. */
+    bool saved = kv != NULL && input_hotbar_save(kv, (unsigned int)slot, &in) &&
+        launcher_kv_get(kv, key, value, sizeof(value)) != NULL;
+    free(kv);
+    if (!saved || !recordChange(CarafeFileKeys, key, value)) {
+        return false;
+    }
+    carafeSaveChanges();
+    applyKeysLive(catalog);
+    note("[CARAFE] settings menu: hotbar slot %d is %s", slot + 1, value);
     return true;
 }
 

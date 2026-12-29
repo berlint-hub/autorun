@@ -389,6 +389,66 @@ grep -q "launcher returned 1 target 'sdmc:/switch/wine/drive_c/Vanguard/Game.exe
 }
 echo "launcher host run: Home history row, taps, swipes, boundaries, header focus and Y Options passed"
 
+# Settings -> Controls -> Hotbar: turned on, its first place given F2 and a
+# name, another given a key too and emptied again.
+mkdir -p "$build/card-hotbar/sdmc:/switch/wine"
+{
+cat <<SCRIPT
+wait 25
+key up
+wait 5
+key right
+key right
+key right
+key right
+key a
+wait 15
+key down
+key down
+key right
+wait 3
+SCRIPT
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do echo "key down"; done
+cat <<SCRIPT
+wait 5
+key a
+wait 5
+key down
+key a
+wait 5
+key down
+key a
+wait 5
+key a
+wait 5
+key right
+key right
+key a
+key plus
+wait 5
+type Potion
+key y
+wait 5
+key right
+key a
+wait 5
+key right
+key right
+key a
+key plus
+wait 5
+shot $shots/hotbar.png
+key x
+wait 5
+SCRIPT
+} > "$build/hotbar-script.txt"
+( cd "$build/card-hotbar" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/hotbar-script.txt" --carousel-fixture \
+    > "$build/hotbar-out.txt" 2>&1 ) || { cat "$build/hotbar-out.txt"; exit 1; }
+hotbar="$(grep '^hotbar' "$build/card-hotbar/sdmc:/switch/wine/config/keys.txt" | tr '\n' ' ')"
+[ "$hotbar" = "hotbar=1 hotbar.1=0x71:Potion " ] || {
+    cat "$build/hotbar-out.txt"; echo "hotbar: $hotbar"; exit 1; }
+echo "launcher host run: the hotbar turned on, a place given a key and a name, another emptied"
+
 # A library larger than one page: the grid has to page, and the buttons
 # have to be acted on while the icon worker posts an event per cover decoded.
 # tests/launcher_shot.py stages the games and reads back which cover each card

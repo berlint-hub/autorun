@@ -44,6 +44,11 @@ int wine_nx_osk_frame( int width, int height, struct wine_nx_osk_frame *frame )
 unsigned int wine_nx_osk_copy( int width, int height, void *pixels, int stride, int rgba )
 { (void)width; (void)height; (void)pixels; (void)stride; (void)rgba; return 0; }
 
+int wine_nx_hotbar_frame( int width, int height, struct wine_nx_osk_frame *frame )
+{ (void)width; (void)height; (void)frame; return 0; }
+unsigned int wine_nx_hotbar_copy( int width, int height, void *pixels, int stride, int rgba )
+{ (void)width; (void)height; (void)pixels; (void)stride; (void)rgba; return 0; }
+
 /* The screen: whether it can be had, how often it was asked for, who has it. */
 static int refused, asked, attached, quits, refusals_said, not_ended_said;
 

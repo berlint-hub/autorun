@@ -109,6 +109,31 @@ int wine_nx_osk_frame( int screen_width, int screen_height, struct wine_nx_osk_f
  * the generation copied, 0 when hidden. */
 unsigned int wine_nx_osk_copy( int screen_width, int screen_height, void *pixels, int stride, int rgba );
 
+/* The hotbar (input_profile.h): what the slots type, over the bottom of the
+ * game. Unlike the keyboard and the panels it only shows: the game keeps the
+ * controller, the cursor and its frames, so wine_nx_osk_visible does not count
+ * it, and it is a small see-through picture a presenter blends beside the
+ * cursor. Hidden while the keyboard, a panel or the menu is up. */
+#define WINE_NX_HOTBAR_SETS    4
+#define WINE_NX_HOTBAR_BUTTONS 8
+struct wine_nx_hotbar
+{
+    int opacity;                                    /* percent, of the slots; their text stays clear */
+    char title[WINE_NX_HOTBAR_SETS][16];            /* the buttons that hold a set */
+    char label[WINE_NX_HOTBAR_SETS * WINE_NX_HOTBAR_BUTTONS][48];   /* "" for an empty slot */
+};
+void wine_nx_hotbar_set( const struct wine_nx_hotbar *bar );
+/* shown: whether it is up. sides: bit 0 the left trigger's half, bit 1 the
+ * right one's; set: the one held, or -1; pressed: the slots down. Cheap when
+ * nothing changed. */
+void wine_nx_hotbar_show( int shown, unsigned int sides, int set, uint32_t pressed );
+/* Whether there may be a picture of it. */
+int wine_nx_hotbar_visible( void );
+/* As wine_nx_osk_generation, _frame and _copy; the picture always has alpha. */
+unsigned int wine_nx_hotbar_generation( void );
+int wine_nx_hotbar_frame( int screen_width, int screen_height, struct wine_nx_osk_frame *frame );
+unsigned int wine_nx_hotbar_copy( int screen_width, int screen_height, void *pixels, int stride, int rgba );
+
 /* Forget everything, for tests. */
 void wine_nx_osk_reset( void );
 

@@ -1098,12 +1098,265 @@ unsigned int wine_nx_osk_copy( int screen_width, int screen_height, void *pixels
     return copied;
 }
 
+/* The hotbar. Its picture is made with the functions above, which draw in
+ * picture: that and its size are lent to it, under osk_lock. */
+
+static struct wine_nx_hotbar bar;
+static int bar_shown, bar_set = -1;
+static unsigned int bar_sides, bar_generation = 1, bar_drawn;
+static uint32_t bar_pressed;
+static uint32_t *bar_picture;
+static int bar_w, bar_h, bar_screen_w, bar_screen_h;
+
+struct bar_geometry { float s; int cell_w, cell_h, gap, hole, cross, half, between, width, height, x, y; };
+
+static void bar_layout( int screen_w, int screen_h, struct bar_geometry *g )
+{
+    int halves = (bar_sides & 1) + (bar_sides >> 1 & 1);
+
+    g->s = screen_h / 720.0f;
+    if (screen_w * 720 < screen_h * 1120) g->s = screen_w / 1120.0f;
+    g->cell_w = (int)(104 * g->s);
+    g->cell_h = (int)(32 * g->s);
+    g->gap = (int)(4 * g->s) < 1 ? 1 : (int)(4 * g->s);
+    g->hole = (int)(30 * g->s);
+    g->cross = 2 * g->cell_w + g->hole;
+    g->between = (int)(12 * g->s);
+    g->half = 2 * g->cross + g->between;
+    g->width = halves * g->half + (halves > 1 ? 2 * g->between : 0);
+    g->height = 3 * g->cell_h + 2 * g->gap;
+    g->x = (screen_w - g->width) / 2;
+    g->y = screen_h - g->height - (int)(12 * g->s);
+    if (g->x < 0) g->x = 0;
+    if (g->y < 0) g->y = 0;
+}
+
+/* What was drawn in this rectangle lets alpha of itself be seen, less where a
+ * rounded corner leaves it; what is bright, a slot's text, all of itself. */
+static void bar_alpha( int x0, int y0, int w, int h, int radius, unsigned int alpha, int keep_text )
+{
+    int x, y;
+
+    for (y = y0 < 0 ? 0 : y0; y < y0 + h && y < picture_h; y++)
+        for (x = x0 < 0 ? 0 : x0; x < x0 + w && x < picture_w; x++)
+        {
+            int dx = x < x0 + radius ? x0 + radius - x : x >= x0 + w - radius ? x - (x0 + w - radius - 1) : 0;
+            int dy = y < y0 + radius ? y0 + radius - y : y >= y0 + h - radius ? y - (y0 + h - radius - 1) : 0;
+            float d = sqrtf( (float)(dx * dx + dy * dy) );
+            float cover = d <= radius - 0.5f ? 1 : d < radius + 0.5f ? radius + 0.5f - d : 0;
+            uint32_t p = picture[y * picture_w + x];
+            unsigned int light = ((p >> 16 & 0xff) * 77 + (p >> 8 & 0xff) * 150 + (p & 0xff) * 29) >> 8, a = alpha;
+
+            if (keep_text)
+            {
+                light = light < 70 ? 0 : light > 130 ? 60 : light - 70;
+                a += (255 - a) * light / 60;
+            }
+            picture[y * picture_w + x] = (p & 0xffffff) | (uint32_t)(a * cover) << 24;
+        }
+}
+
+/* text in at most width pixels: smaller, and then cut. */
+static void bar_text( const char *text, int size, int least, int cx, int cy, int width, uint32_t color )
+{
+    char cut[64];
+    SDL_Surface *surface;
+    size_t len;
+
+    while ((surface = label_surface( 0, size, text )) && surface->w > width && size > least) size--;
+    if (!surface) return;
+    if (surface->w <= width)
+    {
+        text_centered( 0, size, text, cx, cy, color );
+        return;
+    }
+    snprintf( cut, sizeof(cut) - 4, "%s", text );
+    for (len = strlen( cut ); len > 1;)
+    {
+        while (--len > 1 && ((unsigned char)cut[len] & 0xc0) == 0x80) ;
+        strcpy( cut + len, ".." );
+        if (!(surface = label_surface( 0, size, cut ))) return;
+        if (surface->w <= width) break;
+    }
+    text_centered( 0, size, cut, cx, cy, color );
+}
+
+static void draw_bar( const struct bar_geometry *g )
+{
+    static const unsigned short arrows[4] = { 0x25, 0x26, 0x27, 0x28 };
+    static const char *const faces[4] = { "Y", "X", "A", "B" };
+    const unsigned int opacity = (unsigned int)bar.opacity * 255 / 100;
+    int left = 0, i, x;
+
+    for (i = 0; i < picture_w * picture_h; i++) picture[i] = PANEL & 0xffffff;
+    for (int side = 0; side < 2; side++)
+    {
+        int set = side, held, size = (int)(16 * g->s), mark = (int)(11 * g->s);
+        unsigned int alpha = opacity;
+
+        if (!(bar_sides & (1u << side))) continue;
+        if (bar_set == 2 + side) set = 2 + side;
+        held = bar_set == set;
+        /* The half that is not held steps back. */
+        if (bar_set >= 0 && !held) alpha = alpha * 5 / 9;
+        for (i = 0; i < WINE_NX_HOTBAR_BUTTONS; i++)
+        {
+            const int slot = set * WINE_NX_HOTBAR_BUTTONS + i, at = i & 3, down = bar_pressed >> slot & 1;
+            const int empty = !bar.label[slot][0], radius = g->cell_h / 5;
+            int cx = left + (i < 4 ? 0 : g->cross + g->between), cy = 0, w = g->cell_w, h = g->cell_h;
+            uint32_t ink = bar_set >= 0 && !held ? DIM : TEXT;
+
+            if (at == 0 || at == 2) cx += at == 2 ? g->cell_w + g->hole : 0, cy = g->cell_h + g->gap;
+            else cx += (g->cross - g->cell_w) / 2, cy = at == 3 ? 2 * (g->cell_h + g->gap) : 0;
+            fill_rounded( cx, cy, w, h, radius, down ? SELECTED : held ? SELECTED : BORDER );
+            if (!down)
+            {
+                int line = held ? (int)(2 * g->s) : 1;
+
+                if (line < 1) line = 1;
+                fill_rounded( cx + line, cy + line, w - 2 * line, h - 2 * line, radius - line < 1 ? 1 : radius - line, KEY );
+            }
+            /* The button it is, at its edge. */
+            if (i < 4) arrow( cx + (int)(11 * g->s), cy + h / 2, (int)(5 * g->s), arrows[at], DIM );
+            else text_centered( 0, mark, faces[at], cx + (int)(11 * g->s), cy + h / 2, DIM );
+            if (!empty)
+                bar_text( bar.label[slot], size, mark, cx + (int)(18 * g->s) + (w - (int)(22 * g->s)) / 2, cy + h / 2,
+                          w - (int)(24 * g->s), ink );
+            bar_alpha( cx, cy, w, h, radius, down ? 255 : empty ? alpha / 2 : alpha, !empty );
+        }
+        /* The set's buttons, between the two crosses' upper slots. */
+        {
+            SDL_Surface *surface = label_surface( 0, size, bar.title[set] );
+            int w = (surface ? surface->w : 0) + (int)(16 * g->s), h = (int)(24 * g->s);
+
+            x = left + (g->half - w) / 2;
+            fill_rounded( x, 0, w, h, h / 2, held ? SELECTED : KEY );
+            text_centered( 0, size, bar.title[set], x + w / 2, h / 2, held || bar_set < 0 ? TEXT : DIM );
+            bar_alpha( x, 0, w, h, h / 2, held ? 255 : alpha, 1 );
+        }
+        left += g->half + 2 * g->between;
+    }
+}
+
+/* With osk_lock held: whether there is a picture for that screen now. */
+static int ensure_bar( int screen_w, int screen_h, struct bar_geometry *g )
+{
+    uint32_t *lent = picture;
+    int lent_w = picture_w, lent_h = picture_h;
+
+    if (!bar_shown || !bar_sides || visible || map_visible || screen_w <= 0 || screen_h <= 0) return 0;
+    bar_layout( screen_w, screen_h, g );
+    if (g->cell_h < 8) return 0;
+    if (bar_picture && bar_drawn == bar_generation && bar_screen_w == screen_w && bar_screen_h == screen_h) return 1;
+    if (bar_screen_w != screen_w || bar_screen_h != screen_h)
+    {
+        if (bar_screen_w) bar_generation++;
+        bar_screen_w = screen_w;
+        bar_screen_h = screen_h;
+    }
+    if (!bar_picture || bar_w != g->width || bar_h != g->height)
+    {
+        free( bar_picture );
+        bar_w = g->width;
+        bar_h = g->height;
+        if (!(bar_picture = malloc( (size_t)bar_w * bar_h * 4 ))) return 0;
+    }
+    picture = bar_picture;
+    picture_w = bar_w;
+    picture_h = bar_h;
+    draw_bar( g );
+    picture = lent;
+    picture_w = lent_w;
+    picture_h = lent_h;
+    bar_drawn = bar_generation;
+    return 1;
+}
+
+void wine_nx_hotbar_set( const struct wine_nx_hotbar *new_bar )
+{
+    pthread_mutex_lock( &osk_lock );
+    if (memcmp( &bar, new_bar, sizeof(bar) ))
+    {
+        bar = *new_bar;
+        bar_generation++;
+    }
+    pthread_mutex_unlock( &osk_lock );
+}
+
+void wine_nx_hotbar_show( int shown, unsigned int sides, int set, uint32_t pressed )
+{
+    shown = shown && sides;
+    pthread_mutex_lock( &osk_lock );
+    if (bar_shown != shown || (shown && (bar_sides != sides || bar_set != set || bar_pressed != pressed)))
+    {
+        __atomic_store_n( &bar_shown, shown, __ATOMIC_RELAXED );
+        bar_sides = sides & 3;
+        bar_set = set;
+        bar_pressed = pressed;
+        bar_generation++;
+    }
+    pthread_mutex_unlock( &osk_lock );
+}
+
+unsigned int wine_nx_hotbar_generation( void )
+{
+    return __atomic_load_n( &bar_generation, __ATOMIC_RELAXED );
+}
+
+int wine_nx_hotbar_visible( void )
+{
+    return __atomic_load_n( &bar_shown, __ATOMIC_RELAXED );
+}
+
+int wine_nx_hotbar_frame( int screen_width, int screen_height, struct wine_nx_osk_frame *frame )
+{
+    struct bar_geometry g;
+    int ret;
+
+    /* Asked at every frame of the game. */
+    if (!__atomic_load_n( &bar_shown, __ATOMIC_RELAXED )) return 0;
+    if (carafeMenuVisible && carafeMenuVisible()) return 0;
+    pthread_mutex_lock( &osk_lock );
+    if ((ret = ensure_bar( screen_width, screen_height, &g )))
+        *frame = (struct wine_nx_osk_frame){ g.x, g.y, g.width, g.height, bar_generation };
+    pthread_mutex_unlock( &osk_lock );
+    return ret;
+}
+
+unsigned int wine_nx_hotbar_copy( int screen_width, int screen_height, void *pixels, int stride, int rgba )
+{
+    struct bar_geometry g;
+    unsigned int copied = 0;
+    int x, y;
+
+    pthread_mutex_lock( &osk_lock );
+    /* The caller's room is its frame's: one that has changed since comes next time. */
+    if (ensure_bar( screen_width, screen_height, &g ) && stride == g.width * 4)
+    {
+        for (y = 0; y < g.height; y++)
+        {
+            uint32_t *out = (uint32_t *)((uint8_t *)pixels + (size_t)y * stride);
+            const uint32_t *in = bar_picture + (size_t)y * g.width;
+
+            if (!rgba) memcpy( out, in, stride );
+            else
+                for (x = 0; x < g.width; x++)
+                    out[x] = (in[x] & 0xff00ff00u) | (in[x] >> 16 & 0xff) | (in[x] & 0xff) << 16;
+        }
+        copied = bar_generation;
+    }
+    pthread_mutex_unlock( &osk_lock );
+    return copied;
+}
+
 void wine_nx_osk_reset( void )
 {
     if (carafeMenuClose) carafeMenuClose();
     pthread_mutex_lock( &osk_lock );
     visible = at_top = map_visible = map_count = map_kind = 0;
     opaque_only = 0;
+    bar_shown = 0;
+    bar_generation++;
     release_all();
     caps = 0;
     shift_keep = 0;

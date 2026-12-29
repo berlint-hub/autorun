@@ -1019,6 +1019,17 @@ void wine_nx_input_profile_set( const struct input_profile *in )
      * but preserve the pad edge state so that hold cannot retrigger it. */
     if (wine_nx_xinput_vibration_stop) wine_nx_xinput_vibration_stop();
     wine_nx_osk_set_opacity( in->keyboard_opacity );
+    if (in->hotbar)
+    {
+        struct wine_nx_hotbar bar = { .opacity = in->hotbar_opacity };
+        unsigned int i;
+
+        for (i = 0; i < INPUT_HOTBAR_SETS; i++)
+            input_hotbar_set_label( in->hotbar, i, " > ", bar.title[i], sizeof(bar.title[i]) );
+        for (i = 0; i < INPUT_HOTBAR_SLOTS; i++)
+            input_hotbar_label( &in->hotbar_slots[i], bar.label[i], sizeof(bar.label[i]) );
+        wine_nx_hotbar_set( &bar );
+    }
     if (tell)
         log_line( "[POINTER] input mode %d, mouse speed %d, deadzone %d/%d",
                   in->mode, in->mouse_speed, in->deadzone[0], in->deadzone[1] );
@@ -1753,7 +1764,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     struct input_output output = {0};
     struct input_profile profile;
     uint64_t shortcut_keys[INPUT_KEY_WORDS] = {0};
-    unsigned int shortcut_mouse = 0;
+    unsigned int shortcut_mouse = 0, hotbar_wheels = 0;
     u64 now, held, all_held, elapsed;
     int moved = 0, keyboard = 0, on_keyboard = 0, leave = 0, emulate;
     int controls_were_open = 0, tasks_were_open = 0, finger_down = 0;
@@ -1934,20 +1945,43 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         HidNpadIdType id = padIsHandheld( &wine_nx_pad ) ? HidNpadIdType_Handheld : HidNpadIdType_No1;
         wine_nx_xinput_vibration_step( all_held, vibration_active, id );
     }
-    /* The game's shortcuts, in either mode: the keys they type, and their
-     * buttons kept from its pad and its other keys. Not while the keyboard
-     * or a panel has the controller. */
+    /* The game's hotbar and its shortcuts, in either mode: the keys they
+     * type, and their buttons kept from its pad and its other keys. Not while
+     * the keyboard or a panel has the controller. The hotbar comes first: the
+     * buttons it takes are no shortcut's. */
     {
         static struct input_shortcut_state shortcut_state;
-        uint64_t hidden = 0, extra = 0;
+        static struct input_hotbar_state hotbar_state;
+        static unsigned int drawn_bar;
+        struct input_hotbar_view view = { .set = -1 };
+        uint64_t hidden = 0, extra = 0, taken = 0, bar_hidden = 0, bar_extra = 0;
+        unsigned int generation;
 
         if (!keyboard && !controls_open && !tasks_open && !wine_nx_osk_visible())
-            input_shortcuts_step( &profile, &shortcut_state, held, armTicksToNs( now ), shortcut_keys,
+        {
+            input_hotbar_step( &profile, &hotbar_state, held, armTicksToNs( now ), shortcut_keys, &shortcut_mouse,
+                               &hotbar_wheels, &bar_hidden, &taken, &bar_extra, &view );
+            input_shortcuts_step( &profile, &shortcut_state, held & ~taken, armTicksToNs( now ), shortcut_keys,
                                   &shortcut_mouse, &hidden, &extra );
-        else memset( &shortcut_state, 0, sizeof(shortcut_state) );
+            hidden |= bar_hidden;
+            extra |= bar_extra;
+        }
+        else
+        {
+            memset( &shortcut_state, 0, sizeof(shortcut_state) );
+            memset( &hotbar_state, 0, sizeof(hotbar_state) );
+        }
         __atomic_store_n( &wine_nx_input_shortcut_hidden, hidden, __ATOMIC_RELAXED );
         __atomic_store_n( &wine_nx_input_shortcut_extra, extra, __ATOMIC_RELAXED );
         raw.buttons = (raw.buttons & ~hidden) | (extra & ~swallowed);
+        wine_nx_hotbar_show( view.sides && (profile.hotbar_show == INPUT_HOTBAR_SHOW_ALWAYS ||
+                             (profile.hotbar_show == INPUT_HOTBAR_SHOW_HELD && (view.set >= 0 || view.pressed))),
+                             view.sides, view.set, view.pressed );
+        if ((generation = wine_nx_hotbar_generation()) != drawn_bar)
+        {
+            drawn_bar = generation;
+            wine_nx_compositor_redraw();
+        }
     }
 
     /* A mouse plugged into the dock reports relative deltas and wheel turns so
@@ -2142,6 +2176,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     }
     for (unsigned int i = 0; i < INPUT_KEY_WORDS; i++) output.keys[i] |= shortcut_keys[i];
     output.buttons |= shortcut_mouse;
+    output.wheels |= hotbar_wheels;
     input_key_edges_update( &runtime_key_edges, output.keys );
     memcpy( runtime_key_repeat, output.repeat, sizeof(runtime_key_repeat) );
     if (output.wheels && (output.wheels != last_wheels || now >= wheel_next))
