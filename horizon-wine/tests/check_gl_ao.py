@@ -35,7 +35,7 @@ def body(text, start):
 
 wgl = read('dlls/opengl32/unix_wgl.c')
 table = body(wgl, 'static const struct opengl_funcs *shaded_funcs(')
-assert '!wine_nx_ambient_occlusion ||' in table and 'return funcs;' in table and 'GL_SCENE_HOOKS( X )' in table
+assert 'if (!wine_nx_ambient_occlusion && !wine_nx_bloom) return funcs;' in table and 'return funcs;' in table and 'GL_SCENE_HOOKS( X )' in table
 assert 'scene_over_wide = funcs == &wide_funcs;' in table
 current = body(wgl, 'BOOL wrap_wglMakeContextCurrentARB(')
 # Over the widescreen's functions, which it calls: they widen what it has seen.
@@ -53,8 +53,10 @@ assert 'ctx->scene.cleared = 1;' in body(wgl, 'void wrap_glClear(')
 
 nx = read('dlls/win32u/winnx_opengl.c')
 draw = body(nx, 'void wine_nx_gl_ao_draw(')
-assert draw.index('mode <= GL_AO_OFF') < draw.index('gl_ao_lens_of(') < draw.index('if (gl_ao_draw(')
-assert 'lens.slope[0] *= wide;' in draw and 'gl_postfx_takes_calls(' in draw
+assert draw.index('mode > GL_AO_OFF && (scene || context->scene.cleared)') < draw.index('gl_postfx_takes_calls(') \
+    < draw.index('if (shaded) nx_ao_shade(')
+shades = body(nx, 'static void nx_ao_shade(')
+assert shades.index('gl_ao_lens_of(') < shades.index('lens.slope[0] *= wide;') < shades.index('if (gl_ao_draw(')
 gone = body(read('dlls/win32u/opengl.c'), 'static BOOL egldrv_context_destroy(')
 assert gone.index('free( context->shade );') < gone.index('free( context );')
 

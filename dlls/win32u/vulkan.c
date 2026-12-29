@@ -396,6 +396,8 @@ struct swapchain
 #ifdef WINE_NX_MESA_SWITCH
     BOOL nx_ao_usable;                  /* likewise for ambient occlusion (winnx_ao.h) */
     struct nx_ao *nx_ao;
+    BOOL nx_bloom_usable;               /* and for bloom (winnx_bloom.h) */
+    struct nx_bloom *nx_bloom;
 #endif
     struct vulkan_device *nx_device;    /* the program's on the screen, and OpenGL's */
     BOOL nx_displaced;                  /* it has lost the screen, and only its images are left of it */
@@ -446,6 +448,8 @@ static VkImageUsageFlags nx_aa_usage( const VkSwapchainCreateInfoKHR *info, VkIm
 static BOOL nx_ao_on(void);
 static void nx_ao_free( struct vulkan_device *device, struct nx_ao *ao );
 static VkImageUsageFlags nx_ao_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
+static void nx_bloom_free( struct vulkan_device *device, struct nx_bloom *bloom );
+static VkImageUsageFlags nx_bloom_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
 #endif
 static void nx_loupe_free( struct vulkan_device *device, struct nx_loupe_overlay *loupe );
 static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain );
@@ -662,6 +666,8 @@ static void nx_framegen_device_gone( struct vulkan_device *device )
         if (!left) break;
         nx_ao_free( device, left->nx_ao );
         left->nx_ao = NULL;
+        nx_bloom_free( device, left->nx_bloom );
+        left->nx_bloom = NULL;
         nx_aa_free( device, left->nx_aa );
         left->nx_aa = NULL;
         nx_framegen_swapchain_gone( left );
@@ -3926,11 +3932,13 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     swapchain->nx_aa_usable = aa != 0;
 #ifdef WINE_NX_MESA_SWITCH
     {
-        const VkImageUsageFlags ao = nx_ao_usage( create_info, framegen || swapchain->fshack_dpi ? ~0u
-                                                                               : capabilities.supportedUsageFlags );
+        const VkImageUsageFlags can = framegen || swapchain->fshack_dpi ? ~0u : capabilities.supportedUsageFlags;
+        const VkImageUsageFlags ao = nx_ao_usage( create_info, can ), bloom = nx_bloom_usage( create_info, can );
 
+        /* Bloom can be turned on at any time. */
         swapchain->nx_ao_usable = ao != 0;
-        aa |= ao;
+        swapchain->nx_bloom_usable = bloom != 0;
+        aa |= ao | bloom;
     }
 #endif
     drawn.imageUsage |= aa;
@@ -4063,6 +4071,7 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
 
 #ifdef WINE_NX_MESA_SWITCH
     nx_ao_free( device, swapchain->nx_ao );
+    nx_bloom_free( device, swapchain->nx_bloom );
 #endif
 #ifdef __SWITCH__
     nx_aa_free( device, swapchain->nx_aa );
@@ -6243,6 +6252,7 @@ static void nx_loupe_present( struct vulkan_queue *queue, VkPresentInfoKHR *pres
 #ifdef __SWITCH__
 #ifdef WINE_NX_MESA_SWITCH
 #include "winnx_ao.h"
+#include "winnx_bloom.h"
 #endif
 
 /* All that goes over a finished picture, in its order: nothing after it changes
@@ -6395,6 +6405,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     {
 #ifdef WINE_NX_MESA_SWITCH
         nx_ao_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+        nx_bloom_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
 #endif
         nx_aa_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
     }

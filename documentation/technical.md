@@ -523,8 +523,28 @@ is means there is no depth buffer to go by.
 be, and that every state of the program's is as it was; `tests/vulkan_framegen.c`
 (`occlusion`) holds Vulkan's to OpenGL's picture.
 
+The Bloom setting (`bloom=light`, `medium` or `strong`, also in Carafe's menu)
+adds a glow to the picture (`horizon-wine/source/gl_bloom.h`). What is brighter
+than 0.45 of 1 is taken out of the picture at a quarter of its size, made smaller
+three times and larger again, blurred each time ("dual filtering", Marius Bjorge,
+Siggraph 2015), and added at full size as light is to a screen, `a + b - a * b`,
+which never passes white. Each pixel of the quarter goes by the brightest of the
+eight by eight it is made from, so that a small lamp does not flicker as it moves.
+Where nothing shines the picture is not written at all, and the smallest picture
+says how bright all of it is: that makes the glow weaker by up to several times in
+daylight.
+
+An OpenGL game's goes where its ambient occlusion does and after it, before its
+2D (`[NXGL] bloom` says where and what it costs); one that began without either, whose
+matrices are not followed, has it at the end of its frame when it is turned on.
+Vulkan's and Direct3D's goes over the finished picture (`dlls/win32u/winnx_bloom.h`,
+`[NXVK] bloom`); every swapchain has what it needs, which the magnifier asks for
+anyway, and its textures are made when it is first on. `tests/gl_bloom.c` holds that
+black and what is not bright stay as they are, the glow's colour and shape, and
+what a day gains; `tests/vulkan_framegen.c` (`bloom`) holds Vulkan's to OpenGL's.
+
 What is done to a picture comes in this order: the game's own frame, its ambient
-occlusion, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
+occlusion, its bloom, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
 frame generation, film grain, scanlines, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the

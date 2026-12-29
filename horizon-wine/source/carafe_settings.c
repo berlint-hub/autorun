@@ -79,6 +79,7 @@ extern void wine_nx_film_grain_configure(int strength) __attribute__((weak));
 extern int wine_nx_ambient_occlusion __attribute__((weak));
 extern int wine_nx_ambient_occlusion_view __attribute__((weak));
 extern int wine_nx_ambient_occlusion_began __attribute__((weak));
+extern int wine_nx_bloom __attribute__((weak));    /* likewise: 0 off to 3 strong */
 extern int wine_nx_framegen_active(void) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
@@ -1165,6 +1166,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
                    || strcasecmp(key, "auto-refresh") == 0 || strcasecmp(key, "scanlines") == 0
                    || strcasecmp(key, "motion-blur") == 0 || strcasecmp(key, "framegen-depth") == 0
                    || strcasecmp(key, "ambient-occlusion") == 0 || strcasecmp(key, "film-grain") == 0
+                   || strcasecmp(key, "bloom") == 0
                    || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
         && (strcmp(text, "0") == 0 || strcasecmp(text, "off") == 0)) {
@@ -1948,6 +1950,14 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             wine_nx_film_grain_configure(strength);
         }
         note("[CARAFE] settings menu: film grain %s while the game runs", strength ? val : "off");
+    } else if (strcasecmp(setting->key, "bloom") == 0) {
+        /* The game's next frame has it. */
+        int mode = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
+            : strcasecmp(val, "strong") == 0 ? 3 : 0;
+        if (&wine_nx_bloom != NULL) {
+            __atomic_store_n(&wine_nx_bloom, mode, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: bloom %s while the game runs", mode ? val : "off");
     } else if (strcasecmp(setting->key, "motion-blur") == 0) {
         /* The next picture of the screen follows it. Without frame generation too, but
          * a Vulkan or Direct3D program must have begun with one of the two on. */

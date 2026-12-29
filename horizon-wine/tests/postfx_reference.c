@@ -1,9 +1,9 @@
 /* A picture smoothed by OpenGL's FXAA or CMAA2 (source/gl_postfx.h), or with
- * its ambient occlusion (source/gl_ao.h), over Mesa's llvmpipe, for
+ * its ambient occlusion (source/gl_ao.h) or bloom (source/gl_bloom.h), over Mesa's llvmpipe, for
  * vulkan_framegen.c to hold Vulkan's to. The lines go in and come out from the
  * top: the shaders are the same, and so is which way is down. */
 #include "../source/gl_postfx.h"
-#include "../source/gl_ao.h"
+#include "../source/gl_bloom.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -113,6 +113,27 @@ int ao_reference( unsigned char *pixels, const float *depth, int width, int heig
     c.funcs.FramebufferTexture2D( 0x8D40, 0x8D00, 0x0DE1, textures[1], 0 );
     gl_ao_lens_guess( turned, values, far_plane, width, height, &lens );
     done = gl_ao_draw( &c.funcs, &own, &ao, mode, show, 0, 0, 0, width, height, &lens, error, sizeof(error) );
+    if (!done) fprintf( stderr, "OpenGL's own: %s\n", error );
+    ((void (*)( int, int, int, int, unsigned int, unsigned int, void * ))c.get( "glReadPixels" ))( 0, 0, width, height, order,
+                                                                                                   0x1401, pixels );
+    return context_close( &c ) && done;
+}
+
+/* And with bloom. */
+int bloom_reference( unsigned char *pixels, int width, int height, int blue_first, int mode )
+{
+    const unsigned int order = blue_first ? 0x80E1 : 0x1908;
+    struct gl_bloom bloom = {0};
+    struct gl_ao_funcs own;
+    struct context c;
+    char error[512];
+    int done;
+
+    if (!context_open( &c, width, height ) || !gl_ao_load( &own, c.get )) return 0;
+    ((void (*)( int, int, int, int ))c.get( "glViewport" ))( 0, 0, width, height );
+    ((void (*)( float, float ))c.get( "glRasterPos2f" ))( -1.0f, -1.0f );
+    ((void (*)( int, int, unsigned int, unsigned int, const void * ))c.get( "glDrawPixels" ))( width, height, order, 0x1401, pixels );
+    done = gl_bloom_draw( &c.funcs, &own, &bloom, mode, 0, 0, 0, width, height, error, sizeof(error) );
     if (!done) fprintf( stderr, "OpenGL's own: %s\n", error );
     ((void (*)( int, int, int, int, unsigned int, unsigned int, void * ))c.get( "glReadPixels" ))( 0, 0, width, height, order,
                                                                                                    0x1401, pixels );

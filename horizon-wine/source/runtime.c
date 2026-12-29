@@ -883,6 +883,11 @@ int wine_nx_gl_widescreen;
  * frame, while what they need is made only for a program that began with them. */
 int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_ambient_occlusion_began;
 
+/* bloom=light, medium or strong in a program's settings, 1 to 3: what is
+ * bright shines onto what is round it (gl_bloom.h; opengl32's unix_wgl.c,
+ * win32u's winnx_opengl.c and winnx_bloom.h). Read at every frame. */
+int wine_nx_bloom;
+
 /* render-resolution in a program's settings: the size an OpenGL program draws
  * its window's picture at, whatever its own menu says, enlarged when shown
  * (gl_render_scale.h; win32u's opengl.c and winnx_opengl.c, opengl32's
@@ -7368,6 +7373,7 @@ int main( int argc, char **argv )
         wine_nx_gl_old_extensions = 0;
         wine_nx_gl_widescreen = 0;
         wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = wine_nx_ambient_occlusion_began = 0;
+        wine_nx_bloom = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_batch_off = 0;
         runtime_cs_wait_slices = 1;
@@ -7482,6 +7488,7 @@ int main( int argc, char **argv )
             }
             wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_began = settings.ambient_occlusion;
             wine_nx_ambient_occlusion_view = settings.ambient_occlusion_view;
+            wine_nx_bloom = settings.bloom;
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
             wine_nx_film_grain_configure( settings.film_grain );
             wine_nx_vk_aa_configure( settings.anti_aliasing, launcher_aa_thresholds[settings.anti_aliasing_threshold],
@@ -7708,6 +7715,8 @@ int main( int argc, char **argv )
                   launcher_ambient_occlusion_values[wine_nx_ambient_occlusion], !wine_nx_ambient_occlusion_view ? "" :
                   wine_nx_ambient_occlusion_view == 1 ? "; they alone are shown (ambient-occlusion-view)" :
                   "; how far away things are is shown (ambient-occlusion-view)" );
+    if (wine_nx_bloom)
+        log_line( "[INIT] bloom %s (bloom): what is bright shines onto what is round it", launcher_scanlines_values[wine_nx_bloom] );
 #endif
     log_line( "[INIT] yield backoff %s (yield-backoff)%s", wine_nx_yield_backoff ? "on" : "off",
               wine_nx_yield_backoff ? ": after 2 ms of quick Sleep(0) or SwitchToThread, each sleeps 100 us" : "" );
