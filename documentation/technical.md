@@ -528,6 +528,12 @@ Only a game with the setting on gets the function table that does so
 (`shaded_funcs` in `dlls/opengl32/unix_wgl.c`). One that draws its world to the end
 gets it as the frame is shown, and so does one that has its matrices in shaders of
 its own, through a guessed lens and with what it drew over the world.
+A game of the first kind may draw its world into a framebuffer of its own and copy
+that into the window (RealRTCW with `r_fbo`, which is its default): one as wide as the
+window is the world's, what goes over the world goes there, at the same moment or, if
+nothing flat follows, as the game goes on to the window. One of another size is a
+shadow's or a mirror's and is left alone. Frame generation takes the depth from there
+too with nvc0 (`struct gl_depth_own` in `gl_depth.h`).
 Between a game's calls everything touched is put back; `[NXGL] ambient occlusion`
 says where it goes, through what lens, and what it costs the GPU.
 

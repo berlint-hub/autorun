@@ -12,6 +12,10 @@
  * wide the view is and what the depth buffer's values mean, and glDepthRange
  * which part of them.
  *
+ * That may be a framebuffer of the program's own, which it copies into the
+ * window at the end, as RealRTCW's does for its gamma. It is told apart from a
+ * shadow's or a mirror's by being as wide as the window.
+ *
  * Followed are the calls that change that matrix, a few of a frame's. Nothing
  * is asked of the driver, which Mesa's GL thread would have to be waited for.
  *
@@ -51,7 +55,11 @@ struct gl_scene
     int ever;                   /* the program has ever drawn with a perspective of the fixed pipeline's */
     int set;                    /* the perspective is this frame's own, not left from the one before */
     int cleared;                /* the window's depth was cleared in this frame, */
-    int aside;                  /* or that of a framebuffer of the program's own */
+    int aside;                  /* or that of a framebuffer of the program's own, */
+    unsigned int own;           /* this one, if a picture as wide as the window's goes there */
+    unsigned int target;        /* the framebuffer drawn into, 0 for the window; */
+    unsigned int in;            /* the one that was when the perspective took effect, */
+    unsigned int done_in;       /* and when the world was dealt with */
 };
 
 static inline void gl_scene_init( struct gl_scene *scene )
@@ -85,6 +93,38 @@ static inline void gl_scene_take( struct gl_scene *scene )
     memcpy( scene->view, scene->port, sizeof(scene->view) );
     scene->waits = scene->ready = 0;
     scene->on = scene->ever = scene->set = 1;
+    scene->in = scene->target;
+}
+
+/* Whether what is seen in view, in a framebuffer of the program's own, is as
+ * much as a window of width x height shows. */
+static inline int gl_scene_fills( const int view[4], int width, int height )
+{
+    return !view[0] && view[2] == width && view[1] >= 0 && view[1] + view[3] <= height && 2 * view[3] >= height;
+}
+
+/* The depth is cleared, in a window of width x height or a framebuffer of the
+ * program's own. If one of those was dealt with it was not the last. */
+static inline void gl_scene_clear( struct gl_scene *scene, const int view[4], int width, int height )
+{
+    if (!scene->target)
+    {
+        if (scene->done_in) scene->done = 0;
+        scene->cleared = 1;
+    }
+    else
+    {
+        scene->aside = 1;
+        if (!scene->own && gl_scene_fills( view, width, height )) scene->own = scene->target;
+    }
+}
+
+/* Whether the world that is over can be dealt with where the program draws now:
+ * not in a shadow's picture, nor in the window when it is not there. */
+static inline int gl_scene_here( const struct gl_scene *scene, int width, int height )
+{
+    if (!scene->target) return !scene->in || scene->cleared;
+    return scene->target == scene->in && scene->target == scene->own && gl_scene_fills( scene->view, width, height );
 }
 
 /* Whether the world, drawn as far as it is, is finished by that. */
@@ -133,6 +173,13 @@ static inline void gl_scene_settle( struct gl_scene *scene )
     if (scene->ready) gl_scene_take( scene );
 }
 
+/* The program goes from a framebuffer of its own to the window, of width x
+ * height: 1 if its world was drawn there to the end. */
+static inline int gl_scene_leaves( const struct gl_scene *scene, int width, int height )
+{
+    return scene->on && !scene->waits && scene->set && !scene->done && gl_scene_here( scene, width, height );
+}
+
 /* The frame is about to be shown: 1 if its world goes on to its end, as for a
  * program that draws its texts with a perspective too. */
 static inline int gl_scene_last( struct gl_scene *scene )
@@ -144,7 +191,7 @@ static inline int gl_scene_last( struct gl_scene *scene )
 /* And the next one begins, with the matrix that is there. */
 static inline void gl_scene_frame( struct gl_scene *scene )
 {
-    scene->done = scene->set = scene->cleared = scene->aside = 0;
+    scene->done = scene->done_in = scene->set = scene->cleared = scene->aside = scene->own = 0;
     scene->on = !scene->lost && gl_scene_perspective( scene->now );
 }
 

@@ -174,7 +174,8 @@ struct gl_bloom
     unsigned int programs[GLBLOOM_PASSES];
     int uniforms[GLBLOOM_PASSES][GLBLOOM_UNIFORMS];
     int made, quick;            /* they are there, and whether for a compatibility context */
-    int width, height;          /* of the picture they are for */
+    int width, height;          /* of the picture they are for, */
+    unsigned int from;          /* and the framebuffer it is in */
     unsigned int picture, whole, levels[GL_BLOOM_LEVELS];   /* textures, */
     unsigned int picture_fb, whole_fb, levels_fb[GL_BLOOM_LEVELS];
     int samples;
@@ -218,7 +219,7 @@ static void gl_bloom_take( const struct gl_postfx_funcs *f, struct gl_bloom *blo
     const int across = width / 2, down = height / 2, named = bloom->quick ? GLBLOOM_NAMES : 0;
     int i;
 
-    if (bloom->width != width || bloom->height != height)
+    if (bloom->from != framebuffer || bloom->width != width || bloom->height != height)
     {
         for (i = 0; i < GL_BLOOM_LEVELS; i++)
             gl_ao_target( f, &bloom->levels[i], &bloom->levels_fb[i], named ? named + i : 0, GLBLOOM_RGB10_A2, GLPFX_RGBA,
@@ -232,6 +233,7 @@ static void gl_bloom_take( const struct gl_postfx_funcs *f, struct gl_bloom *blo
         if (bloom->samples > 0)
             gl_ao_target( f, &bloom->whole, &bloom->whole_fb, named ? named + i + 1 : 0, GLPFX_RGBA8, GLPFX_RGBA,
                           GLPFX_UNSIGNED_BYTE, GLPFX_COLOR_ATTACHMENT0, GLPFX_NEAREST, width, height );
+        bloom->from = framebuffer;
         bloom->width = width;
         bloom->height = height;
     }

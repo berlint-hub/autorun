@@ -42,14 +42,21 @@ current = body(wgl, 'BOOL wrap_wglMakeContextCurrentARB(')
 assert 'shaded_funcs( widescreen_funcs( funcs ) )' in current and 'gl_scene_init( &ctx->scene );' in current
 assert 'teb->glTable == &scene_funcs && scene_over_wide' in body(wgl, 'static BOOL update_program_wide(')
 shade = body(wgl, 'static void shade_scene(')
-assert shade.index('if (ctx->draw_fbo') < shade.index('program_rect_in_effect(') < shade.index('wine_nx_gl_ao_draw(')
+assert shade.index('if (known ? !gl_scene_here( &ctx->scene, width, height ) : ctx->draw_fbo) return;') \
+    < shade.index('program_rect_in_effect(') < shade.index('ctx->scene.done_in = ctx->draw_fbo;') < shade.index('wine_nx_gl_ao_draw(')
+# A framebuffer of the program's own: its world is finished as it goes to the
+# window, in the one it leaves, and only then is the window the one drawn into.
+bind = body(wgl, 'void set_current_fbo(')
+assert bind.index('gl_scene_leaves(') < bind.index('p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->draw_fbo );') \
+    < bind.index('shade_scene( ctx, TRUE, FALSE );') < bind.index('p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->draw->draw_fbo );') \
+    < bind.index('ctx->scene.target = fbo;') < bind.index('ctx->draw_fbo = ')
 swap = body(wgl, 'BOOL wrap_wglSwapBuffers(')
 # Before the frame leaves the framebuffer it is drawn in, and the next begins after.
 assert swap.index('shade_last( teb,') < swap.index('resolve_default_fbo( teb, FALSE );') < swap.index('p_wglSwapBuffers( hdc )') \
     < swap.index('gl_scene_frame( &ctx->scene );')
 view = body(wgl, 'void wrap_glViewport(')
 assert view.index('gl_scene_viewport(') < view.index('gl_scene_settle(') < view.index('update_program_rects(')
-assert 'ctx->scene.cleared = 1;' in body(wgl, 'void wrap_glClear(')
+assert 'gl_scene_clear( &ctx->scene, ctx->viewport,' in body(wgl, 'void wrap_glClear(')
 
 nx = read('dlls/win32u/winnx_opengl.c')
 draw = body(nx, 'void wine_nx_gl_ao_draw(')

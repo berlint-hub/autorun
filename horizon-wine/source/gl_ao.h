@@ -301,7 +301,8 @@ struct gl_ao
     int uniforms[GLAO_PASSES][GLAO_UNIFORMS];
     int made;                   /* the mode the programs are for */
     int quick;                  /* and whether for a compatibility context */
-    int width, height;          /* of the picture they are for */
+    int width, height;          /* of the picture they are for, */
+    unsigned int from;          /* and the framebuffer it is in */
     unsigned int depth, near, open, smooth, picture, whole;     /* textures, */
     unsigned int depth_fb, near_fb, open_fb, smooth_fb, picture_fb, whole_fb;
     int samples;                /* of the framebuffer's: only at its own size can it be copied then */
@@ -425,8 +426,20 @@ static void gl_ao_half( const struct gl_postfx_funcs *f, unsigned int framebuffe
 static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, int named, unsigned int framebuffer, int x, int y,
                        int width, int height, char *error, size_t size )
 {
-    const int across = width / 2, down = height / 2, fresh = ao->width != width || ao->height != height;
+    const int across = width / 2, down = height / 2, other = ao->from != framebuffer;
+    const int fresh = other || ao->width != width || ao->height != height;
 
+    if (other)
+    {
+        /* Its depth may be of another format, which is looked for again. */
+        if (ao->depth_fb)
+        {
+            f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, ao->depth_fb );
+            f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, gl_depth_formats[ao->format].attachment, GLPFX_TEXTURE_2D, 0, 0 );
+        }
+        ao->format = ao->found = 0;
+        ao->from = framebuffer;
+    }
     if (fresh)
     {
         gl_ao_target( f, &ao->near, &ao->near_fb, named ? 1 : 0, GLAO_R32F, GLAO_RED, GLDEPTH_FLOAT, GLPFX_COLOR_ATTACHMENT0,

@@ -73,14 +73,14 @@ static image before, after;
 
 /* The frame says what picture, drawn in the bottom left corner, showed at
  * place in the window. */
-static void check( struct gl_depth *d, const struct gl_postfx_picture *shown, int width, int height, int x0, int y0, int w, int h )
+static void check( struct gl_depth *d, const struct gl_postfx_picture *shown, const struct gl_depth_own *own, int width, int height, int x0, int y0, int w, int h )
 {
     double worst = 0.0;
     int blue = 0, inside = 0;
     char error[400];
 
     glReadPixels_( 0, 0, W, H, GLPFX_RGBA, GLPFX_UNSIGNED_BYTE, before );
-    if (!gl_depth_write( &f, d, W, H, shown, error, sizeof(error) ))
+    if (!gl_depth_write( &f, d, W, H, shown, own, error, sizeof(error) ))
     {
         printf( "gl_depth: %s\n", error );
         abort();
@@ -156,7 +156,7 @@ static void run( EGLDisplay display, int depth, int stencil )
     if (!depth)
     {
         /* None: a copy of it does nothing, or fails, which is said once; the program finds no error of ours. */
-        for (i = 0; i < 2; i++) gl_depth_write( &f, &d, W, H, NULL, error, sizeof(error) );
+        for (i = 0; i < 2; i++) gl_depth_write( &f, &d, W, H, NULL, NULL, error, sizeof(error) );
         printf( "gl_depth: no depth buffer\n" );
         assert( !error[0] && !f.GetError() );
     }
@@ -173,7 +173,7 @@ static void run( EGLDisplay display, int depth, int stencil )
         f.LogicOp( 0x1506 /* GL_XOR */ );
         f.ColorMask( 1, 0, 1, 0 );
         f.Viewport( 3, 5, 40, 30 );
-        check( &d, NULL, W, H, 0, 0, W, H );
+        check( &d, NULL, NULL, W, H, 0, 0, W, H );
         assert( f.IsEnabled( GLPFX_BLEND ) && f.IsEnabled( GLPFX_DEPTH_TEST ) && f.IsEnabled( GLPFX_ALPHA_TEST ) &&
                 f.IsEnabled( GLPFX_SCISSOR_TEST ) && f.IsEnabled( GLPFX_FRAMEBUFFER_SRGB ) && f.IsEnabled( GLDEPTH_DITHER ) &&
                 !f.IsEnabled( GLPFX_COLOR_LOGIC_OP ) );
@@ -187,7 +187,7 @@ static void run( EGLDisplay display, int depth, int stencil )
         assert( !value );
         /* An error the program is yet to ask for is still there, once the format is known. */
         f.Enable( 0xffff );
-        gl_depth_write( &f, &d, W, H, NULL, error, sizeof(error) );
+        gl_depth_write( &f, &d, W, H, NULL, NULL, error, sizeof(error) );
         assert( f.GetError() == 0x0500 && !f.GetError() );
         /* A smaller picture that was made larger: its depth is still where it was drawn. */
         f.Disable( GLPFX_SCISSOR_TEST );
@@ -195,11 +195,47 @@ static void run( EGLDisplay display, int depth, int stencil )
         f.Disable( GLPFX_BLEND );
         f.ColorMask( 1, 1, 1, 1 );
         draw( smaller.width, smaller.height );
-        check( &d, &smaller, smaller.width, smaller.height, smaller.x, smaller.y, smaller.place_width, smaller.place_height );
+        check( &d, &smaller, NULL, smaller.width, smaller.height, smaller.x, smaller.y, smaller.place_width, smaller.place_height );
+        /* The world in a framebuffer of the program's own, with depth of
+         * another format, of which the window's knows nothing. */
+        {
+            struct gl_depth_own own = { 0, W, H };
+            unsigned int textures[2];
+
+            f.GenFramebuffers( 1, &own.framebuffer );
+            f.GenTextures( 2, textures );
+            for (i = 0; i < 2; i++)
+            {
+                const int format = i ? 1 : 2;     /* DEPTH_COMPONENT24, 32F */
+
+                f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, own.framebuffer );
+                f.BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, own.framebuffer );
+                f.BindTexture( GLPFX_TEXTURE_2D, textures[0] );
+                gl_postfx_filter( &f, GLPFX_NEAREST );
+                f.TexImage2D( GLPFX_TEXTURE_2D, 0, GLPFX_RGBA8, W, H, 0, GLPFX_RGBA, GLPFX_UNSIGNED_BYTE, NULL );
+                f.FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, GLPFX_COLOR_ATTACHMENT0, GLPFX_TEXTURE_2D, textures[0], 0 );
+                f.BindTexture( GLPFX_TEXTURE_2D, textures[1] );
+                gl_postfx_filter( &f, GLPFX_NEAREST );
+                f.TexImage2D( GLPFX_TEXTURE_2D, 0, gl_depth_formats[format].internal, W, H, 0, gl_depth_formats[format].format,
+                              gl_depth_formats[format].type, NULL );
+                f.FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, gl_depth_formats[format].attachment, GLPFX_TEXTURE_2D, textures[1], 0 );
+                draw( W, H );
+                f.BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
+                f.BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, 0 );
+                glClear_( 0x4100 /* colour and depth */ );
+                check( &d, NULL, &own, W, H, 0, 0, W, H );
+                /* Mesa may keep the other as the window's. */
+                assert( i || d.format == format );
+                /* and in the window again */
+                draw( W, H );
+                check( &d, NULL, NULL, W, H, 0, 0, W, H );
+            }
+            printf( "gl_depth: also out of a framebuffer of the program's own\n" );
+        }
         /* Names the program deleted are made again. */
         f.DeleteTextures( 1, &d.texture );
         draw( W, H );
-        check( &d, NULL, W, H, 0, 0, W, H );
+        check( &d, NULL, NULL, W, H, 0, 0, W, H );
     }
     eglMakeCurrent( display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT );
     eglDestroyContext( display, context );

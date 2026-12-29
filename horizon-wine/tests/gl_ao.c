@@ -271,6 +271,53 @@ static void sequences( void )
     puts( "gl_ao: a world is over when the program's 2D begins, a small view follows, or the frame ends" );
 }
 
+/* Which framebuffer the world is in, by the calls alone. */
+static void framebuffers( void )
+{
+    static const int all[4] = { 0, 0, W, H }, letterbox[4] = { 0, 40, W, H - 80 }, square[4] = { 0, 0, 512, 512 };
+    struct gl_scene s;
+
+    #define PERSPECTIVE( fb, port ) \
+        ( s.target = (fb), gl_scene_viewport( &s, (port)[0], (port)[1], (port)[2], (port)[3] ), \
+          memcpy( s.now, ahead, sizeof(s.now) ), gl_scene_changed( &s ), gl_scene_settle( &s ), gl_scene_clear( &s, (port), W, H ) )
+    /* A shadow's first, then the world, both in the program's own: RealRTCW with r_fbo. */
+    gl_scene_init( &s );
+    PERSPECTIVE( 7, square );
+    assert( s.aside && !s.own && !gl_scene_here( &s, W, H ) && !gl_scene_leaves( &s, W, H ) );
+    PERSPECTIVE( 3, letterbox );
+    assert( s.own == 3 && !s.cleared && gl_scene_here( &s, W, H ) && gl_scene_leaves( &s, W, H ) );
+    /* The window has none of it, nor a framebuffer it is copied into. */
+    s.target = 0;
+    assert( !gl_scene_here( &s, W, H ) );
+    s.target = 4;
+    assert( !gl_scene_here( &s, W, H ) );
+    s.target = 3;
+    memcpy( s.now, flat, sizeof(s.now) );
+    assert( gl_scene_changed( &s ) && gl_scene_here( &s, W, H ) );
+    s.done = 1;
+    s.done_in = 3;
+    assert( !gl_scene_leaves( &s, W, H ) );
+    /* A mirror's was dealt with, and the world follows in the window. */
+    s.target = 0;
+    gl_scene_clear( &s, all, W, H );
+    assert( !s.done && s.cleared );
+    gl_scene_frame( &s );
+    assert( !s.own && !s.aside && !s.cleared );
+    /* A shadow's and then the window, as before: what was cleared last does not matter. */
+    PERSPECTIVE( 7, square );
+    PERSPECTIVE( 0, all );
+    assert( gl_scene_here( &s, W, H ) && !s.in );
+    s.done = 1;
+    s.done_in = 0;
+    s.target = 7;
+    gl_scene_clear( &s, square, W, H );
+    s.target = 0;
+    gl_scene_clear( &s, all, W, H );
+    assert( s.done );
+    #undef PERSPECTIVE
+    puts( "gl_ao: a world in the program's own framebuffer is found, a shadow's or a mirror's is not taken for it" );
+}
+
 /* ------------------------------------------------------------------------- */
 /* What it looks like */
 
@@ -534,7 +581,11 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
         glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, buffers[1] );
         assert( glCheckFramebufferStatus( GL_FRAMEBUFFER ) == GL_FRAMEBUFFER_COMPLETE );
     }
-    if (depth == 24 && !samples) sequences();
+    if (depth == 24 && !samples)
+    {
+        sequences();
+        framebuffers();
+    }
     gl_scene_init( &followed );
 
     for (int part_of = 0; part_of < 2; part_of++)
@@ -607,6 +658,49 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
             if (depth != 16) check_state( 0 );
         }
         shines = 0;
+    }
+    /* A framebuffer of the program's own, with depth of another format, and the window again. */
+    if (!samples)
+    {
+        static const int formats[] = { GL_DEPTH_COMPONENT32F, GL_DEPTH24_STENCIL8, GL_DEPTH_COMPONENT16 };
+        static image window;
+        unsigned int buffers[2];
+
+        mode = GL_AO_MEDIUM;
+        draw_world( 0, 0, W, H );
+        shade( 1 );
+        read_back( window );
+        glGenFramebuffers( 1, &many );
+        glGenRenderbuffers( 2, buffers );
+        for (i = 0; i < 3; i++)
+        {
+            const unsigned int own = many;
+
+            glBindFramebuffer( GL_FRAMEBUFFER, own );
+            glBindRenderbuffer( GL_RENDERBUFFER, buffers[0] );
+            glRenderbufferStorage( GL_RENDERBUFFER, GL_RGBA8, W, H );
+            glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, buffers[0] );
+            glBindRenderbuffer( GL_RENDERBUFFER, buffers[1] );
+            glRenderbufferStorage( GL_RENDERBUFFER, formats[i], W, H );
+            glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0 );
+            glFramebufferRenderbuffer( GL_FRAMEBUFFER, i == 1 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, buffers[1] );
+            assert( glCheckFramebufferStatus( GL_FRAMEBUFFER ) == GL_FRAMEBUFFER_COMPLETE );
+            draw_world( 0, 0, W, H );
+            shade( 1 );
+            read_back( shaded );
+            snprintf( what, sizeof(what), "in a framebuffer of its own, depth format %x", formats[i] );
+            check_room( what, whole, i == 2 );
+            assert( gl_depth_formats[ao.format].internal == formats[i] );
+            many = 0;
+            glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+            draw_world( 0, 0, W, H );
+            shade( 1 );
+            read_back( shaded );
+            assert( !memcmp( window, shaded, sizeof(window) ) );
+            many = own;
+        }
+        many = 0;
+        frame();
     }
     assert( !glGetError() );
     frame();

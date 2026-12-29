@@ -209,6 +209,10 @@ assert device.index('wine_nx_lsfg_device_features(') < device.index('nx_framegen
 near = body(winnx, 'static void nx_depth_draw( struct nx_osk_gl *osk, const struct nx_osk_target *target )')
 assert near.index('gl_depth_write(') < near.index('wine_nx_framegen_depth_written();')
 assert 'BOOL depth_on = paced && nx_depth_wanted() && nx_swap_interval_kept();' in draw
+# A world in a framebuffer of the program's own has its depth there, not in the window.
+assert setup.index('if (context && !context->scene.cleared && context->scene.aside)') < setup.index('target.own.framebuffer = context->scene.own;') \
+    < setup.index('horizon_egl_next_swap_hook( nx_osk_draw_hook, slot );')
+assert '&target->own, error' in near and near.index('if (target->no_depth) return;') < near.index('gl_depth_write(')
 assert setup.count('nx_depth_part( &target );') == 2 and 'if (depth_on && zink) nx_depth_part( &target );' in setup
 assert draw.index('if (target->gamma) nx_gamma_draw( osk, target );') < draw.index('if (depth_on) nx_depth_draw( osk, target );') < at
 assert 'wine_nx_framegen_depth_proc( device, wine_nx_vkGetDeviceProcAddr, name, func, TRUE )' in present

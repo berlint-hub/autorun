@@ -50,7 +50,11 @@ struct gl_depth
     int width, height, format;
     int found;          /* format is the one */
     int failed;         /* for good, in this context */
+    unsigned int own;   /* the program's framebuffer it was copied from last, 0 for the window */
 };
+
+/* A framebuffer of the program's own its world is in, not the window's. */
+struct gl_depth_own { unsigned int framebuffer; int width, height; };
 
 static const char gl_depth_fragment[] =
     "#version 130\n"
@@ -109,15 +113,18 @@ static int gl_depth_prepare( const struct gl_postfx_funcs *f, struct gl_depth *d
 
 /* Into the finished frame of width x height in the back buffer, the program's
  * context current. shown is the picture in it where that was made larger from
- * another place (gl_postfx_picture), NULL or empty for all of the frame. 1
+ * another place (gl_postfx_picture), NULL or empty for all of the frame; own
+ * is where that picture's depth is instead, NULL or 0 for where it is itself. 1
  * when it is there; 0 when it cannot be had, which error says the first time. */
 static int gl_depth_write( const struct gl_postfx_funcs *f, struct gl_depth *d, int width, int height,
-                           const struct gl_postfx_picture *shown, char *error, size_t error_size )
+                           const struct gl_postfx_picture *shown, const struct gl_depth_own *own, char *error, size_t error_size )
 {
+    const int aside = own && own->framebuffer;
     const int other = shown && shown->width > 0 && shown->height > 0;
-    const int from_width = other ? shown->width : width, from_height = other ? shown->height : height;
+    const int from_width = aside ? own->width : other ? shown->width : width;
+    const int from_height = aside ? own->height : other ? shown->height : height;
     const int placed = other && shown->place_width > 0 && shown->place_height > 0;
-    const unsigned int from = other ? shown->framebuffer : 0;
+    const unsigned int from = aside ? own->framebuffer : other ? shown->framebuffer : 0;
     const float sizes[4] = { (float)width, (float)height, (float)(placed ? shown->place_width : width),
                              (float)(placed ? shown->place_height : height) };
     struct gl_postfx_saved saved;
@@ -133,6 +140,17 @@ static int gl_depth_write( const struct gl_postfx_funcs *f, struct gl_depth *d, 
     if (f->BindSampler) f->BindSampler( 0, 0 );
     f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
     f->Disable( GLPFX_SCISSOR_TEST );
+    if (d->own != (aside ? own->framebuffer : 0))
+    {
+        /* Its depth may be of another format, which is looked for again. */
+        if (d->framebuffer && f->IsFramebuffer( d->framebuffer ))
+        {
+            f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, d->framebuffer );
+            f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, gl_depth_formats[d->format].attachment, GLPFX_TEXTURE_2D, 0, 0 );
+        }
+        d->own = aside ? own->framebuffer : 0;
+        d->format = d->found = d->width = 0;
+    }
     f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, from );
     while (!done && !d->failed)
     {
