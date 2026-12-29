@@ -265,11 +265,31 @@ static double queued_until( VkFence fence )
     return until;
 }
 
+/* What is for a queue of frame generation's own is marked as that, for the GPU
+ * to take it first (gpu_priority.c): a picture, and with pictures from outside
+ * a frame's work; not that work on the program's queue. */
+static unsigned int marks_wrong, marks_right[2];
+
+static void look_at_mark( VkFence fence )
+{
+    const int own = wine_nx_framegen_own_work();
+    int wanted = -1;
+    unsigned int i;
+
+    if (!live || !fence) return;
+    for (i = 0; i < FG_JOBS; i++) if (fence == live->jobs[i].fence || fence == live->jobs[i].drawn) wanted = 1;
+    if (slot_of( fence ) < FG_IMAGES) wanted = live->from_outside;
+    if (wanted < 0) return;
+    if (own == wanted) marks_right[wanted]++;
+    else marks_wrong++;
+}
+
 static VkResult VKAPI_CALL hook_QueueSubmit( VkQueue to, uint32_t count, const VkSubmitInfo *infos, VkFence fence )
 {
     VkResult res;
 
     pthread_mutex_lock( &queue_lock );
+    look_at_mark( fence );
     if (gpu.takes > 0.0 && fence)
     {
         gpu.handed[gpu.count % 64].fence = fence;
@@ -2866,6 +2886,10 @@ int main( int argc, char **argv )
         testing = tests[i].name;
         if (verbose) printf( "%s\n", testing );
         tests[i].test();
+        expect( !marks_wrong && !wine_nx_framegen_own_work(), "of what the GPU was handed %u are marked as the other's work",
+                marks_wrong );
+        if (verbose) printf( "    %u of frame generation's own, %u on the program's queue\n", marks_right[1], marks_right[0] );
+        marks_wrong = marks_right[0] = marks_right[1] = 0;
         printf( "%-10s %s\n", testing, failures + complaints == had ? "ok" : "FAILED" );
     }
     test.DestroyDevice( device, NULL );

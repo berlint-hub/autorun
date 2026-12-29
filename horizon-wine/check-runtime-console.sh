@@ -54,6 +54,7 @@ for name in sd_read_ahead sd_names; do
 done
 python3 "$root/horizon-wine/tests/check_find_file_in_dir.py"
 python3 "$root/horizon-wine/tests/check_gpu_cache.py"
+python3 "$root/horizon-wine/tests/check_gpu_priority.py"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/box64_code_arena.c" -o "$build/box64_code_arena"
 "$build/box64_code_arena"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_registry.c" -o "$build/registry"

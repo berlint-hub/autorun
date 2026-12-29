@@ -445,6 +445,15 @@ static int active;              /* those of them that have the screen; atomic, a
 static unsigned int shown_rate;
 static int stopped;             /* wine_nx_framegen_stop */
 
+/* What the thread hands to the GPU now is frame generation's, for a queue of
+ * its own: the GPU takes that before the program's (gpu_priority.c). */
+static __thread int own_work;
+
+int wine_nx_framegen_own_work( void )
+{
+    return own_work > 0;
+}
+
 extern void wine_nx_runtime_trace( const char *line ) __attribute__((weak));
 #ifdef __SWITCH__
 /* carafe_diag.c: what the thread made next is called in the [NATIVE-CPU] line. */
@@ -1092,6 +1101,7 @@ static VkResult submit( struct wine_nx_framegen *fg, VkCommandBuffer cmd, VkSema
 {
     VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkResult res;
 
     info.waitSemaphoreCount = wait != VK_NULL_HANDLE;
     info.pWaitSemaphores = &wait;
@@ -1100,7 +1110,10 @@ static VkResult submit( struct wine_nx_framegen *fg, VkCommandBuffer cmd, VkSema
     info.pCommandBuffers = &cmd;
     info.signalSemaphoreCount = signal != VK_NULL_HANDLE;
     info.pSignalSemaphores = &signal;
-    return fg->device->vk.QueueSubmit( fg->device->info.queue, 1, &info, fence );
+    own_work++;
+    res = fg->device->vk.QueueSubmit( fg->device->info.queue, 1, &info, fence );
+    own_work--;
+    return res;
 }
 
 /* The command buffers, fences and semaphores; frame generation's own pictures
@@ -1927,7 +1940,10 @@ static VkResult submit_waiting( struct wine_nx_framegen *fg, VkQueue queue, uint
     info.pWaitDstStageMask = stages;
     info.commandBufferCount = cmd != NULL;
     info.pCommandBuffers = &cmd;
+    /* For pictures from outside queue is not the program's either. */
+    own_work += fg->from_outside;
     res = fg->device->vk.QueueSubmit( queue, 1, &info, fence );
+    own_work -= fg->from_outside;
     if (stages != few) free( stages );
     return res;
 }
@@ -2774,6 +2790,7 @@ static void *pacing_thread( void *arg )
     svcSetThreadPriority( CUR_THREAD_HANDLE, 0x24 );
     svcSetThreadCoreMask( CUR_THREAD_HANDLE, 2, 7 );
 #endif
+    own_work = 1;               /* all it does is */
     while (!__atomic_load_n( &fg->stop, __ATOMIC_ACQUIRE ))
     {
         now = wine_nx_framegen_now();

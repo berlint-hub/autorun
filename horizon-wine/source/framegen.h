@@ -135,6 +135,9 @@ void wine_nx_framegen_set_vsync( struct wine_nx_framegen *fg, int vsync );
 int wine_nx_framegen_turn( int direct3d );
 /* Whether a swapchain goes through here now. */
 int wine_nx_framegen_active( void );
+/* Whether what the calling thread hands to the GPU is frame generation's own
+ * work, for a queue the program does not use (gpu_priority.c). */
+int wine_nx_framegen_own_work( void );
 /* The frames shown in the last second, made ones among them; 0 without. */
 unsigned int wine_nx_framegen_shown( void );
 /* The [FRAMEGEN] lines since the last, into line, apart by \n; 0 without

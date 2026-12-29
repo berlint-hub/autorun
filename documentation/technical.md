@@ -348,6 +348,7 @@ the first time a newer build starts.
 | `vulkan-probe` | false | Vulkan self-test at startup (`vulkan-probe.txt`) |
 | `sd-readahead` | true | Files on the card are read ahead of the program, folders it asks for missing files in are listed once, and a file is opened once to answer a question about it. `false` asks the card as the program asks |
 | `gpu-cache-el0` | true | The CPU's cached copy of what the GPU wrote is dropped by the process itself (`source/gpu_cache.c`). `false` leaves that to the kernel, as Mesa has it |
+| `framegen-gpu-priority` | true | The GPU takes frame generation's pictures before the program's next frame (`source/gpu_priority.c`). `false` has both take turns, as Mesa does |
 
 The controls every program uses are in `config/keys.txt`. A program's own
 files sit next to its executable, named after it:
@@ -610,8 +611,14 @@ DXVK and VKD3D-Proton, and for OpenGL; only where win32u takes the game's frames
 differs, below.
 
 The device gets one queue more than was asked for, which NVK makes a second
-channel of the GPU's: work on it does not wait behind the game's next frame. The
-game's swapchain has images of frame generation's instead of the screen's, seven
+channel of the GPU's: work on it does not wait behind the game's next frame. That
+channel has the high priority (`horizon-wine/source/gpu_priority.c`). The GPU
+gives its channels their turns, and with the same priority for both, as Mesa asks
+for, a picture of 1 to 2.6 ms of work was done after 2.5 to 7 in the middle and 7 to
+13 at worst, by the logs, with the game's next frame between its parts; and a
+picture has to be begun as long before its refresh as the slowest takes. Which of
+the channels is whose is told by the threads that hand work over to them.
+`framegen-gpu-priority=false` leaves them all alike. The game's swapchain has images of frame generation's instead of the screen's, seven
 where the game asks for three. What it presents is worked on by its own queue:
 the marks of what keeps its place on the screen (a speedometer, a map), and on
 five levels of its brightness, coarse to fine, the motion of patches of eight
@@ -685,7 +692,14 @@ sky and all that is far away do so in every race, and would have the camera stan
 still. Each round only corrects the numbers it has (Gauss-Newton's method), which
 single precision can do where all of a picture is as near, as before a wall, and
 what that leaves open goes to a camera that neither turns nor goes ahead. The motion
-is taken when half of what was looked at goes that way. `dense.comp` then has it for
+is taken when half of what was looked at goes that way. All of it is one group of
+128 threads: each reads eight patches, once, keeps them in registers and adds up what
+they say in each round, and the first of them solves for the numbers. Of every other
+row of patches, that takes as many as there is room for, 900 of a picture of 1280x720,
+which finds the camera as often and as well as 1800 did; read from the textures again
+in each round, by a group that had the GPU to itself and next to nothing for it to do,
+they took half a millisecond by the sum below and more by the logs, and this takes a
+twentieth of it. `dense.comp` then has it for
 each place where it fits the two frames as well as the motion the search found, or
 nearly so where the two say much the same, but not for what is very near, the
 player's hands, and not for the overlay. On frames recorded with their depth the made
@@ -736,10 +750,17 @@ where it may go over to another channel's work. No pass is longer than a small
 part of a millisecond, since the GPU goes over to a picture that is due only
 between two of them.
 
+A pass that needs what the one before it wrote waits until the GPU is done with
+that, and has its caches emptied: 9 to 15 microseconds each time, whatever it does. So
+what does not need the other's runs at once: how near things are and the marks, the
+judge and the camera. And a sum over the whole picture is made by each group for
+itself first, as the GPU adds to one place about once a clock (`judge.comp`).
+
 On the console the first version took 13 to 18 ms for a frame of 1280x720, that
 of build 512 3.9 and that of build 515 4.4, or 2.3 and 2.6 at 960x540, and a
 picture takes 0.7 before it is scaled. By the sum above a frame takes about 2.6
-now; the log says what each part really takes, and how many of the patches were
+now; the log says what each part really takes, down to the passes ("its parts in
+microseconds"), and how many of the patches were
 done again. (Logs of builds up to 515 have 1.63 times less: the GPU's clock ticks
 614.4 million times a second, and Mesa took it for one of a thousand million.)
 
@@ -800,6 +821,26 @@ time, down to twice a minute. How early a picture
 is begun is from how long the ones before took, with all that goes over them,
 as scanlines, the menu and the keyboard: the screen waits for those too.
 
+The other half of the delay is when the game begins its frames, which with the Low
+latency setting is as late as they are still in time
+(`horizon-wine/source/framegen_turn.h`, asked at DXVK's present and OpenGL's swap,
+`wine_nx_framegen_turn`). A game that is let go on as soon as it has handed a frame
+over is ahead of the GPU by as many frames as it has images for: Prey at the GPU's
+limit had five of them wait for it, for as long as a scene lasted, and was shown 90 to
+110 ms behind. So the next frame begins when the GPU will be out of work once the game
+has drawn it, by the times the last ones took, but for the slowest twentieth and 2 ms;
+where the GPU did run dry for it, the next ones begin that much earlier, which goes
+again little by little. Not for Direct3D, whose DXVK holds its frames itself. Where frames
+are made between the game's own, which come at refreshes then, its turns move by up to a
+millisecond a frame to where all but the slowest are ready a millisecond before the
+pictures' thread looks for them, and do not wait for the next refresh there. And where
+every frame is shown as it comes, one that was late has those after it wait one
+refresh more; the turns move on by what even the one that waited least in the last
+eight seconds did wait. A game that has no time to spare keeps its turns. In a
+simulation of what the logs have, Prey at the GPU's limit goes from 95 to 127 ms to 53
+to 75 at the same rate, and a game held to 30 from 78 to 84 ms to 72 to 79. The log
+says it in "[FRAMEGEN] turns".
+
 - **Vulkan and Direct3D** (`dlls/win32u/vulkan.c`): win32u's own swapchains and
   devices. The queue is only there when the setting was on as the device was
   made, so a game that started with it off has it from its next start.
@@ -845,7 +886,9 @@ beginning of the next, `b` its own, `p` and `q` those before it, `l` a limit of 
 a second the game has itself, `t` tics) and how many times as far things went, as
 log2.
 `tests/framegen_pace.c` holds the pacing and the frames' moments, the latter for
-games that keep their time in sixteen ways, `tests/framegen.c` the module over
+games that keep their time in sixteen ways, `tests/framegen_turn.c` the turns, with a
+game, a GPU and a screen that take their time, `tests/check_gpu_priority.py` which
+channel gets the priority, `tests/framegen.c` the module over
 Mesa's lavapipe with the depth buffers, `tests/gl_depth.c` what a frame of nvc0's
 says of its own, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
