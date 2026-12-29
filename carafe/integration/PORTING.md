@@ -947,6 +947,20 @@ Checks: `check-fex-core.sh` (the lookup caches, code buffers, self-modifying cod
 |---|---|---|
 | FEX `0031`: the L2 lookup cache for the Switch's shared memory. An entry for each four bytes of a guest page instead of each byte: 16 KB a page instead of 64 KB, four times the pages in the same backing (2048 for a 39-bit process's 32 MB) and four times closer together, so that a lookup touches fewer cache lines; a block that shares an entry with another is checked by its guest address, as an alias always was. Each page of backing is committed in one call instead of faulting (some 40 us each through the exception dispatch); a full L2 is emptied in place, the page pointers that were set zeroed and the backing cleared page by page as it is handed out again, instead of decommitted and faulted in again; the dynamic L1 grows with its entries moved to their new slots, under the write lock, instead of dropped. CoDSP's log on `2611-7` with the L2 on had bursts of 512 such faults, the L2 refilling after each clear | `carafe/dlls/fex/0031-*.patch`, `horizon-wine/tests/fex_lookup_cache.cpp` (two blocks in one entry, more pages than the backing holds) | FEX builds `2611-8` (Carafe and experimental). Built on a computer; the lookup test runs on an AArch64 host (`check-fex-core.sh`) and was not run here. Not run on a console |
 
+### From carafe-runtime after `7f7396e`
+
+Read up to `ae0759a` (2026-12-27); `carafe-nx/carafe` itself has no change under
+`runtime/` between `7678805` and `8fe390a`.
+
+| Carafe's change | Where here | State |
+|---|---|---|
+| FEX `0033` (`8f410da`): code behind a section's `VirtualSize`, in its last page (Max Payne's patched `e2mfc.dll`) | FEX `0032`, `fex=2612-2`, `fex-experimental=2612-7` | done, with the size the loader maps; Carafe also takes `SizeOfRawData` where it is the larger, which can mark the data behind as code |
+| wine-unix `0085` (`82a6f39`): a commit without memory is `STATUS_NO_MEMORY` and its pages stay uncommitted | `virtual.c` `set_protection`, `tests/check_commit_failure.py` | done in another form: ranges that are alike, nearly all of them, need no copy, and what the failed call changed is protected again as it was |
+| wine-pe `0012` (`82a6f39`): no winedbg after a crash | `runtime.c` `runtime_no_crash_debugger` | done through the registry (`AeDebug`), so no Windows DLL changes; a debugger somebody set stays |
+| `8ccaa4f`: two DXVK compiler threads by default | `dxvk.numCompilerThreads` in the DXVK options | not taken: it can be set for each game |
+| Synthetic loopback interface, token groups, DirectShow filter registration, DDrawCompat hooks in dxwrapper, no trace of `NtQueryPerformanceCounter` | - | not taken: parts of Carafe's own server and packages, or nothing a game here was seen to need |
+| Refactoring of its modules, save commits, build cache, governance checks | - | no counterpart here |
+
 ## Left out, and why
 
 | Carafe part | Why it stays out |

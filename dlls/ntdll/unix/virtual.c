@@ -2619,8 +2619,12 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
  */
 static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size, ULONG protect )
 {
+    char *first = ROUND_ADDR( base, page_mask );
+    SIZE_T i, range = ROUND_SIZE( base, size, page_mask );
+    BYTE old_vprot, *saved = NULL;
     unsigned int vprot;
     NTSTATUS status;
+    BOOL uniform;
 
     if ((status = get_vprot_flags( protect, &vprot, view->protect & SEC_IMAGE ))) return status;
     if (is_view_valloc( view ))
@@ -2633,8 +2637,24 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
     }
 
-    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
-    return STATUS_SUCCESS;
+    /* Pages that could not be committed must not stay marked as committed. A
+     * range is nearly always all alike before the call, so one byte is enough
+     * to put it back; only a mixed one needs a copy. */
+    uniform = get_vprot_range_size( first, range, 0xff, &old_vprot ) == range;
+    if (!uniform && (saved = malloc( range >> page_shift )))
+        for (i = 0; i < range >> page_shift; i++) saved[i] = get_page_vprot( first + (i << page_shift) );
+
+    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
+    {
+        status = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
+        if (uniform) set_page_vprot( first, range, old_vprot );
+        else if (saved)
+            for (i = 0; i < range >> page_shift; i++) set_page_vprot( first + (i << page_shift), page_size, saved[i] );
+        /* what was changed before the failure goes back too */
+        if (uniform || saved) mprotect_range( first, range, 0, 0 );
+    }
+    free( saved );
+    return status;
 }
 
 
