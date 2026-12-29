@@ -184,8 +184,314 @@ static void test_missing_parent(void)
     sd_stat_forget_all( &cache );
 }
 
+/***********************************************************************
+ * Directories listed for the names in them that are not there
+ */
+
+static int asks_card( struct sd_stat_cache *cache, const char *path )
+{
+    struct stat got;
+    int error = 0;
+
+    if (!sd_stat_lookup( cache, path, &got, &error )) return 1;
+    assert( error == ENOENT );
+    return 0;
+}
+
+/* What sd_cache.c does when the card says path is not there. Returns how many
+ * names a listing may read, 0 for none, with its number in *listing. */
+static unsigned int missed( struct sd_stat_cache *cache, const char *path, char *parent, unsigned int *listing )
+{
+    unsigned int most = 0;
+
+    assert( asks_card( cache, path ) );
+    sd_stat_store( cache, path, NULL, ENOENT );
+    *listing = sd_dir_missed( cache, path, parent, &most );
+    assert( !*listing == !most );
+    return most;
+}
+
+static unsigned int *hashes( const char *const *names, unsigned int count )
+{
+    unsigned int *ret = malloc( (count + 1) * sizeof(*ret) ), i;
+
+    for (i = 0; i < count; i++) assert( (ret[i] = sd_dir_name_hash( names[i] )) );
+    return ret;
+}
+
+static const char *const mod_files[] = { "abilities.gon", "Items.gon", "cat.png", "readme", "data" };
+
+/* Has the names above listed in dir. */
+static void list( struct sd_stat_cache *cache, const char *dir )
+{
+    static unsigned int name;  /* one that was not asked for before */
+    char path[128], parent[SD_DIR_PATH_MAX];
+    unsigned int i, listing = 0, most = 0;
+
+    for (i = 0; i < SD_DIR_AFTER; i++)
+    {
+        assert( !listing );
+        snprintf( path, sizeof(path), "%s/first%u.x", dir, name++ );
+        most = missed( cache, path, parent, &listing );
+    }
+    assert( listing && most == SD_DIR_AFTER * SD_DIR_BATCH && sd_cache_same_path( parent, dir ) );
+    sd_dir_listed( cache, parent, listing, hashes( mod_files, 5 ), 5 );
+}
+
+/* Mewgenics: a name that is not in the listing is not asked for, one that is
+ * there is, and so is one the card may find by a rule of its own. */
+static void test_listing(void)
+{
+    static struct sd_stat_cache cache;
+    static const char *const not_there[] =
+    {
+        "/Mew/abilities.gon.patch", "sdmc:/mew/items", "/mew//items.gon2", "/mew/ready", "/MEW/data2/x.gon", "/mew/.gon",
+        "/mew/cat.pngs/", "/mew/readme.txt",
+    };
+    static const char *const asked[] =
+    {
+        "/mew/abilities.gon", "/mew/ITEMS.GON", "sdmc:/mew/readme", "/mew/data", "/mew/data/x.gon", "/mew/data/", "/mew",
+        "/mewx/items", "/mew/items.", "/mew/items ", "/mew/ITEMS~1.GON", "/mew/\xc3\xa9.gon", "/mew/a./b", "/other/items.gon.patch",
+        "mew/abilities.gon.patch", "/mew/../mew/items.gon", "/mew/..",
+    };
+    unsigned int i, before;
+
+    list( &cache, "/mew" );
+    for (i = 0; i < sizeof(not_there) / sizeof(not_there[0]); i++)
+    {
+        before = cache.dir_hits;
+        assert( !asks_card( &cache, not_there[i] ) && cache.dir_hits == before + 1 );
+    }
+    before = cache.dir_hits;
+    for (i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) assert( asks_card( &cache, asked[i] ) );
+    assert( cache.dir_hits == before );
+    /* What stat said of a path itself goes before it. */
+    {
+        struct stat st = file_of_size( 7 ), got;
+        int error;
+
+        sd_stat_store( &cache, "/mew/odd.gon", &st, 0 );
+        assert( sd_stat_lookup( &cache, "/mew/odd.gon", &got, &error ) && !error && got.st_size == 7 );
+    }
+    sd_stat_forget_all( &cache );
+    assert( asks_card( &cache, "/Mew/abilities.gon.patch" ) );
+    sd_stat_forget_all( &cache );
+}
+
+/* What is made is there from then on, and what is deleted is asked for. */
+static void test_made(void)
+{
+    static struct sd_stat_cache cache;
+    char parent[SD_DIR_PATH_MAX], path[64];
+    unsigned int i, listing;
+
+    list( &cache, "/mew" );
+    assert( !asks_card( &cache, "/mew/new.gon" ) && !asks_card( &cache, "/mew/other.gon" ) );
+    sd_dir_made( &cache, "sdmc:/Mew//New.gon" );
+    assert( asks_card( &cache, "/mew/new.gon" ) && !asks_card( &cache, "/mew/other.gon" ) );
+    sd_dir_made( &cache, "/mew/new.gon" );  /* again */
+    assert( cache.dirs[0].count == 6 );
+    sd_dir_made( &cache, "/mew/folder/" );
+    assert( asks_card( &cache, "/mew/folder" ) && asks_card( &cache, "/mew/folder/x" ) && cache.dirs[0].count == 7 );
+    /* One the listing does not say anything about, in a folder that is not
+     * listed, or at the root. */
+    sd_dir_made( &cache, "/mew/tail." );
+    sd_dir_made( &cache, "/elsewhere/new.gon" );
+    sd_dir_made( &cache, "/new.gon" );
+    sd_dir_made( &cache, "/" );
+    sd_dir_made( &cache, "new.gon" );
+    assert( cache.dirs[0].count == 7 && !cache.dirs[1].path );
+    for (i = 0; i < 500; i++)
+    {
+        snprintf( path, sizeof(path), "/mew/save%u.sav", i * 7919 % 500 );
+        assert( !asks_card( &cache, path ) );
+        sd_dir_made( &cache, path );
+        assert( asks_card( &cache, path ) );
+    }
+    for (i = 1; i < cache.dirs[0].count; i++) assert( cache.dirs[0].names[i - 1] < cache.dirs[0].names[i] );
+    assert( cache.dirs[0].count == 507 && asks_card( &cache, "/mew/ITEMS.gon" ) && !asks_card( &cache, "/mew/items2.gon" ) );
+
+    /* The folder itself is made again, or listed by the program. */
+    sd_dir_made( &cache, "/mew/" );
+    assert( asks_card( &cache, "/mew/other.gon" ) && !cache.dirs[0].path );
+    list( &cache, "/mew" );
+    sd_dir_forget( &cache, "sdmc:/MEW/" );
+    assert( asks_card( &cache, "/mew/other.gon" ) );
+
+    /* Something is made while the card lists the folder: that listing is not
+     * kept, the next one is. */
+    for (i = 0; i < SD_DIR_AFTER; i++)
+    {
+        snprintf( path, sizeof(path), "/two/a%u", i );
+        missed( &cache, path, parent, &listing );
+    }
+    assert( listing );
+    sd_dir_made( &cache, "/two/made" );
+    sd_dir_listed( &cache, "/two", listing, hashes( mod_files, 5 ), 5 );
+    assert( asks_card( &cache, "/two/made" ) && asks_card( &cache, "/two/x" ) );
+    i = listing;
+    assert( missed( &cache, "/two/b", parent, &listing ) == (SD_DIR_AFTER + 1) * SD_DIR_BATCH && listing != i );
+    /* An old one that ends late says nothing. */
+    sd_dir_listed( &cache, "/two", i, hashes( mod_files, 5 ), 5 );
+    assert( asks_card( &cache, "/two/x" ) );
+    /* It was not all of them: after twice as many. */
+    sd_dir_listed( &cache, "/two", listing, NULL, 0 );
+    for (i = 0; i < SD_DIR_AFTER; i++)
+    {
+        snprintf( path, sizeof(path), "/two/c%u", i );
+        assert( !missed( &cache, path, parent, &listing ) );
+    }
+    assert( missed( &cache, "/two/d", parent, &listing ) == (SD_DIR_AFTER + 1) * 2 * SD_DIR_BATCH );
+    sd_dir_listed( &cache, "/two", listing, hashes( mod_files, 5 ), 5 );
+    assert( !asks_card( &cache, "/two/x" ) );
+    sd_stat_forget_all( &cache );
+
+    /* Everything is forgotten meanwhile, for a rename. */
+    for (i = 0; i < SD_DIR_AFTER; i++)
+    {
+        snprintf( path, sizeof(path), "/two/a%u", i );
+        missed( &cache, path, parent, &listing );
+    }
+    sd_stat_forget_all( &cache );
+    sd_dir_listed( &cache, "/two", listing, hashes( mod_files, 5 ), 5 );
+    assert( asks_card( &cache, "/two/x" ) && !cache.dirs[0].path );
+    sd_stat_forget_all( &cache );
+}
+
+/* How often and how far a folder is listed: never for more names than the
+ * questions about it cost, and no more once it has more than are kept. */
+static void test_large(void)
+{
+    static struct sd_stat_cache cache;
+    unsigned int i, listing, most, read = 0, times = 0, last = 0;
+    char parent[SD_DIR_PATH_MAX], path[64];
+
+    for (i = 1; i <= 5000; i++)
+    {
+        snprintf( path, sizeof(path), "/huge/name%u", i );
+        if (!(most = missed( &cache, path, parent, &listing ))) continue;
+        assert( most <= i * SD_DIR_BATCH && most <= SD_DIR_NAMES_MAX && most > last );
+        /* Questions other threads ask while it is listed start no other, and
+         * do not count as if they had been worth it. */
+        if (times == 1)
+        {
+            unsigned int other, j;
+
+            for (j = 0; j < 300; j++)
+            {
+                snprintf( path, sizeof(path), "/huge/other%u", j );
+                assert( !missed( &cache, path, parent, &other ) );
+            }
+            most += 300 * SD_DIR_BATCH;
+        }
+        read += most;
+        last = most;
+        times++;
+        sd_dir_listed( &cache, "/huge", listing, NULL, 0 );
+        if (times == 2) break;
+    }
+    assert( i == SD_DIR_AFTER * 2 && cache.dirs[0].list_at == SD_DIR_AFTER * 4 );
+    sd_stat_forget_all( &cache );
+
+    for (last = read = times = 0, i = 1; i <= 5000; i++)
+    {
+        snprintf( path, sizeof(path), "/huge/name%u", i );
+        if (!(most = missed( &cache, path, parent, &listing ))) continue;
+        assert( most <= i * SD_DIR_BATCH && most <= SD_DIR_NAMES_MAX && most > last );
+        read += most;
+        last = most;
+        times++;
+        sd_dir_listed( &cache, "/huge", listing, NULL, 0 );
+        assert( read <= i * 2 * SD_DIR_BATCH );
+    }
+    assert( last == SD_DIR_NAMES_MAX && times == 7 );
+    /* One that keeps growing is let go of. */
+    sd_stat_forget_all( &cache );
+    list( &cache, "/grows" );
+    for (i = 0; i < SD_DIR_NAMES_MAX; i++)
+    {
+        snprintf( path, sizeof(path), "/grows/name%u", i );
+        sd_dir_made( &cache, path );
+        assert( asks_card( &cache, path ) );
+    }
+    assert( !cache.dirs[0].names && asks_card( &cache, "/grows/none" ) );
+    sd_stat_forget_all( &cache );
+}
+
+/* A folder that is not there, or a path in a file: nothing is in it, and that
+ * says nothing of the path itself. */
+static void test_nothing_in_it(void)
+{
+    static struct sd_stat_cache cache;
+    char parent[SD_DIR_PATH_MAX];
+    unsigned int listing;
+
+    missed( &cache, "/a/config.txt/x", parent, &listing );
+    missed( &cache, "/a/config.txt/y", parent, &listing );
+    assert( missed( &cache, "/a/config.txt/z", parent, &listing ) );
+    sd_dir_listed( &cache, parent, listing, malloc( 4 ), 0 );
+    assert( !asks_card( &cache, "/a/config.txt/w" ) && !asks_card( &cache, "/a/config.txt/w/v" ) );
+    assert( asks_card( &cache, "/a/config.txt" ) && asks_card( &cache, "/a/config.txt/" ) );
+    sd_dir_made( &cache, "/a/config.txt" );
+    assert( asks_card( &cache, "/a/config.txt/w" ) );
+    sd_stat_forget_all( &cache );
+}
+
+/* More folders than there is room for: the ones of use least recently go. */
+static void test_many_folders(void)
+{
+    static struct sd_stat_cache cache;
+    unsigned int i;
+    char dir[64];
+
+    list( &cache, "/often" );
+    for (i = 0; i < 100; i++)
+    {
+        snprintf( dir, sizeof(dir), "/folder%u", i );
+        list( &cache, dir );
+        assert( !asks_card( &cache, "/often/none" ) );
+    }
+    assert( asks_card( &cache, "/folder0/none" ) && !asks_card( &cache, "/folder99/none" ) );
+    assert( !asks_card( &cache, "/folder85/none" ) && asks_card( &cache, "/folder84/none" ) );
+    sd_stat_forget_all( &cache );
+}
+
+/* Which directory a path is in. */
+static void test_directory_of(void)
+{
+    static const struct { const char *path, *dir; } paths[] =
+    {
+        { "/a/b/c.txt", "/a/b" }, { "sdmc:/a//b//c.txt//", "sdmc:/a//b" }, { "/a/b/", "/a" }, { "/a", NULL }, { "/", NULL },
+        { "sdmc:/a", NULL }, { "a/b/c", NULL }, { "/a/./b", NULL }, { "/a/../b/c", NULL }, { "/a/b./c", "/a/b." },
+    };
+    char dir[SD_DIR_PATH_MAX], *deep;
+    unsigned int i;
+
+    for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+    {
+        assert( sd_dir_of( paths[i].path, dir ) == !!paths[i].dir );
+        assert( !paths[i].dir || !strcmp( dir, paths[i].dir ) );
+    }
+    deep = malloc( 2000 );
+    memset( deep, 'a', 1999 );
+    deep[0] = '/';
+    deep[1999] = 0;
+    deep[SD_DIR_PATH_MAX - 1] = '/';
+    assert( sd_dir_of( deep, dir ) && strlen( dir ) == SD_DIR_PATH_MAX - 1 );
+    deep[SD_DIR_PATH_MAX - 1] = 'a';
+    deep[SD_DIR_PATH_MAX] = '/';
+    assert( !sd_dir_of( deep, dir ) );
+    free( deep );
+}
+
 int main(void)
 {
+    test_directory_of();
+    test_listing();
+    test_made();
+    test_large();
+    test_nothing_in_it();
+    test_many_folders();
     test_impossible_names();
     test_missing_parent();
     test_missing_files_asked_again();

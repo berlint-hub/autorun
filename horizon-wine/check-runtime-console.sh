@@ -45,6 +45,15 @@ python3 "$root/horizon-wine/tests/check_cs_wait.py"
 "${CC:-clang}" $flags -Wno-deprecated-declarations -Wno-sign-compare -pthread \
     -I"$root/horizon-wine/tests/sd-cache-shims" "$root/horizon-wine/tests/sd_cache_device.c" -o "$build/sd_cache_device"
 "$build/sd_cache_device"
+# The same device with its threads, against a card that takes the time it takes
+# on the console and refuses what it refuses (tests/sd_card.h).
+for name in sd_read_ahead sd_names; do
+    "${CC:-clang}" $flags -Wno-deprecated-declarations -Wno-sign-compare -pthread \
+        -I"$root/horizon-wine/tests/sd-cache-shims" "$root/horizon-wine/tests/$name.c" -o "$build/$name"
+    "$build/$name"
+done
+python3 "$root/horizon-wine/tests/check_find_file_in_dir.py"
+python3 "$root/horizon-wine/tests/check_gpu_cache.py"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/box64_code_arena.c" -o "$build/box64_code_arena"
 "$build/box64_code_arena"
 "${CC:-clang}" $flags "$root/horizon-wine/tests/horizon_registry.c" -o "$build/registry"
