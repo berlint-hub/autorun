@@ -677,6 +677,8 @@ struct nx_osk_target
     BOOL render_scaled;  /* the picture is drawn smaller under a render resolution: EASU enlarges it anyway */
     BOOL gamma;  /* the program's gamma ramp goes over the picture */
     int framegen;  /* NX_FRAME_KEPT: kept for frame generation; NX_FRAME_MADE: a frame made goes first */
+    struct gl_depth_own own;  /* where the program's world and its depth are, if not in the window */
+    BOOL no_depth;  /* they are nowhere that is known */
 };
 
 /* win32u's opengl.c: the render resolution forced on the program (gl_render_scale.h). */
@@ -1339,6 +1341,20 @@ static void nx_osk_draw( struct opengl_drawable *base )
         target.render_scaled = TRUE;
     }
     if (depth_on && zink) nx_depth_part( &target );
+    else if (depth_on)
+    {
+        const struct opengl_context *context = NtCurrentTeb()->glContext;
+
+        /* A program that draws its world into a framebuffer of its own, and
+         * that into the window, leaves the window's depth as it was. */
+        if (context && !context->scene.cleared && context->scene.aside)
+        {
+            target.own.framebuffer = context->scene.own;
+            target.own.width = base->virtual_size.cx;
+            target.own.height = base->virtual_size.cy;
+            target.no_depth = !context->scene.own;
+        }
+    }
     target.framegen = framegen;  /* only with the hook: nx_framegen_wanted */
     if (horizon_egl_next_swap_hook)
     {
@@ -1354,18 +1370,21 @@ static void nx_osk_draw( struct opengl_drawable *base )
 
 static void nx_depth_draw( struct nx_osk_gl *osk, const struct nx_osk_target *target )
 {
-    static BOOL logged;
+    static int logged;
     char error[256];
 
+    if (target->no_depth) return;
     if (!nx_postfx_loaded) nx_postfx_loaded = gl_postfx_load( &nx_postfx_funcs, nx_postfx_get ) ? 1 : -1;
     if (nx_postfx_loaded < 0) return;
-    if (gl_depth_write( &nx_postfx_funcs, &osk->depth, target->width, target->height, &target->picture, error,
-                        sizeof(error) ))
+    if (gl_depth_write( &nx_postfx_funcs, &osk->depth, target->width, target->height, &target->picture,
+                        &target->own, error, sizeof(error) ))
     {
+        const int from = target->own.framebuffer ? 2 : 1;
+
         wine_nx_framegen_depth_written();
-        if (!logged) nx_log( "[NXGL] the depth of the game's window goes to frame generation, format %d",
-                             gl_depth_formats[osk->depth.format].internal );
-        logged = TRUE;
+        if (!(logged & from)) nx_log( "[NXGL] the depth of the game's %s goes to frame generation, format %x",
+                                      from == 2 ? "own framebuffer" : "window", gl_depth_formats[osk->depth.format].internal );
+        logged |= from;
     }
     else if (error[0]) nx_log( "[NXGL] frame generation goes without the game's depth: %s", error );
 }

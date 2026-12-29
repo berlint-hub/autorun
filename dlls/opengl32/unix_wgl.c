@@ -157,10 +157,11 @@ static void shade_scene( struct opengl_context *ctx, BOOL known, BOOL last )
     const GLint *view = known ? ctx->scene.view : wine_nx_ambient_occlusion && ctx->scene.cleared ? ctx->viewport : NULL;
     GLint rect[4], width, height;
 
-    /* Not a shadow's picture, or a mirror's, in a framebuffer of its own. */
-    if (ctx->draw_fbo || !ctx->draw) return;
+    if (!ctx->draw) return;
     width = ctx->scaled_to.cx ? ctx->scaled_to.cx : ctx->draw->virtual_size.cx;
     height = ctx->scaled_to.cx ? ctx->scaled_to.cy : ctx->draw->virtual_size.cy;
+    /* Not a shadow's picture, or a mirror's, in a framebuffer of its own. */
+    if (known ? !gl_scene_here( &ctx->scene, width, height ) : ctx->draw_fbo) return;
     if (view) program_rect_in_effect( ctx, view, rect );
     else
     {
@@ -170,6 +171,7 @@ static void shade_scene( struct opengl_context *ctx, BOOL known, BOOL last )
     }
     if (2 * rect[2] < width || 2 * rect[3] < height) return;
     ctx->scene.done = 1;
+    ctx->scene.done_in = ctx->draw_fbo;
     wine_nx_gl_ao_draw( ctx, known ? &ctx->scene : NULL, rect, ctx->wide.k, last );
 #endif
 }
@@ -1001,8 +1003,8 @@ void wrap_glClear( TEB *teb, GLbitfield mask, PFN_glClear p_glClear )
     flush_context( teb, NULL );
     if ((mask & GL_DEPTH_BUFFER_BIT) && (ctx = teb->glContext))
     {
-        if (ctx->draw_fbo) ctx->scene.aside = 1;
-        else ctx->scene.cleared = 1;
+        gl_scene_clear( &ctx->scene, ctx->viewport, ctx->draw ? ctx->draw->virtual_size.cx : 0,
+                        ctx->draw ? ctx->draw->virtual_size.cy : 0 );
     }
     p_glClear( mask );
 }
@@ -1514,6 +1516,18 @@ void set_current_fbo( TEB *teb, GLenum target, GLuint fbo )
     struct opengl_context *ctx;
 
     if (!(ctx = get_current_context( teb, NULL, NULL, NULL ))) return;
+    /* From a framebuffer of the program's own to the window, which it copies
+     * that into next: the world in it is finished, if nothing flat was drawn
+     * over it. The driver has the window's already. */
+    if (teb->glTable == &scene_funcs && target != GL_READ_FRAMEBUFFER && ctx->draw_fbo && !fbo && ctx->draw &&
+        scene_funcs.p_glBindFramebuffer &&
+        gl_scene_leaves( &ctx->scene, ctx->draw->virtual_size.cx, ctx->draw->virtual_size.cy ))
+    {
+        scene_funcs.p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->draw_fbo );
+        shade_scene( ctx, TRUE, FALSE );
+        scene_funcs.p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, ctx->draw->draw_fbo );
+    }
+    if (target != GL_READ_FRAMEBUFFER) ctx->scene.target = fbo;
     if (target == GL_FRAMEBUFFER) ctx->draw_fbo = ctx->read_fbo = fbo;
     if (target == GL_DRAW_FRAMEBUFFER) ctx->draw_fbo = fbo;
     if (target == GL_READ_FRAMEBUFFER) ctx->read_fbo = fbo;
