@@ -202,7 +202,8 @@ The touchscreen works everywhere too.
   swapchain, a Direct3D one on DXVK or VKD3D,
   anisotropic filtering forced up to 16x and the drivers' texture filtering
   optimization turned off for the highest quality, **Scanlines** as an old CRT
-  monitor had them, in three strengths, and **Frame Generation**;
+  monitor had them and **Film grain**, each in three strengths, and
+  **Frame Generation**;
 - pick the CPU translator (FEX or Box64), and give it its own controls;
 - pick its language. Games start in the console's language; one that has no
   files for it may want English, an old Japanese game needs Japanese, and an

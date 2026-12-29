@@ -32,13 +32,13 @@
 #include "../../horizon-wine/source/osk.h"
 #include "winnx_fps.h"
 #include "../../horizon-wine/source/fpslocker.h"
+#define SCANLINES_GL
 #include "../../horizon-wine/source/gl_postfx.h"
 #include "../../horizon-wine/source/gl_framegen.h"
 #include "../../horizon-wine/source/gl_depth.h"
 #include "../../horizon-wine/source/gl_ao.h"
 #include "../../horizon-wine/source/framegen_depth_keys.h"
 #include "../../horizon-wine/source/picture_place.h"
-#define SCANLINES_GL
 #include "../../horizon-wine/source/scanlines.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wgl);
@@ -1215,7 +1215,7 @@ static void nx_osk_draw( struct opengl_drawable *base )
     BOOL cursor_on = !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
-    BOOL scan_on = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) != 0;
+    BOOL scan_on = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED );
     int framegen = nx_framegen_wanted();
     BOOL depth_on = framegen == NX_FRAME_PACED && nx_depth_wanted(), zink = !nx_swap_interval_kept();
 
@@ -1280,6 +1280,26 @@ static void nx_depth_draw( struct nx_osk_gl *osk, const struct nx_osk_target *ta
     else if (error[0]) nx_log( "[NXGL] frame generation goes without the game's depth: %s", error );
 }
 
+/* Film grain over the finished picture, with the scanlines in it if there are any. */
+static BOOL nx_grain_draw( struct nx_osk_gl *osk, int strength, struct scanlines *lines, EGLint width, EGLint height )
+{
+    static unsigned int turn;
+    static int logged;
+    char error[256];
+
+    if (!nx_postfx_loaded) nx_postfx_loaded = gl_postfx_load( &nx_postfx_funcs, nx_postfx_get ) ? 1 : -1;
+    if (nx_postfx_loaded < 0 || !film_grain_for( strength, turn++, lines )) return FALSE;
+    if (!gl_postfx_grain( &nx_postfx_funcs, &osk->postfx, width, height, lines, error, sizeof(error) ))
+    {
+        if (error[0]) nx_log( "[NXGL] film grain is left out: %s", error );
+        return FALSE;
+    }
+    if (logged != strength) nx_log( "[NXGL] film grain over the finished picture, %dx%d, strength %d", (int)width, (int)height,
+                                    strength );
+    logged = strength;
+    return TRUE;
+}
+
 static void nx_osk_draw_gl( const struct nx_osk_target *target )
 {
     struct wine_nx_osk_frame frame;
@@ -1298,8 +1318,9 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL cursor_on = !paced && !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = !paced && &wine_nx_fps_counter && wine_nx_fps_counter;
-    struct scanlines lines;
+    struct scanlines lines = { 0 };
     BOOL scan_on = !paced && scanlines_for( __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ), height, 0, &lines );
+    int grain = paced ? 0 : __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED );
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.width) || target->render_scaled;
@@ -1308,7 +1329,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen && !depth_on)
+    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma && !framegen &&
+        !depth_on)
         return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
     {
@@ -1316,7 +1338,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !postfx_on && !target->gamma && !framegen && !depth_on)
+    if (!overlay_visible && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma && !framegen &&
+        !depth_on)
         return;
     /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
      * name of ours would look deleted. This frame goes without; the next is as
@@ -1391,7 +1414,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         srgb = funcs->p_glIsEnabled( GL_FRAMEBUFFER_SRGB );
 
         /* Over the finished picture, made or the program's, and under all else. */
-        if (scan_on)
+        if (grain && nx_grain_draw( osk, grain, &lines, width, height )) { /* the lines are in it */ }
+        else if (scan_on)
         {
             p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
             if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );

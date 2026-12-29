@@ -132,11 +132,13 @@ assert 'void wine_nx_gl_postfx_configure(int anti_aliasing, int upscaling, float
 # each finished picture the scanlines, under the menu, the cursor and the rate.
 order = [overlays.index(step) for step in (
     'nx_postfx_draw( osk, target );', 'nx_gamma_draw( osk, target );', 'made = nx_framegen_draw( osk,', '    for (;;)\n',
+    'nx_grain_draw( osk, grain, &lines, width, height )',
     'nx_scan_gl_draw( osk, &lines, width, height );', 'nx_menu_gl_draw( osk, &frame, height );',
     'nx_cursor_gl_draw( osk, cursor_x', 'nx_fps_gl_draw( osk, height );')]
 assert order == sorted(order), order
 # Frame generation of Vulkan's draws them itself, over what it shows.
 assert 'BOOL scan_on = !paced && scanlines_for(' in overlays
+assert 'int grain = paced ? 0 : ' in overlays
 # Vulkan's and Direct3D's: the same settings, before the scaling and frame
 # generation, never for the frames Zink presents.
 assert re.search(r'wine_nx_vk_aa_configure\( settings\.anti_aliasing, launcher_aa_thresholds\[settings\.anti_aliasing_threshold\],\s*'

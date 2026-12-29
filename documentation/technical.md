@@ -474,6 +474,17 @@ whichever of its shaders writes the screen's image multiplies the lines in it
 (`tools/scanlines.glsl`), so the picture is not read and written once more, and
 the game's work cannot come between the two.
 
+The Film grain setting (`film-grain`: `light`, `medium` or `strong`, also in
+Carafe's menu while the game runs) adds noise to the finished picture, another
+one each time a new picture is shown and the same for red, green and blue: at most 0.02,
+0.05 or 0.10 at half brightness, less towards black and white, which stay as
+they are, and never under 1.5/255 between them, which breaks up the steps of a
+slow change of colour. How much a pixel gets depends on it, so no blending can do
+it: the shaders that write the screen's image for frame generation, motion blur
+or a scaler with either have it beside the scanlines (`tools/scanlines.glsl`),
+and without those the picture is copied and drawn again with both, by
+`nx_scan_present` (`tools/film_grain.frag`) and `gl_postfx_grain`.
+
 The Ambient occlusion setting (`ambient-occlusion=low` or `medium`, also in
 Carafe's menu) darkens places that little light from around can reach, out of
 nothing but the game's depth buffer. It is GTAO (Jimenez and others, "Practical
@@ -514,14 +525,15 @@ be, and that every state of the program's is as it was; `tests/vulkan_framegen.c
 
 What is done to a picture comes in this order: the game's own frame, its ambient
 occlusion, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
-frame generation, scanlines, then the magnifier, the
+frame generation, film grain, scanlines, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the
 frame rate it shows is over the scanlines. LSFG-VK works on the upscaled
 picture, and what goes over a picture is drawn over each one it shows
 (`nx_lsfg_overlay`), not into what it makes them from.
 `tests/vulkan_framegen.c` (`scanlines`) holds the lines to the picture without
-them for each of these ways, and `tests/gl_postfx.c` OpenGL's.
+them for each of these ways, `grain` the grain to the same numbers worked out on
+the processor, and `tests/gl_postfx.c` OpenGL's.
 
 The same Anti-aliasing settings hold for a Vulkan game and a Direct3D one on
 DXVK or VKD3D. `dlls/win32u/winnx_aa.h` does it as a frame is presented, in the

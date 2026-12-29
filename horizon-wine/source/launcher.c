@@ -1835,7 +1835,7 @@ enum program_row
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
-    ROW_AMBIENT_OCCLUSION, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
+    ROW_AMBIENT_OCCLUSION, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
@@ -3082,6 +3082,15 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 row->choices = LAUNCHER_SHARPNESS_COUNT;
             }
 
+            ADD_ROW( ROW_FILM_GRAIN, SECTION_GRAPHICS, "Film grain",
+                     "Fine moving noise, as film has it. It hides the steps in skies and fog and gives blurry textures of "
+                     "old games some life; black and white stay clean. Light is hardly seen, Medium hides coarser steps. "
+                     "For OpenGL, Vulkan and Direct3D games, over the finished picture. The menu over a running game "
+                     "changes it at once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.film_grain] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
             ADD_ROW( ROW_SCANLINES, SECTION_GRAPHICS, "Scanlines",
                      "Dark lines across the picture, as an old CRT monitor showed: they hide jagged edges and suit games "
                      "of that time. For OpenGL, Vulkan and Direct3D games, drawn over the finished picture, after "
@@ -4013,12 +4022,14 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             save_program_settings( l, p );
             break;
 
+        case ROW_FILM_GRAIN:
         case ROW_SCANLINES:
         case ROW_SCANLINE_SPACING:
         {
             const int spacing = id == ROW_SCANLINE_SPACING, count = spacing ? 2 : LAUNCHER_SCANLINES_COUNT;
             const char *const *labels = spacing ? launcher_scanline_spacing_labels : launcher_scanlines_labels;
-            int *setting = spacing ? &p->settings.scanlines_coarse : &p->settings.scanlines;
+            int *setting = spacing ? &p->settings.scanlines_coarse : id == ROW_FILM_GRAIN ? &p->settings.film_grain
+                                                                                         : &p->settings.scanlines;
 
             if (action == UI_ACTION_RESET) *setting = 0;
             else if (action == UI_ACTION_CHOOSE)

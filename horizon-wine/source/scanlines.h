@@ -13,6 +13,8 @@
 #ifndef WINE_NX_SCANLINES_H
 #define WINE_NX_SCANLINES_H
 
+#include <string.h>
+
 /* The setting: how strong, and whether the lines are far apart. */
 enum { SCANLINES_OFF, SCANLINES_LIGHT, SCANLINES_MEDIUM, SCANLINES_STRONG, SCANLINES_STRENGTHS };
 #define SCANLINES_COARSE 0x10
@@ -24,14 +26,40 @@ extern int wine_nx_scanlines;
 
 /* What the shaders take: the lines from one dark one to the next, what the dark
  * one and the brightest are multiplied by, and how bright the formula makes
- * the brightest. */
+ * the brightest; and the film grain (film_grain_for). */
 struct scanlines
 {
     float period, dark, light, top;
+    float grain, least, turn, linear;
 };
 
+/* Film grain, under the lines: noise that is another one in each picture, the
+ * same for red, green and blue. It is strongest at half brightness, and black
+ * and white stay as they are, bars beside a picture too. least is what there is
+ * of it elsewhere: enough to break up the steps of a slow change of colour, of
+ * 1/255 each. The shaders have it where a picture is written anyway, and only
+ * without frame generation and motion blur is there a pass for it. */
+enum { FILM_GRAIN_OFF, FILM_GRAIN_LIGHT, FILM_GRAIN_MEDIUM, FILM_GRAIN_STRONG, FILM_GRAIN_STRENGTHS };
+#define FILM_GRAIN_TURNS 1024   /* pictures until it is the same again */
+
+void wine_nx_film_grain_configure( int strength );      /* as the one above */
+extern int wine_nx_film_grain;
+
+/* For the turn'th picture, into lines, which scanlines_for has set; 0 for none. */
+static inline int film_grain_for( int setting, unsigned int turn, struct scanlines *lines )
+{
+    /* The most it is off at half brightness; two thirds of it are within 0.4 of that. */
+    static const float most[FILM_GRAIN_STRENGTHS] = { 0.0f, 0.02f, 0.05f, 0.10f };
+
+    if (setting <= FILM_GRAIN_OFF || setting >= FILM_GRAIN_STRENGTHS) return 0;
+    lines->grain = most[setting];
+    lines->least = 1.5f / 255.0f;
+    lines->turn = turn % FILM_GRAIN_TURNS;
+    return 1;
+}
+
 /* For a picture of height lines, linear for one blended as light (sRGB); 0 for
- * none. The period is of whole lines, or the pattern would beat: 360 dark lines
+ * none, all of lines 0 then. The period is of whole lines, or the pattern would beat: 360 dark lines
  * or 240 on a screen of 720, and as near to that as goes on another. */
 static inline int scanlines_for( int setting, int height, int linear, struct scanlines *lines )
 {
@@ -42,6 +70,7 @@ static inline int scanlines_for( int setting, int height, int linear, struct sca
     const int strength = setting & 0xf, count = setting & SCANLINES_COARSE ? 240 : 360;
     int period = height / count;
 
+    memset( lines, 0, sizeof(*lines) );
     if (strength <= SCANLINES_OFF || strength >= SCANLINES_STRENGTHS || height <= 0) return 0;
     if (period < (setting & SCANLINES_COARSE ? 3 : 2)) period = setting & SCANLINES_COARSE ? 3 : 2;
     if (period > 9) period = 9;

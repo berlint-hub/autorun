@@ -2068,6 +2068,172 @@ static void test_scanlines( void )
     free( without );
 }
 
+/* How far a picture is from the one without grain, with the grain lines says
+ * and its scanlines, at the most, of 255: what tools/scanlines.glsl does. */
+static unsigned int apart_from_grain( const unsigned char *shot, const unsigned char *without, const struct scanlines *lines,
+                                      unsigned int step )
+{
+    unsigned int x, y, k, worst = 0;
+
+    for (y = 0; y < SCREEN_HEIGHT; y += step)
+    {
+        const double bright = lines->period ? fmin( (0.5 - 0.5 * cos( 2.0 * M_PI * (y % (int)lines->period) / lines->period )) / lines->top, 1.0 ) : 0.0;
+        const double by = lines->period ? lines->dark + (lines->light - lines->dark) * bright : 1.0;
+
+        for (x = 0; x < SCREEN_WIDTH; x += step)
+        {
+            const unsigned char *of = without + 4 * (y * SCREEN_WIDTH + x);
+            const double l = (0.114 * of[0] + 0.587 * of[1] + 0.299 * of[2]) / 255.0;
+            uint32_t n = (x + (y << 12) + ((uint32_t)lines->turn << 22)) * 747796405u + 2891336453u;
+            double off;
+
+            n = ((n >> ((n >> 28) + 4)) ^ n) * 277803737u;
+            n ^= n >> 22;
+            off = ((double)(n >> 16) - (n & 0xffff)) / 65535.0;
+            off *= lines->grain * 4.0 * l * (1.0 - l) + lines->least * fmax( fmin( 32.0 * fmin( l, 1.0 - l ), 1.0 ), 0.0 );
+            for (k = 0; k < 3; k++)
+            {
+                const double want = fmin( fmin( fmax( of[k] / 255.0 + off, 0.0 ), 1.0 ) * by, 1.0 );
+                const unsigned int far = abs( (int)(want * 255.0 + 0.5) - shot[4 * (y * SCREEN_WIDTH + x) + k] );
+
+                if (far > worst) worst = far;
+            }
+        }
+    }
+    return worst;
+}
+
+/* From black to white, and a stripe of each: what grain leaves alone. */
+static void ramp_draw( unsigned int width, unsigned int height, unsigned char *pixels )
+{
+    unsigned int x, y;
+
+    for (y = 0; y < height; y++)
+        for (x = 0; x < width; x++, pixels += 4)
+        {
+            pixels[0] = pixels[1] = pixels[2] = y < height / 8 ? 0 : y >= height - height / 8 ? 255 : x * 255 / (width - 1);
+            if (y > height / 2 && y < height - height / 8) pixels[2] /= 2;
+            pixels[3] = 255;
+        }
+}
+
+/* Film grain is in every picture the screen shows, another one in each, under
+ * the scanlines, and the same whoever writes it. */
+static void test_grain( void )
+{
+    static const struct { uint32_t width, height; VkFormat format; int framegen, blur, lsfg, upscaling; const char *what; } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0, 0, "the program's picture" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0, 1, "after FSR" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 0, 0, 0, 0, "sRGB" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, "after frame generation" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 1, 0, 0, "after motion blur alone" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 1, "after frame generation and FSR" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, "after frame generation and the plain scaler" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 2, 0, "shown by LSFG-VK" },
+    };
+    unsigned char *without = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT ), *ramp = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    unsigned int c, i, k, most, off, checked, turn, last, same;
+    struct scanlines lines;
+    struct program p;
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        nx_upscaling_mode = cases[c].upscaling;
+        lsfg_on = cases[c].lsfg != 0;
+        lsfg_takes = cases[c].lsfg == 2;
+        wine_nx_framegen_configure( cases[c].framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_framegen_blur_configure( cases[c].blur ? WINE_NX_FRAMEGEN_BLUR_MEDIUM : 0 );
+        wine_nx_scanlines_configure( 0, 0 );
+        wine_nx_film_grain_configure( 0 );
+        ramp_draw( cases[c].width, cases[c].height, ramp );
+        drawn_picture = ramp;
+        program_open( &p, cases[c].width, cases[c].height, cases[c].format );
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+        record_shots( 1 );
+        while (shots() < 3) program_frame( &p, 0.0 );
+        record_shots( 0 );
+        memcpy( without, screen.shots[screen.shot_count - 1].pixels, 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+        expect( !swapchain_of( &p )->nx_scan, "%s: nothing is made for it while it is off", cases[c].what );
+        /* light, strong, medium with scanlines, off */
+        for (k = 0; k < 4; k++)
+        {
+            wine_nx_film_grain_configure( k == 0 ? 1 : k == 1 ? 3 : k == 2 ? 2 : 0 );
+            wine_nx_scanlines_configure( k == 2 ? 2 : 0, 0 );
+            for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+            record_shots( 1 );
+            for (i = 0; i < 6 || shots() < 6; i++) program_frame( &p, 0.0 );
+            record_shots( 0 );
+            if (k == 3)
+            {
+                apart( screen.shots[screen.shot_count - 1].pixels, without, &most );
+                expect( most <= 1, "%s: and off again, %u of 255 off", cases[c].what, most );
+                break;
+            }
+            last = ~0u;
+            for (i = checked = most = same = 0; i < screen.shot_count; i++)
+            {
+                if (!screen.shots[i].fresh) continue;
+                scanlines_for( wine_nx_scanlines, SCREEN_HEIGHT, 0, &lines );
+                /* which one it is, by a few of its pixels */
+                for (turn = 0; turn < FILM_GRAIN_TURNS; turn++)
+                {
+                    film_grain_for( wine_nx_film_grain, turn, &lines );
+                    if (apart_from_grain( screen.shots[i].pixels, without, &lines, 37 ) <= 2) break;
+                }
+                off = turn < FILM_GRAIN_TURNS ? apart_from_grain( screen.shots[i].pixels, without, &lines, 1 ) : 255;
+                if (off > most) most = off;
+                same += turn == last;
+                last = turn;
+                checked++;
+            }
+            expect( checked >= 3 && most <= 2 && !same, "%s, %s: %u of 255 off at most in %u pictures, %u like the one before",
+                    cases[c].what, k == 0 ? "light" : k == 1 ? "strong" : "medium and scanlines", most, checked, same );
+        }
+        lsfg.taken = 0;
+        expect( !logged( "could not" ), "%s: all of it could be set up", cases[c].what );
+        expect( !swapchain_of( &p )->nx_scan == (cases[c].framegen || cases[c].blur),
+                "%s: a pass of its own only where nothing else writes the picture", cases[c].what );
+        /* it goes with a swapchain that has it */
+        wine_nx_film_grain_configure( 2 );
+        for (i = 0; i < 4; i++) program_frame( &p, 0.0 );
+        program_swapchain( &p, 1 );
+        for (i = 0; i < 4; i++) program_frame( &p, 0.0 );
+        program_close( &p, 0 );
+    }
+    /* What it is for: the steps of a slow change of colour go. Seen from afar
+     * nothing is brighter or darker for it. */
+    {
+        double sum = 0.0;
+        unsigned int changed = 0, of = 0;
+
+        scanlines_for( 0, SCREEN_HEIGHT, 0, &lines );
+        film_grain_for( 1, 5, &lines );
+        for (i = 0; i < 1 << 20; i++)
+        {
+            uint32_t n = (i + (5u << 22)) * 747796405u + 2891336453u;
+            double v;
+
+            n = ((n >> ((n >> 28) + 4)) ^ n) * 277803737u;
+            n ^= n >> 22;
+            v = ((double)(n >> 16) - (n & 0xffff)) / 65535.0;
+            sum += v;
+            changed += fabs( v * (lines.least + lines.grain * 4.0 * 0.1 * 0.9) ) > 0.5 / 255.0;
+            of++;
+        }
+        expect( fabs( sum / of ) < 0.002, "its mean is %.5f", sum / of );
+        expect( changed > of / 2, "light changes %u %% of the pixels at a tenth of the brightness", (unsigned int)(100.0 * changed / of) );
+    }
+    drawn_picture = NULL;
+    lsfg_on = lsfg_takes = nx_upscaling_mode = 0;
+    wine_nx_framegen_blur_configure( 0 );
+    wine_nx_film_grain_configure( 0 );
+    wine_nx_scanlines_configure( 0, 0 );
+    free( without );
+    free( ramp );
+}
+
 /* What needs smoothing: triangles and stripes of every slope and thin lines,
  * each pixel all of one colour or of another, up to the picture's border. */
 static void jagged_draw( unsigned int width, unsigned int height, unsigned char *pixels )
@@ -3822,7 +3988,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); int alone; } tests[] =
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
-        { "over", test_over }, { "scanlines", test_scanlines }, { "smooth", test_smooth },
+        { "over", test_over }, { "scanlines", test_scanlines }, { "grain", test_grain }, { "smooth", test_smooth },
         { "occlusion", test_occlusion },
         { "counter", test_counter }, { "displaced", test_displaced }, { "taken", test_taken }, { "unmade", test_unmade },
         { "device", test_device }, { "refused", test_refused },

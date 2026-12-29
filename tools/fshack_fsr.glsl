@@ -15,5 +15,6 @@ layout(push_constant) uniform pushConstants {
     float ring, quarter;
 #ifdef SCANLINES
     layout(offset = 96) vec4 lines;
+    layout(offset = 112) vec4 grain;
 #endif
 } c;

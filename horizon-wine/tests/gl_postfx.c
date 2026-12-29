@@ -13,11 +13,11 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#define SCANLINES_GL
 #include "gl_postfx.h"
 #include "picture_place.h"
 #include "fsr_reference.h"
 
-#define SCANLINES_GL
 #include "../source/scanlines.h"
 
 #define W 96
@@ -571,6 +571,52 @@ static void test_scanlines( void )
     printf( "scanlines: of whole lines on every screen, dark and brighter ones as asked\n" );
 }
 
+/* Film grain: Vulkan's numbers, and black and white as they are. */
+static void test_grain( struct gl_postfx *fx )
+{
+    static const float levels[] = { 0.0f, 0.1f, 0.5f, 1.0f };
+    struct scanlines lines;
+    char error[512];
+
+    assert( !film_grain_for( 0, 0, &lines ) && !film_grain_for( 4, 0, &lines ) );
+    for (int k = 0; k < 4; k++)
+        for (int lined = 0; lined < 2; lined++)
+        {
+            int base = (int)(levels[k] * 255.0f + 0.5f), least = 255, most = 0;
+
+            assert( scanlines_for( lined ? SCANLINES_MEDIUM : 0, 720, 0, &lines ) == lined );
+            assert( film_grain_for( FILM_GRAIN_STRONG, 7, &lines ) );
+            glClearColor_( levels[k], levels[k], levels[k], 1 );
+            glClear_( GLPFX_COLOR_BUFFER_BIT );
+            if (!gl_postfx_grain( &f, fx, W, H, &lines, error, sizeof(error) )) fprintf( stderr, "%s\n", error ), abort();
+            no_error();
+            read_back();
+            for (int y = 0; y < H; y++)
+            {
+                float by = lined ? lines.dark + (lines.light - lines.dark) *
+                                   fminf( (0.5f - 0.5f * cosf( 6.2831853f * (y % (int)lines.period) / lines.period )) / lines.top, 1.0f ) : 1.0f;
+
+                for (int x = 0; x < W; x++)
+                {
+                    unsigned int n = (x + (y << 12) + (7u << 22)) * 747796405u + 2891336453u;
+                    float l = base / 255.0f, off;
+                    int got = pixels[H - 1 - y][x][1];
+
+                    n = ((n >> ((n >> 28) + 4)) ^ n) * 277803737u;
+                    n ^= n >> 22;
+                    off = ((float)(n >> 16) - (float)(n & 0xffff)) / 65535.0f;
+                    off *= lines.grain * 4.0f * l * (1.0f - l) + lines.least * fmaxf( fminf( 32.0f * fminf( l, 1.0f - l ), 1.0f ), 0.0f );
+                    assert( abs( got - (int)(fminf( fmaxf( fminf( l + off, 1.0f ), 0.0f ) * by, 1.0f ) * 255.0f + 0.5f) ) <= 1 );
+                    assert( pixels[H - 1 - y][x][0] == got && pixels[H - 1 - y][x][2] == got && pixels[H - 1 - y][x][3] == 255 );
+                    if (got < least) least = got;
+                    if (got > most) most = got;
+                }
+            }
+            if (!lined) assert( k == 0 || k == 3 ? least == base && most == base : least < base - 4 && most > base + 4 );
+        }
+    printf( "film grain: strongest in the middle, none in black and white, the scanlines over it\n" );
+}
+
 static void test_state( struct gl_postfx *fx )
 {
     unsigned int texture, framebuffer, sampler, array, program;
@@ -607,6 +653,13 @@ static void test_state( struct gl_postfx *fx )
 
         for (int i = 0; i < 256 * 4; i++) ramp[i] = sqrtf( i / 4 / 255.0f );
         assert( gl_postfx_gamma( &f, fx, W, H, ramp, error, sizeof(error) ) );
+    }
+    {
+        struct scanlines lines;
+
+        scanlines_for( 0, H, 0, &lines );
+        film_grain_for( 2, 0, &lines );
+        assert( gl_postfx_grain( &f, fx, W, H, &lines, error, sizeof(error) ) );
     }
     assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_FXAA, gl_postfx_rcas_strength( 0.4f ), error, sizeof(error) ) );
     assert( f.GetError() == 0x0500 /* GL_INVALID_ENUM */ );
@@ -851,6 +904,7 @@ int main( void )
     test_easu( &fx );
     test_gamma( &fx );
     test_place( &fx, "in the program's context", context, context );
+    test_grain( &fx );
     test_state( &fx );
     test_alpha_test( &fx );
     test_compute_state( &fx );
