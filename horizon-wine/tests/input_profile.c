@@ -97,6 +97,11 @@ static void mapping( void )
     input_profile_apply(&p, &kv);
     assert(p.mouse_acceleration == 0);
     launcher_kv_set(&kv, "mouse-acceleration", NULL);
+    assert(p.stick_smooth == 1);
+    launcher_kv_set(&kv, "stick-smooth", "0");
+    input_profile_apply(&p, &kv);
+    assert(p.stick_smooth == 0);
+    launcher_kv_set(&kv, "stick-smooth", NULL);
     assert(p.keys[12].code[0] == 0x57 && p.keys[16].code[0] == 0x57 && !p.keys[0].count);
     launcher_kv_set(&kv, "vibration-button", "1");
     launcher_kv_set(&kv, "vibration-type", "2");

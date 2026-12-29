@@ -406,6 +406,13 @@ def build_menu(horizon_wine: Path) -> str:
         [("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("150", "150%"), ("200", "200%"), ("400", "400%")],
     )
     emit_setting(
+        lines, "stick-smooth", "keys", "stick-smooth", "now", 1, "show:input-mode=1", "-",
+        "Stick pointer",
+        "Smooth: fine near the centre, gathers speed softly, stops with the stick, and faster while held at full tilt. "
+        "Direct: always the speed of the tilt.",
+        [("0", "Direct"), ("1", "Smooth")],
+    )
+    emit_setting(
         lines, "left-deadzone", "keys", "left-deadzone", "now", 1, "-", "-",
         "Left stick deadzone",
         "Ignores small stick drift near center on the left analog stick.",

@@ -1004,16 +1004,17 @@ extern void carafeMenuSetOpacity( int percent ) __attribute__((weak));   /* cara
 
 void wine_nx_input_profile_set( const struct input_profile *in )
 {
-    static int told, told_mode, told_speed, told_deadzone[2];
+    static int told, told_mode, told_speed, told_smooth, told_deadzone[2];
     int tell;
 
     pthread_mutex_lock( &wine_nx_input_profile_mutex );
     wine_nx_input_profile = *in;
-    tell = !told || in->mode != told_mode || in->mouse_speed != told_speed ||
+    tell = !told || in->mode != told_mode || in->mouse_speed != told_speed || in->stick_smooth != told_smooth ||
            in->deadzone[0] != told_deadzone[0] || in->deadzone[1] != told_deadzone[1];
     told = 1;
     told_mode = in->mode;
     told_speed = in->mouse_speed;
+    told_smooth = in->stick_smooth;
     told_deadzone[0] = in->deadzone[0];
     told_deadzone[1] = in->deadzone[1];
     pthread_mutex_unlock( &wine_nx_input_profile_mutex );
@@ -1034,8 +1035,8 @@ void wine_nx_input_profile_set( const struct input_profile *in )
         wine_nx_hotbar_set( &bar );
     }
     if (tell)
-        log_line( "[POINTER] input mode %d, mouse speed %d, deadzone %d/%d",
-                  in->mode, in->mouse_speed, in->deadzone[0], in->deadzone[1] );
+        log_line( "[POINTER] input mode %d, mouse speed %d, stick %s, deadzone %d/%d",
+                  in->mode, in->mouse_speed, in->stick_smooth ? "smooth" : "direct", in->deadzone[0], in->deadzone[1] );
 }
 
 /***********************************************************************
@@ -2172,8 +2173,9 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         output.mouse_x = mapped.mouse_x;
         output.mouse_y = mapped.mouse_y;
         /* The profile's mouse-speed scales the built-in cursor speed, and its
-         * mouse-acceleration chooses the curve. */
+         * stick-smooth, else its mouse-acceleration, chooses the curve. */
         wine_nx_pointer.speed = POINTER_CURSOR_SPEED * profile.mouse_speed / 100.0;
+        wine_nx_pointer.smooth = profile.stick_smooth;
         wine_nx_pointer.linear = !profile.mouse_acceleration;
         moved |= pointer_cursor_step( &wine_nx_pointer, output.mouse_x, output.mouse_y, elapsed );
     }

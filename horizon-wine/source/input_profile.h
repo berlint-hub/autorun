@@ -120,6 +120,7 @@ struct input_profile
      * precision). 0: the speed follows the tilt in a straight line and Windows
      * reports none, for a game that applies it to the mouse itself. */
     int mouse_acceleration;
+    int stick_smooth;   /* 1, the default: the stick moves the pointer smoothly (pointer_cursor.h) in place of the above curves */
     int vibration_button[INPUT_VIBRATION_SLOTS]; /* input_sources index, or INPUT_VIBRATION_BUTTON_NONE */
     int vibration_type[INPUT_VIBRATION_SLOTS];   /* enum input_vibration_type */
     struct input_shortcut shortcuts[INPUT_SHORTCUT_MAX];

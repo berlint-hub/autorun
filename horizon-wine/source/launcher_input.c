@@ -537,10 +537,13 @@ static const struct
     { "left-deadzone", "Left stick deadzone", "Ignore small movements near the stick centre." },
     { "right-deadzone", "Right stick deadzone", "Ignore small movements near the stick centre." },
     { "mouse-speed", "Mouse speed", "How fast the analog stick moves the mouse pointer." },
+    { "stick-smooth", "Stick pointer",
+      "Smooth: a slight tilt moves the pointer finely, it gathers speed softly, stops with the stick, and goes faster "
+      "while the stick is held at full tilt. Direct: always the speed of the tilt." },
     { "mouse-acceleration", "Mouse acceleration",
-      "On: the stick moves the pointer slowly near the centre and quickly at full tilt, and Windows tells games "
+      "On: with a Direct stick pointer the stick moves the pointer slowly near the centre and quickly at full tilt, and Windows tells games "
       "its pointer acceleration is on (Enhance pointer precision), which some apply to the mouse themselves. "
-      "Off: the pointer's speed follows the stick's tilt in a straight line, and Windows says there is none. "
+      "Off: a Direct pointer's speed follows the stick's tilt in a straight line, and Windows says there is none. "
       "Windows' setting takes effect when a game starts." },
     { NULL, "Shortcuts",
       "Two buttons together type keys, or double-press a D-pad direction within 250 ms. The first direction is "
@@ -584,7 +587,7 @@ static int option_count( int row )
         row == INPUT_ROW_HOTBAR_SLOTS) return 0;
     if (vibration_row( row )) return 0;
     if (row == INPUT_ROW_MODE || row == INPUT_ROW_BUTTON_LAYOUT || row == INPUT_ROW_KEYBOARD ||
-        row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_PAD_ALWAYS) return 2;
+        row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_STICK_SMOOTH || row == INPUT_ROW_PAD_ALWAYS) return 2;
     if (row == INPUT_ROW_HOTBAR) return INPUT_HOTBAR_MODE_COUNT;
     if (row == INPUT_ROW_HOTBAR_SHOW) return INPUT_HOTBAR_SHOW_COUNT;
     if (row == INPUT_ROW_KEYBOARD_OPACITY || row == INPUT_ROW_MENU_OPACITY || row == INPUT_ROW_HOTBAR_OPACITY) return INPUT_KEYBOARD_OPACITY_COUNT;
@@ -605,6 +608,7 @@ static int option_value( int row, const struct input_profile *p )
     case INPUT_ROW_LEFT_ZONE: return p->deadzone[0];
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
+    case INPUT_ROW_STICK_SMOOTH: return p->stick_smooth;
     case INPUT_ROW_MOUSE_ACCEL: return p->mouse_acceleration;
     case INPUT_ROW_HOTBAR: return p->hotbar;
     case INPUT_ROW_HOTBAR_SHOW: return p->hotbar_show;
@@ -646,6 +650,7 @@ static void option_label( int row, int value, char *out, size_t size )
     else if (row == INPUT_ROW_BUTTON_LAYOUT) snprintf(out, size, "%s", input_face_layout_labels[value ? 1 : 0]);
     else if (row == INPUT_ROW_KEYBOARD) snprintf(out, size, "%s", value ? "Automatic" : "Manual");
     else if (row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_PAD_ALWAYS) snprintf(out, size, "%s", value ? "On" : "Off");
+    else if (row == INPUT_ROW_STICK_SMOOTH) snprintf(out, size, "%s", value ? "Smooth" : "Direct");
     else if (row == INPUT_ROW_PAD || row == INPUT_ROW_KEYS) snprintf(out, size, "Configure");
     else if (row == INPUT_ROW_PRESET) snprintf(out, size, "Choose");
     else if (row == INPUT_ROW_HOTBAR) snprintf(out, size, "%s", hotbar_mode_labels[value]);
