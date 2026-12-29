@@ -205,7 +205,9 @@ The touchscreen works everywhere too.
   anisotropic filtering forced up to 16x and the drivers' texture filtering
   optimization turned off for the highest quality, **Scanlines** as an old CRT
   monitor had them and **Film grain**, each in three strengths, and
-  **Frame Generation**;
+  **Frame generation**. They stand under **Graphics**, in **Display**,
+  **Post-processing** and **Frame generation**; the settings menu over a running
+  game has the last two as pages of its **Graphics** tab;
 - pick the CPU translator (FEX or Box64), and give it its own controls;
 - pick its language. Games start in the console's language; one that has no
   files for it may want English, an old Japanese game needs Japanese, and an
@@ -317,7 +319,7 @@ build chosen in the menu reads it. None of this has been seen on a console yet.
 
 ### Frame generation
 
-**Frame generation** in a game's **Frame Generation** options makes frames
+**Frame generation** in a game's **Frame generation** options makes frames
 between the game's own, from the motion between them, so that a slower game
 moves as smoothly as the screen can show it. It is Autorun's own, needs no
 other file, and is the same for OpenGL, Vulkan and Direct3D games. It is off
@@ -381,7 +383,7 @@ LSFG-VK doubles the frame rate of Vulkan games (DXVK and VKD3D-Proton count) by
 drawing a frame between each two the game draws. It needs Lossless Scaling's
 `Lossless.dll`, which Autorun does not include: copy it from your own
 installation to `switch/wine/lsfg/Lossless.dll`, then turn on **LSFG-VK (2x)** in
-the game's **Frame Generation** options. With both on, LSFG-VK makes a Vulkan or
+the game's **Frame generation** options. With both on, LSFG-VK makes a Vulkan or
 Direct3D game's frames.
 
 ### Ambient occlusion
@@ -449,7 +451,7 @@ what Autorun found; `"fpslocker": false` in `config/settings.json` turns it off.
 
 ### Automatic refresh rate
 
-**Automatic refresh rate** in a game's Graphics options (and in the settings
+**Automatic refresh rate** in a game's Display options (and in the settings
 menu while it runs) lets the screen's refresh rate follow the game in handheld
 mode, in steps of 5 Hz: from 45 Hz on an OLED (40 Hz on the other models) to
 60 Hz. A game at 50 frames a second is then shown at 50 Hz, every frame for one

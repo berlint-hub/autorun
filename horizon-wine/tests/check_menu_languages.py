@@ -313,6 +313,19 @@ with tempfile.TemporaryDirectory() as temp:
         row_is('section', (name,), 0, ['catalog.sections.' + name])
     for name in ('dxvk', 'fex'):
         row_is('group', (name,), 0, ['catalog.groups.' + name])
+    # Autorun's own groups of Graphics: the effects, and frame generation with its depth buffer.
+    grouped, page = {}, None
+    for fields in lines:
+        if fields[0] in ('page', 'end'):
+            page = fields[1] if fields[0] == 'page' else None
+        elif fields[0] == 'setting' and page:
+            grouped.setdefault(page, []).append(fields[1])
+    for name in ('post-processing', 'frame-generation'):
+        row_is('group', (name,), 0, None)
+    assert grouped['effects'] == ['ambient-occlusion', 'ambient-occlusion-view', 'bloom', 'distance-fog', 'motion-blur',
+                                  'film-grain', 'scanlines', 'scanline-spacing']
+    assert grouped['made-frames'] == ['gl-framegen', 'lsfg', 'lsfg-performance', 'lsfg-flow']
+    assert len(grouped['depth-buffer']) == 7 and all(key.startswith('framegen-depth') for key in grouped['depth-buffer'])
     for page, names in (('memory', ['dxvk-memory']), ('frames', ['dxvk-frames']),
                         ('shaders', ['dxvk-shaders', 'dxvk-quality']), ('display', ['dxvk-display']),
                         ('compat', ['dxvk-fixes']), ('basic', ['fex-general']), ('precision', ['fex-memory']),

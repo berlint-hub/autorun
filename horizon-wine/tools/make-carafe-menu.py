@@ -493,66 +493,16 @@ def build_menu(horizon_wine: Path) -> str:
 
     # --- Section: Graphics ---------------------------------------------------
     lines.append(f"section\tgraphics\t{t15('Graphics', CARAFE.same('Graphics', carafe['sections']['graphics']))}")
-    emit_setting(
-        lines, "frame-limit", "program", "frame-limit", "now", 0, "-", "-",
-        "Frame limit",
-        "Caps frames per second to stabilize pacing and reduce power draw. Takes effect immediately.",
-        [("-", "Off"), ("30", "30 fps"), ("40", "40 fps"), ("45", "45 fps"),
-         ("60", "60 fps"), ("75", "75 fps"), ("90", "90 fps"), ("120", "120 fps")],
-        unset=ABSENT,
-    )
-    emit_setting(
-        lines, "vsync", "program", "vsync", "restart", 0, "-", "-",
-        "Vertical sync",
-        "Synchronizes OpenGL, wined3d and Vulkan presentation with the display refresh to prevent tearing, "
-        "whatever the game's own setting says.",
-        [("-", "Enabled"), ("0", "Disabled")],
-        unset="1",
-    )
-    emit_setting(
-        lines, "low-latency", "program", "low-latency", "now", 0, "-", "-",
-        "Low latency",
-        "Like NVIDIA Reflex: an OpenGL game begins each frame as late as it can still be shown at the next "
-        "refresh, so what you press reaches the screen a frame or more sooner. Takes effect immediately for "
-        "OpenGL; wined3d and DXVK queue one frame ahead, not three, from the next start.",
-        [("-", "Enabled"), ("0", "Disabled")],
-        unset="1",
-    )
-    emit_setting(
-        lines, "auto-refresh", "program", "auto-refresh", "now", 0, "-", "-",
-        "Automatic refresh rate",
-        "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, from 45 Hz on "
-        "an OLED (40 Hz on the other models) to 60 Hz, so each frame is shown for one refresh. Changes seldom, as "
-        "the screen is a little darker at a lower rate. Needs SaltyNX and no target in FPSLocker; off while "
-        "frame generation is on. Takes effect immediately.",
-        [("-", "Disabled"), ("1", "Enabled")],
-        unset="0",
-    )
-    emit_setting(
-        lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",
-        "Frame generation",
-        "Makes frames between the game's own, for OpenGL, Vulkan and Direct3D. Adaptive: while the game is slower "
-        "than the screen, 35 frames a second shown as 60. Locked: the game held to 30 and shown as 60, the most "
-        "even picture. Adds up to one frame of latency. A Vulkan or Direct3D game that started with it off has it "
-        "from its next start.",
-        [("-", "Disabled"), ("1", "2x, locked (30 to 60)"), ("adaptive", "Adaptive")],
-        unset="0",
-    )
-    emit_setting(
-        lines, "motion-blur", "program", "motion-blur", "now", 0, "-", "-",
-        "Motion blur",
-        "Blurs what moves along its motion, as a camera does, with Frame generation or without. What stays where it is "
-        "on the screen stays sharp: text, your car or weapon. Takes effect immediately; a Vulkan or Direct3D game that "
-        "started with both off has it from its next start.",
-        [("-", "Off"), ("light", "Light"), ("medium", "Medium")],
-        unset="off",
-    )
+    # What changes the picture's look, and what makes frames, in groups of
+    # their own, so that the section is no wall of rows.
+    lines.append(f"group\tpost-processing\t-\t{t15('Post-processing')}")
+    lines.append(f"page\teffects\t{t15('Post-processing')}")
     emit_setting(
         lines, "ambient-occlusion", "program", "ambient-occlusion", "now", 0, "-", "-",
         "Ambient occlusion",
         "Soft shadows in corners and where things meet, which older games do not draw themselves. Medium has finer ones "
         "and costs the GPU a little more. Finds the depth buffer itself, with nothing else turned on; most OpenGL games "
-        "need no Depth buffer setting below, and they change nothing there. Takes effect immediately in a game "
+        "need no setting of the Depth buffer page, and they change nothing there. Takes effect immediately in a game "
         "that was started with it on, else from its next start.",
         [("-", "Off"), ("low", "Low"), ("medium", "Medium")],
         unset="off",
@@ -561,7 +511,7 @@ def build_menu(horizon_wine: Path) -> str:
         lines, "ambient-occlusion-view", "program", "ambient-occlusion-view", "now", 0, "on:ambient-occlusion=1,2", "-",
         "Ambient occlusion: show it",
         "For setting it up, instead of the picture. Shadows alone: white where there are none. Distance: near is black "
-        "and far is white; if that is not the picture's in a Vulkan or Direct3D game, the Depth buffer settings below are "
+        "and far is white; if that is not the picture's in a Vulkan or Direct3D game, the Depth buffer page of Frame generation is "
         "for it. A picture that stays "
         "as it is has no depth buffer to go by.",
         [("-", "Off"), ("shade", "Shadows alone"), ("distance", "Distance")],
@@ -585,6 +535,74 @@ def build_menu(horizon_wine: Path) -> str:
         [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
         unset="off",
     )
+    emit_setting(
+        lines, "motion-blur", "program", "motion-blur", "now", 0, "-", "-",
+        "Motion blur",
+        "Blurs what moves along its motion, as a camera does, with Frame generation or without. What stays where it is "
+        "on the screen stays sharp: text, your car or weapon. Takes effect immediately; a Vulkan or Direct3D game that "
+        "started with both off has it from its next start.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "film-grain", "program", "film-grain", "now", 0, "-", "-",
+        "Film grain",
+        "Fine moving noise, as film has it. It hides the steps in skies and fog and gives blurry textures of old games "
+        "some life; black and white stay clean. Light is hardly seen, Medium hides coarser steps. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "scanlines", "program", "scanlines", "now", 0, "-", "-",
+        "Scanlines",
+        "Dark lines across the picture, as an old CRT monitor showed: they hide jagged edges and suit games of that "
+        "time. Drawn over the finished picture, after upscaling and frame generation. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "scanline-spacing", "program", "scanline-spacing", "now", 0, "-", "-",
+        "Scanline spacing",
+        "Fine draws a dark line every second line of the console's own screen, Coarse every third. Takes effect "
+        "immediately while Scanlines are on.",
+        [("-", "Fine"), ("coarse", "Coarse")],
+        unset="fine",
+    )
+    lines.append("end")
+    lines.append(f"group\tframe-generation\t-\t{t15('Frame generation')}")
+    lines.append(f"page\tmade-frames\t{t15('Frame generation')}")
+    emit_setting(
+        lines, "gl-framegen", "program", "gl-framegen", "now", 0, "-", "-",
+        "Frame generation",
+        "Makes frames between the game's own, for OpenGL, Vulkan and Direct3D. Adaptive: while the game is slower "
+        "than the screen, 35 frames a second shown as 60. Locked: the game held to 30 and shown as 60, the most "
+        "even picture. Adds up to one frame of latency. A Vulkan or Direct3D game that started with it off has it "
+        "from its next start.",
+        [("-", "Disabled"), ("1", "2x, locked (30 to 60)"), ("adaptive", "Adaptive")],
+        unset="0",
+    )
+    emit_setting(
+        lines, "lsfg", "program", "lsfg", "restart", 0, "-", "-",
+        "LSFG-VK frame generation",
+        "Interpolates extra frames on Vulkan titles using LSFG-VK.",
+        [("-", "Disabled"), ("1", "Enabled")],
+        unset="0",
+    )
+    emit_setting(
+        lines, "lsfg-performance", "program", "lsfg-performance", "restart", 0, "show:lsfg=1", "-",
+        "LSFG performance mode",
+        "Uses a faster optical-flow pass at lower GPU cost.",
+        [("-", "Enabled"), ("0", "Disabled")],
+        unset="1",
+    )
+    emit_setting(
+        lines, "lsfg-flow", "program", "lsfg-flow", "restart", 1, "show:lsfg=1", "-",
+        "LSFG flow scale",
+        "Resolution scale for LSFG-VK motion estimation; lower values are faster.",
+        [("0.125", "12.5%"), ("-", "25% (Default)"), ("0.5", "50%")],
+        unset="0.25",
+    )
+    lines.append(f"page\tdepth-buffer\t{t15('Depth buffer')}")
     emit_setting(
         lines, "framegen-depth", "program", "framegen-depth", "now", 0, "-", "-",
         "Use the game's depth buffer",
@@ -639,6 +657,42 @@ def build_menu(horizon_wine: Path) -> str:
         "logarithmic and linear ones are read by it.",
         [("-", "1000"), ("100", "100"), ("300", "300"), ("3000", "3000"), ("10000", "10000")],
     )
+    lines.append("end")
+    emit_setting(
+        lines, "frame-limit", "program", "frame-limit", "now", 0, "-", "-",
+        "Frame limit",
+        "Caps frames per second to stabilize pacing and reduce power draw. Takes effect immediately.",
+        [("-", "Off"), ("30", "30 fps"), ("40", "40 fps"), ("45", "45 fps"),
+         ("60", "60 fps"), ("75", "75 fps"), ("90", "90 fps"), ("120", "120 fps")],
+        unset=ABSENT,
+    )
+    emit_setting(
+        lines, "vsync", "program", "vsync", "restart", 0, "-", "-",
+        "Vertical sync",
+        "Synchronizes OpenGL, wined3d and Vulkan presentation with the display refresh to prevent tearing, "
+        "whatever the game's own setting says.",
+        [("-", "Enabled"), ("0", "Disabled")],
+        unset="1",
+    )
+    emit_setting(
+        lines, "low-latency", "program", "low-latency", "now", 0, "-", "-",
+        "Low latency",
+        "Like NVIDIA Reflex: an OpenGL game begins each frame as late as it can still be shown at the next "
+        "refresh, so what you press reaches the screen a frame or more sooner. Takes effect immediately for "
+        "OpenGL; wined3d and DXVK queue one frame ahead, not three, from the next start.",
+        [("-", "Enabled"), ("0", "Disabled")],
+        unset="1",
+    )
+    emit_setting(
+        lines, "auto-refresh", "program", "auto-refresh", "now", 0, "-", "-",
+        "Automatic refresh rate",
+        "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, from 45 Hz on "
+        "an OLED (40 Hz on the other models) to 60 Hz, so each frame is shown for one refresh. Changes seldom, as "
+        "the screen is a little darker at a lower rate. Needs SaltyNX and no target in FPSLocker; off while "
+        "frame generation is on. Takes effect immediately.",
+        [("-", "Disabled"), ("1", "Enabled")],
+        unset="0",
+    )
     emit_setting(
         lines, "upscaling", "program", "upscaling", "restart", 0, "-", "-",
         "Upscaling",
@@ -654,30 +708,6 @@ def build_menu(horizon_wine: Path) -> str:
         unset="40%",
     )
     emit_setting(
-        lines, "film-grain", "program", "film-grain", "now", 0, "-", "-",
-        "Film grain",
-        "Fine moving noise, as film has it. It hides the steps in skies and fog and gives blurry textures of old games "
-        "some life; black and white stay clean. Light is hardly seen, Medium hides coarser steps. Takes effect immediately.",
-        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
-        unset="off",
-    )
-    emit_setting(
-        lines, "scanlines", "program", "scanlines", "now", 0, "-", "-",
-        "Scanlines",
-        "Dark lines across the picture, as an old CRT monitor showed: they hide jagged edges and suit games of that "
-        "time. Drawn over the finished picture, after upscaling and frame generation. Takes effect immediately.",
-        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
-        unset="off",
-    )
-    emit_setting(
-        lines, "scanline-spacing", "program", "scanline-spacing", "now", 0, "-", "-",
-        "Scanline spacing",
-        "Fine draws a dark line every second line of the console's own screen, Coarse every third. Takes effect "
-        "immediately while Scanlines are on.",
-        [("-", "Fine"), ("coarse", "Coarse")],
-        unset="fine",
-    )
-    emit_setting(
         lines, "picture", "program", "picture", "restart", 0, "-", "-",
         "Picture fitting",
         "Controls how the game's window or aspect ratio fits the 16:9 display.",
@@ -689,14 +719,6 @@ def build_menu(horizon_wine: Path) -> str:
         "Window presentation",
         "Selects the OpenGL compositor (supports FSR/overlays) or direct software framebuffer for GDI windows.",
         [("-", "Global setting"), ("compositor", "Compositor (OpenGL)"), ("framebuffer", "Framebuffer")],
-    )
-    emit_setting(
-        lines, "dxvk-hud", "program", "dxvk-hud", "restart", 0, "show:d3d=0,2", "-",
-        "DXVK HUD",
-        "Displays live DXVK frame rate, GPU, and frame-time telemetry over the game.",
-        [("-", "Disabled"), ("fps", "FPS"), ("api,fps,frametimes", "Compact"),
-         ("version,api,devinfo,fps,memory,frametimes,compiler", "Full")],
-        unset="0",
     )
     emit_setting(
         lines, "d3d", "program", "d3d", "restart", 0, "-", "-",
@@ -711,25 +733,12 @@ def build_menu(horizon_wine: Path) -> str:
         [("-", "Official DXVK"), ("sarek", "DXVK Sarek"), ("gplasync", "DXVK Async"), ("carafe", "DXVK Carafe")],
     )
     emit_setting(
-        lines, "lsfg", "program", "lsfg", "restart", 0, "-", "-",
-        "LSFG-VK frame generation",
-        "Interpolates extra frames on Vulkan titles using LSFG-VK.",
-        [("-", "Disabled"), ("1", "Enabled")],
+        lines, "dxvk-hud", "program", "dxvk-hud", "restart", 0, "show:d3d=0,2", "-",
+        "DXVK HUD",
+        "Displays live DXVK frame rate, GPU, and frame-time telemetry over the game.",
+        [("-", "Disabled"), ("fps", "FPS"), ("api,fps,frametimes", "Compact"),
+         ("version,api,devinfo,fps,memory,frametimes,compiler", "Full")],
         unset="0",
-    )
-    emit_setting(
-        lines, "lsfg-performance", "program", "lsfg-performance", "restart", 0, "show:lsfg=1", "-",
-        "LSFG performance mode",
-        "Uses a faster optical-flow pass at lower GPU cost.",
-        [("-", "Enabled"), ("0", "Disabled")],
-        unset="1",
-    )
-    emit_setting(
-        lines, "lsfg-flow", "program", "lsfg-flow", "restart", 1, "show:lsfg=1", "-",
-        "LSFG flow scale",
-        "Resolution scale for LSFG-VK motion estimation; lower values are faster.",
-        [("0.125", "12.5%"), ("-", "25% (Default)"), ("0.5", "50%")],
-        unset="0.25",
     )
 
     # Group: DXVK options (every option of dxvk_options.c on 5 pages; an option

@@ -75,5 +75,5 @@ launcher = read('horizon-wine/source/launcher.c')
 assert '"ambient-occlusion"' in settings and '"ambient-occlusion-view"' in settings
 assert 'wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_began = settings.ambient_occlusion;' in runtime
 assert 'wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = wine_nx_ambient_occlusion_began = 0;' in runtime
-assert 'case ROW_AMBIENT_OCCLUSION:' in launcher and 'ADD_ROW( ROW_AMBIENT_OCCLUSION, SECTION_GRAPHICS,' in launcher
+assert 'case ROW_AMBIENT_OCCLUSION:' in launcher and 'ADD_ROW( ROW_AMBIENT_OCCLUSION, SECTION_POST_PROCESSING,' in launcher
 print('ambient occlusion: opengl32 says when, win32u draws it, only for a program set to it')

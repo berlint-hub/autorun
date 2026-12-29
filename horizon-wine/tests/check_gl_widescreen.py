@@ -66,7 +66,7 @@ assert '\nint wine_nx_gl_widescreen;\n' in runtime and 'wine_nx_gl_widescreen = 
 chosen = runtime[runtime.index('            if (wine_nx_gl_widescreen)\n'):]
 assert 'wine_nx_picture_mode = 2;' in chosen[:200]
 assert runtime.index('wine_nx_picture_mode = settings.picture_mode;') < runtime.index('            if (wine_nx_gl_widescreen)\n')
-assert 'ADD_ROW( ROW_WIDESCREEN, SECTION_GRAPHICS, "Widescreen 16:9 (OpenGL)",' in launcher
+assert 'ADD_ROW( ROW_WIDESCREEN, SECTION_DISPLAY, "Widescreen 16:9 (OpenGL)",' in launcher
 row = launcher[launcher.index('case ROW_WIDESCREEN:'):]
 assert 'save_program_settings( l, p );' in row[:row.index('break;')]
 print('gl widescreen: the table of a program set to it alone, both ways to the screen, the setting there and back')

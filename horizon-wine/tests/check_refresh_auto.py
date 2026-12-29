@@ -106,12 +106,12 @@ assert 'mutexLock( &ll_lock );' in work and 'mutexUnlock( &ll_lock );' in work
 assert 'll_active && ll_state == 1 && ll.cpu > 0' in work
 assert 'now - ll.began < (int64_t)armGetSystemTickFreq()' in work
 
-# The setting: off unless the file says 1, in the launcher's Graphics rows.
+# The setting: off unless the file says 1, in the launcher's Display rows.
 assert 'int auto_refresh;' in settings_h
 assert 'settings->auto_refresh = launcher_setting_state( kv, "auto-refresh" ) == 1;' in settings_h
 assert 'launcher_kv_set( kv, "auto-refresh", settings->auto_refresh ? "1" : NULL )' in settings_h
 assert 'ROW_LOW_LATENCY, ROW_AUTO_REFRESH,' in launcher
-assert 'ADD_ROW( ROW_AUTO_REFRESH, SECTION_GRAPHICS, "Automatic refresh rate",' in launcher
+assert 'ADD_ROW( ROW_AUTO_REFRESH, SECTION_DISPLAY, "Automatic refresh rate",' in launcher
 assert 'p->settings.auto_refresh = action == UI_ACTION_RESET ? 0 : !p->settings.auto_refresh;' in launcher
 # The runtime: off for each program until its settings say otherwise.
 assert 'extern int wine_nx_auto_refresh;' in runtime

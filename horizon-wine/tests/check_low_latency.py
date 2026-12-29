@@ -186,7 +186,7 @@ assert 'int wine_nx_low_latency_report(char* line, size_t size) __attribute__((w
 # runtime and live from Carafe's menu.
 assert 'wine_nx_low_latency = 1;' in runtime and 'wine_nx_low_latency = settings.low_latency;' in runtime
 assert '[INIT] low latency %s (low-latency)' in runtime
-assert 'ADD_ROW( ROW_LOW_LATENCY, SECTION_GRAPHICS, "Low latency",' in launcher
+assert 'ADD_ROW( ROW_LOW_LATENCY, SECTION_DISPLAY, "Low latency",' in launcher
 assert 'p->settings.low_latency = action == UI_ACTION_RESET ? 1 : !p->settings.low_latency;' in launcher
 assert '"low-latency", "program", "low-latency", "now"' in menu
 live = body(settings, 'static bool followLive(')
