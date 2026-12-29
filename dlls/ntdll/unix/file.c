@@ -1374,6 +1374,10 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
 
     close( fd );
     return sens;
+#elif defined(__SWITCH__)
+    /* FAT and exFAT find a name in any case, so the stat before the search has
+     * looked for it in all of them. */
+    return FALSE;
 #else
     return TRUE;
 #endif
@@ -3258,7 +3262,10 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     DIR *dir;
     struct dirent *de;
     struct stat st;
-    int fd, ret;
+    int ret;
+#ifndef __SWITCH__
+    int fd;
+#endif
 
     /* try a shortcut for this directory */
 
@@ -3333,12 +3340,25 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     }
 #endif /* VFAT_IOCTL_READDIR_BOTH */
 
+#ifdef __SWITCH__
+    /* newlib opens no directory as a file: every name that was not there, and
+     * then the same name as a reparse point, sent the card an open that could
+     * not work (up to 18% of the main thread's time while Doom 3 loaded), and
+     * a file asked for by its short name (LONG~ABC, which GetShortPathName
+     * gives out) was never found. The path is a whole one, no program has a
+     * directory's descriptor; one that ends with the device's colon would be
+     * the current directory of the device. */
+    if (root_fd != AT_FDCWD) goto not_found;
+    if (pos > 1 && unix_name[pos - 2] == ':') strcpy( unix_name + pos - 1, "/" );
+    if (!(dir = opendir( unix_name ))) goto not_found;
+#else
     if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) return errno_to_status( errno );
     if (!(dir = fdopendir( fd )))
     {
         close( fd );
         return errno_to_status( errno );
     }
+#endif
 
     unix_name[pos - 1] = '/';
     while ((de = readdir( dir )))
