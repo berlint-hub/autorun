@@ -146,6 +146,8 @@ extern int wine_nx_sd_cache_install(void);
 extern int wine_nx_lazy_file_views;  /* dlls/ntdll/unix/horizon.c */
 extern int wine_nx_large_address_aware;  /* dlls/ntdll/unix/virtual.c */
 extern void wine_nx_sd_cache_flush(void);
+extern int wine_nx_sd_ahead_start(void);
+extern void wine_nx_sd_ahead_stop(void);
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
 #endif
@@ -5918,8 +5920,9 @@ static int leave_cleanly( void )
     log_line( "[EXIT] sockets closed: %d regions lent, was %d", after, left );
     left = after;
     stop_log_flusher();
+    wine_nx_sd_ahead_stop();
     after = memory_left_behind( 0 );
-    log_line( "[EXIT] flusher thread ended: %d regions lent, was %d", after, left );
+    log_line( "[EXIT] flusher thread ended, and the one that reads ahead: %d regions lent, was %d", after, left );
     left = after;
     log_memory_map( "exit" );
     log_step( "leaving through the loader" );
@@ -6345,7 +6348,9 @@ static int return_to_launcher( void )
         horizon_registry_flush();
     }
     wine_nx_sd_cache_flush();
-    log_line( "[QUIT] the log's flusher and the stall watch ended; the registry and the card's writes flushed" );
+    wine_nx_sd_ahead_stop();
+    log_line( "[QUIT] the log's flusher, the stall watch and the thread that reads ahead ended; the registry and the "
+              "card's writes flushed" );
     /* Only reached with the program's threads already gone. Both of these wait
      * for the thread they end: a thread of the runtime's own has no quit point
      * to stop at, and while it runs it holds the heap pages of its stack. */
@@ -7033,6 +7038,14 @@ int main( int argc, char **argv )
     log_line( "[INIT] a game closed from the HOME menu %s (home-flush)",
               runtime_home_flush ? "first writes out what is held for the card, 3 s at most"
                                  : "is ended where it stands, as before" );
+    /* A file read in order is read ahead of the program by a thread (sd_cache.c). */
+    {
+        int ahead = wine_nx_config_bool( &runtime_config, "sd-readahead", 1 );
+
+        log_line( "[INIT] files on the card that a program reads in order: %s (sd-readahead)",
+                  !ahead ? "read as it asks for them, as before" :
+                  wine_nx_sd_ahead_start() ? "read ahead of it" : "read as it asks for them, no thread to read ahead" );
+    }
     if (&wine_nx_mesa_cache_write_out)
     {
         wine_nx_mesa_cache_write_out = wine_nx_config_bool( &runtime_config, "shader-cache-written-at-exit", 1 );

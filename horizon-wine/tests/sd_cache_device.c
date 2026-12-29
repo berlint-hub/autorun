@@ -23,7 +23,7 @@ static char *test_strdup( const char *str )
 #undef calloc
 #undef strdup
 
-struct _reent test_reent;
+__thread struct _reent test_reent;
 u64 test_system_tick = 1;
 static char heap;
 char *fake_heap_start = &heap, *fake_heap_end = &heap;

@@ -256,6 +256,20 @@ runtime; the full package now ships the Mesa 26 one.
   does not fit then fails as it does on Windows (disk full). Bytes the card
   refuses later all the same are told by the program's next write, flush or
   close of the file, and in the log.
+  A file a program reads in order is read ahead of it by another thread
+  (`source/sd_read_ahead.h`), one request of at most 512 KB at a time and as far
+  as what the program read in order so far, up to 4 MB: a level is unpacked
+  while the card brings the rest of it. Of a file in a zip archive (pk4, pk3,
+  iwd) the header says how much comes. The thread reads through a copy of the
+  handle, which is not closed under it, and what it brought of a file that was
+  changed meanwhile is thrown away.
+  Questions about files cost the card as few requests as they can
+  (`source/sd_stat_cache.h`): a file is opened once to answer for it, and that
+  handle serves the open that mostly follows, which is five requests instead of
+  nine for a small file; a folder three names were not found in is listed, 32
+  names a request, and says of the next ones that they are not there. The card
+  refuses to write, rename or delete a file anybody has open, so a change waits
+  for a question under way, and is asked again when one came between.
   The in-process server asks the card nothing while it holds the lock of its
   objects (`horizon_server_objects_mutex`), which every wait, event and window
   call takes: files have a lock of their own (`horizon_server_use_file`), and
@@ -332,6 +346,7 @@ the first time a newer build starts.
 | `run-the-chosen-program` | false | Start `target.txt` directly, without the launcher (`run-entry.txt`) |
 | `hand-the-process-back-anyway` | false | Return through the Homebrew loader on exit (`loader-anyway.txt`) |
 | `vulkan-probe` | false | Vulkan self-test at startup (`vulkan-probe.txt`) |
+| `sd-readahead` | true | Files on the card are read ahead of the program, folders it asks for missing files in are listed once, and a file is opened once to answer a question about it. `false` asks the card as the program asks |
 
 The controls every program uses are in `config/keys.txt`. A program's own
 files sit next to its executable, named after it:
@@ -361,7 +376,12 @@ checking before reading anything else. `[PROGRESS]` lines report every 10
 seconds: frames, OpenGL and system call rates, memory and translation counters.
 Its reading figures tell a slow load apart from a busy one: `reads`/`read_mb`
 are what the program asked for, `sd_reads`/`sd_mb` what the card was asked for
-after the read cache, and `cache_mb` what that cache holds. The cache
+after the read cache, and `cache_mb` what that cache holds. `sd_reads` and
+`sd_ms` are what the program waited for; the thread that reads ahead of it has
+a line of its own, `[SDAHEAD]` (what it brought, how much of that the program
+came to, and how long it waited for a request under way), and `sd_mb` counts
+both. `[SDNAMES]` says how many files were opened to answer for them, how many
+of those were read next, and how many names a folder's list answered. The cache
 (`source/sd_read_cache.h`) keeps up to eight pieces of each open file, and takes
 between 32 and 192 MB depending on the heap a game leaves free; a write to a
 file throws away what is held for it. A miss reads a whole 128 KB chunk; the
