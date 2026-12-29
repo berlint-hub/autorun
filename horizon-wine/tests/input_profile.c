@@ -77,11 +77,12 @@ static void mapping( void )
     launcher_kv_set(&kv, "mouse-speed", "9999");   /* out of range: the value in hand stays */
     input_profile_apply(&p, &kv);
     assert(p.mouse_speed == 200);
-    assert(!p.pad_always && p.keyboard_opacity == 100);
+    assert(!p.pad_always && p.keyboard_opacity == 100 && p.menu_opacity == 85);
     launcher_kv_set(&kv, "gamepad-always", "1");
     launcher_kv_set(&kv, "keyboard-opacity", "40");
+    launcher_kv_set(&kv, "menu-opacity", "55");
     input_profile_apply(&p, &kv);
-    assert(p.pad_always == 1 && p.keyboard_opacity == 40);
+    assert(p.pad_always == 1 && p.keyboard_opacity == 40 && p.menu_opacity == 55);
     launcher_kv_set(&kv, "keyboard-opacity", "5");   /* too faint to use: the one in hand stays */
     input_profile_apply(&p, &kv);
     assert(p.keyboard_opacity == 40);
@@ -441,6 +442,7 @@ static void shortcuts(void)
            !input_shortcut_allowed(B_MINUS | B_B | B_X));
     assert(!input_shortcut_allowed(B_X) && !input_shortcut_allowed(B_X | B_A | B_B | B_L));
     assert(input_shortcut_allowed(B_L | B_R | B_X));
+    assert(!input_shortcut_allowed(1ull << 4 | 1ull << 5) && !input_shortcut_allowed(1ull << 4 | 1ull << 5 | B_X));
     assert(input_shortcut_parse(&sc, "MINUS+X:0x74") && sc.buttons == (B_MINUS | B_X) &&
            sc.keys.count == 1 && sc.keys.code[0] == 0x74);
     assert(input_shortcut_parse(&sc, "plus+zr:0xa2+0x53") && sc.keys.count == 2);
@@ -520,8 +522,11 @@ static void shortcuts(void)
     r = step(&p, &st, 0, 3100);
     assert(!r.extra && !r.hidden);
 
-    /* The runtime's menu chord: none of its buttons types, X or not. */
-    r = step(&p, &st, B_MINUS | B_PLUS | B_L | B_R | B_X, 4000);
+    /* The runtime's menu chord, both sticks, types nothing and leaves a shortcut alone. */
+    r = step(&p, &st, B_MINUS | 1ull << 4 | 1ull << 5 | B_X, 4000);
+    assert(held(r.keys, 0x74));
+    r = step(&p, &st, 0, 4030);
+    r = step(&p, &st, 1ull << 4 | 1ull << 5, 4060);
     assert(!held(r.keys, 0x74));
     r = step(&p, &st, 0, 4400);
     assert(!r.extra);

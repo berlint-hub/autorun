@@ -531,6 +531,9 @@ static const struct
     { "keyboard-auto", "On-screen keyboard", "Automatic: open when a text field gains focus." },
     { "keyboard-opacity", "On-screen keyboard opacity",
       "Below 100% the game shows through the keyboard; its letters and the selected key stay clear." },
+    { "menu-opacity", "Settings menu opacity",
+      "How much of the game the settings menu over it covers (L3 + R3: both sticks clicked at once). The lower, the "
+      "better a changed effect is seen behind it." },
     { "left-deadzone", "Left stick deadzone", "Ignore small movements near the stick centre." },
     { "right-deadzone", "Right stick deadzone", "Ignore small movements near the stick centre." },
     { "mouse-speed", "Mouse speed", "How fast the analog stick moves the mouse pointer." },
@@ -584,7 +587,7 @@ static int option_count( int row )
         row == INPUT_ROW_MOUSE_ACCEL || row == INPUT_ROW_PAD_ALWAYS) return 2;
     if (row == INPUT_ROW_HOTBAR) return INPUT_HOTBAR_MODE_COUNT;
     if (row == INPUT_ROW_HOTBAR_SHOW) return INPUT_HOTBAR_SHOW_COUNT;
-    if (row == INPUT_ROW_KEYBOARD_OPACITY || row == INPUT_ROW_HOTBAR_OPACITY) return INPUT_KEYBOARD_OPACITY_COUNT;
+    if (row == INPUT_ROW_KEYBOARD_OPACITY || row == INPUT_ROW_MENU_OPACITY || row == INPUT_ROW_HOTBAR_OPACITY) return INPUT_KEYBOARD_OPACITY_COUNT;
     if (row == INPUT_ROW_MOUSE_SPEED) return INPUT_MOUSE_SPEED_COUNT;
     return 6;
 }
@@ -598,6 +601,7 @@ static int option_value( int row, const struct input_profile *p )
     case INPUT_ROW_PAD_ALWAYS: return p->pad_always;
     case INPUT_ROW_KEYBOARD: return p->keyboard_auto;
     case INPUT_ROW_KEYBOARD_OPACITY: return p->keyboard_opacity;
+    case INPUT_ROW_MENU_OPACITY: return p->menu_opacity;
     case INPUT_ROW_LEFT_ZONE: return p->deadzone[0];
     case INPUT_ROW_RIGHT_ZONE: return p->deadzone[1];
     case INPUT_ROW_MOUSE_SPEED: return p->mouse_speed;
@@ -627,7 +631,7 @@ static int option_choice_value( int row, int item )
 {
     if (row == INPUT_ROW_MODE) return item + INPUT_CONTROLLER;
     if (row == INPUT_ROW_MOUSE_SPEED) return input_mouse_speed_values[item];
-    if (row == INPUT_ROW_KEYBOARD_OPACITY || row == INPUT_ROW_HOTBAR_OPACITY)
+    if (row == INPUT_ROW_KEYBOARD_OPACITY || row == INPUT_ROW_MENU_OPACITY || row == INPUT_ROW_HOTBAR_OPACITY)
         return INPUT_KEYBOARD_OPACITY_MIN + item * INPUT_KEYBOARD_OPACITY_STEP;
     if (row == INPUT_ROW_LEFT_ZONE || row == INPUT_ROW_RIGHT_ZONE) return item * 5;
     return item;

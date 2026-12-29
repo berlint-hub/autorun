@@ -1000,6 +1000,8 @@ void wine_nx_input_profile_get( struct input_profile *out )
  * settings menu later), and again when what it says changes. Said from the
  * input thread's first poll, it showed zeros whenever that poll came before the
  * program's settings were read, as if the stick could not move the cursor. */
+extern void carafeMenuSetOpacity( int percent ) __attribute__((weak));   /* carafe_menu.c */
+
 void wine_nx_input_profile_set( const struct input_profile *in )
 {
     static int told, told_mode, told_speed, told_deadzone[2];
@@ -1019,6 +1021,7 @@ void wine_nx_input_profile_set( const struct input_profile *in )
      * but preserve the pad edge state so that hold cannot retrigger it. */
     if (wine_nx_xinput_vibration_stop) wine_nx_xinput_vibration_stop();
     wine_nx_osk_set_opacity( in->keyboard_opacity );
+    if (carafeMenuSetOpacity) carafeMenuSetOpacity( in->menu_opacity );
     if (in->hotbar)
     {
         struct wine_nx_hotbar bar = { .opacity = in->hotbar_opacity };
@@ -1939,7 +1942,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     emulate = !keyboard && !controls_open && !tasks_open && profile.mode == INPUT_KEYBOARD_MOUSE;
     if (wine_nx_xinput_vibration_step)
     {
-        const u64 menu = HidNpadButton_Minus | HidNpadButton_Plus | HidNpadButton_L | HidNpadButton_R;
+        const u64 menu = HidNpadButton_StickL | HidNpadButton_StickR;
         int vibration_active = padIsConnected( &wine_nx_pad ) && !keyboard && !controls_open && !tasks_open &&
                                !wine_nx_osk_visible() && (all_held & menu) != menu;
         HidNpadIdType id = padIsHandheld( &wine_nx_pad ) ? HidNpadIdType_Handheld : HidNpadIdType_No1;
@@ -2197,9 +2200,9 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
         const u64 chord = HidNpadButton_Plus | HidNpadButton_Minus;
         static int quit_blocked;
 
-        /* The settings menu is L, R, + and - together. Letting go of L and R a
-         * moment before + and - must not leave + and - held to end the game: L or
-         * R latches the quit off until + and - are both released (Carafe's 0198). */
+        /* L or R held latches the quit off until + and - are both released
+         * (Carafe's 0198): the four together were the settings menu, both
+         * sticks now, and an old habit must not end the game. */
         if (all_held & (HidNpadButton_L | HidNpadButton_R)) quit_blocked = 1;
         else if (!(all_held & chord)) quit_blocked = 0;
         if (quit_blocked || (all_held & chord) != chord) quit_since = 0;

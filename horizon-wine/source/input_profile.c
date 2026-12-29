@@ -76,6 +76,7 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     }
     p->keyboard_auto = !!keyboard_auto;
     p->keyboard_opacity = 100;
+    p->menu_opacity = INPUT_MENU_OPACITY_DEFAULT;
     p->hotbar_opacity = INPUT_HOTBAR_OPACITY_DEFAULT;
     for (unsigned int i = 0; i < INPUT_SOURCE_COUNT; i++)
     {
@@ -143,14 +144,17 @@ const uint64_t input_shortcut_choices[INPUT_SHORTCUT_CHOICES] =
     SHORTCUT_PLUS | SHORTCUT_UP, SHORTCUT_PLUS | SHORTCUT_LEFT, SHORTCUT_PLUS | SHORTCUT_RIGHT,
 };
 
+#define SHORTCUT_MENU (1ull << 4 | 1ull << 5)   /* both sticks clicked */
 /* The runtime's own combinations (runtime.c, xinput_unix.c): the keyboard,
  * the controls, the tasks, quitting and its menu. */
 static const uint64_t shortcut_reserved[] =
 {
     SHORTCUT_MINUS | (1ull << 1), SHORTCUT_MINUS | (1ull << 0), SHORTCUT_MINUS | (1ull << 3),
-    SHORTCUT_MINUS | SHORTCUT_PLUS,
+    SHORTCUT_MINUS | SHORTCUT_PLUS, SHORTCUT_MENU,
 };
-#define SHORTCUT_MENU (SHORTCUT_MINUS | SHORTCUT_PLUS | SHORTCUT_L | SHORTCUT_R)
+/* - and + with L and R alone are no shortcut: they were the menu's, and L or R
+ * held keeps - and + from quitting. */
+#define SHORTCUT_KEPT (SHORTCUT_MINUS | SHORTCUT_PLUS | SHORTCUT_L | SHORTCUT_R)
 
 static unsigned int shortcut_size( uint64_t buttons )
 {
@@ -165,8 +169,7 @@ int input_shortcut_allowed( uint64_t buttons )
     if ((buttons & ~digital) || shortcut_size( buttons ) < 2 || shortcut_size( buttons ) > 3) return 0;
     for (unsigned int i = 0; i < sizeof(shortcut_reserved) / sizeof(shortcut_reserved[0]); i++)
         if ((buttons & shortcut_reserved[i]) == shortcut_reserved[i]) return 0;
-    /* Part of the menu's chord: pressing the chord would type it. */
-    return (buttons & ~SHORTCUT_MENU) != 0;
+    return (buttons & ~SHORTCUT_KEPT) != 0;
 }
 
 static int input_shortcut_single_allowed( uint64_t buttons )
@@ -718,6 +721,7 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
     p->keyboard_auto = setting( kv, "keyboard-auto", p->keyboard_auto, 0, 1 );
     p->pad_always = setting( kv, "gamepad-always", p->pad_always, 0, 1 );
     p->keyboard_opacity = setting( kv, "keyboard-opacity", p->keyboard_opacity, INPUT_KEYBOARD_OPACITY_MIN, 100 );
+    p->menu_opacity = setting( kv, "menu-opacity", p->menu_opacity, INPUT_KEYBOARD_OPACITY_MIN, 100 );
     p->mouse_acceleration = setting( kv, "mouse-acceleration", p->mouse_acceleration, 0, 1 );
     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );

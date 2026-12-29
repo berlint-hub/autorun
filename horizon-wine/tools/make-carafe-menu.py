@@ -778,6 +778,12 @@ def build_menu(horizon_wine: Path) -> str:
     # --- Section: System -----------------------------------------------------
     lines.append(f"section\tsystem\t{t15('System', CARAFE.same('System', carafe['sections']['system']))}")
     emit_setting(
+        lines, "menu-opacity", "keys", "menu-opacity", "now", 4, "-", "-",
+        "Menu opacity",
+        "How much of the game this menu covers. The lower, the better a changed effect is seen behind it.",
+        [("25", "25%"), ("40", "40%"), ("55", "55%"), ("70", "70%"), ("85", "85%"), ("100", "100%")],
+    )
+    emit_setting(
         lines, "audio-profile", "program", "audio-profile", "now", 0, "-", "-",
         "Audio profile",
         "How the game's sound is voiced, heard at once. Headphones mix a little softened sound into the other ear "

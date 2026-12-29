@@ -13,7 +13,7 @@
 #include "carafe_registry.h"
 #include "osk.h"
 
-#define MENU_OPACITY 214
+#define MENU_OPACITY 85  /* percent, unless the program's menu-opacity says otherwise */
 #define LIST_X 72
 #define LIST_W 640
 #define LIST_TOP 112
@@ -31,7 +31,10 @@
 #define REPEAT_FIRST_NS 380000000ULL
 #define REPEAT_NEXT_NS 110000000ULL
 #define TEXT_SIZE 256
-#define CHORD_BUTTONS (HidNpadButton_Minus | HidNpadButton_Plus | HidNpadButton_L | HidNpadButton_R)
+#define CHORD_BUTTONS (HidNpadButton_StickL | HidNpadButton_StickR)
+/* Both sticks clicked at once: a game that runs with one held and strikes with
+ * the other does not open the menu. */
+#define CHORD_TOGETHER_NS 250000000ULL
 #define REG_MAX_ENTRIES 192
 #define REG_LIST_TOP 194
 #define REG_TEXT_MAX 200
@@ -158,7 +161,7 @@ static const Strings STRINGS[] = {
         "Эти настройки начнут действовать с нового запуска. Прогресс, который игра не сохранила, пропадёт.",
         "Пробный запуск", "Если игра упадёт с новыми настройками — предложить вернуть прежние.", "Позже", "Отменить",
         { "%d изменение ждёт перезапуска", "%d изменения ждут перезапуска", "%d изменений ждут перезапуска" },
-        "Игра идёт под меню · закрыть: −, +, L и R вместе", "Игра закрылась из-за ошибки", "Что попробовать",
+        "Игра идёт под меню · закрыть: L3 + R3", "Игра закрылась из-за ошибки", "Что попробовать",
         "Кнопка %s", "Готово", "Очистить", "Выберите клавиши и кнопки мыши. Несколько — получится сочетание.",
         "Какой кнопкой геймпада Xbox станет эта кнопка Switch.", "Добавить или убрать", "Выбрать", "Отмена",
         "Действует сразу — проверьте в игре.", "геймпад Xbox 360", "клавиатура и мышь",
@@ -183,7 +186,7 @@ static const Strings STRINGS[] = {
         "These settings take effect on the next start. Progress the game has not saved will be lost.",
         "Trial run", "If the game crashes with the new settings, offer to bring back the old ones.", "Later", "Undo",
         { "%d change waits for a restart", "%d changes wait for a restart", "%d changes wait for a restart" },
-        "The game keeps running · close: −, +, L and R together", "The game closed with an error", "What to try",
+        "The game keeps running · close: L3 + R3", "The game closed with an error", "What to try",
         "Button %s", "Done", "Clear", "Choose keys and mouse buttons. Several make a combination.",
         "Which Xbox controller button this Switch button becomes.", "Add or remove", "Choose", "Cancel",
         "Takes effect now — try it in the game.", "Xbox 360 controller", "keyboard and mouse",
@@ -205,7 +208,7 @@ static const Strings STRINGS[] = {
         "此游戏的所有设置恢复为 Carafe 构建时的样子。", "再按一次 A 以恢复", "重新启动游戏？",
         "这些设置将在下次启动时生效。游戏未保存的进度将会丢失。", "试运行", "如果游戏在新设置下崩溃，提供恢复旧设置的选项。",
         "稍后", "撤销", { "%d 项更改等待重新启动", "%d 项更改等待重新启动", "%d 项更改等待重新启动" },
-        "游戏仍在运行 · 关闭：同时按 −、+、L 和 R", "游戏因错误而关闭", "可以尝试", "按钮 %s", "完成", "清除",
+        "游戏仍在运行 · 关闭：L3 + R3", "游戏因错误而关闭", "可以尝试", "按钮 %s", "完成", "清除",
         "选择按键和鼠标按钮。选择多个即组成组合键。", "这个 Switch 按钮对应 Xbox 手柄的哪个按钮。", "添加或移除", "选择",
         "取消", "立即生效——请在游戏中试试。", "Xbox 360 手柄", "键盘和鼠标",
         {
@@ -228,7 +231,7 @@ static const Strings STRINGS[] = {
         "これらの設定は次の起動から反映されます。ゲームで保存していない進行状況は失われます。",
         "お試し起動", "新しい設定でゲームがクラッシュしたら、元の設定に戻すか確認します。", "あとで", "元に戻す",
         { "%d件の変更が再起動待ちです", "%d件の変更が再起動待ちです", "%d件の変更が再起動待ちです" },
-        "ゲームは動作中 · 閉じる：−、+、L、Rを同時に押す", "ゲームはエラーで終了しました", "試せること",
+        "ゲームは動作中 · 閉じる：L3 + R3", "ゲームはエラーで終了しました", "試せること",
         "%sボタン", "完了", "クリア", "キーとマウスボタンを選んでください。複数選ぶと組み合わせになります。",
         "このSwitchのボタンを、Xboxコントローラーのどのボタンにするかを選びます。", "追加/削除", "決定", "キャンセル",
         "すぐに反映されます。ゲームで試してください。", "Xbox 360コントローラー", "キーボードとマウス",
@@ -254,7 +257,7 @@ static const Strings STRINGS[] = {
         "시험 실행", "새 설정으로 게임이 오류로 종료되면 이전 설정으로 되돌릴지 묻습니다.", "나중에", "되돌리기",
         { "변경 %d개가 다시 시작을 기다립니다", "변경 %d개가 다시 시작을 기다립니다",
             "변경 %d개가 다시 시작을 기다립니다" },
-        "게임은 계속 실행 중 · 닫기: −, +, L, R 동시에 누르기", "게임이 오류로 종료되었습니다", "해결 방법",
+        "게임은 계속 실행 중 · 닫기: L3 + R3", "게임이 오류로 종료되었습니다", "해결 방법",
         "%s 버튼", "완료", "지우기", "키와 마우스 버튼을 고르세요. 여러 개를 고르면 조합이 됩니다.",
         "이 Switch 버튼이 Xbox 컨트롤러의 어떤 버튼이 될지 고릅니다.", "추가/제거", "선택", "취소",
         "바로 적용됩니다. 게임에서 확인해 보세요.", "Xbox 360 컨트롤러", "키보드와 마우스",
@@ -276,7 +279,7 @@ static const Strings STRINGS[] = {
         "這款遊戲的所有設定都會恢復為 Carafe 建置時的樣子。", "再按一次 A 以恢復", "要重新啟動遊戲嗎？",
         "這些設定會在下次啟動時生效。遊戲尚未儲存的進度將會遺失。", "試執行", "如果遊戲在新設定下當機，提議恢復原本的設定。",
         "稍後", "復原", { "%d 項變更等待重新啟動", "%d 項變更等待重新啟動", "%d 項變更等待重新啟動" },
-        "遊戲仍在執行 · 關閉：同時按 −、+、L 和 R", "遊戲因錯誤而關閉", "可以試試", "按鈕 %s", "完成", "清除",
+        "遊戲仍在執行 · 關閉：L3 + R3", "遊戲因錯誤而關閉", "可以試試", "按鈕 %s", "完成", "清除",
         "選擇鍵盤按鍵與滑鼠按鈕。選擇多個即成為組合鍵。", "這個 Switch 按鈕要對應 Xbox 控制器的哪個按鈕。", "新增或移除",
         "選擇", "取消", "立即生效，請在遊戲中試試。", "Xbox 360 控制器", "鍵盤與滑鼠",
         {
@@ -304,7 +307,7 @@ static const Strings STRINGS[] = {
         "Plus tard", "Annuler",
         { "%d changement attend un redémarrage", "%d changements attendent un redémarrage",
             "%d changements attendent un redémarrage" },
-        "Le jeu continue de tourner · fermer : −, +, L et R ensemble", "Le jeu s’est fermé à cause d’une erreur",
+        "Le jeu continue de tourner · fermer : L3 + R3", "Le jeu s’est fermé à cause d’une erreur",
         "À essayer", "Bouton %s", "OK", "Vider",
         "Choisissez des touches et des boutons de souris. Plusieurs forment une combinaison.",
         "Le bouton de manette Xbox que devient ce bouton Switch.", "Ajouter ou retirer", "Choisir", "Annuler",
@@ -335,7 +338,7 @@ static const Strings STRINGS[] = {
         "Plus tard", "Défaire",
         { "%d changement attend un redémarrage", "%d changements attendent un redémarrage",
             "%d changements attendent un redémarrage" },
-        "Le jeu continue de tourner · fermer : −, +, L et R ensemble", "Le jeu s’est fermé à cause d’une erreur",
+        "Le jeu continue de tourner · fermer : L3 + R3", "Le jeu s’est fermé à cause d’une erreur",
         "À essayer", "Bouton %s", "Terminé", "Effacer",
         "Choisissez des touches et des boutons de souris. Plusieurs forment une combinaison.",
         "Le bouton de manette Xbox que devient ce bouton de la Switch.", "Ajouter ou retirer", "Choisir", "Annuler",
@@ -363,7 +366,7 @@ static const Strings STRINGS[] = {
         "Probelauf", "Wenn das Spiel mit den neuen Einstellungen abstürzt, anbieten, die alten zurückzuholen.",
         "Später", "Rückgängig",
         { "%d Änderung wartet auf Neustart", "%d Änderungen warten auf Neustart", "%d Änderungen warten auf Neustart" },
-        "Das Spiel läuft weiter · schließen: −, +, L und R zusammen", "Das Spiel wurde wegen eines Fehlers beendet",
+        "Das Spiel läuft weiter · schließen: L3 + R3", "Das Spiel wurde wegen eines Fehlers beendet",
         "Was du probieren kannst", "Taste %s", "Fertig", "Leeren",
         "Wähle Tasten und Maustasten. Mehrere ergeben eine Kombination.",
         "Welche Taste des Xbox-Controllers diese Switch-Taste wird.", "Hinzufügen/entfernen", "Wählen", "Abbrechen",
@@ -390,7 +393,7 @@ static const Strings STRINGS[] = {
         "Avvio di prova", "Se il gioco va in crash con le nuove impostazioni, propone di tornare a quelle precedenti.",
         "Dopo", "Annulla",
         { "%d modifica attende il riavvio", "%d modifiche attendono il riavvio", "%d modifiche attendono il riavvio" },
-        "Il gioco continua · per chiudere: −, +, L e R insieme", "Il gioco si è chiuso per un errore", "Cosa provare",
+        "Il gioco continua · per chiudere: L3 + R3", "Il gioco si è chiuso per un errore", "Cosa provare",
         "Pulsante %s", "Fine", "Cancella", "Scegli tasti e pulsanti del mouse. Più di uno formano una combinazione.",
         "Quale pulsante del controller Xbox diventa questo pulsante della Switch.", "Aggiungi o rimuovi", "Scegli",
         "Annulla", "Ha effetto subito — provalo nel gioco.", "controller Xbox 360", "tastiera e mouse",
@@ -419,7 +422,7 @@ static const Strings STRINGS[] = {
         "Modo de prueba", "Si el juego falla con los ajustes nuevos, ofrece recuperar los anteriores.", "Más tarde",
         "Deshacer",
         { "%d cambio pendiente de reinicio", "%d cambios pendientes de reinicio", "%d cambios pendientes de reinicio" },
-        "El juego sigue abierto · cerrar: −, +, L y R a la vez", "El juego se ha cerrado por un error",
+        "El juego sigue abierto · cerrar: L3 + R3", "El juego se ha cerrado por un error",
         "Qué puedes probar", "Botón %s", "Listo", "Borrar",
         "Elige teclas y botones del ratón. Si eliges varios, forman una combinación.",
         "Qué botón del mando de Xbox será este botón de la Switch.", "Añadir o quitar", "Elegir", "Cancelar",
@@ -448,7 +451,7 @@ static const Strings STRINGS[] = {
         "Inicio de prueba", "Si el juego falla con la nueva configuración, ofrecer volver a la anterior.", "Más tarde",
         "Deshacer",
         { "%d cambio espera un reinicio", "%d cambios esperan un reinicio", "%d cambios esperan un reinicio" },
-        "El juego sigue en marcha · cerrar: −, +, L y R a la vez", "El juego se cerró por un error", "Qué probar",
+        "El juego sigue en marcha · cerrar: L3 + R3", "El juego se cerró por un error", "Qué probar",
         "Botón %s", "Listo", "Borrar", "Elige teclas y botones del mouse. Si eliges varios, se forma una combinación.",
         "Qué botón del control de Xbox será este botón de Switch.", "Agregar o quitar", "Elegir", "Cancelar",
         "Se aplica ahora: pruébalo en el juego.", "control de Xbox 360", "teclado y mouse",
@@ -476,7 +479,7 @@ static const Strings STRINGS[] = {
         "Ongedaan maken",
         { "%d wijziging wacht op een herstart", "%d wijzigingen wachten op een herstart",
             "%d wijzigingen wachten op een herstart" },
-        "De game blijft draaien · sluiten: −, +, L en R tegelijk", "De game is afgesloten door een fout",
+        "De game blijft draaien · sluiten: L3 + R3", "De game is afgesloten door een fout",
         "Wat je kunt proberen", "Knop %s", "Klaar", "Wissen",
         "Kies toetsen en muisknoppen. Meerdere vormen samen een combinatie.",
         "Welke knop van de Xbox-controller deze Switch-knop wordt.", "Toevoegen of verwijderen", "Kiezen", "Annuleren",
@@ -505,7 +508,7 @@ static const Strings STRINGS[] = {
         "Arranque de teste", "Se o jogo falhar com as novas definições, propor repor as antigas.", "Mais tarde",
         "Anular",
         { "%d alteração aguarda reinício", "%d alterações aguardam reinício", "%d alterações aguardam reinício" },
-        "O jogo continua a correr · fechar: −, +, L e R em simultâneo", "O jogo fechou devido a um erro",
+        "O jogo continua a correr · fechar: L3 + R3", "O jogo fechou devido a um erro",
         "O que experimentar", "Botão %s", "OK", "Limpar",
         "Escolha teclas e botões do rato. Vários formam uma combinação.",
         "Em que botão do comando Xbox se torna este botão da Switch.", "Adicionar ou remover", "Escolher", "Cancelar",
@@ -534,7 +537,7 @@ static const Strings STRINGS[] = {
         "Modo de teste", "Se o jogo falhar com as novas configurações, oferecer a volta das anteriores.", "Depois",
         "Desfazer",
         { "%d alteração aguarda reinício", "%d alterações aguardam reinício", "%d alterações aguardam reinício" },
-        "O jogo continua rodando · fechar: −, +, L e R juntos", "O jogo fechou com um erro", "O que tentar",
+        "O jogo continua rodando · fechar: L3 + R3", "O jogo fechou com um erro", "O que tentar",
         "Botão %s", "Pronto", "Limpar", "Escolha teclas e botões do mouse. Vários formam uma combinação.",
         "Qual botão do controle Xbox este botão do Switch passa a ser.", "Adicionar ou remover", "Escolher",
         "Cancelar", "Tem efeito imediato — teste no jogo.", "controle Xbox 360", "teclado e mouse",
@@ -1002,6 +1005,8 @@ static unsigned int g_repeat_bit;
 static uint64_t g_repeat_at;
 static bool g_touching;
 static u64 g_chord_held;
+static uint64_t g_chord_since;
+static int g_opacity = MENU_OPACITY;
 static Hit g_hits[MAX_HITS];
 static int g_hit_count;
 static bool g_reg_available;
@@ -3810,7 +3815,7 @@ static void renderLocked(CarafeImage* picture) {
         return;
     }
     g_hit_count = 0;
-    carafeDrawBackground(picture, g_error_mode ? 255 : MENU_OPACITY);
+    carafeDrawBackground(picture, g_error_mode ? 255 : (unsigned int)__atomic_load_n(&g_opacity, __ATOMIC_RELAXED) * 255 / 100);
     drawHeader(picture);
     if (g_picker) {
         drawPicker(picture);
@@ -3994,11 +3999,24 @@ int wine_nx_osk_translucent(void) {
         (wine_nx_osk_keyboard_translucent != NULL && wine_nx_osk_keyboard_translucent());
 }
 
+/* From wine_nx_input_profile_set, also as the menu itself changes it, with its
+ * lock held: it takes none. */
+void carafeMenuSetOpacity(int percent) {
+    if (__atomic_exchange_n(&g_opacity, percent, __ATOMIC_RELAXED) != percent) {
+        changed();
+    }
+}
+
 void wine_nx_menu_poll(u64 held) {
-    bool chord = (held & CHORD_BUTTONS) == CHORD_BUTTONS;
-    bool was = g_chord_held != 0;
-    g_chord_held = chord;
-    if (!chord || was) {
+    u64 now = held & CHORD_BUTTONS;
+    u64 before = g_chord_held;
+    uint64_t tick = armGetSystemTick();
+    g_chord_held = now;
+    if (now != 0 && before == 0) {
+        g_chord_since = tick;
+    }
+    if (now != CHORD_BUTTONS || before == CHORD_BUTTONS
+        || armTicksToNs(tick - g_chord_since) > CHORD_TOGETHER_NS) {
         return;
     }
     pthread_mutex_lock(&g_lock);

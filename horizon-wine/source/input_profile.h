@@ -32,6 +32,7 @@ enum input_vibration_type
 #define INPUT_KEYBOARD_OPACITY_MIN 25
 #define INPUT_KEYBOARD_OPACITY_STEP 15
 #define INPUT_KEYBOARD_OPACITY_COUNT 6
+#define INPUT_MENU_OPACITY_DEFAULT 85
 
 enum input_mode { INPUT_CONTROLLER = 1, INPUT_KEYBOARD_MOUSE };
 enum input_mouse_code
@@ -110,6 +111,7 @@ struct input_profile
      * switched to it while it runs. */
     int pad_always;
     int keyboard_opacity;   /* percent, of the floating keyboard over the game */
+    int menu_opacity;       /* percent, of the settings menu's background */
     unsigned int left_inherit, pad_custom;
     unsigned int repeat;   /* bit per source: its keys repeat while held, as on a keyboard */
     int mouse_speed;   /* percent of the built-in cursor speed; 100 is the default */
