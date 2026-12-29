@@ -1890,6 +1890,7 @@ enum ui_action ui_list_run( struct ui *ui, struct ui_list *list, const char *tit
 #define SET_SIDEBAR_X    UI_HEADER_MARGIN
 #define SET_SIDEBAR_W    286
 #define SET_GROUP_H      56
+#define SET_SUBSECTION   22     /* how far one stands in */
 /* A section stands further in from its outline than a row does: the names are
  * short, and the outline around them is the widest thing on the screen. */
 #define SET_SIDEBAR_PAD  26
@@ -2118,8 +2119,10 @@ enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char 
     /* The rows end where the clock and the battery begin, as everything else on
      * the screen does. */
     const int visible = (ui->height - LIST_TOP - 86) / SET_ROW_H;
+    /* All of the sections are seen at once: many stand closer. */
+    const int group_h = SDL_min( SET_GROUP_H, (ui->height - LIST_TOP - 86) / SDL_max( group_count, 1 ) );
     int row_w, controls_right, scroll, first, end, settled;
-    int index[64], shown, i;
+    int index[64], shown, i, step = 1;
     int deferred = -1, deferred_scroll = 0;
     struct ui_input input;
     SDL_Rect clip;
@@ -2145,7 +2148,7 @@ enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char 
         /* The rows of this section, in the order they were given. */
         for (i = 0, shown = 0; i < count && shown < (int)(sizeof(index) / sizeof(index[0])); i++)
             if (rows[i].group == *group) index[shown++] = i;
-        if (!shown) { *group = (*group + 1) % group_count; continue; }
+        if (!shown) { *group = (*group + step + group_count) % group_count; continue; }
         if (list->selection >= shown) list->selection = shown - 1;
         if (list->selection < 0) list->selection = 0;
 
@@ -2185,11 +2188,12 @@ enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char 
                 /* A section under the finger, or a row of the one in focus. */
                 if (input.x >= SET_SIDEBAR_X && input.x < SET_SIDEBAR_X + SET_SIDEBAR_W && input.y >= LIST_TOP)
                 {
-                    int picked = (input.y - LIST_TOP) / SET_GROUP_H;
+                    int picked = (input.y - LIST_TOP) / group_h;
 
                     if (picked >= 0 && picked < group_count && picked != *group)
                     {
                         *group = picked;
+                        step = 1;
                         break;
                     }
                     continue;
@@ -2273,7 +2277,7 @@ enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char 
                     if (direction < 0 && !*group) list->in_header = 1;
                     else if (*group + direction >= 0 && *group + direction < group_count)
                     {
-                        *group += direction;
+                        *group += step = direction;
                         break;  /* the section's rows are gathered again next frame */
                     }
                 }
@@ -2318,16 +2322,18 @@ enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char 
          * nothing else. */
         for (i = 0; i < group_count; i++)
         {
-            int y = LIST_TOP + i * SET_GROUP_H;
-            int text_y = y + (SET_GROUP_H - TTF_FontHeight( ui->normal )) / 2;
+            const char *name = groups[i][0] == UI_SUBSECTION[0] ? groups[i] + 1 : groups[i];
+            int in = name != groups[i] ? SET_SUBSECTION : 0;
+            int y = LIST_TOP + i * group_h;
+            int text_y = y + (group_h - 4 - TTF_FontHeight( ui->normal )) / 2;
 
             /* Only what has the focus is framed, so there is one highlight on
              * the screen and it is plain which arrows do what. */
             if (i == *group && !list->in_rows && !list->in_header)
-                ui_animated_border( ui, SET_SIDEBAR_X, y + 2, SET_SIDEBAR_W, SET_GROUP_H - 8, 12, 2,
+                ui_animated_border( ui, SET_SIDEBAR_X, y + 2, SET_SIDEBAR_W, group_h - 8, 12, 2,
                                     UI_FOCUS_DIM, UI_FOCUS_LIT );
-            ui_text_fit( ui, ui->normal, SET_SIDEBAR_X + SET_SIDEBAR_PAD, text_y,
-                         SET_SIDEBAR_W - 2 * SET_SIDEBAR_PAD, groups[i],
+            ui_text_fit( ui, ui->normal, SET_SIDEBAR_X + SET_SIDEBAR_PAD + in, text_y,
+                         SET_SIDEBAR_W - 2 * SET_SIDEBAR_PAD - in, name,
                          i == *group ? ui->value : ui->dim, i == *group );
         }
 

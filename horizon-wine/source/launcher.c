@@ -2543,10 +2543,12 @@ enum program_section
     SECTION_GENERAL,
     SECTION_EMULATION,
     SECTION_GRAPHICS,
-    SECTION_CONTROLS,
+    SECTION_DISPLAY,            /* these three are part of Graphics, and stand under it */
+    SECTION_POST_PROCESSING,
 #ifdef LAUNCHER_FRAME_GENERATION
     SECTION_FRAME_GENERATION,
 #endif
+    SECTION_CONTROLS,
     SECTION_DIAGNOSTICS,
     SECTION_LIBRARY,
     SECTION_GAME
@@ -2555,11 +2557,12 @@ enum program_section
 static int program_menu_run( struct launcher *l, struct program *p, char *target, size_t size,
                              struct launcher_game_settings *game )
 {
-    static const char *const sections[] = { "General", "Emulation", "Graphics", "Controls",
+    static const char *const sections[] = { "General", "Emulation", "Graphics",
+                                            UI_SUBSECTION "Display", UI_SUBSECTION "Post-processing",
 #ifdef LAUNCHER_FRAME_GENERATION
-                                            "Frame Generation",
+                                            UI_SUBSECTION "Frame generation",
 #endif
-                                            "Diagnostics", "Library", "Game Settings" };
+                                            "Controls", "Diagnostics", "Library", "Game Settings" };
     /* Kept between openings, so a game returns to the section it was left in. */
     static int section;
     struct ui_row rows[PROGRAM_ROWS + GAME_SETTINGS_MAX_ROWS];
@@ -2794,73 +2797,6 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s",
                   state_text( p->settings.profile, l->options->profile, "On", "Off", buffer, sizeof(buffer) ) );
 
-        ADD_ROW( ROW_WINDOWS, SECTION_GRAPHICS, "Windows shown by",
-                 "The compositor draws every window through OpenGL. The framebuffer copies window pixels "
-                 "straight to the screen, for when the compositor misbehaves." );
-        row->adjustable = 1;
-        snprintf( row->value, sizeof(row->value), "%s",
-                  state_text( p->settings.framebuffer, l->options->framebuffer, "Framebuffer", "Compositor",
-                              buffer, sizeof(buffer) ) );
-
-        ADD_ROW( ROW_PICTURE, SECTION_GRAPHICS, "Picture of another mode",
-                 "A game that asks for a resolution of its own, 640x480 say, is shown on the console's 1280x720 "
-                 "screen. Whole keeps all of it, with black bars round it; edges cropped fills the screen and "
-                 "loses the borders; stretched fills it and distorts, so a 4:3 picture comes out a third wider; "
-                 "own size draws it in the middle, one pixel to one pixel. OpenGL, Vulkan and Direct3D games "
-                 "alike; Upscaling below says how it is enlarged. Global follows the setting in Settings (X on "
-                 "the library). A finger lands on what it sees in every one of them." );
-        row->adjustable = 1;
-        snprintf( row->value, sizeof(row->value), "%s",
-                  picture_text( p->settings.picture_mode, l->options->picture_mode, buffer, sizeof(buffer) ) );
-
-        ADD_ROW( ROW_MODE_EMULATION, SECTION_GRAPHICS, "Display mode emulation",
-                 "A game that asks for a resolution of its own draws into a hidden picture of that size, which "
-                 "is then copied to the screen. Off lets the game draw to the screen's surface directly, as "
-                 "upstream Autorun does: turn it off for an OpenGL or old Direct3D game that freezes soon "
-                 "after it starts (Vampire: The Masquerade - Redemption). With it off, a picture of another "
-                 "resolution drawn through OpenGL is always stretched over the screen."
-                 " Global follows the setting in Settings (X on the library)." );
-        row->adjustable = 1;
-        snprintf( row->value, sizeof(row->value), "%s",
-                  state_text( p->settings.mode_emulation > 0 ? 1 : p->settings.mode_emulation < 0 ? 0 : -1,
-                              l->options->mode_emulation, "On", "Off", buffer, sizeof(buffer) ) );
-
-        ADD_ROW( ROW_WIDESCREEN, SECTION_GRAPHICS, "Widescreen 16:9 (OpenGL)",
-                 "For an old OpenGL game that only knows 4:3 (Anachronox, Kingpin, Quake 2): the screen is filled "
-                 "and more of the world is seen at the sides, in its right shape, with menus and texts in the "
-                 "middle. Set the game to 1280 x 960 for the sharpest picture. Where parts of the world are "
-                 "missing at the sides, add +set r_nocull 1 to a Quake 2 engine game's arguments. It stretches "
-                 "a game that draws through Direct3D, and does nothing for one already in 16:9." );
-        row->kind = UI_ROW_SWITCH;
-        row->on = p->settings.widescreen;
-        snprintf( row->value, sizeof(row->value), "%s", p->settings.widescreen ? "Enabled" : "Disabled" );
-
-        ADD_ROW( ROW_GL_OLD_EXTENSIONS, SECTION_GRAPHICS, "Old OpenGL extension list",
-                 "Shows an OpenGL game only the extensions a graphics card of its day had. For a game of the "
-                 "Quake 2 years that crashes as it starts drawing, because today's list overruns the room it "
-                 "keeps for it (Kingpin: Life of Crime). Leave it off for anything newer." );
-        row->kind = UI_ROW_SWITCH;
-        row->on = p->settings.gl_old_extensions;
-        snprintf( row->value, sizeof(row->value), "%s", p->settings.gl_old_extensions ? "Enabled" : "Disabled" );
-
-        ADD_ROW( ROW_VIDEO_MEMORY, SECTION_GRAPHICS, "Video memory",
-                 "How much video memory the game is told its graphics card has: what Windows, OpenGL and "
-                 "Wine's Direct3D report, which some games pick their texture detail by (Doom 3) or will not "
-                 "start below. The console's memory is the CPU's and the GPU's both, so nothing is set aside "
-                 "and nothing gets faster: only what the game is told changes. Auto reports 1 GB. A DXVK game "
-                 "is told the same through DXVK (dxgi.maxDeviceMemory, d3d9.maxAvailableMemory), unless its DXVK "
-                 "options say otherwise. A game that does not ask, as most OpenGL ones, does not change." );
-        row->adjustable = 1;
-        memory_text( p->settings.video_memory_mb, row->value, sizeof(row->value) );
-
-        ADD_ROW( ROW_MEMORY, SECTION_GRAPHICS, "System memory",
-                 "How much memory Windows tells the game the machine has. Auto is what the console gives "
-                 "Autorun. Less helps an old game that misreads a large figure and says there is too little "
-                 "(or crashes); more lets a game start that asks for more than that, but it does not get it, "
-                 "and one that tries to use it all may run out." );
-        row->adjustable = 1;
-        memory_text( p->settings.memory_mb, row->value, sizeof(row->value) );
-
         if (l->options->vulkan)
         {
             ADD_ROW( ROW_GRAPHICS_DRIVER, SECTION_GRAPHICS, "OpenGL driver",
@@ -2948,129 +2884,78 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 row->on = p->settings.dxvk_hud != 0;
                 snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled" );
             }
+        }
 
-            ADD_ROW( ROW_FRAME_LIMIT, SECTION_GRAPHICS, "Frame rate limit",
-                     "Limits real game frames in Vulkan, DXVK and VKD3D. Off adds no cap. "
-                     "VSync and the game's own limit still apply." );
-            row->kind = UI_ROW_DROPDOWN;
-            snprintf( row->value, sizeof(row->value), "%s", launcher_frame_limit_labels[p->settings.frame_limit] );
-            row->choices = LAUNCHER_FRAME_LIMIT_COUNT;
+        ADD_ROW( ROW_WINDOWS, SECTION_GRAPHICS, "Windows shown by",
+                 "The compositor draws every window through OpenGL. The framebuffer copies window pixels "
+                 "straight to the screen, for when the compositor misbehaves." );
+        row->adjustable = 1;
+        snprintf( row->value, sizeof(row->value), "%s",
+                  state_text( p->settings.framebuffer, l->options->framebuffer, "Framebuffer", "Compositor",
+                              buffer, sizeof(buffer) ) );
 
-            ADD_ROW( ROW_VSYNC, SECTION_GRAPHICS, "VSync",
-                     "Synchronizes OpenGL, Wine's Direct3D (wined3d), Vulkan, DXVK and VKD3D presentation to the "
-                     "display, whatever the game's own setting says; a game that asks for every second refresh keeps "
-                     "it. Disabled shows each frame at once. FPSLocker's target still sets the rate. LSFG-VK always "
-                     "uses synchronized presentation." );
-            row->kind = UI_ROW_SWITCH;
-            row->on = p->settings.vsync;
-            snprintf( row->value, sizeof(row->value), "%s", p->settings.vsync ? "Enabled" : "Disabled" );
+        ADD_ROW( ROW_PICTURE, SECTION_DISPLAY, "Picture of another mode",
+                 "A game that asks for a resolution of its own, 640x480 say, is shown on the console's 1280x720 "
+                 "screen. Whole keeps all of it, with black bars round it; edges cropped fills the screen and "
+                 "loses the borders; stretched fills it and distorts, so a 4:3 picture comes out a third wider; "
+                 "own size draws it in the middle, one pixel to one pixel. OpenGL, Vulkan and Direct3D games "
+                 "alike; Upscaling below says how it is enlarged. Global follows the setting in Settings (X on "
+                 "the library). A finger lands on what it sees in every one of them." );
+        row->adjustable = 1;
+        snprintf( row->value, sizeof(row->value), "%s",
+                  picture_text( p->settings.picture_mode, l->options->picture_mode, buffer, sizeof(buffer) ) );
 
-            ADD_ROW( ROW_LOW_LATENCY, SECTION_GRAPHICS, "Low latency",
-                     "Like NVIDIA Reflex: an OpenGL game begins each frame as late as it can still be shown at the "
-                     "next refresh, so what you press reaches the screen a frame or more sooner, and wined3d and "
-                     "DXVK queue one frame ahead, not three. Needs VSync above, at the display's rate; a game slower "
-                     "than the screen is never held back." );
-            row->kind = UI_ROW_SWITCH;
-            row->on = p->settings.low_latency;
-            snprintf( row->value, sizeof(row->value), "%s", p->settings.low_latency ? "Enabled" : "Disabled" );
+        ADD_ROW( ROW_MODE_EMULATION, SECTION_DISPLAY, "Display mode emulation",
+                 "A game that asks for a resolution of its own draws into a hidden picture of that size, which "
+                 "is then copied to the screen. Off lets the game draw to the screen's surface directly, as "
+                 "upstream Autorun does: turn it off for an OpenGL or old Direct3D game that freezes soon "
+                 "after it starts (Vampire: The Masquerade - Redemption). With it off, a picture of another "
+                 "resolution drawn through OpenGL is always stretched over the screen."
+                 " Global follows the setting in Settings (X on the library)." );
+        row->adjustable = 1;
+        snprintf( row->value, sizeof(row->value), "%s",
+                  state_text( p->settings.mode_emulation > 0 ? 1 : p->settings.mode_emulation < 0 ? 0 : -1,
+                              l->options->mode_emulation, "On", "Off", buffer, sizeof(buffer) ) );
 
-            ADD_ROW( ROW_AUTO_REFRESH, SECTION_GRAPHICS, "Automatic refresh rate",
-                     "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, "
-                     "from 45 Hz on an OLED (40 Hz on the other models) to 60 Hz: a game at 50 frames a second is "
-                     "shown at 50 Hz, every frame for one refresh, without the jumps it has at 60 Hz. The rate goes "
-                     "down about a second after the game slows and up a few seconds after it has room again, "
-                     "seldom, as the screen is a little darker at a lower rate. Needs SaltyNX, the game started "
-                     "from its HOME menu shortcut, and no target in FPSLocker (with one, FPSLocker's display sync "
-                     "sets the rate); off while frame generation is on." );
-            row->kind = UI_ROW_SWITCH;
-            row->on = p->settings.auto_refresh;
-            snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
+        ADD_ROW( ROW_WIDESCREEN, SECTION_DISPLAY, "Widescreen 16:9 (OpenGL)",
+                 "For an old OpenGL game that only knows 4:3 (Anachronox, Kingpin, Quake 2): the screen is filled "
+                 "and more of the world is seen at the sides, in its right shape, with menus and texts in the "
+                 "middle. Set the game to 1280 x 960 for the sharpest picture. Where parts of the world are "
+                 "missing at the sides, add +set r_nocull 1 to a Quake 2 engine game's arguments. It stretches "
+                 "a game that draws through Direct3D, and does nothing for one already in 16:9." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.widescreen;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.widescreen ? "Enabled" : "Disabled" );
 
-            ADD_ROW( ROW_AMBIENT_OCCLUSION, SECTION_GRAPHICS, "Ambient occlusion",
-                     "Soft shadows in corners, under things and where they meet, which older games do not draw "
-                     "themselves (GTAO, from the game's depth buffer, which it finds itself: Use the game's depth "
-                     "buffer is not for it). For OpenGL, Vulkan and Direct3D games. An old "
-                     "OpenGL game gets it before its own status bar and menus; over other games' finished picture it "
-                     "can show through smoke and other transparent things. Low costs the GPU less, Medium has finer "
-                     "shadows; leave it off where the GPU is busy already. A game that clears its depth before it "
-                     "shows the frame, or a Direct3D one with multisampling (MSAA), goes on without; the log says "
-                     "which. Carafe's menu changes it as the game runs, if the game was started with it on." );
-            row->kind = UI_ROW_DROPDOWN;
-            snprintf( row->value, sizeof(row->value), "%s", launcher_ambient_occlusion_labels[p->settings.ambient_occlusion] );
-            row->choices = LAUNCHER_AMBIENT_OCCLUSION_COUNT;
+        ADD_ROW( ROW_GL_OLD_EXTENSIONS, SECTION_GRAPHICS, "Old OpenGL extension list",
+                 "Shows an OpenGL game only the extensions a graphics card of its day had. For a game of the "
+                 "Quake 2 years that crashes as it starts drawing, because today's list overruns the room it "
+                 "keeps for it (Kingpin: Life of Crime). Leave it off for anything newer." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.gl_old_extensions;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.gl_old_extensions ? "Enabled" : "Disabled" );
 
-            ADD_ROW( ROW_BLOOM, SECTION_GRAPHICS, "Bloom",
-                     "Lamps, neon signs, fire and explosions shine onto what is round them, which older games do not "
-                     "draw themselves. Black stays black, and the more of the picture is bright the less of it there "
-                     "is, as for an eye in daylight. For OpenGL, Vulkan and Direct3D games. An old OpenGL game gets it "
-                     "before its own status bar and menus; in others white text can shine a little too. Costs little "
-                     "of the GPU's time. Leave it off for a game with a bloom of its own. The menu over a running game "
-                     "changes it at once." );
-            row->kind = UI_ROW_DROPDOWN;
-            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.bloom] );
-            row->choices = LAUNCHER_SCANLINES_COUNT;
+        ADD_ROW( ROW_VIDEO_MEMORY, SECTION_GRAPHICS, "Video memory",
+                 "How much video memory the game is told its graphics card has: what Windows, OpenGL and "
+                 "Wine's Direct3D report, which some games pick their texture detail by (Doom 3) or will not "
+                 "start below. The console's memory is the CPU's and the GPU's both, so nothing is set aside "
+                 "and nothing gets faster: only what the game is told changes. Auto reports 1 GB. A DXVK game "
+                 "is told the same through DXVK (dxgi.maxDeviceMemory, d3d9.maxAvailableMemory), unless its DXVK "
+                 "options say otherwise. A game that does not ask, as most OpenGL ones, does not change." );
+        row->adjustable = 1;
+        memory_text( p->settings.video_memory_mb, row->value, sizeof(row->value) );
 
-            ADD_ROW( ROW_DISTANCE_FOG, SECTION_GRAPHICS, "Distance fog",
-                     "Haze over what is far away, so that large places look large and coarse textures there show less. "
-                     "It takes its colour from the scene: a dark hall stays dark. For old OpenGL games (Quake's and "
-                     "its kin), before their status bar and menus; other games are left as they are. The sky has none. "
-                     "It is a look alone, the game draws no less for it. Leave it off for a game with fog of its own. "
-                     "The menu over a running game changes it at once, if the game was started with this, Bloom or "
-                     "Ambient occlusion on." );
-            row->kind = UI_ROW_DROPDOWN;
-            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.distance_fog] );
-            row->choices = LAUNCHER_SCANLINES_COUNT;
+        ADD_ROW( ROW_MEMORY, SECTION_EMULATION, "System memory",
+                 "How much memory Windows tells the game the machine has. Auto is what the console gives "
+                 "Autorun. Less helps an old game that misreads a large figure and says there is too little "
+                 "(or crashes); more lets a game start that asks for more than that, but it does not get it, "
+                 "and one that tries to use it all may run out." );
+        row->adjustable = 1;
+        memory_text( p->settings.memory_mb, row->value, sizeof(row->value) );
 
-            ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",
-                     "Smooths jagged edges of an OpenGL, Vulkan or Direct3D game's picture, before upscaling and frame "
-                     "generation. FXAA costs about a millisecond of the GPU a frame and softens the picture slightly. "
-                     "CMAA2 smooths only clear stair-step edges and keeps text and textures sharp; where it cannot run "
-                     "(OpenGL below 4.3), FXAA does." );
-            row->kind = UI_ROW_DROPDOWN;
-            snprintf( row->value, sizeof(row->value), "%s", launcher_anti_aliasing_labels[p->settings.anti_aliasing] );
-            row->choices = LAUNCHER_ANTI_ALIASING_COUNT;
-
-            if (p->settings.anti_aliasing == 2)
-            {
-                ADD_ROW( ROW_AA_THRESHOLD, SECTION_GRAPHICS, "CMAA2 edge threshold",
-                         "How faint an edge CMAA2 still sees as a stair-step to smooth. Ultra catches the "
-                         "faintest and smooths the most, at the most GPU time; Medium leaves the most alone; "
-                         "High is what it has always used." );
-                row->kind = UI_ROW_DROPDOWN;
-                snprintf( row->value, sizeof(row->value), "%s", launcher_aa_threshold_labels[p->settings.anti_aliasing_threshold] );
-                row->choices = LAUNCHER_AA_THRESHOLD_COUNT;
-
-                ADD_ROW( ROW_AA_SHARPENING, SECTION_GRAPHICS, "CMAA2 extra sharpening",
-                         "Intel's CMAA2 sharpening: blends less at the edges around text and fine textures, "
-                         "so they stay crisper, with slightly less smoothing there. It also raises the local "
-                         "contrast the edge test subtracts, so faint edges are left alone." );
-                row->kind = UI_ROW_SWITCH;
-                row->on = p->settings.anti_aliasing_sharpening;
-                snprintf( row->value, sizeof(row->value), "%s",
-                          p->settings.anti_aliasing_sharpening ? "Enabled" : "Disabled" );
-
-                ADD_ROW( ROW_AA_EDGES, SECTION_GRAPHICS, "CMAA2 edge detection",
-                         "Which pixels count as an edge. Luma looks only at brightness, so a change in hue "
-                         "alone is missed; Colour compares each channel, as Intel's other path does, and "
-                         "smooths colour steps too." );
-                row->kind = UI_ROW_DROPDOWN;
-                snprintf( row->value, sizeof(row->value), "%s",
-                          p->settings.anti_aliasing_color_edges ? "Colour" : "Luma" );
-                row->choices = 2;
-            }
-
-            if (p->settings.anti_aliasing == 1)
-            {
-                ADD_ROW( ROW_FXAA_QUALITY, SECTION_GRAPHICS, "FXAA quality",
-                         "FXAA 3.11's quality preset: how many steps it looks along an edge, from Fast's three "
-                         "to Highest's eight. More steps smooth longer edges at more GPU time; Default is the "
-                         "preset of 12 it has always used." );
-                row->kind = UI_ROW_DROPDOWN;
-                snprintf( row->value, sizeof(row->value), "%s", launcher_fxaa_labels[p->settings.fxaa_quality] );
-                row->choices = LAUNCHER_FXAA_COUNT;
-            }
-
-            ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_GRAPHICS, "Render resolution",
+        if (l->options->vulkan && (x86 || x64))
+        {
+            ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_DISPLAY, "Render resolution",
                      "Draws a game's picture at most this large, whatever resolution its own menu is set to, and "
                      "it is enlarged again as Upscaling says, best with FSR 1.0: fewer pixels for the GPU to "
                      "draw. The game keeps its own resolution in its menu. For an OpenGL game the picture is drawn "
@@ -3084,7 +2969,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                       launcher_render_resolution_labels[p->settings.render_resolution] );
             row->choices = LAUNCHER_RENDER_RESOLUTION_COUNT;
 
-            ADD_ROW( ROW_UPSCALING, SECTION_GRAPHICS, "Upscaling",
+            ADD_ROW( ROW_UPSCALING, SECTION_DISPLAY, "Upscaling",
                      "How a game drawing fewer pixels than the screen is enlarged, over the part of the screen that "
                      "Picture of another mode gives it: all of the screen with Stretched, 4:3 or not. FSR 1.0 is "
                      "AMD's edge-aware upscaler with sharpening, for OpenGL, Vulkan and Direct3D games, and it "
@@ -3096,7 +2981,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
             if (p->settings.upscaling == 1)
             {
-                ADD_ROW( ROW_UPSCALING_SHARPNESS, SECTION_GRAPHICS, "FSR Sharpness",
+                ADD_ROW( ROW_UPSCALING_SHARPNESS, SECTION_DISPLAY, "FSR Sharpness",
                          "How strongly FSR's second pass (RCAS) sharpens the enlarged picture, or an OpenGL "
                          "game's. 0% leaves it as the first pass drew it." );
                 row->kind = UI_ROW_DROPDOWN;
@@ -3104,7 +2989,128 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 row->choices = LAUNCHER_SHARPNESS_COUNT;
             }
 
-            ADD_ROW( ROW_FILM_GRAIN, SECTION_GRAPHICS, "Film grain",
+            ADD_ROW( ROW_FRAME_LIMIT, SECTION_DISPLAY, "Frame rate limit",
+                     "Limits real game frames in Vulkan, DXVK and VKD3D. Off adds no cap. "
+                     "VSync and the game's own limit still apply." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_frame_limit_labels[p->settings.frame_limit] );
+            row->choices = LAUNCHER_FRAME_LIMIT_COUNT;
+
+            ADD_ROW( ROW_VSYNC, SECTION_DISPLAY, "VSync",
+                     "Synchronizes OpenGL, Wine's Direct3D (wined3d), Vulkan, DXVK and VKD3D presentation to the "
+                     "display, whatever the game's own setting says; a game that asks for every second refresh keeps "
+                     "it. Disabled shows each frame at once. FPSLocker's target still sets the rate. LSFG-VK always "
+                     "uses synchronized presentation." );
+            row->kind = UI_ROW_SWITCH;
+            row->on = p->settings.vsync;
+            snprintf( row->value, sizeof(row->value), "%s", p->settings.vsync ? "Enabled" : "Disabled" );
+
+            ADD_ROW( ROW_LOW_LATENCY, SECTION_DISPLAY, "Low latency",
+                     "Like NVIDIA Reflex: an OpenGL game begins each frame as late as it can still be shown at the "
+                     "next refresh, so what you press reaches the screen a frame or more sooner, and wined3d and "
+                     "DXVK queue one frame ahead, not three. Needs VSync above, at the display's rate; a game slower "
+                     "than the screen is never held back." );
+            row->kind = UI_ROW_SWITCH;
+            row->on = p->settings.low_latency;
+            snprintf( row->value, sizeof(row->value), "%s", p->settings.low_latency ? "Enabled" : "Disabled" );
+
+            ADD_ROW( ROW_AUTO_REFRESH, SECTION_DISPLAY, "Automatic refresh rate",
+                     "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, "
+                     "from 45 Hz on an OLED (40 Hz on the other models) to 60 Hz: a game at 50 frames a second is "
+                     "shown at 50 Hz, every frame for one refresh, without the jumps it has at 60 Hz. The rate goes "
+                     "down about a second after the game slows and up a few seconds after it has room again, "
+                     "seldom, as the screen is a little darker at a lower rate. Needs SaltyNX, the game started "
+                     "from its HOME menu shortcut, and no target in FPSLocker (with one, FPSLocker's display sync "
+                     "sets the rate); off while frame generation is on." );
+            row->kind = UI_ROW_SWITCH;
+            row->on = p->settings.auto_refresh;
+            snprintf( row->value, sizeof(row->value), "%s", p->settings.auto_refresh ? "Enabled" : "Disabled" );
+
+            ADD_ROW( ROW_ANTI_ALIASING, SECTION_POST_PROCESSING, "Anti-aliasing",
+                     "Smooths jagged edges of an OpenGL, Vulkan or Direct3D game's picture, before upscaling and frame "
+                     "generation. FXAA costs about a millisecond of the GPU a frame and softens the picture slightly. "
+                     "CMAA2 smooths only clear stair-step edges and keeps text and textures sharp; where it cannot run "
+                     "(OpenGL below 4.3), FXAA does." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_anti_aliasing_labels[p->settings.anti_aliasing] );
+            row->choices = LAUNCHER_ANTI_ALIASING_COUNT;
+
+            if (p->settings.anti_aliasing == 2)
+            {
+                ADD_ROW( ROW_AA_THRESHOLD, SECTION_POST_PROCESSING, "CMAA2 edge threshold",
+                         "How faint an edge CMAA2 still sees as a stair-step to smooth. Ultra catches the "
+                         "faintest and smooths the most, at the most GPU time; Medium leaves the most alone; "
+                         "High is what it has always used." );
+                row->kind = UI_ROW_DROPDOWN;
+                snprintf( row->value, sizeof(row->value), "%s", launcher_aa_threshold_labels[p->settings.anti_aliasing_threshold] );
+                row->choices = LAUNCHER_AA_THRESHOLD_COUNT;
+
+                ADD_ROW( ROW_AA_SHARPENING, SECTION_POST_PROCESSING, "CMAA2 extra sharpening",
+                         "Intel's CMAA2 sharpening: blends less at the edges around text and fine textures, "
+                         "so they stay crisper, with slightly less smoothing there. It also raises the local "
+                         "contrast the edge test subtracts, so faint edges are left alone." );
+                row->kind = UI_ROW_SWITCH;
+                row->on = p->settings.anti_aliasing_sharpening;
+                snprintf( row->value, sizeof(row->value), "%s",
+                          p->settings.anti_aliasing_sharpening ? "Enabled" : "Disabled" );
+
+                ADD_ROW( ROW_AA_EDGES, SECTION_POST_PROCESSING, "CMAA2 edge detection",
+                         "Which pixels count as an edge. Luma looks only at brightness, so a change in hue "
+                         "alone is missed; Colour compares each channel, as Intel's other path does, and "
+                         "smooths colour steps too." );
+                row->kind = UI_ROW_DROPDOWN;
+                snprintf( row->value, sizeof(row->value), "%s",
+                          p->settings.anti_aliasing_color_edges ? "Colour" : "Luma" );
+                row->choices = 2;
+            }
+
+            if (p->settings.anti_aliasing == 1)
+            {
+                ADD_ROW( ROW_FXAA_QUALITY, SECTION_POST_PROCESSING, "FXAA quality",
+                         "FXAA 3.11's quality preset: how many steps it looks along an edge, from Fast's three "
+                         "to Highest's eight. More steps smooth longer edges at more GPU time; Default is the "
+                         "preset of 12 it has always used." );
+                row->kind = UI_ROW_DROPDOWN;
+                snprintf( row->value, sizeof(row->value), "%s", launcher_fxaa_labels[p->settings.fxaa_quality] );
+                row->choices = LAUNCHER_FXAA_COUNT;
+            }
+
+            ADD_ROW( ROW_AMBIENT_OCCLUSION, SECTION_POST_PROCESSING, "Ambient occlusion",
+                     "Soft shadows in corners, under things and where they meet, which older games do not draw "
+                     "themselves (GTAO, from the game's depth buffer, which it finds itself: Use the game's depth "
+                     "buffer, in Frame generation, is not for it). For OpenGL, Vulkan and Direct3D games. An old "
+                     "OpenGL game gets it before its own status bar and menus; over other games' finished picture it "
+                     "can show through smoke and other transparent things. Low costs the GPU less, Medium has finer "
+                     "shadows; leave it off where the GPU is busy already. A game that clears its depth before it "
+                     "shows the frame, or a Direct3D one with multisampling (MSAA), goes on without; the log says "
+                     "which. Carafe's menu changes it as the game runs, if the game was started with it on." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_ambient_occlusion_labels[p->settings.ambient_occlusion] );
+            row->choices = LAUNCHER_AMBIENT_OCCLUSION_COUNT;
+
+            ADD_ROW( ROW_BLOOM, SECTION_POST_PROCESSING, "Bloom",
+                     "Lamps, neon signs, fire and explosions shine onto what is round them, which older games do not "
+                     "draw themselves. Black stays black, and the more of the picture is bright the less of it there "
+                     "is, as for an eye in daylight. For OpenGL, Vulkan and Direct3D games. An old OpenGL game gets it "
+                     "before its own status bar and menus; in others white text can shine a little too. Costs little "
+                     "of the GPU's time. Leave it off for a game with a bloom of its own. The menu over a running game "
+                     "changes it at once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.bloom] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
+            ADD_ROW( ROW_DISTANCE_FOG, SECTION_POST_PROCESSING, "Distance fog",
+                     "Haze over what is far away, so that large places look large and coarse textures there show less. "
+                     "It takes its colour from the scene: a dark hall stays dark. For old OpenGL games (Quake's and "
+                     "its kin), before their status bar and menus; other games are left as they are. The sky has none. "
+                     "It is a look alone, the game draws no less for it. Leave it off for a game with fog of its own. "
+                     "The menu over a running game changes it at once, if the game was started with this, Bloom or "
+                     "Ambient occlusion on." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.distance_fog] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
+            ADD_ROW( ROW_FILM_GRAIN, SECTION_POST_PROCESSING, "Film grain",
                      "Fine moving noise, as film has it. It hides the steps in skies and fog and gives blurry textures of "
                      "old games some life; black and white stay clean. Light is hardly seen, Medium hides coarser steps. "
                      "For OpenGL, Vulkan and Direct3D games, over the finished picture. The menu over a running game "
@@ -3113,7 +3119,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.film_grain] );
             row->choices = LAUNCHER_SCANLINES_COUNT;
 
-            ADD_ROW( ROW_SCANLINES, SECTION_GRAPHICS, "Scanlines",
+            ADD_ROW( ROW_SCANLINES, SECTION_POST_PROCESSING, "Scanlines",
                      "Dark lines across the picture, as an old CRT monitor showed: they hide jagged edges and suit games "
                      "of that time. For OpenGL, Vulkan and Direct3D games, drawn over the finished picture, after "
                      "upscaling and frame generation. The menu over a running game changes it at once. Most even "
@@ -3124,7 +3130,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
             if (p->settings.scanlines)
             {
-                ADD_ROW( ROW_SCANLINE_SPACING, SECTION_GRAPHICS, "Scanline spacing",
+                ADD_ROW( ROW_SCANLINE_SPACING, SECTION_POST_PROCESSING, "Scanline spacing",
                          "Fine draws a dark line every second line of the console's own screen, Coarse every third, "
                          "as games of 240 lines had them; the lines are a little farther apart on a TV." );
                 row->kind = UI_ROW_DROPDOWN;
@@ -3178,7 +3184,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s", launcher_gl_framegen_labels[p->settings.gl_framegen] );
         row->choices = LAUNCHER_GL_FRAMEGEN_COUNT;
         {
-            ADD_ROW( ROW_MOTION_BLUR, SECTION_FRAME_GENERATION, "Motion blur",
+            ADD_ROW( ROW_MOTION_BLUR, SECTION_POST_PROCESSING, "Motion blur",
                      "Blurs what moves along its motion, as a camera does, with Frame generation on or off, over the "
                      "game's own frames and those made between them alike: hides uneven steps. Light is as if each picture were taken over half of a "
                      "refresh of the screen, Medium over all of it. What stays where it is on the screen stays sharp: "

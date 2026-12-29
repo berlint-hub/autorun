@@ -148,7 +148,7 @@ settings = read('horizon-wine/source/launcher_settings.h')
 launcher = read('horizon-wine/source/launcher.c')
 runtime = read('horizon-wine/source/runtime.c')
 assert '"render-resolution"' in settings and 'launcher_render_resolution_values' in settings
-assert 'ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_GRAPHICS,' in launcher and 'case ROW_RENDER_RESOLUTION:' in launcher
+assert 'ADD_ROW( ROW_RENDER_RESOLUTION, SECTION_DISPLAY,' in launcher and 'case ROW_RENDER_RESOLUTION:' in launcher
 assert 'int wine_nx_render_width, wine_nx_render_height;' in runtime
 assert 'gl_render_resolution_parse( launcher_render_resolution_values[settings.render_resolution]' in runtime
 

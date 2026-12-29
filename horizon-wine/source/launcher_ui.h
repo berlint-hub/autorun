@@ -296,6 +296,8 @@ enum ui_action ui_list_run( struct ui *ui, struct ui_list *list, const char *tit
  * with a value of its own is taken hold of, after which left and right change it
  * and A or B lets go. group selects the section on entry and is left on the one
  * the user ends in. */
+/* Before a section's name: it is part of the section over it, and stands in from it. */
+#define UI_SUBSECTION "\t"
 enum ui_action ui_settings_run( struct ui *ui, struct ui_list *list, const char *title, const char *context,
                                 const char *const *groups, int group_count,
                                 const struct ui_row *rows, int count, int can_reset, int *group );

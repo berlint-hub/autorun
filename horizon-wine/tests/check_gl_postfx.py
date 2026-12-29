@@ -158,10 +158,10 @@ assert 'nx_aa_' not in (root / 'dlls/win32u/winnx_gl_present.h').read_text()
 if shutil.which('glslangValidator') and os.environ.get('WINE_NX_CHECK_SPV'):
     subprocess.run([sys.executable, '-B', str(root / 'tools/make_postfx_shaders.py'), '--check'], check=True)
 launcher = (wine / 'source/launcher.c').read_text()
-assert 'ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",' in launcher
+assert 'ADD_ROW( ROW_ANTI_ALIASING, SECTION_POST_PROCESSING, "Anti-aliasing",' in launcher
 assert 'case ROW_ANTI_ALIASING:' in launcher
 for row in ('ROW_AA_THRESHOLD', 'ROW_AA_SHARPENING', 'ROW_AA_EDGES', 'ROW_FXAA_QUALITY'):
-    assert f'ADD_ROW( {row}, SECTION_GRAPHICS,' in launcher and f'case {row}:' in launcher, row
+    assert f'ADD_ROW( {row}, SECTION_POST_PROCESSING,' in launcher and f'case {row}:' in launcher, row
 settings = (wine / 'source/launcher_settings.h').read_text()
 assert 'static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };' in settings
 print('OpenGL post-processing: settings, the runtime, the swap under the overlays, CMAA2 or the FXAA it gives way '

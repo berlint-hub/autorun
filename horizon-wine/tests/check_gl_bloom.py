@@ -49,5 +49,5 @@ runtime = read('horizon-wine/source/runtime.c')
 launcher = read('horizon-wine/source/launcher.c')
 assert 'launcher_kv_get( kv, "bloom"' in settings and 'launcher_kv_set( kv, "bloom"' in settings
 assert 'wine_nx_bloom = settings.bloom;' in runtime and '        wine_nx_bloom = 0;' in runtime
-assert 'case ROW_BLOOM:' in launcher and 'ADD_ROW( ROW_BLOOM, SECTION_GRAPHICS,' in launcher
+assert 'case ROW_BLOOM:' in launcher and 'ADD_ROW( ROW_BLOOM, SECTION_POST_PROCESSING,' in launcher
 print('bloom: after ambient occlusion, before anti-aliasing, only for a program set to it')
