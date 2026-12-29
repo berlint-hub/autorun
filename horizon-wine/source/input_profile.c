@@ -69,6 +69,7 @@ void input_profile_defaults( struct input_profile *p, int keyboard_auto )
     p->deadzone[0] = p->deadzone[1] = 5;
     p->mouse_speed = INPUT_MOUSE_SPEED_DEFAULT;
     p->mouse_acceleration = 1;
+    p->stick_smooth = 1;
     for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)
     {
         p->vibration_button[i] = INPUT_VIBRATION_BUTTON_NONE;
@@ -723,6 +724,7 @@ void input_profile_apply( struct input_profile *p, const struct launcher_kv *kv 
     p->keyboard_opacity = setting( kv, "keyboard-opacity", p->keyboard_opacity, INPUT_KEYBOARD_OPACITY_MIN, 100 );
     p->menu_opacity = setting( kv, "menu-opacity", p->menu_opacity, INPUT_KEYBOARD_OPACITY_MIN, 100 );
     p->mouse_acceleration = setting( kv, "mouse-acceleration", p->mouse_acceleration, 0, 1 );
+    p->stick_smooth = setting( kv, "stick-smooth", p->stick_smooth, 0, 1 );
     p->mouse_speed = setting( kv, "mouse-speed", p->mouse_speed,
                               INPUT_MOUSE_SPEED_MIN, INPUT_MOUSE_SPEED_MAX );
     for (unsigned int i = 0; i < INPUT_VIBRATION_SLOTS; i++)

@@ -581,6 +581,14 @@ the settings menu (**L3** and **R3** at once) sets them too: in
 its **Controls** tab, **X** opens **Shortcuts and vibration**, where a slot
 takes its buttons and then its keys, at once, with the vibration buttons.
 
+**Stick pointer** in the same Controls menu is how a stick moves the mouse
+pointer, or the view of a game played with the mouse. **Smooth**, the default,
+is fine near the centre, gathers speed softly, stops with the stick, and goes
+faster while the stick is held at full tilt. **Direct** always goes at the
+speed of the tilt, on the curve **Mouse acceleration** chooses. **Mouse speed**
+scales both. All but the acceleration can be changed in a running game too, in
+the settings menu's **Controls** tab.
+
 **Hotbar** in the same Controls menu is for a game with more keys than the
 controller has buttons, a cross hotbar as console MMOs have. While you hold
 **ZL** or **ZR**, the D-pad and **A**, **B**, **X** and **Y** are eight keys

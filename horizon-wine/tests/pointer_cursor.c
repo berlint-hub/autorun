@@ -356,6 +356,46 @@ static void test_physical_mouse_delta_and_warp(void)
     assert( pointer_cursor_take_motion( &c, &dx, &dy ) && dx == 40 && dy == 15 );
 }
 
+/* Smooth: gathers speed, stops at once, faster while held at full tilt, finer
+ * than in proportion near the centre, and the same however often it is polled. */
+static void test_smooth(void)
+{
+    struct pointer_cursor c = cursor_at( 100, 360 ), d = cursor_at( 100, 360 );
+    const int fifth = (int)(POINTER_CURSOR_DEAD_ZONE + (POINTER_CURSOR_STICK_MAX - POINTER_CURSOR_DEAD_ZONE) / 5);
+    double last = 100, step, before = 0, sum_x;
+    int i;
+
+    c.smooth = 1;
+    c.linear = 1;
+    for (i = 0; i < 20; i++, last = c.x, before = step)
+    {
+        pointer_cursor_step( &c, 32767, 0, 10 * MS );
+        step = c.x - last;
+        assert( step > before && step < 10 );
+    }
+    assert( before > 9.9 );                     /* 1000 px/s after 0.2 s */
+    pointer_cursor_step( &c, 0, 0, 10 * MS );
+    assert( c.x == last && c.pace == 0 );       /* no gliding on */
+    c = cursor_at( 0, 360 );
+    c.smooth = 1;
+    c.width = 100000;
+    for (i = 0; i < 100; i++) pointer_cursor_step( &c, 32767, 0, 10 * MS );
+    last = c.x;
+    pointer_cursor_step( &c, 32767, 0, 10 * MS );
+    assert( fabs( c.x - last - 16 ) < 0.1 );    /* 1.6 times */
+    pointer_cursor_step( &c, fifth, 0, 10 * MS );
+    assert( c.full_ns == 0 && fabs( c.pace - 56 ) < 1 );   /* 200 in proportion */
+    /* 4 ms polls and 16 ms ones; a view turned instead of a pointer. */
+    c = cursor_at( 0, 360 );
+    d = cursor_at( 0, 360 );
+    c.smooth = d.smooth = 1;
+    for (i = 0; i < 200; i++) pointer_cursor_step( &c, 26000, 0, 4 * MS );
+    for (i = 0; i < 50; i++) pointer_cursor_step( &d, 26000, 0, 16 * MS );
+    assert( c.x > 300 && fabs( c.x - d.x ) < 6 );
+    sum_x = c.motion_x;
+    assert( fabs( sum_x - c.x ) < 0.001 );
+}
+
 int main(void)
 {
     test_buttons_between_takes();
@@ -365,6 +405,7 @@ int main(void)
     test_linear_without_acceleration();
     test_quadratic_response();
     test_slow_tilt_accumulates_subpixels();
+    test_smooth();
     test_stall_and_edges();
     test_paint_restores_pixels();
     test_warp_keeps_unsent_motion();

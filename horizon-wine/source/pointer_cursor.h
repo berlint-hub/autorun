@@ -5,7 +5,10 @@
  * that hides resting drift, the speed grows with the square of the remaining
  * deflection: a slight tilt places the cursor precisely and a full tilt
  * crosses the 1280-pixel screen in about a second. With `linear` (mouse
- * acceleration off) the speed is in proportion to the deflection instead. Win32u polls at an
+ * acceleration off) the speed is in proportion to the deflection instead. With
+ * `smooth` a slight tilt is slower than in proportion, the cursor gathers speed
+ * over a few hundredths of a second instead of jumping to it and stops with the
+ * stick, and a full tilt held goes faster still. Win32u polls at an
  * irregular rate, so each step is scaled by the time since the previous one,
  * capped so that a stalled message loop cannot fling the cursor away.
  *
@@ -24,6 +27,13 @@
 #define POINTER_CURSOR_DEAD_ZONE   4000.0  /* about 12% of the stick range */
 #define POINTER_CURSOR_SPEED       1000.0  /* pixels per second at full tilt */
 #define POINTER_CURSOR_MAX_STEP_NS 50000000ull
+/* Smooth: how fast it gathers speed, and what a full tilt held adds, from when
+ * and over how long. */
+#define POINTER_CURSOR_EASE_NS     35000000.0
+#define POINTER_CURSOR_BOOST       0.6
+#define POINTER_CURSOR_BOOST_TILT  0.95
+#define POINTER_CURSOR_BOOST_FROM  250000000.0
+#define POINTER_CURSOR_BOOST_OVER  400000000.0
 
 #define POINTER_CURSOR_W 12
 #define POINTER_CURSOR_H 19
@@ -35,6 +45,9 @@ struct pointer_cursor
     int width, height; /* screen size */
     double speed;      /* pixels per second at full tilt; 0 means the default */
     int linear;        /* speed in proportion to the tilt, not to its square (no acceleration) */
+    int smooth;        /* the smooth response, whatever linear says */
+    double pace;       /* smooth: pixels per second now */
+    double full_ns;    /* smooth: how long the stick has been at full tilt */
     int custom_deadzone; /* nonzero to use `deadzone` (including 0) instead of the built-in dead zone */
     double deadzone;   /* radial stick dead zone in libnx counts (0..POINTER_CURSOR_STICK_MAX) */
     uint32_t under[POINTER_CURSOR_W * POINTER_CURSOR_H];
@@ -84,13 +97,30 @@ static inline int pointer_cursor_step( struct pointer_cursor *c, int stick_x, in
     dead_zone = c->custom_deadzone ? c->deadzone : POINTER_CURSOR_DEAD_ZONE;
     if (dead_zone < 0.0) dead_zone = 0.0;
     if (dead_zone >= POINTER_CURSOR_STICK_MAX) dead_zone = POINTER_CURSOR_STICK_MAX - 1.0;
-    if (deflection <= dead_zone) return 0;
+    if (deflection <= dead_zone)
+    {
+        c->pace = c->full_ns = 0;
+        return 0;
+    }
     if (elapsed_ns > POINTER_CURSOR_MAX_STEP_NS) elapsed_ns = POINTER_CURSOR_MAX_STEP_NS;
     tilt = (deflection - dead_zone) / (POINTER_CURSOR_STICK_MAX - dead_zone);
     if (tilt > 1) tilt = 1;
     /* The caller's speed, or the built-in one when it left it at zero. */
     speed = c->speed > 0 ? c->speed : POINTER_CURSOR_SPEED;
-    distance = speed * (c->linear ? tilt : tilt * tilt) * (double)elapsed_ns / 1e9;
+    if (c->smooth)
+    {
+        double boost;
+
+        c->full_ns = tilt < POINTER_CURSOR_BOOST_TILT ? 0 : fmin( c->full_ns + (double)elapsed_ns, 1e9 );
+        boost = (c->full_ns - POINTER_CURSOR_BOOST_FROM) / POINTER_CURSOR_BOOST_OVER;
+        speed *= tilt * (0.25 + 0.75 * tilt * tilt) * (1 + POINTER_CURSOR_BOOST * fmin( fmax( boost, 0 ), 1 ));
+        /* Slower at once, so that it stops where the player stops it. */
+        if (speed <= c->pace) c->pace = speed;
+        else c->pace += (speed - c->pace) * (1 - exp( -(double)elapsed_ns / POINTER_CURSOR_EASE_NS ));
+        speed = c->pace;
+    }
+    else speed *= c->linear ? tilt : tilt * tilt;
+    distance = speed * (double)elapsed_ns / 1e9;
     dx = dx / deflection * distance;
     dy = dy / deflection * distance;
     c->motion_x += dx;
