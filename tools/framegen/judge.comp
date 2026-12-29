@@ -8,23 +8,28 @@ layout(binding = 0) uniform sampler2D found;
 layout(binding = 1) uniform sampler2D before;       /* the pair before: from its later frame back */
 #include "counts.glsl"
 PARAMS { vec2 cells; vec2 field; float scale; float history; };
+shared uint said[32];
 void main()
 {
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(at, ivec2(cells)))) return;
-    vec4 f = texelFetch(found, at, 0), b = textureLod(before, (vec2(at) * 4.0 + 2.0) * scale * field, 0.0);
-    if (f.a < 0.2) return;
-    atomicAdd(known, 1u);
-    if (f.b > 0.75) atomicAdd(bad, 1u);
-    for (int i = 0; i < 2; i++)
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), last = ivec2(cells) - 1; uint me = gl_LocalInvocationIndex, its = 0u;
+    vec4 f = texelFetch(found, min(at, last), 0), b = textureLod(before, (vec2(at) * 4.0 + 2.0) * scale * field, 0.0), g[2];
+    UNROLL for (int i = 0; i < 2; i++) g[i] = texelFetch(found, min(at + ivec2(1 - i, i), last), 0);
+    if (all(lessThanEqual(at, last)) && f.a >= 0.2)
     {
-        ivec2 to = at + ivec2(1 - i, i);
-        vec4 g = texelFetch(found, min(to, ivec2(cells) - 1), 0);
-        if (any(greaterThanEqual(to, ivec2(cells))) || g.a < 0.2) continue;
-        atomicAdd(pairs, 1u);
-        if (distance(f.rg, g.rg) > 4.0 + 0.25 * max(length(f.rg), length(g.rg))) atomicAdd(rough, 1u);
+        its = f.b > 0.75 ? 0x41u : 1u;
+        UNROLL for (int i = 0; i < 2; i++)
+        {
+            if (any(greaterThan(at + ivec2(1 - i, i), last)) || g[i].a < 0.2) continue;
+            its += distance(f.rg, g[i].rg) > 4.0 + 0.25 * max(length(f.rg), length(g[i].rg)) ? 0x81000u : 0x1000u;
+        }
+        float ff = dot(f.rg, f.rg), bb = dot(b.rg, b.rg), fb = -dot(f.rg, b.rg);
+        if (history > 0.5 && max(f.b, b.b) <= 0.35 && bb >= 2.25 && ff >= 0.16 * bb && fb > 0.0 && fb * fb >= 0.64 * ff * bb)
+            atomicAdd(ratios[int(clamp(16.0 * log2(fb / bb) + 32.0, 0.0, 63.0))], uint(min(sqrt(bb), 15.0)));
     }
-    float ff = dot(f.rg, f.rg), bb = dot(b.rg, b.rg), fb = -dot(f.rg, b.rg);
-    if (history < 0.5 || max(f.b, b.b) > 0.35 || bb < 2.25 || ff < 0.16 * bb || fb <= 0.0 || fb * fb < 0.64 * ff * bb) return;
-    atomicAdd(ratios[int(clamp(16.0 * log2(fb / bb) + 32.0, 0.0, 63.0))], uint(min(sqrt(bb), 15.0)));
+    /* All of the picture adds to the same four, one at a time: so a group does once, for its 32 patches. Its sums are at most
+     * 32, 32, 64 and 64, and fit into one number. */
+    said[me] = its; barrier();
+    if (me != 0u) return;
+    UNROLL for (int i = 1; i < 32; i++) its += said[i];
+    atomicAdd(known, its & 0x3fu); atomicAdd(bad, its >> 6 & 0x3fu); atomicAdd(pairs, its >> 12 & 0x7fu); atomicAdd(rough, its >> 19);
 }

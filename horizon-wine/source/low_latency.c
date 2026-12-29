@@ -46,7 +46,7 @@ extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 /* framegen.c: whether a swapchain goes through it, and the wait for the turn
  * of the program's next frame there. */
 extern int wine_nx_framegen_active( void ) __attribute__((weak));
-extern int wine_nx_framegen_turn( void ) __attribute__((weak));
+extern int wine_nx_framegen_turn( int direct3d ) __attribute__((weak));
 
 /* The program's setting (runtime.c), changed live by Carafe's menu. */
 int wine_nx_low_latency = 1;
@@ -410,7 +410,7 @@ void wine_nx_low_latency_frame( int interval, int frames )
     {
         /* As at Direct3D's present below. */
         ll_pace( handed, 0, 0, 1 );
-        wine_nx_framegen_turn();
+        wine_nx_framegen_turn( 0 );
         return;
     }
     ll_pace( handed, on, 0, frames );
@@ -431,7 +431,7 @@ int wine_nx_low_latency_present( unsigned long interval )
         /* Frame generation has the screen: the next frame's turn is its. */
         ll_present_last = handed;
         ll_pace( handed, 0, 1, 1 );
-        wine_nx_framegen_turn();
+        wine_nx_framegen_turn( 1 );
         return 1;
     }
     if (ll_state < 0)

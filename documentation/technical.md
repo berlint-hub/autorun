@@ -348,6 +348,7 @@ the first time a newer build starts.
 | `vulkan-probe` | false | Vulkan self-test at startup (`vulkan-probe.txt`) |
 | `sd-readahead` | true | Files on the card are read ahead of the program, folders it asks for missing files in are listed once, and a file is opened once to answer a question about it. `false` asks the card as the program asks |
 | `gpu-cache-el0` | true | The CPU's cached copy of what the GPU wrote is dropped by the process itself (`source/gpu_cache.c`). `false` leaves that to the kernel, as Mesa has it |
+| `framegen-gpu-priority` | true | The GPU takes frame generation's pictures before the program's next frame (`source/gpu_priority.c`). `false` has both take turns, as Mesa does |
 
 The controls every program uses are in `config/keys.txt`. A program's own
 files sit next to its executable, named after it:
@@ -610,8 +611,14 @@ DXVK and VKD3D-Proton, and for OpenGL; only where win32u takes the game's frames
 differs, below.
 
 The device gets one queue more than was asked for, which NVK makes a second
-channel of the GPU's: work on it does not wait behind the game's next frame. The
-game's swapchain has images of frame generation's instead of the screen's, seven
+channel of the GPU's: work on it does not wait behind the game's next frame. That
+channel has the high priority (`horizon-wine/source/gpu_priority.c`). The GPU
+gives its channels their turns, and with the same priority for both, as Mesa asks
+for, a picture of 1 to 2.6 ms of work was done after 2.5 to 7 in the middle and 7 to
+13 at worst, by the logs, with the game's next frame between its parts; and a
+picture has to be begun as long before its refresh as the slowest takes. Which of
+the channels is whose is told by the threads that hand work over to them.
+`framegen-gpu-priority=false` leaves them all alike. The game's swapchain has images of frame generation's instead of the screen's, seven
 where the game asks for three. What it presents is worked on by its own queue:
 the marks of what keeps its place on the screen (a speedometer, a map), and on
 five levels of its brightness, coarse to fine, the motion of patches of eight
@@ -623,7 +630,11 @@ half). A judge counts the patches that fit nothing and the neighbours that
 disagree: with many of both the pair is a change of scene, and nothing is made
 between its frames. A picture is made in two passes: which of the motions goes
 through a place at that moment, and which of the two frames shows it, is chosen
-at a quarter of the width and height, and each pixel then reads both frames
+at a quarter of the width and height (`choose.comp` looks where the motions found here
+come from, and what they are there; both from half way between the two frames' where
+they say much the same, as with a long way each alone would look past the place, and
+what only one frame shows at the picture's edges was taken from the other), and each
+pixel then reads both frames
 once, a little nearer to the texel next to it than it is: halfway between two a
 picture loses its finest detail, and made ones would look softer than the
 game's own. Where two motions meet and what they bring together does not fit, a
@@ -678,18 +689,51 @@ sees and no other pass is to change after. `nearness.comp` reads either.
 
 A depth buffer's value goes with 1/z, so a camera that turns and moves takes every
 place `p` with nearness `n` to `(A p + e n) / (c p + 1 + e3 n)`. `camera.comp` finds
-those eleven numbers from the finest level's patches by least squares, in six rounds
-that leave out more of what does not fit, from the frame before's on. What keeps its
+those eleven numbers from the finest level's patches by least squares, in four rounds
+that leave out more of what does not fit. What keeps its
 place counts for a twentieth of what moves: a car the camera follows, the dials, the
 sky and all that is far away do so in every race, and would have the camera stand
 still. Each round only corrects the numbers it has (Gauss-Newton's method), which
 single precision can do where all of a picture is as near, as before a wall, and
 what that leaves open goes to a camera that neither turns nor goes ahead. The motion
-is taken when half of what was looked at goes that way. `dense.comp` then has it for
+is taken when half of what was looked at goes that way.
+
+Such rounds end where they begin to: from the frame before's motion on, as the
+first version had it, they came to rest at one that a quarter of the patches agreed
+with though there was one for sixty in a hundred, at every other frame of a race, and
+with a third of the patches going elsewhere they found nothing. So each of 128
+threads first works out the motion that three patches of its own make, of a camera whose lens
+is as wide as is usual, and counts how many of 128 patches go so too. Two of the
+threads take the frame before's motion and none at all instead. The best of them is
+where the rounds begin, and that is right at the first frame there is.
+
+A wall that fills the picture leaves one more thing open. How near it is is then a
+sum of `x`, `y` and 1 itself, and the numbers of a camera that goes far slower take
+each place to the same other one; but how many times as far away it is by then comes
+out of them too, and with that how motion speeds up and all of the way back. It wandered
+off by half within some frames, and what is made from the later frame went wrong. Now
+each patch also has the nearness at the other end of its way, and what that says
+counts for a little (`DISTANCE`), enough where nothing else says anything. The
+equations are solved with how near things are last, by elimination: the shading
+language's `inverse()` makes more noise of what such a wall leaves than that little is.
+
+All of it is one group of
+128 threads: each reads eight patches, once, keeps them in registers and adds up what
+they say in each round, and the first of them solves for the numbers. Of every other
+row of patches, that takes as many as there is room for, 900 of a picture of 1280x720,
+which finds the camera as often and as well as 1800 did; read from the textures again
+in each round, by a group that had the GPU to itself and next to nothing for it to do,
+they took half a millisecond by the sum below and more by the logs, and this takes a
+twentieth of it. `dense.comp` then has it for
 each place where it fits the two frames as well as the motion the search found, or
 nearly so where the two say much the same, but not for what is very near, the
-player's hands, and not for the overlay. On frames recorded with their depth the made
-ones are 0.6 dB nearer to the true ones in shooters and 0.2 dB in races, where
+player's hands, and not for the overlay. Where the other frame does not show a place,
+past its edge or behind the player's hands, which the nearness there gives away, the
+patches can only have taken it for something else, and the camera's motion is believed
+if anything moves at all. (To believe it more wherever the patches fit badly makes the
+edges of things sharper still, and people who run across the picture worse.) On frames
+recorded with their depth the made
+ones are 1.3 dB nearer to the true ones in shooters and 0.1 dB in races, where
 without the car's and the sky's lesser weight they were 0.9 dB further away. Motion
 blur has it from the same motions. A buffer that is cleared before the frame is shown, or multisampled,
 is not to be had, and the search is what it is without; the report says so.
@@ -736,10 +780,17 @@ where it may go over to another channel's work. No pass is longer than a small
 part of a millisecond, since the GPU goes over to a picture that is due only
 between two of them.
 
+A pass that needs what the one before it wrote waits until the GPU is done with
+that, and has its caches emptied: 9 to 15 microseconds each time, whatever it does. So
+what does not need the other's runs at once: how near things are and the marks, the
+judge and the camera. And a sum over the whole picture is made by each group for
+itself first, as the GPU adds to one place about once a clock (`judge.comp`).
+
 On the console the first version took 13 to 18 ms for a frame of 1280x720, that
 of build 512 3.9 and that of build 515 4.4, or 2.3 and 2.6 at 960x540, and a
 picture takes 0.7 before it is scaled. By the sum above a frame takes about 2.6
-now; the log says what each part really takes, and how many of the patches were
+now; the log says what each part really takes, down to the passes ("its parts in
+microseconds"), and how many of the patches were
 done again. (Logs of builds up to 515 have 1.63 times less: the GPU's clock ticks
 614.4 million times a second, and Mesa took it for one of a thousand million.)
 
@@ -800,6 +851,26 @@ time, down to twice a minute. How early a picture
 is begun is from how long the ones before took, with all that goes over them,
 as scanlines, the menu and the keyboard: the screen waits for those too.
 
+The other half of the delay is when the game begins its frames, which with the Low
+latency setting is as late as they are still in time
+(`horizon-wine/source/framegen_turn.h`, asked at DXVK's present and OpenGL's swap,
+`wine_nx_framegen_turn`). A game that is let go on as soon as it has handed a frame
+over is ahead of the GPU by as many frames as it has images for: Prey at the GPU's
+limit had five of them wait for it, for as long as a scene lasted, and was shown 90 to
+110 ms behind. So the next frame begins when the GPU will be out of work once the game
+has drawn it, by the times the last ones took, but for the slowest twentieth and 2 ms;
+where the GPU did run dry for it, the next ones begin that much earlier, which goes
+again little by little. Not for Direct3D, whose DXVK holds its frames itself. Where frames
+are made between the game's own, which come at refreshes then, its turns move by up to a
+millisecond a frame to where all but the slowest are ready a millisecond before the
+pictures' thread looks for them, and do not wait for the next refresh there. And where
+every frame is shown as it comes, one that was late has those after it wait one
+refresh more; the turns move on by what even the one that waited least in the last
+eight seconds did wait. A game that has no time to spare keeps its turns. In a
+simulation of what the logs have, Prey at the GPU's limit goes from 95 to 127 ms to 53
+to 75 at the same rate, and a game held to 30 from 78 to 84 ms to 72 to 79. The log
+says it in "[FRAMEGEN] turns".
+
 - **Vulkan and Direct3D** (`dlls/win32u/vulkan.c`): win32u's own swapchains and
   devices. The queue is only there when the setting was on as the device was
   made, so a game that started with it off has it from its next start.
@@ -845,8 +916,11 @@ beginning of the next, `b` its own, `p` and `q` those before it, `l` a limit of 
 a second the game has itself, `t` tics) and how many times as far things went, as
 log2.
 `tests/framegen_pace.c` holds the pacing and the frames' moments, the latter for
-games that keep their time in sixteen ways, `tests/framegen.c` the module over
-Mesa's lavapipe with the depth buffers, `tests/gl_depth.c` what a frame of nvc0's
+games that keep their time in sixteen ways, `tests/framegen_turn.c` the turns, with a
+game, a GPU and a screen that take their time, `tests/check_gpu_priority.py` which
+channel gets the priority, `tests/framegen.c` the module over
+Mesa's lavapipe with the depth buffers and, by itself (`camera`), the search for the
+camera's motion before walls, in a room of which up to nearly half goes elsewhere, and in a row of frames, `tests/gl_depth.c` what a frame of nvc0's
 says of its own, and `tests/vulkan_framegen.c` the whole of win32u's `vulkan.c`
 with it, with Khronos' validation, between a program that calls it as DXVK, Zink
 or nvc0's EGL does and a driver made to look like the console's.

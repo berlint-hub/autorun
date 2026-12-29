@@ -232,19 +232,73 @@ static VkBufferImageCopy whole_copy( uint32_t width, uint32_t height )
     return copy;
 }
 
+/* The program's Low latency setting. */
+int wine_nx_low_latency = 1;
+
 /* A GPU that takes so many ms for what is handed to it with a fence: until then
  * the fence is not signalled for who only looks. */
 static struct { double takes; struct { VkFence fence; double at; } handed[64]; unsigned int count; } gpu;
+
+/* Or for each of the program's frames, one after the other: neither for who
+ * waits, and that is what its clock says. The pictures are done as they are. */
+static struct { double takes, done; double slots[FG_IMAGES]; } queued;
+
+/* The program's image the fence is of, FG_IMAGES for others. */
+static unsigned int slot_of( VkFence fence )
+{
+    unsigned int i;
+
+    for (i = 0; live && i < live->slot_count && (!fence || live->slots[i].fence != fence); i++) {}
+    return live && i < live->slot_count ? i : FG_IMAGES;
+}
+
+/* When the GPU is done with that image, 0 when it is. */
+static double queued_until( VkFence fence )
+{
+    const unsigned int slot = queued.takes > 0.0 ? slot_of( fence ) : FG_IMAGES;
+    double until = 0.0;
+
+    if (slot == FG_IMAGES) return 0.0;
+    pthread_mutex_lock( &queue_lock );
+    if (queued.slots[slot] > wine_nx_framegen_now()) until = queued.slots[slot];
+    pthread_mutex_unlock( &queue_lock );
+    return until;
+}
+
+/* What is for a queue of frame generation's own is marked as that, for the GPU
+ * to take it first (gpu_priority.c): a picture, and with pictures from outside
+ * a frame's work; not that work on the program's queue. */
+static unsigned int marks_wrong, marks_right[2];
+
+static void look_at_mark( VkFence fence )
+{
+    const int own = wine_nx_framegen_own_work();
+    int wanted = -1;
+    unsigned int i;
+
+    if (!live || !fence) return;
+    for (i = 0; i < FG_JOBS; i++) if (fence == live->jobs[i].fence || fence == live->jobs[i].drawn) wanted = 1;
+    if (slot_of( fence ) < FG_IMAGES) wanted = live->from_outside;
+    if (wanted < 0) return;
+    if (own == wanted) marks_right[wanted]++;
+    else marks_wrong++;
+}
 
 static VkResult VKAPI_CALL hook_QueueSubmit( VkQueue to, uint32_t count, const VkSubmitInfo *infos, VkFence fence )
 {
     VkResult res;
 
     pthread_mutex_lock( &queue_lock );
+    look_at_mark( fence );
     if (gpu.takes > 0.0 && fence)
     {
         gpu.handed[gpu.count % 64].fence = fence;
         gpu.handed[gpu.count++ % 64].at = wine_nx_framegen_now();
+    }
+    if (queued.takes > 0.0 && slot_of( fence ) < FG_IMAGES)
+    {
+        queued.done = fmax( queued.done, wine_nx_framegen_now() ) + queued.takes;
+        queued.slots[slot_of( fence )] = queued.done;
     }
     res = real.QueueSubmit( to, count, infos, fence );
     pthread_mutex_unlock( &queue_lock );
@@ -293,6 +347,7 @@ static VkResult VKAPI_CALL hook_GetFenceStatus( VkDevice of, VkFence fence )
         pthread_mutex_unlock( &queue_lock );
         if (at && wine_nx_framegen_now() < at + gpu.takes) return VK_NOT_READY;
     }
+    if (queued_until( fence )) return VK_NOT_READY;
     unsigned int i;
     int kept;
 
@@ -321,10 +376,30 @@ static VkResult VKAPI_CALL hook_WaitForFences( VkDevice of, uint32_t count, cons
         left = i < 3 && count == 2 && (int)i == screen.latest ? screen.images[i].done - wine_nx_framegen_now() : 0.0;
         pthread_mutex_unlock( &screen.lock );
         if (left > 0.0) sleep_for( left );
+        if ((left = queued_until( fences[f] )))
+        {
+            sleep_for( fmin( left, until ) - wine_nx_framegen_now() );
+            if (left > until) return VK_TIMEOUT;
+        }
         if (i == 3) res = real.WaitForFences( of, 1, &fences[f], all, timeout );
         if (res) return res;
     }
     return VK_SUCCESS;
+}
+
+/* The last stamp of a frame's: when the GPU was done with it. */
+static VkResult VKAPI_CALL hook_GetQueryPoolResults( VkDevice of, VkQueryPool from, uint32_t first, uint32_t count, size_t size,
+                                                     void *data, VkDeviceSize stride, VkQueryResultFlags flags )
+{
+    VkResult res = real.GetQueryPoolResults( of, from, first, count, size, data, stride, flags );
+
+    if (!res && queued.takes > 0.0 && count == 1 && first < FG_STAMPS * FG_IMAGES && first % FG_STAMPS == FG_STAMPS - 1)
+    {
+        pthread_mutex_lock( &queue_lock );
+        *(uint64_t *)data = (uint64_t)(queued.slots[first / FG_STAMPS] * 1000000.0);
+        pthread_mutex_unlock( &queue_lock );
+    }
+    return res;
 }
 
 static VkResult VKAPI_CALL hook_ResetFences( VkDevice of, uint32_t count, const VkFence *fences )
@@ -615,6 +690,7 @@ static PFN_vkVoidFunction VKAPI_CALL hook_device_proc( VkDevice of, const char *
     if (!strcmp( name, "vkGetFenceStatus" )) return (PFN_vkVoidFunction)hook_GetFenceStatus;
     if (!strcmp( name, "vkWaitForFences" )) return (PFN_vkVoidFunction)hook_WaitForFences;
     if (!strcmp( name, "vkResetFences" )) return (PFN_vkVoidFunction)hook_ResetFences;
+    if (!strcmp( name, "vkGetQueryPoolResults" )) return (PFN_vkVoidFunction)hook_GetQueryPoolResults;
     return test.GetDeviceProcAddr( of, name );
 }
 
@@ -913,7 +989,7 @@ struct run
     double shift, speed;        /* the scene's, a frame */
     double frame;               /* ms the program takes for one, at least */
     double uneven;              /* and how much that varies, either way */
-    int turns;                  /* Direct3D's: it is held at wine_nx_framegen_turn */
+    int turns;                  /* it is held at wine_nx_framegen_turn: Direct3D's (1) or OpenGL's (2) */
     double tic, began;          /* the world goes in tics of so many ms since then, speed is a tic's */
     int forget;                 /* and frame generation is kept from finding them */
     int words;                  /* the text over the scene is another after so many frames */
@@ -942,7 +1018,7 @@ static VkResult program_run( struct program *p, struct wine_nx_framegen *fg, str
         swing = (i % 3 == 1) ? how->uneven : (i % 3 == 2) ? -how->uneven : 0.0;
         /* The scene is where it is at the frame's moment. */
         if (!how->tic) how->shift += how->speed;
-        if (how->turns) wine_nx_framegen_turn();
+        if (how->turns) wine_nx_framegen_turn( how->turns == 1 );
         if (how->frame)
         {
             next += how->frame;
@@ -1074,7 +1150,7 @@ static void locked( int turns )
             stats.pictures_made > 20 && stats.picture[0] > 0.0 && stats.picture[1] > 0.0 && stats.picture[3] > 0.0,
             "the GPU says what each part of %u frames and %u pictures takes", stats.works, stats.pictures );
     wine_nx_framegen_destroy( fg );
-    expect( !wine_nx_framegen_turn() && !wine_nx_framegen_active(), "nothing to wait for without it" );
+    expect( !wine_nx_framegen_turn( 1 ) && !wine_nx_framegen_active(), "nothing to wait for without it" );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
     screen_close();
@@ -1082,6 +1158,7 @@ static void locked( int turns )
 
 static void test_locked( void ) { locked( 0 ); }
 static void test_locked_turns( void ) { locked( 1 ); }
+static void test_locked_swaps( void ) { locked( 2 ); }
 
 /* One that is slower than the screen, 1.6 refreshes a frame and unevenly. */
 static void test_adaptive( void )
@@ -1235,7 +1312,7 @@ static double driver_frames( struct driver *d, double speed, unsigned int frames
         d->frames[d->in++ % 8].due = wine_nx_framegen_now() + (i % 2 ? 30.0 : 6.0);
         pthread_cond_broadcast( &d->moved );
         pthread_mutex_unlock( &d->lock );
-        if (i >= without) wine_nx_framegen_turn();
+        if (i >= without) wine_nx_framegen_turn( 0 );
     }
     return shift;
 }
@@ -1270,7 +1347,7 @@ static void test_driver( void )
         pthread_mutex_lock( &d.lock );
         d.forget = !i;
         pthread_mutex_unlock( &d.lock );
-        if (i == 2) wine_nx_framegen_turn();
+        if (i == 2) wine_nx_framegen_turn( 0 );
         /* It takes some forty frames to tell that the beginnings have moved on. */
         from = driver_frames( &d, speed, i > 1 ? 60 : i ? 24 : 12, i == 3 ? 2 : 0 ) - 40.0;
         show_report();
@@ -1391,6 +1468,64 @@ static void test_deep( void )
     gpu.takes = 0.0;
     wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_OFF );
     wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* One whose GPU has more to do for a frame than there is time for in a refresh,
+ * and that would be ahead of it by as many frames as it may: it is let go on
+ * when the GPU is nearly done, no later, so there are as many frames as before.
+ * Not at Direct3D's present: DXVK and wined3d see to that themselves. */
+static void test_queue( void )
+{
+    enum { AHEAD, OPENGL, VULKAN, DIRECT3D, WAYS };
+    static const struct { const char *name; int low, turns; } ways[WAYS] =
+        { { "low latency off", 0, 2 }, { "OpenGL", 1, 2 }, { "Vulkan", 1, 0 }, { "Direct3D", 1, 1 } };
+    double took[WAYS], behind[WAYS], from;
+    unsigned int held[WAYS], i;
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct stats stats;
+    struct program p;
+    struct run how;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    queued.takes = 1.3 * PERIOD;
+    p.draws = 0.4 * PERIOD;
+    for (i = 0; i < WAYS; i++)
+    {
+        memset( &how, 0, sizeof(how) );
+        how.speed = 7.0;
+        how.turns = ways[i].turns;
+        wine_nx_low_latency = ways[i].low;
+        fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_ADAPTIVE );
+        CHECK( program_run( &p, fg, &how, 30 ) );
+        show_report();
+        from = wine_nx_framegen_now();
+        CHECK( program_run( &p, fg, &how, 24 ) );
+        took[i] = (wine_nx_framegen_now() - from) / 24.0;
+        stats = stats_of( fg );
+        show_report();
+        behind[i] = stats.behind / stats.refreshes;
+        held[i] = stats.holds;
+        wine_nx_framegen_destroy( fg );
+        memset( p.shown_before, 0, sizeof(p.shown_before) );
+    }
+    for (i = OPENGL; i <= VULKAN; i++)
+    {
+        expect( held[i] > 20 && !held[AHEAD], "%s: held for the GPU %u times of 24", ways[i].name, held[i] );
+        expect( behind[i] < behind[AHEAD] - 1.5 * queued.takes, "%s: %.0f ms behind, %.0f without that", ways[i].name, behind[i],
+                behind[AHEAD] );
+        expect( took[i] < 1.04 * queued.takes, "%s: %.1f ms a frame, the GPU's are %.1f", ways[i].name, took[i], queued.takes );
+    }
+    expect( !held[DIRECT3D], "Direct3D: not held for the GPU" );
+    queued.takes = 0.0;
+    wine_nx_low_latency = 1;
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
     screen_close();
@@ -2483,6 +2618,281 @@ static void depth_test( int zink )
     screen_close();
 }
 
+/* ------------------------------------------------------------------------- */
+/* The camera's motion (camera.comp) by itself */
+
+/* Flat walls, each as near at (x, y) as wall . (x, y, 1), places counted from the
+ * middle in halves of the width; the nearest is what is seen. Below low, if there
+ * is one, all is far away. */
+struct world { unsigned int count; double walls[6][3], low; };
+
+/* A camera that turns (left and right, up and down, over; in degrees) and goes
+ * (aside, down, ahead), as camera.glsl has it: a, b and c. */
+static void camera_truth( const double turn[3], const double go[3], double wide, double m[3][4] )
+{
+    const double a = turn[0] * M_PI / 180, b = turn[1] * M_PI / 180, c = turn[2] * M_PI / 180;
+    const double yaw[3][3] = { { cos( a ), 0, sin( a ) }, { 0, 1, 0 }, { -sin( a ), 0, cos( a ) } };
+    const double pitch[3][3] = { { 1, 0, 0 }, { 0, cos( b ), -sin( b ) }, { 0, sin( b ), cos( b ) } };
+    const double roll[3][3] = { { cos( c ), -sin( c ), 0 }, { sin( c ), cos( c ), 0 }, { 0, 0, 1 } };
+    double r[3][3] = { { 0 } };
+    unsigned int i, j, k, l;
+
+    for (i = 0; i < 3; i++) for (j = 0; j < 3; j++) for (k = 0; k < 3; k++) for (l = 0; l < 3; l++) r[i][j] += roll[i][k] * pitch[k][l] * yaw[l][j];
+    for (i = 0; i < 3; i++)
+    {
+        const double lens = i < 2 ? wide : 1;
+
+        m[i][0] = r[i][0] * lens / wide;
+        m[i][1] = r[i][1] * lens / wide;
+        m[i][2] = r[i][2] * lens;
+        m[i][3] = -(r[i][0] * go[0] + r[i][1] * go[1] + r[i][2] * go[2]) * lens;
+    }
+}
+
+/* Where a place goes, and how many times as far away it is then. */
+static double camera_goes( const double m[3][4], double x, double y, double near, double to[2] )
+{
+    const double p[4] = { x, y, 1, near };
+    double q[3] = { 0 };
+    unsigned int i, j;
+
+    for (i = 0; i < 3; i++) for (j = 0; j < 4; j++) q[i] += m[i][j] * p[j];
+    to[0] = q[0] / q[2];
+    to[1] = q[1] / q[2];
+    return q[2];
+}
+
+/* How near the world is at a place: of the frame before without m, of this one with it. */
+static double world_near( const struct world *w, const double m[3][4], double x, double y )
+{
+    double most = 0;
+    unsigned int i, j, k;
+
+    if (w->low && y > w->low) return 0;
+    for (i = 0; i < w->count; i++)
+    {
+        const double *wall = w->walls[i];
+        double h[3][4], p[3], over;
+
+        if (!m) { most = fmax( most, wall[0] * x + wall[1] * y + wall[2] ); continue; }
+        /* the place of the frame before that comes here: Gauss' elimination */
+        for (j = 0; j < 3; j++) for (k = 0; k < 3; k++) h[j][k] = m[j][k] + m[j][3] * wall[k];
+        h[0][3] = x; h[1][3] = y; h[2][3] = 1;
+        for (j = 0; j < 3; j++)
+        {
+            unsigned int l, n;
+
+            for (l = j, n = j + 1; n < 3; n++) if (fabs( h[n][j] ) > fabs( h[l][j] )) l = n;
+            for (k = 0; k < 4; k++) { const double t = h[j][k]; h[j][k] = h[l][k]; h[l][k] = t; }
+            for (n = 0; n < 3; n++)
+            {
+                const double f = n == j ? 0 : h[n][j] / h[j][j];
+                for (k = 0; k < 4; k++) h[n][k] -= f * h[j][k];
+            }
+        }
+        for (j = 0; j < 3; j++) p[j] = h[j][3] / h[j][j];
+        if (p[2] <= 0) continue;
+        over = 1 / p[2];        /* (x, y, 1) is where (p, 1) goes, over that */
+        most = fmax( most, (wall[0] * p[0] + wall[1] * p[1] + wall[2] * p[2]) / p[2] / over );
+    }
+    return most;
+}
+
+static uint16_t to_half( double value )
+{
+    float f = value;
+    uint32_t bits;
+    int e;
+
+    memcpy( &bits, &f, sizeof(bits) );
+    e = (int)(bits >> 23 & 255) - 112;
+    return (bits >> 16 & 0x8000) | (e <= 0 ? 0 : e << 10 | (bits >> 13 & 0x3ff));
+}
+
+/* A search for it: what the patches say, by hand, and the pass. */
+struct search
+{
+    const char *what;
+    struct world world;
+    double turn[3], go[3];
+    double other;               /* so many of the patches go anywhere else */
+    int again;                  /* the frame before went: another way (1), as this one (2) */
+    int found;
+    double off, over;           /* pixels a place may be off, there and back, and parts of the distance */
+    unsigned int frames;        /* in a row, each from the one before on */
+};
+
+/* What the frame'th of them is off by, at most: there, back, and in parts of the distance. */
+static int camera_search( struct wine_nx_framegen *fg, const struct search *t, unsigned int frame, double off[3] )
+{
+    const uint32_t cells = fg->cells[1][0], rows = fg->cells[1][1], across = (fg->size[1][0] + 1) / 2, down = (fg->size[1][1] + 1) / 2;
+    const double width = fg->info.extent.width, height = fg->info.extent.height, half = width / 2, wide = 1.1, scale = fg->scale_down;
+    const VkDeviceSize near_at = 8 * cells * rows, now_at = near_at + 4 * across * down;
+    const struct { float cells[2], frame[2], scale, again; } push = { { cells, rows }, { width, height }, scale, t->again || frame };
+    const struct pass pass = { .which = PASS_CAMERA, .exact = 3, .camera = 1, .width = 1, .height = 1, PUSH(push),
+                               .sampled = { fg->patch[1][0].view, fg->slots[0].near.view, fg->slots[1].near.view } };
+    const VkImage images[3] = { fg->patch[1][0].image, fg->slots[0].near.image, fg->slots[1].near.image };
+    const uint32_t sizes[3][2] = { { cells, rows }, { across, down }, { across, down } };
+    struct camera *camera = (struct camera *)fg->camera;
+    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkDeviceMemory staging_memory;
+    VkBuffer staging;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    double m[3][4], to[2];
+    unsigned int x, y, i, j, seed = 11 + 20 * frame;
+    char *data;
+
+    camera_truth( t->turn, t->go, wide, m );
+    data = staging_make( now_at + 4 * across * down, &staging, &staging_memory );
+    for (y = 0; y < rows; y++)
+        for (x = 0; x < cells; x++)
+        {
+            const double px = ((4 * x + 2) * scale - width / 2) / half, py = ((4 * y + 2) * scale - height / 2) / half;
+            uint16_t *patch = (uint16_t *)data + 4 * (cells * y + x);
+
+            camera_goes( m, px, py, world_near( &t->world, NULL, px, py ), to );
+            to[0] = (to[0] - px) * half + noise( seed, x, y ) - 0.5;       /* it is found to half a pixel */
+            to[1] = (to[1] - py) * half + noise( seed + 1, x, y ) - 0.5;
+            if (noise( seed + 2, x, y ) < t->other) for (i = 0; i < 2; i++) to[i] = 120 * noise( seed + 3 + i, x, y ) - 60;
+            patch[0] = to_half( to[0] );
+            patch[1] = to_half( to[1] );
+            patch[2] = to_half( 0.05 );
+            patch[3] = to_half( 1 );
+        }
+    for (y = 0; y < down; y++)
+        for (x = 0; x < across; x++)
+        {
+            const double px = ((2 * x + 0.5) * scale - width / 2) / half, py = ((2 * y + 0.5) * scale - height / 2) / half;
+
+            ((float *)(data + near_at))[across * y + x] = 0.01 * world_near( &t->world, NULL, px, py );
+            ((float *)(data + now_at))[across * y + x] = 0.01 * world_near( &t->world, m, px, py );
+        }
+    if (!frame) memset( camera, 0, sizeof(*camera) );
+    if (!frame && t->again)
+    {
+        const double turn[3] = { -4, 3, 0 }, go[3] = { 0.3, 0, -0.4 };
+        double had[3][4];
+
+        if (t->again == 1) camera_truth( turn, go, wide, had );
+        else memcpy( had, m, sizeof(had) );
+        for (i = 0; i < 3; i++) for (j = 0; j < 4; j++) camera->its[4 * i + j] = had[i][j] / had[2][2];
+        camera->unit = 100;     /* and near is a hundredth of what it goes by here */
+        camera->sure = 1;
+    }
+
+    pthread_mutex_lock( &queue_lock );
+    cmd = cmd_make( pool );
+    fence = fence_make();
+    cmd_begin( cmd );
+    for (i = 0; i < 3; i++)
+    {
+        VkBufferImageCopy copy = whole_copy( sizes[i][0], sizes[i][1] );
+
+        copy.bufferOffset = i == 0 ? 0 : i == 1 ? near_at : now_at;
+        test.CmdCopyBufferToImage( cmd, staging, images[i], VK_IMAGE_LAYOUT_GENERAL, 1, &copy );
+    }
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    real.CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL );
+    run( fg, cmd, &fg->slots[0].sets[0], &pass );
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    real.CmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL );
+    CHECK( real.EndCommandBuffer( cmd ) );
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    CHECK( real.QueueSubmit( queue, 1, &submit, fence ) );
+    CHECK( real.WaitForFences( device, 1, &fence, VK_TRUE, UINT64_MAX ) );
+    pthread_mutex_unlock( &queue_lock );
+
+    /* Any place that is not far away goes where it does and comes back, and is as much further away. */
+    for (y = 0; camera->sure && y < 9; y++)
+        for (x = 0; x < 16; x++)
+        {
+            const double px = (x - 7.5) / 8, py = (y - 4.0) / 4.2 * height / width, near = world_near( &t->world, NULL, px, py );
+            double had[3][4], home[3][4], went[2], came[2], far, truth = camera_goes( m, px, py, near, to );
+
+            if (near <= 0) continue;        /* what is far away may as well go as if the camera turned */
+            for (i = 0; i < 3; i++) for (j = 0; j < 4; j++)
+            {
+                had[i][j] = camera->its[4 * i + j] * (j == 3 ? camera->unit * 0.01 : 1);
+                home[i][j] = camera->its[12 + 4 * i + j] * (j == 3 ? camera->unit * 0.01 : 1);
+            }
+            far = camera_goes( (const double (*)[4])had, px, py, near, went );
+            off[0] = fmax( off[0], half * hypot( went[0] - to[0], went[1] - to[1] ) );
+            off[2] = fmax( off[2], fabs( far / truth - 1 ) );
+            camera_goes( (const double (*)[4])home, to[0], to[1], near / truth, came );
+            off[1] = fmax( off[1], half * hypot( came[0] - px, came[1] - py ) );
+        }
+    real.DestroyFence( device, fence, NULL );
+    real.DestroyBuffer( device, staging, NULL );
+    real.FreeMemory( device, staging_memory, NULL );
+    return camera->sure > 0.5;
+}
+
+static void camera_searches( uint32_t width, uint32_t height, const struct search *t, unsigned int count )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    unsigned int frame;
+
+    screen_open( width, height );
+    dev = fg_device();
+    info = fg_info();
+    info.extent = info.screen;
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    for (; count; count--, t++)
+    {
+        double off[3] = { 0, 0, 0 };
+        unsigned int found = 0;
+
+        for (frame = 0; frame < t->frames; frame++) found += camera_search( fg, t, frame, off );
+        if (verbose) printf( "    %-50s found in %u of %u; %.2f pixels off, %.2f back, %.1f %% of the distance\n", t->what, found, t->frames,
+                             off[0], off[1], 100 * off[2] );
+        expect( found == (t->found ? t->frames : 0), "%s: found in %u of %u", t->what, found, t->frames );
+        if (t->found) expect( off[0] < t->off && off[1] < t->off && off[2] < t->over, "%s: %.2f pixels off, %.2f on the way back, %.1f %% of the distance",
+                              t->what, off[0], off[1], 100 * off[2] );
+    }
+    wine_nx_framegen_destroy( fg );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+static void test_camera( void )
+{
+#define WALL(...) { 1, { { __VA_ARGS__ } }, 0 }
+#define ROOM { 5, { { 0, 0, 0.12 }, { 0.6, 0, 0 }, { -0.7, 0, 0 }, { 0, 0.9, 0 }, { 0, -1.1, 0 } }, 0 }
+#define TOP { 1, { { 0, 0, 0.5 } }, -0.1875 }
+    static const struct search large[] =
+    {
+        { "a wall across the way", WALL( 0, 0, 0.5 ), { 0.5, 0.2, 0 }, { 0.05, 0.02, 0.25 }, 0.0, 0, 1, 1.0, 0.01, 1 },
+        { "a wall on the left", WALL( -0.35, 0, 0.5 ), { 1.5, 0, 0 }, { 0.02, 0, 0.2 }, 0.0, 0, 1, 1.0, 0.01, 6 },
+        { "a wall that goes by", WALL( 0.4, 0.1, 0.45 ), { -0.5, 0.5, 0.5 }, { 0.2, 0, 0.05 }, 0.1, 0, 1, 1.0, 0.01, 1 },
+        { "a room", ROOM, { 1, -0.5, 0 }, { 0.05, 0, 0.4 }, 0.0, 0, 1, 2.0, 0.02, 1 },
+        { "a room, and a third goes elsewhere", ROOM, { 2, 0, 0.5 }, { 0, 0.05, 0.5 }, 0.33, 0, 1, 3.0, 0.02, 6 },
+        { "a room, and nearly half goes elsewhere", ROOM, { -3, 1, 0 }, { 0.1, 0, 0.6 }, 0.45, 0, 1, 4.0, 0.02, 1 },
+        { "the same after another motion", ROOM, { -3, 1, 0 }, { 0.1, 0, 0.6 }, 0.45, 1, 1, 4.0, 0.02, 1 },
+        { "the same after the same", ROOM, { -3, 1, 0 }, { 0.1, 0, 0.6 }, 0.45, 2, 1, 4.0, 0.02, 1 },
+        { "a quick turn", ROOM, { 9, -2, 1 }, { 0, 0, 0.1 }, 0.2, 0, 1, 3.0, 0.03, 1 },
+        { "nothing but what goes elsewhere", ROOM, { 0, 0, 0 }, { 0, 0, 0 }, 1.0, 0, 0, 0, 0, 6 },
+    },
+    /* which leaves single precision little to go by, and would drift away from frame to frame */
+    small[] =
+    {
+        { "a wall in the top third of a small picture", TOP, { 0, 0, 0 }, { 0.08, 0, 0 }, 0.0, 0, 1, 1.0, 0.02, 40 },
+        { "a wall that fills a small picture", WALL( 0.1, 0.2, 0.5 ), { 0.5, 0, 0 }, { 0.05, 0, 0.1 }, 0.0, 0, 1, 1.0, 0.02, 20 },
+    };
+#undef TOP
+#undef ROOM
+#undef WALL
+
+    camera_searches( 1280, 720, large, sizeof(large) / sizeof(large[0]) );
+    camera_searches( WIDTH, HEIGHT, small, sizeof(small) / sizeof(small[0]) );
+}
+
 static void test_depth( void ) { depth_test( 0 ); }
 static void test_depth_zink( void ) { depth_test( 1 ); }
 
@@ -2599,7 +3009,7 @@ static void test_end( void )
     expect( !res, "whose fence is reached all the same: %d", res );
     res = wine_nx_framegen_create( dev, &info, &other );
     expect( res == VK_ERROR_FEATURE_NOT_PRESENT && !other, "nor another swapchain: %d", res );
-    expect( !wine_nx_framegen_turn(), "nor a turn" );
+    expect( !wine_nx_framegen_turn( 0 ), "nor a turn" );
     wine_nx_framegen_set_vsync( fg, 0 );
     wine_nx_framegen_release( fg, 1, &drawn );
     wine_nx_framegen_halt( fg );
@@ -2717,14 +3127,15 @@ int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
-        { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
-        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "deep", test_deep }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
+        { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "swaps", test_locked_swaps },
+        { "adaptive", test_adaptive },
+        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "deep", test_deep }, { "queue", test_queue }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
         { "late", test_late }, { "load", test_load }, { "fsr", test_scaled_fsr },
         { "blur", test_blur }, { "blurfsr", test_blur_fsr },
 #ifdef HAVE_BLIT
         { "plain", test_scaled_plain }, { "blurplain", test_blur_plain },
 #endif
-        { "depth", test_depth }, { "depthzink", test_depth_zink }, { "depthgl", test_depth_gl },
+        { "camera", test_camera }, { "depth", test_depth }, { "depthzink", test_depth_zink }, { "depthgl", test_depth_gl },
         { "end", test_end },
     };
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;
@@ -2750,6 +3161,10 @@ int main( int argc, char **argv )
         testing = tests[i].name;
         if (verbose) printf( "%s\n", testing );
         tests[i].test();
+        expect( !marks_wrong && !wine_nx_framegen_own_work(), "of what the GPU was handed %u are marked as the other's work",
+                marks_wrong );
+        if (verbose) printf( "    %u of frame generation's own, %u on the program's queue\n", marks_right[1], marks_right[0] );
+        marks_wrong = marks_right[0] = marks_right[1] = 0;
         printf( "%-10s %s\n", testing, failures + complaints == had ? "ok" : "FAILED" );
     }
     test.DestroyDevice( device, NULL );

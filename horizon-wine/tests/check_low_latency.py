@@ -107,7 +107,7 @@ assert present.rstrip().endswith('return 1;')
 # While frame generation (framegen.c) shows the frames, a frame's turn is its;
 # low latency only counts the frame, even where it cannot run itself.
 assert (present.index('if (wine_nx_framegen_active && wine_nx_framegen_active())') <
-        present.index('ll_pace( handed, 0, 1, 1 );') < present.index('wine_nx_framegen_turn();') <
+        present.index('ll_pace( handed, 0, 1, 1 );') < present.index('wine_nx_framegen_turn( 1 );') <
         present.index('if (ll_state < 0)'))
 # The screen's refreshes, for it: known, not yet, or not to be had.
 refresh = body(glue, 'int wine_nx_low_latency_refresh( double *vsync, double *period )')

@@ -149,6 +149,7 @@ extern void wine_nx_sd_cache_flush(void);
 extern int wine_nx_sd_ahead_start(void);
 extern void wine_nx_sd_ahead_stop(void);
 extern int wine_nx_gpu_cache_el0;  /* source/gpu_cache.c */
+extern int wine_nx_framegen_gpu_priority;  /* source/gpu_priority.c */
 #ifdef WINE_NX_USB_STORAGE
 extern int wine_nx_usb_list( struct wine_nx_launcher_usb_volume *volumes, int max );
 #endif
@@ -7050,6 +7051,11 @@ int main( int argc, char **argv )
     wine_nx_gpu_cache_el0 = wine_nx_config_bool( &runtime_config, "gpu-cache-el0", 1 );
     log_line( "[INIT] the CPU's cached copy of what the GPU writes is dropped by %s (gpu-cache-el0)",
               wine_nx_gpu_cache_el0 ? "the process itself" : "the kernel, as before" );
+#ifdef WINE_NX_MESA_SWITCH
+    wine_nx_framegen_gpu_priority = wine_nx_config_bool( &runtime_config, "framegen-gpu-priority", 1 );
+    log_line( "[INIT] the GPU takes frame generation's pictures %s (framegen-gpu-priority)",
+              wine_nx_framegen_gpu_priority ? "before the program's work" : "in turn with the program's work, as before" );
+#endif
     if (&wine_nx_mesa_cache_write_out)
     {
         wine_nx_mesa_cache_write_out = wine_nx_config_bool( &runtime_config, "shader-cache-written-at-exit", 1 );
