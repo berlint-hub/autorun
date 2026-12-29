@@ -39,7 +39,7 @@ assert last.index('teb->glTable != &scene_funcs') < last.index('if (bloom && dep
     < last.index('if (gl_scene_last( &ctx->scene ))')
 draw = body(read('dlls/win32u/winnx_opengl.c'), 'void wine_nx_gl_ao_draw(')
 assert 'shaded && show != GL_AO_PICTURE ? GL_BLOOM_OFF' in draw
-assert draw.index('if (shaded) nx_ao_shade(') < draw.index('nx_bloom_shine(')
+assert draw.index('shaded && nx_ao_shade(') < draw.index('nx_fog_lay(') < draw.index('nx_bloom_shine(')
 
 vulkan = read('dlls/win32u/vulkan.c')
 assert vulkan.index('nx_ao_present( queue,') < vulkan.index('nx_bloom_present( queue,') < vulkan.index('nx_aa_present( queue,')

@@ -421,16 +421,14 @@ static void gl_ao_half( const struct gl_postfx_funcs *f, unsigned int framebuffe
 }
 
 /* The textures for a picture of width x height, and its depth in the first of
- * them: a blit takes depth to the same format alone, tried until one is taken. */
-static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, unsigned int framebuffer, int x, int y, int width,
-                       int height, char *error, size_t size )
+ * them, for distance fog too (gl_fog.h): a blit takes depth to the same format alone, tried until one is taken. */
+static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, int named, unsigned int framebuffer, int x, int y,
+                       int width, int height, char *error, size_t size )
 {
     const int across = width / 2, down = height / 2, fresh = ao->width != width || ao->height != height;
 
     if (fresh)
     {
-        const int named = ao->quick;
-
         gl_ao_target( f, &ao->near, &ao->near_fb, named ? 1 : 0, GLAO_R32F, GLAO_RED, GLDEPTH_FLOAT, GLPFX_COLOR_ATTACHMENT0,
                       GLPFX_NEAREST, across, down );
         gl_ao_target( f, &ao->open, &ao->open_fb, named ? 2 : 0, GLAO_R8, GLAO_RED, GLPFX_UNSIGNED_BYTE, GLPFX_COLOR_ATTACHMENT0,
@@ -457,7 +455,7 @@ static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, unsign
         {
             const unsigned int attachment = gl_depth_formats[ao->format].attachment;
 
-            gl_ao_target( f, &ao->depth, &ao->depth_fb, ao->quick ? 6 : 0, gl_depth_formats[ao->format].internal, gl_depth_formats[ao->format].format,
+            gl_ao_target( f, &ao->depth, &ao->depth_fb, named ? 6 : 0, gl_depth_formats[ao->format].internal, gl_depth_formats[ao->format].format,
                           gl_depth_formats[ao->format].type, attachment, GLPFX_NEAREST, width, height );
             f->TexParameteri( GLPFX_TEXTURE_2D, GLDEPTH_TEXTURE_COMPARE_MODE, 0 );
             f->DrawBuffer( 0 );     /* it has no colour to draw */
@@ -639,7 +637,7 @@ static int gl_ao_draw( const struct gl_postfx_funcs *f, const struct gl_ao_funcs
     gl_ao_begin( f, g, quick, &ao->array, &saved );
     gl_ao_cost_begin( g, &ao->cost );
     if (gl_ao_programs( f, ao, mode, quick, error, error_size ) &&
-        gl_ao_take( f, ao, saved.draw_fb, x, y, width, height, error, error_size ))
+        gl_ao_take( f, ao, quick, saved.draw_fb, x, y, width, height, error, error_size ))
     {
         const float reach = lens.range * gl_ao_steps( gl_depth_formats[ao->format].internal == 0x81A5 /* DEPTH_COMPONENT16 */ ? 16 : 24 );
 

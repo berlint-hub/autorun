@@ -1835,7 +1835,7 @@ enum program_row
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
-    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
+    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
@@ -3010,6 +3010,17 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.bloom] );
             row->choices = LAUNCHER_SCANLINES_COUNT;
 
+            ADD_ROW( ROW_DISTANCE_FOG, SECTION_GRAPHICS, "Distance fog",
+                     "Haze over what is far away, so that large places look large and coarse textures there show less. "
+                     "It takes its colour from the scene: a dark hall stays dark. For old OpenGL games (Quake's and "
+                     "its kin), before their status bar and menus; other games are left as they are. The sky has none. "
+                     "It is a look alone, the game draws no less for it. Leave it off for a game with fog of its own. "
+                     "The menu over a running game changes it at once, if the game was started with this, Bloom or "
+                     "Ambient occlusion on." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.distance_fog] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
             ADD_ROW( ROW_ANTI_ALIASING, SECTION_GRAPHICS, "Anti-aliasing",
                      "Smooths jagged edges of an OpenGL, Vulkan or Direct3D game's picture, before upscaling and frame "
                      "generation. FXAA costs about a millisecond of the GPU a frame and softens the picture slightly. "
@@ -4034,6 +4045,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             break;
 
         case ROW_BLOOM:
+        case ROW_DISTANCE_FOG:
         case ROW_FILM_GRAIN:
         case ROW_SCANLINES:
         case ROW_SCANLINE_SPACING:
@@ -4041,7 +4053,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             const int spacing = id == ROW_SCANLINE_SPACING, count = spacing ? 2 : LAUNCHER_SCANLINES_COUNT;
             const char *const *labels = spacing ? launcher_scanline_spacing_labels : launcher_scanlines_labels;
             int *setting = spacing ? &p->settings.scanlines_coarse : id == ROW_FILM_GRAIN ? &p->settings.film_grain
-                         : id == ROW_BLOOM ? &p->settings.bloom : &p->settings.scanlines;
+                         : id == ROW_BLOOM ? &p->settings.bloom : id == ROW_DISTANCE_FOG ? &p->settings.distance_fog
+                         : &p->settings.scanlines;
 
             if (action == UI_ACTION_RESET) *setting = 0;
             else if (action == UI_ACTION_CHOOSE)

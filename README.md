@@ -197,7 +197,8 @@ The touchscreen works everywhere too.
   (FXAA, with its quality preset, or CMAA2, with its edge threshold, colour edge
   detection and extra sharpening), soft shadows in corners that old games do not draw
   (**Ambient occlusion**), a glow round lamps, neon signs and fire (**Bloom**, in
-  three strengths), FSR's sharpening, a render resolution forced on a
+  three strengths), haze over what is far away in old OpenGL games (**Distance fog**),
+  FSR's sharpening, a render resolution forced on a
   game whatever its own menu says (640 x 360 up to 1024 x 576, enlarged again,
   best by FSR 1.0: fewer pixels to draw), for an OpenGL game and, through its
   swapchain, a Direct3D one on DXVK or VKD3D,
@@ -417,6 +418,18 @@ It works in OpenGL, Vulkan and Direct3D games, and the settings menu switches it
 once. An old OpenGL game that was started with it on gets it before its own status bar
 and menus, which stay clean; turned on later, and in all other games, white text can
 shine a little too.
+
+### Distance fog
+
+**Distance fog** (Off, Light, Medium or Strong; off until you turn it on) lays haze over
+what is far away in an old OpenGL game, Quake's and its kin, so that large places look
+large and coarse textures there show less. Its colour comes from the scene: a dark hall
+stays dark. The sky has none, nor do the status bar and menus. It is a look alone, the
+game draws no less for it. Leave it off for a game with fog of its own.
+
+The settings menu switches it at once in a game that was started with it, Bloom or
+Ambient occlusion on. Vulkan and Direct3D games, and OpenGL games that do not say
+through what they are seen, are left as they are.
 
 ### FPSLocker
 
