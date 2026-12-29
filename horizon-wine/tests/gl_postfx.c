@@ -13,11 +13,11 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#define SCANLINES_GL
 #include "gl_postfx.h"
 #include "picture_place.h"
 #include "fsr_reference.h"
 
-#define SCANLINES_GL
 #include "../source/scanlines.h"
 
 #define W 96
@@ -588,7 +588,7 @@ static void test_grain( struct gl_postfx *fx )
             assert( film_grain_for( FILM_GRAIN_STRONG, 7, &lines ) );
             glClearColor_( levels[k], levels[k], levels[k], 1 );
             glClear_( GLPFX_COLOR_BUFFER_BIT );
-            if (!gl_postfx_grain( &f, fx, W, H, &lines.period, error, sizeof(error) )) fprintf( stderr, "%s\n", error ), abort();
+            if (!gl_postfx_grain( &f, fx, W, H, &lines, error, sizeof(error) )) fprintf( stderr, "%s\n", error ), abort();
             no_error();
             read_back();
             for (int y = 0; y < H; y++)
@@ -659,7 +659,7 @@ static void test_state( struct gl_postfx *fx )
 
         scanlines_for( 0, H, 0, &lines );
         film_grain_for( 2, 0, &lines );
-        assert( gl_postfx_grain( &f, fx, W, H, &lines.period, error, sizeof(error) ) );
+        assert( gl_postfx_grain( &f, fx, W, H, &lines, error, sizeof(error) ) );
     }
     assert( gl_postfx_apply( &f, fx, W, H, GL_POSTFX_AA_FXAA, gl_postfx_rcas_strength( 0.4f ), error, sizeof(error) ) );
     assert( f.GetError() == 0x0500 /* GL_INVALID_ENUM */ );

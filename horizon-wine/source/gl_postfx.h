@@ -128,6 +128,8 @@ struct gl_postfx_funcs
 enum { GLPFX_CMAA2_EDGES, GLPFX_CMAA2_ARGS, GLPFX_CMAA2_CANDIDATES, GLPFX_CMAA2_APPLY, GLPFX_CMAA2_PROGRAMS };
 enum { GLPFX_CMAA2_SHAPES, GLPFX_CMAA2_LOCATIONS, GLPFX_CMAA2_ITEMS, GLPFX_CMAA2_CONTROL, GLPFX_CMAA2_BUFFERS };
 
+#include "scanlines.h"
+
 /* What one context holds for the passes: its own names, made in it. */
 struct gl_postfx
 {
@@ -1604,8 +1606,9 @@ static const char gl_postfx_grain_source[] =
     "}\n";
 
 static inline int gl_postfx_grain( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
-                                   const float numbers[7], char *error, size_t error_size )
+                                   const struct scanlines *lines, char *error, size_t error_size )
 {
+    const float numbers[7] = { lines->period, lines->dark, lines->light, lines->top, lines->grain, lines->least, lines->turn };
     struct gl_postfx_saved saved;
 
     if (error_size) error[0] = 0;

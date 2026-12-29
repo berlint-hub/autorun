@@ -32,13 +32,13 @@
 #include "../../horizon-wine/source/osk.h"
 #include "winnx_fps.h"
 #include "../../horizon-wine/source/fpslocker.h"
+#define SCANLINES_GL
 #include "../../horizon-wine/source/gl_postfx.h"
 #include "../../horizon-wine/source/gl_framegen.h"
 #include "../../horizon-wine/source/gl_depth.h"
 #include "../../horizon-wine/source/gl_ao.h"
 #include "../../horizon-wine/source/framegen_depth_keys.h"
 #include "../../horizon-wine/source/picture_place.h"
-#define SCANLINES_GL
 #include "../../horizon-wine/source/scanlines.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wgl);
@@ -1289,7 +1289,7 @@ static BOOL nx_grain_draw( struct nx_osk_gl *osk, int strength, struct scanlines
 
     if (!nx_postfx_loaded) nx_postfx_loaded = gl_postfx_load( &nx_postfx_funcs, nx_postfx_get ) ? 1 : -1;
     if (nx_postfx_loaded < 0 || !film_grain_for( strength, turn++, lines )) return FALSE;
-    if (!gl_postfx_grain( &nx_postfx_funcs, &osk->postfx, width, height, &lines->period, error, sizeof(error) ))
+    if (!gl_postfx_grain( &nx_postfx_funcs, &osk->postfx, width, height, lines, error, sizeof(error) ))
     {
         if (error[0]) nx_log( "[NXGL] film grain is left out: %s", error );
         return FALSE;
