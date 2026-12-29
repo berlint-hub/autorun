@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""The text editor's "Change with AI" (source/ai_edit_core.h, ai_edit.c,
-launcher_text_edit.c, launcher.c), on a computer: the request's JSON escapes,
-the file out of an OpenAI-style answer (OpenRouter's) with its escapes and an
-error answer's message, what a model puts around the file, its lines, and the
-changes between the file and the answer put in as the editor puts them --
-checked against the answer for given cases and for random ones -- then that
-the editor, the settings and the builds use it."""
+"""The launcher's AI help (source/ai_edit_core.h, ai_controls.h, ai_edit.c,
+launcher_ai.c), on a computer: the request's JSON escapes, the text out of an
+OpenAI-style answer and Anthropic's, what a model says of a file put in as the
+launcher puts it, what it says of the controls, and answers of any bytes; then
+that the editor, the settings and the builds use it. The network and the
+screens are check-launcher-host.sh's (tests/ai_server.py)."""
 from pathlib import Path
 import os
 import subprocess
@@ -19,45 +18,53 @@ program = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "ai_edit_core.h"
+#include "ai_controls.h"
 
-static void apply( char **file, int *count, char **answer, const struct ai_edit *edits, int n )
+static char text[4096], note[AI_NOTE_MAX];
+
+/* The answer put into file as launcher_ai.c does, and compared; how many
+ * changes it was. */
+static int check( const char *answer, const char *const *old, int count, const char *wanted )
 {
+    char *file[64], out[4096] = "";
+    struct ai_edit *edits;
+    int n, understood;
+
+    strcpy( text, answer );
+    n = ai_edit_parse( text, old, count, &edits, note, sizeof(note), &understood );
+    assert( n >= 0 );
+    for (int i = 0; i < count; i++) file[i] = (char *)old[i];
     for (int i = 0; i < n; i++)
     {
         const struct ai_edit *e = &edits[i];
-        if (e->kind == AI_EDIT_CHANGE) { assert( e->at < *count ); file[e->at] = answer[e->new_line]; }
+
+        if (e->kind == AI_EDIT_CHANGE) { assert( e->at < count ); file[e->at] = (char *)e->text; }
         else if (e->kind == AI_EDIT_REMOVE)
         {
-            assert( e->at < *count );
-            memmove( file + e->at, file + e->at + 1, (size_t)(*count - e->at - 1) * sizeof(*file) );
-            (*count)--;
+            assert( e->at < count );
+            memmove( file + e->at, file + e->at + 1, (size_t)(--count - e->at) * sizeof(*file) );
         }
         else
         {
-            assert( e->at <= *count );
-            memmove( file + e->at + 1, file + e->at, (size_t)(*count - e->at) * sizeof(*file) );
-            file[e->at] = answer[e->new_line];
-            (*count)++;
+            assert( e->at <= count );
+            memmove( file + e->at + 1, file + e->at, (size_t)(count++ - e->at) * sizeof(*file) );
+            file[e->at] = (char *)e->text;
         }
     }
+    for (int i = 0; i < count; i++) { strcat( out, file[i] ); strcat( out, "\n" ); }
+    if (strcmp( out, wanted )) { fprintf( stderr, "got:\n%swanted:\n%s", out, wanted ); abort(); }
+    free( edits );
+    return understood ? n : -1;
 }
 
-static int check( const char **old, int old_count, const char **new_lines, int new_count )
+static char *answer( const char *json, enum ai_stop *stop, char **error )
 {
-    char *file[4096];
-    struct ai_edit *edits;
-    int count = old_count, n = ai_edit_diff( old, old_count, new_lines, new_count, &edits );
+    return ai_answer_text( json, strlen( json ), stop, error );
+}
 
-    assert( n >= 0 );
-    for (int i = 0; i < old_count; i++) file[i] = (char *)old[i];
-    apply( file, &count, (char **)new_lines, edits, n );
-    assert( count == new_count );
-    for (int i = 0; i < count; i++) assert( !strcmp( file[i], new_lines[i] ) );
-    /* A line both have is never touched: every change is a line the answer
-     * does not keep where it was. */
-    free( edits );
-    return n;
+static int is_keys( const struct input_binding *b, unsigned int count, unsigned int first, unsigned int second )
+{
+    return b->count == count && (!count || b->code[0] == first) && (count < 2 || b->code[1] == second);
 }
 
 int main( void )
@@ -72,93 +79,129 @@ int main( void )
     used = ai_json_escape( out, sizeof(out), 2, "x" );
     assert( used == 3 );
 
-    /* An answer: the file, its escapes, UTF-8 from \\u and a surrogate pair. */
+    /* An OpenAI-style answer, its escapes, UTF-8 from \\u and a surrogate
+     * pair; a key of the same name inside a text is no key. */
     {
-        static const char answer[] =
-            "{\"id\":\"gen-1\",\"model\":\"openrouter/free\",\"choices\":[{\"index\":0,\"message\":"
-            "{\"role\":\"assistant\",\"content\":\"[Video]\\r\\nWidth=1280\\nName=\\\"caf\\u00e9\\\" \\ud83d\\ude00\"}}]}";
-        char *error, *text = ai_answer_text( answer, sizeof(answer) - 1, &error );
-        assert( text && !error );
-        assert( !strcmp( text, "[Video]\r\nWidth=1280\nName=\"caf\xc3\xa9\" \xf0\x9f\x98\x80" ) );
-        free( text );
-    }
-    /* An error: no file, the service's words. */
-    {
-        static const char answer[] = "{\"error\":{\"message\":\"No auth credentials found\",\"code\":401}}";
-        char *error, *text = ai_answer_text( answer, sizeof(answer) - 1, &error );
-        assert( !text && error && !strcmp( error, "No auth credentials found" ) );
+        enum ai_stop stop;
+        char *error, *got = answer(
+            "{\"id\":\"gen-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\","
+            "\"reasoning\":\"the \\\"content\\\": \\\"no\\\" }]\",\"content\":"
+            "\"12| Name=\\\"caf\\u00e9\\\" \\ud83d\\ude00\\n-3|\"}}]}", &stop, &error );
+        assert( got && !error && stop == AI_STOP_DONE );
+        assert( !strcmp( got, "12| Name=\"caf\xc3\xa9\" \xf0\x9f\x98\x80\n-3|" ) );
+        free( got );
+        /* Cut off, refused, empty, and the service's own words. */
+        got = answer( "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"1| a\"}}]}", &stop, &error );
+        assert( got && stop == AI_STOP_LENGTH );
+        free( got );
+        assert( !answer( "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null}}]}", &stop, &error ) && !error );
+        assert( !answer( "{\"error\":{\"message\":\"No auth credentials found\",\"code\":401}}", &stop, &error ) );
+        assert( error && !strcmp( error, "No auth credentials found" ) );
+        free( error );
+        assert( !answer( "<html>Bad gateway</html>", &stop, &error ) && !error );
+        assert( !answer( "", &stop, &error ) && !error );
+        assert( !answer( "{\"choices\":[{\"message\":{\"content\":\"never ends", &stop, &error ) && !error );
+        /* Anthropic's: blocks, what the model thought left out. */
+        got = answer( "{\"model\":\"claude\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"x\"},"
+                      "{\"type\":\"text\",\"text\":\"NOTE: a\\n\"},{\"type\":\"text\",\"text\":\"1| b\"}],"
+                      "\"stop_reason\":\"end_turn\"}", &stop, &error );
+        assert( got && stop == AI_STOP_DONE && !strcmp( got, "NOTE: a\n1| b" ) );
+        free( got );
+        assert( !answer( "{\"content\":[],\"stop_reason\":\"refusal\"}", &stop, &error ) && stop == AI_STOP_REFUSED );
+        assert( !answer( "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+                         &stop, &error ) && error && !strcmp( error, "invalid x-api-key" ) );
         free( error );
     }
-    /* A content of null (a refusal) is no file. */
+
+    /* The file as it is sent: numbered, nothing private, only binds when asked. */
     {
-        static const char answer[] = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null}}]}";
-        char *error, *text = ai_answer_text( answer, sizeof(answer) - 1, &error );
-        assert( !text && !error );
+        const char *old[] = { "Width=1920", "Password=secret", "" };
+        const char *binds[] = { "seta r_mode 4", "bind w a", "bind s b", "bind a c", "bind d d", "bind e e", "bind f f",
+                                "bind g g", "unbindall" };
+        char *sent = ai_number_lines( old, 3, 1 );
+        assert( !strcmp( sent, "1| Width=1920\n2| (private, not shown)\n3| \n" ) );
+        free( sent );
+        sent = ai_number_lines( binds, 9, 1 );
+        assert( !strncmp( sent, "2| bind w a\n", 12 ) && strstr( sent, "9| unbindall\n" ) );
+        free( sent );
     }
 
-    /* What a model puts around the file. */
+    /* The changes: changed, added at the start, in the middle and at the end,
+     * removed, said twice; what was not asked for is left out. */
     {
-        char a[] = "<think>the user wants 720p</think>\n```ini\n[Video]\nWidth=1280\n```\n";
-        char b[] = "[Video]\nWidth=1280\n";
-        char c[] = "```\nx=1\n```";
-        ai_answer_clean( a );
-        ai_answer_clean( b );
-        ai_answer_clean( c );
-        assert( !strcmp( a, "[Video]\nWidth=1280" ) );
-        assert( !strcmp( b, "[Video]\nWidth=1280" ) );
-        assert( !strcmp( c, "x=1" ) );
+        const char *old[] = { "[Video]", "Width=1920", "  Height=1080", "VSync=1", "Password=x" };
+        const char *same = "[Video]\nWidth=1920\n  Height=1080\nVSync=1\nPassword=x\n";
+
+        assert( check( "NOTE: Ni\xc5\xbe\xc5\xa1\xc3\xad rozli\xc5\xa1" "en\xc3\xad.\n2| Width=1280\n3|   Height=720\n4| VSync=1\n", old, 5,
+                       "[Video]\nWidth=1280\n  Height=720\nVSync=1\nPassword=x\n" ) == 2 );
+        assert( !strcmp( note, "Ni\xc5\xbe\xc5\xa1\xc3\xad rozli\xc5\xa1" "en\xc3\xad." ) );
+        assert( check( "<think>2| no</think>\n```\n+0| ; tuned\r\n-4|\n+4| VSync=0\n+4| AA=0\n2|Width=1\n2| Width=1280\n"
+                       "+5| End=1\n```", old, 5,
+                       "; tuned\n[Video]\nWidth=1280\n  Height=1080\nVSync=0\nAA=0\nPassword=x\nEnd=1\n" ) == 6 );
+        assert( check( "5| Password=y\n-5|\n99| a\n0| b\n-99|\n+6| c", old, 5, same ) == 0 );
+        assert( check( "[Video]\nWidth=1280\n", old, 5, same ) == -1 );
+        assert( check( "NOTE: nic", old, 5, same ) == 0 );
+        assert( check( "-1|\n-2|\n-3|\n-4|", old, 4, "" ) == 4 );
     }
 
-    /* Its lines, at any line end. */
+    /* Controls. */
     {
-        char text[] = "a\r\nb\nc\rd";
-        int count;
-        char **lines = ai_answer_lines( text, &count );
-        assert( lines && count == 4 );
-        assert( !strcmp( lines[0], "a" ) && !strcmp( lines[1], "b" ) && !strcmp( lines[2], "c" ) &&
-                !strcmp( lines[3], "d" ) );
-        free( lines );
-    }
+        struct ai_controls c;
+        int unknown;
 
-    /* The changes: a value changed is one change, the rest kept. */
-    {
-        const char *old[] = { "; video", "[Video]", "Width=1920", "Height=1080", "VSync=1", "[Audio]", "Volume=80" };
-        const char *wanted[] = { "; video", "[Video]", "Width=1280", "Height=720", "VSync=0", "[Audio]", "Volume=80" };
-        struct ai_edit *edits;
-        int n = ai_edit_diff( old, 7, wanted, 7, &edits );
-        assert( n == 3 );
-        for (int i = 0; i < 3; i++) assert( edits[i].kind == AI_EDIT_CHANGE && edits[i].old_line == i + 2 );
-        free( edits );
-        assert( check( old, 7, wanted, 7 ) == 3 );
-    }
-    /* Added, removed, and nothing. */
-    {
-        const char *old[] = { "a=1", "b=2", "c=3" };
-        const char *added[] = { "a=1", "b=2", "shadows=0", "c=3" };
-        const char *removed[] = { "a=1", "c=3" };
-        const char *empty[] = { "" };
-        struct ai_edit *edits;
-        assert( check( old, 3, added, 4 ) == 1 );
-        assert( check( old, 3, removed, 2 ) == 1 );
-        assert( check( old, 3, old, 3 ) == 0 );
-        assert( check( old, 3, empty, 1 ) == 3 );
-        assert( ai_edit_diff( old, AI_EDIT_MAX_LINES + 1, old, 3, &edits ) < 0 );
-    }
-    /* Random files and answers from a few lines, put in and compared. */
-    {
-        static const char *pool[] = { "a=1", "a=2", "b=1", "[x]", "", "; c", "b=2" };
-        const char *old[60], *new_lines[60];
-        unsigned int seed = 12345;
-        for (int round = 0; round < 3000; round++)
+        strcpy( text, "NOTE: Prey.\nMODE = Keyboard\nA = Space\nZR = Left click\nLUP = W\nRUP = Mouse up\n"
+                      "Left stick click = left_shift\nX = Left Ctrl + S\nY = numpad +\nB = Numpad + + F5\nPLUS = Esc\n"
+                      "MINUS = None\nL = =\nR = Mouse2\nDOWN = Blurp\nHOTBAR = L R\nHOTBAR 1 LEFT = F5 : Quicksave\n"
+                      "hotbar 4 a = Wheel up:Next\nHOTBAR 2 UP = Mouse up : No\nHOTBAR 9 UP = 1\nUP = A+B+C+D+E\n" );
+        assert( ai_controls_parse( text, &c, note, sizeof(note), &unknown ) == 17 && unknown == 3 );
+        assert( c.mode == INPUT_KEYBOARD_MOUSE && c.hotbar == INPUT_HOTBAR_L_R && !strcmp( note, "Prey." ) );
+        assert( is_keys( &c.keys[0], 1, 0x20, 0 ) && is_keys( &c.keys[7], 1, INPUT_MOUSE_LEFT, 0 ) );
+        assert( is_keys( &c.keys[16], 1, 0x57, 0 ) && is_keys( &c.keys[20], 1, INPUT_MOUSE_UP, 0 ) );
+        assert( is_keys( &c.keys[10], 1, 0xa0, 0 ) && is_keys( &c.keys[2], 2, 0xa2, 0x53 ) );
+        assert( is_keys( &c.keys[3], 1, 0x6b, 0 ) && is_keys( &c.keys[1], 2, 0x6b, 0x74 ) );
+        assert( is_keys( &c.keys[8], 1, 0x1b, 0 ) && (c.keys_set >> 9 & 1) && !c.keys[9].count );
+        assert( is_keys( &c.keys[4], 1, 0xbb, 0 ) && is_keys( &c.keys[5], 1, INPUT_MOUSE_RIGHT, 0 ) );
+        assert( !(c.keys_set >> 13 & 1) && !(c.keys_set >> 12 & 1) );
+        assert( is_keys( &c.slots[0].keys, 1, 0x74, 0 ) && !strcmp( c.slots[0].name, "Quicksave" ) );
+        assert( is_keys( &c.slots[30].keys, 1, INPUT_WHEEL_UP, 0 ) && !strcmp( c.slots[30].name, "Next" ) );
+        assert( !c.slots[9].keys.count );
+        /* Every name a question lists is understood in the answer. */
+        for (unsigned int code = 1; code < INPUT_MOUSE_END; code++)
         {
-            int oc = (int)((seed = seed * 1103515245u + 12345u) >> 16) % 40;
-            int nc = (int)((seed = seed * 1103515245u + 12345u) >> 16) % 40;
-            for (int i = 0; i < oc; i++) old[i] = pool[((seed = seed * 1103515245u + 12345u) >> 16) % 7];
-            for (int i = 0; i < nc; i++) new_lines[i] = pool[((seed = seed * 1103515245u + 12345u) >> 16) % 7];
-            check( old, oc, new_lines, nc );
+            const char *label = input_key_label( code );
+            struct input_binding b;
+            if (label) assert( ai_keys_parse( label, strlen( label ), &b ) && is_keys( &b, 1, code, 0 ) );
+        }
+        strcpy( text, "I cannot help with that." );
+        assert( !ai_controls_parse( text, &c, note, sizeof(note), &unknown ) && !unknown && c.hotbar == -1 );
+    }
+    /* Any bytes at all. */
+    {
+        static const char pool[] = "NOTE:|+-12 3=HOTBARZLA\n\r\"\\{}[],u0:";
+        const char *old[] = { "a", "b", "c" };
+        unsigned int seed = 12345;
+
+        for (int round = 0; round < 20000; round++)
+        {
+            struct ai_controls c;
+            struct ai_edit *edits;
+            enum ai_stop stop;
+            char *error, *got;
+            int len = (int)((seed = seed * 1103515245u + 12345u) >> 16) % 80, unknown;
+
+            for (int i = 0; i < len; i++) text[i] = pool[((seed = seed * 1103515245u + 12345u) >> 16) % (sizeof(pool) - 1)];
+            text[len] = 0;
+            got = ai_answer_text( text, (size_t)len, &stop, &error );
+            free( got );
+            free( error );
+            got = strdup( text );
+            ai_controls_parse( got, &c, note, sizeof(note), &unknown );
+            free( got );
+            assert( ai_edit_parse( text, old, 3, &edits, note, sizeof(note), &unknown ) >= 0 );
+            free( edits );
         }
     }
-    puts( "ai edit: JSON, answers, cleaning, lines, and 3000 random files changed into their answers" );
+    puts( "ai edit: JSON, answers, changes to a file, controls, and 20000 answers of any bytes" );
     return 0;
 }
 '''
@@ -168,7 +211,7 @@ with tempfile.TemporaryDirectory() as directory:
     path.write_text(program)
     subprocess.run([os.environ.get('WINE_NX_HOST_CC', os.environ.get('CC', 'cc')), '-std=gnu11', '-O1', '-g',
                     '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I', str(source), str(path), '-o', str(Path(directory) / 'ai_edit')], check=True)
+                    '-D_GNU_SOURCE', '-I', str(source), str(path), str(source / 'input_profile.c'), '-lm', '-o', str(Path(directory) / 'ai_edit')], check=True)
     subprocess.run([str(Path(directory) / 'ai_edit')], check=True)
 
 # The editor, the settings and the builds.
@@ -176,13 +219,16 @@ edit = (source / 'launcher_text_edit.c').read_text()
 launcher = (source / 'launcher.c').read_text()
 cmake = (root / 'horizon-wine/CMakeLists.txt').read_text()
 host = (root / 'horizon-wine/tests/check-launcher-host.sh').read_text()
+help_ = (source / 'launcher_ai.c').read_text()
 ai = (source / 'ai_edit.c').read_text()
-assert '"Remove this line", "Change the file with AI" };' in edit and 'ui_menu( ui, "Line", items, 5, 0 )' in edit
-assert 'case 4:\n        if (!ai_change( ui, text, name )) return 0;' in edit
-assert 'if (ui_ask( ui, "Change with AI", summary, hints, 2 ) != UI_A)' in edit
-assert 'text_edit_ai_config( l );\n            launcher_text_edit( ui, picked, file_name( picked ) );' in launcher
+assert '"Change the file with AI", "Change the whole line"' in edit and 'if (!launcher_ai_edit( ui, text, name )) return 0;' in edit
+assert 'ai_used == TEXT_EDIT_AI_CHANGED && !backup_file( path )' in edit
+assert 'ai_config( l, p );\n            launcher_text_edit( ui, picked, file_name( picked ) );' in launcher
 assert '"ai-key"' in launcher and '"ai-model"' in launcher and '"ai-url"' in launcher
-assert cmake.count('source/ai_edit.c') == 2 and '"$horizon_wine/source/ai_edit.c"' in host
+# Nothing is put in before the user has seen it.
+assert help_.count('ai_review( ui, ') == 2
+for name in ('ai_edit.c', 'launcher_ai.c'):
+    assert cmake.count(f'source/{name}') == 2 and f'"$horizon_wine/source/{name}"' in host
 assert '#define AI_EDIT_DEFAULT_URL   "https://openrouter.ai/api/v1/chat/completions"' in (source / 'ai_edit.h').read_text()
-assert 'Authorization: Bearer %s' in ai and 'CURLOPT_POSTFIELDS' in ai
+assert 'Authorization: Bearer %s' in ai and 'x-api-key: %s' in ai and 'CURLOPT_SSL_VERIFYPEER, 1L' in ai
 print('ai edit: the editor\'s menu, the settings, the request and the builds')

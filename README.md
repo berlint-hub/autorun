@@ -242,6 +242,38 @@ files. Two rows under **General** in a game's options open the game's folder:
   UTF-16, or the Windows code page) and with its line ends, but for the lines
   you changed, and only once it has been written whole beside the old one.
   A line longer than the keyboard's 500 characters cannot be changed here.
+  **Y**, **Change the file with AI** has a model change the file for you (see
+  below).
+
+### AI help with settings and controls
+
+A chat model can tune a game's settings file for the console and map its keys
+to the controller. It needs an API key, in **Settings**, **AI API key**:
+
+- one from [openrouter.ai](https://openrouter.ai), which has free models and
+  sells credit for others, Claude among them;
+- or one from [platform.claude.com](https://platform.claude.com) (`sk-ant-…`)
+  for Claude directly. It is paid by use, apart from a claude.ai subscription.
+
+The key can also be written into `sdmc:/switch/wine/launcher.txt` as
+`ai-key=…`, while the launcher is not running. **AI model** is **Automatic**
+(the larger free models on OpenRouter, one after another until one answers; on
+Claude's own key, Claude Opus), one of two Claude models, or any other by its
+name. **AI language** is what it explains its changes in, such as Czech.
+`ai-url=` in `launcher.txt` asks another service that speaks OpenAI's chat
+completions.
+
+- **Edit a text file**, a file, **Y**, **Change the file with AI**: choose more
+  FPS, a balance or a better picture, or write what you want in any language.
+- **Controls**, **Map the controls with AI**, from what the model knows of the
+  game or from the settings file with its keys, with the hotbar if you like.
+
+Either way you see every change before **A** applies it. The file as it was
+stays beside it (`.before-ai`), and the same menus put it, or the controls,
+back. What goes to the service is the game's name, what you ask, and the file
+(up to 128 KB; lines with a password, a CD key, a token or an e-mail are left
+out) or the controls. A free model may keep what it is sent; its answers can be
+wrong, so look the changes over.
 
 ### Carafe's builds of DXVK and FEX
 
