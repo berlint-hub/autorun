@@ -286,6 +286,15 @@ enum { GLAO_PLACE, GLAO_DEPTHS, GLAO_VIEW, GLAO_SIZE, GLAO_HOW, GLAO_UNIFORMS };
 /* The program's own names for it, in one context. */
 #define GL_AO_TOLD 8    /* frames whose cost is asked for */
 
+/* What it costs the GPU, a frame in a hundred or so for some seconds. */
+struct gl_ao_cost
+{
+    unsigned int queries[2];
+    unsigned int frames, asked, told;
+    int timed;                  /* this frame's is asked for */
+    double cost;
+};
+
 struct gl_ao
 {
     unsigned int programs[GLAO_PASSES];
@@ -299,28 +308,19 @@ struct gl_ao
     int format, found;          /* the depth's: gl_depth_formats */
     unsigned int array;
     int failed;                 /* for good, in this context */
-    /* What it costs the GPU, a frame in a hundred or so for some seconds. */
-    unsigned int queries[2];
-    unsigned int frames, asked, told;
-    double cost;
+    struct gl_ao_cost cost;
 };
 
-static unsigned int gl_ao_program( const struct gl_postfx_funcs *f, int which, int mode, int quick, char *error, size_t size )
+static const char gl_ao_quick_vertex[] = "#version 130\nvoid main() { gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0); }\n";
+
+static unsigned int gl_ao_link( const struct gl_postfx_funcs *f, const char *vertex, int count, const char *const *fragment,
+                                char *error, size_t size )
 {
-    static const char quick_vertex[] = "#version 130\nvoid main() { gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0); }\n";
-    const char *const vertex[1] = { quick ? quick_vertex : gl_postfx_vertex };
-    const char *fragment[2] = { which == GLAO_NEAR ? gl_ao_near : which == GLAO_SMOOTH ? gl_ao_smooth : gl_ao_apply, NULL };
     unsigned int vs, fs, program = 0;
     int linked = 0;
 
-    if (which == GLAO_OCCLUSION)
-    {
-        fragment[0] = mode == GL_AO_LOW ? gl_ao_low : gl_ao_medium;
-        fragment[1] = gl_ao_occlusion;
-    }
-    if (!(vs = gl_postfx_shader( f, GLPFX_VERTEX_SHADER, 1, vertex, error, size ))) return 0;
-    if ((fs = gl_postfx_shader( f, GLPFX_FRAGMENT_SHADER, fragment[1] ? 2 : 1, fragment, error, size )) &&
-        (program = f->CreateProgram()))
+    if (!(vs = gl_postfx_shader( f, GLPFX_VERTEX_SHADER, 1, &vertex, error, size ))) return 0;
+    if ((fs = gl_postfx_shader( f, GLPFX_FRAGMENT_SHADER, count, fragment, error, size )) && (program = f->CreateProgram()))
     {
         f->AttachShader( program, vs );
         f->AttachShader( program, fs );
@@ -336,6 +336,18 @@ static unsigned int gl_ao_program( const struct gl_postfx_funcs *f, int which, i
     f->DeleteShader( vs );
     if (fs) f->DeleteShader( fs );
     return program;
+}
+
+static unsigned int gl_ao_program( const struct gl_postfx_funcs *f, int which, int mode, int quick, char *error, size_t size )
+{
+    const char *fragment[2] = { which == GLAO_NEAR ? gl_ao_near : which == GLAO_SMOOTH ? gl_ao_smooth : gl_ao_apply, NULL };
+
+    if (which == GLAO_OCCLUSION)
+    {
+        fragment[0] = mode == GL_AO_LOW ? gl_ao_low : gl_ao_medium;
+        fragment[1] = gl_ao_occlusion;
+    }
+    return gl_ao_link( f, quick ? gl_ao_quick_vertex : gl_postfx_vertex, fragment[1] ? 2 : 1, fragment, error, size );
 }
 
 static int gl_ao_programs( const struct gl_postfx_funcs *f, struct gl_ao *ao, int mode, int quick, char *error, size_t size )
@@ -389,6 +401,25 @@ static void gl_ao_target( const struct gl_postfx_funcs *f, unsigned int *texture
     f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, attachment, GLPFX_TEXTURE_2D, *texture, 0 );
 }
 
+/* The picture at x, y in a framebuffer in half its size. One of several samples
+ * a pixel can only be copied at its own size: into whole first. */
+static void gl_ao_half( const struct gl_postfx_funcs *f, unsigned int framebuffer, unsigned int whole, unsigned int half, int x, int y,
+                        int width, int height )
+{
+    const int across = width / 2, down = height / 2;
+
+    f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
+    if (whole)
+    {
+        f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, whole );
+        f->BlitFramebuffer( x, y, x + width, y + height, 0, 0, width, height, GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
+        f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, whole );
+        x = y = 0;
+    }
+    f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, half );
+    f->BlitFramebuffer( x, y, x + 2 * across, y + 2 * down, 0, 0, across, down, GLPFX_COLOR_BUFFER_BIT, GLPFX_LINEAR );
+}
+
 /* The textures for a picture of width x height, and its depth in the first of
  * them: a blit takes depth to the same format alone, tried until one is taken. */
 static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, unsigned int framebuffer, int x, int y, int width,
@@ -417,21 +448,8 @@ static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, unsign
         ao->width = width;
         ao->height = height;
     }
+    gl_ao_half( f, framebuffer, ao->samples > 0 ? ao->whole_fb : 0, ao->picture_fb, x, y, width, height );
     f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
-    if (ao->samples > 0)
-    {
-        f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, ao->whole_fb );
-        f->BlitFramebuffer( x, y, x + width, y + height, 0, 0, width, height, GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
-        f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, ao->whole_fb );
-        f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, ao->picture_fb );
-        f->BlitFramebuffer( 0, 0, 2 * across, 2 * down, 0, 0, across, down, GLPFX_COLOR_BUFFER_BIT, GLPFX_LINEAR );
-        f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
-    }
-    else
-    {
-        f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, ao->picture_fb );
-        f->BlitFramebuffer( x, y, x + 2 * across, y + 2 * down, 0, 0, across, down, GLPFX_COLOR_BUFFER_BIT, GLPFX_LINEAR );
-    }
     if (ao->found && !fresh) f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, ao->depth_fb );
     for (;;)
     {
@@ -533,10 +551,9 @@ static void gl_ao_restore( const struct gl_postfx_funcs *f, const struct gl_ao_f
     gl_postfx_restore( f, &s->all );
 }
 
-static void gl_ao_pass( const struct gl_postfx_funcs *f, const struct gl_ao_funcs *g, const struct gl_ao *ao, int which )
+static void gl_ao_triangle( const struct gl_postfx_funcs *f, const struct gl_ao_funcs *g, int quick )
 {
-    f->UseProgram( ao->programs[which] );
-    if (!ao->quick)
+    if (!quick)
     {
         f->DrawArrays( GLPFX_TRIANGLES, 0, 3 );
         return;
@@ -547,6 +564,60 @@ static void gl_ao_pass( const struct gl_postfx_funcs *f, const struct gl_ao_func
     g->Vertex2f( 3.0f, -1.0f );
     g->Vertex2f( -1.0f, 3.0f );
     g->End();
+}
+
+static void gl_ao_pass( const struct gl_postfx_funcs *f, const struct gl_ao_funcs *g, const struct gl_ao *ao, int which )
+{
+    f->UseProgram( ao->programs[which] );
+    gl_ao_triangle( f, g, ao->quick );
+}
+
+/* What the program has is put aside, and nothing of it is in the way. */
+static void gl_ao_begin( const struct gl_postfx_funcs *f, const struct gl_ao_funcs *g, int quick, unsigned int *array,
+                         struct gl_ao_saved *saved )
+{
+    gl_ao_save( f, g, quick, saved );
+    f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
+    f->Disable( GLPFX_SCISSOR_TEST );
+    f->Disable( GLPFX_BLEND );
+    f->Disable( GLPFX_DEPTH_TEST );
+    f->Disable( GLPFX_STENCIL_TEST );
+    f->Disable( GLPFX_CULL_FACE );
+    f->Disable( GLPFX_FRAMEBUFFER_SRGB );
+    f->Disable( GLPFX_COLOR_LOGIC_OP );
+    f->Disable( GLAO_POLYGON_OFFSET_FILL );
+    if (quick || saved->all.alpha) f->Disable( GLPFX_ALPHA_TEST );
+    if (!quick && saved->all.discard) f->Disable( GLPFX_RASTERIZER_DISCARD );
+    g->PolygonMode( GLAO_FRONT_AND_BACK, GLAO_FILL );
+    f->ColorMask( 1, 1, 1, 1 );
+    if (!quick)
+    {
+        if (!*array || !f->IsVertexArray( *array )) f->GenVertexArrays( 1, array );
+        f->BindVertexArray( *array );
+    }
+}
+
+static void gl_ao_cost_begin( const struct gl_ao_funcs *g, struct gl_ao_cost *cost )
+{
+    cost->timed = g->QueryCounter && g->GenQueries && g->GetQueryObjectui64v && cost->told < GL_AO_TOLD && !(cost->frames++ % 128);
+    if (!cost->timed) return;
+    if (!cost->queries[0]) g->GenQueries( 2, cost->queries );
+    if (cost->asked)
+    {
+        uint64_t from = 0, to = 0;
+
+        g->GetQueryObjectui64v( cost->queries[0], GLAO_QUERY_RESULT, &from );
+        g->GetQueryObjectui64v( cost->queries[1], GLAO_QUERY_RESULT, &to );
+        cost->cost += to > from ? (to - from) / 1e6 : 0.0;
+        cost->told++;
+    }
+    cost->asked = 1;
+    g->QueryCounter( cost->queries[0], GLAO_TIMESTAMP );
+}
+
+static void gl_ao_cost_end( const struct gl_ao_funcs *g, struct gl_ao_cost *cost )
+{
+    if (cost->timed) g->QueryCounter( cost->queries[1], GLAO_TIMESTAMP );
 }
 
 /* Over the picture at x, y of width x height in the framebuffer the program
@@ -560,46 +631,13 @@ static int gl_ao_draw( const struct gl_postfx_funcs *f, const struct gl_ao_funcs
     const int across = width / 2, down = height / 2;
     const struct gl_ao_lens lens = *given;
     struct gl_ao_saved saved;
-    int i, done = 0, timed = 0;
+    int i, done = 0;
     float at[2];
 
     if (error_size) error[0] = 0;
     if (ao->failed || mode <= GL_AO_OFF || mode >= GL_AO_COUNT || width < 128 || height < 128) return 0;
-    gl_ao_save( f, g, quick, &saved );
-    f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
-    f->Disable( GLPFX_SCISSOR_TEST );
-    f->Disable( GLPFX_BLEND );
-    f->Disable( GLPFX_DEPTH_TEST );
-    f->Disable( GLPFX_STENCIL_TEST );
-    f->Disable( GLPFX_CULL_FACE );
-    f->Disable( GLPFX_FRAMEBUFFER_SRGB );
-    f->Disable( GLPFX_COLOR_LOGIC_OP );
-    f->Disable( GLAO_POLYGON_OFFSET_FILL );
-    if (quick || saved.all.alpha) f->Disable( GLPFX_ALPHA_TEST );
-    if (!quick && saved.all.discard) f->Disable( GLPFX_RASTERIZER_DISCARD );
-    g->PolygonMode( GLAO_FRONT_AND_BACK, GLAO_FILL );
-    f->ColorMask( 1, 1, 1, 1 );
-    if (!quick)
-    {
-        if (!ao->array || !f->IsVertexArray( ao->array )) f->GenVertexArrays( 1, &ao->array );
-        f->BindVertexArray( ao->array );
-    }
-
-    if (g->QueryCounter && g->GenQueries && g->GetQueryObjectui64v && ao->told < GL_AO_TOLD && !(ao->frames++ % 128))
-    {
-        if (!ao->queries[0]) g->GenQueries( 2, ao->queries );
-        if (ao->asked)
-        {
-            uint64_t from = 0, to = 0;
-
-            g->GetQueryObjectui64v( ao->queries[0], GLAO_QUERY_RESULT, &from );
-            g->GetQueryObjectui64v( ao->queries[1], GLAO_QUERY_RESULT, &to );
-            ao->cost += to > from ? (to - from) / 1e6 : 0.0;
-            ao->told++;
-        }
-        ao->asked = timed = 1;
-        g->QueryCounter( ao->queries[0], GLAO_TIMESTAMP );
-    }
+    gl_ao_begin( f, g, quick, &ao->array, &saved );
+    gl_ao_cost_begin( g, &ao->cost );
     if (gl_ao_programs( f, ao, mode, quick, error, error_size ) &&
         gl_ao_take( f, ao, saved.draw_fb, x, y, width, height, error, error_size ))
     {
@@ -646,7 +684,7 @@ static int gl_ao_draw( const struct gl_postfx_funcs *f, const struct gl_ao_funcs
         done = 1;
     }
     else ao->failed = 1;
-    if (timed) g->QueryCounter( ao->queries[1], GLAO_TIMESTAMP );
+    gl_ao_cost_end( g, &ao->cost );
     gl_ao_restore( f, g, quick, &saved );
     return done;
 }

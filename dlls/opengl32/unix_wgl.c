@@ -97,11 +97,13 @@ static const struct opengl_funcs *widescreen_funcs( const struct opengl_funcs *f
 }
 
 /* Ambient occlusion (gl_ao.h, ambient-occlusion= in the program's settings)
- * goes over a program's world before its 2D is drawn over that. Its contexts
+ * and bloom (gl_bloom.h, bloom=) go over a program's world before its 2D is
+ * drawn over that. Its contexts
  * get another function table, with the functions of gl_scene.h, that say when
  * that is, over what they would have otherwise. */
 #ifdef __SWITCH__
 extern int wine_nx_ambient_occlusion __attribute__((weak));     /* runtime.c */
+extern int wine_nx_bloom __attribute__((weak));
 extern void wine_nx_gl_ao_draw( struct opengl_context *ctx, const struct gl_scene *scene, const GLint view[4], float wide,
                                 BOOL last ) __attribute__((weak));     /* win32u's winnx_opengl.c */
 #endif
@@ -127,7 +129,8 @@ static const struct opengl_funcs *shaded_funcs( const struct opengl_funcs *funcs
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static const struct opengl_funcs *from;
 
-    if (!&wine_nx_ambient_occlusion || !wine_nx_ambient_occlusion || !wine_nx_gl_ao_draw || !funcs->p_glLoadMatrixf) return funcs;
+    if (!&wine_nx_ambient_occlusion || !wine_nx_gl_ao_draw || !funcs->p_glLoadMatrixf) return funcs;
+    if (!wine_nx_ambient_occlusion && !wine_nx_bloom) return funcs;
     pthread_mutex_lock( &lock );
     if (!from)
     {
@@ -149,14 +152,21 @@ static const struct opengl_funcs *shaded_funcs( const struct opengl_funcs *funcs
 static void shade_scene( struct opengl_context *ctx, BOOL known, BOOL last )
 {
 #ifdef __SWITCH__
-    const GLint *view = known ? ctx->scene.view : ctx->viewport;
+    /* What nobody knows is a glow's alone where there is no depth: all of the window. */
+    const GLint *view = known ? ctx->scene.view : wine_nx_ambient_occlusion && ctx->scene.cleared ? ctx->viewport : NULL;
     GLint rect[4], width, height;
 
     /* Not a shadow's picture, or a mirror's, in a framebuffer of its own. */
     if (ctx->draw_fbo || !ctx->draw) return;
     width = ctx->scaled_to.cx ? ctx->scaled_to.cx : ctx->draw->virtual_size.cx;
     height = ctx->scaled_to.cx ? ctx->scaled_to.cy : ctx->draw->virtual_size.cy;
-    program_rect_in_effect( ctx, view, rect );
+    if (view) program_rect_in_effect( ctx, view, rect );
+    else
+    {
+        rect[0] = rect[1] = 0;
+        rect[2] = width;
+        rect[3] = height;
+    }
     if (2 * rect[2] < width || 2 * rect[3] < height) return;
     ctx->scene.done = 1;
     wine_nx_gl_ao_draw( ctx, known ? &ctx->scene : NULL, rect, ctx->wide.k, last );
@@ -172,12 +182,24 @@ static void scene_is_over(void)
 
 /* The frame is about to be shown. A program that never drew its 2D without a
  * perspective is shaded as it is, one that has its matrices in shaders of its
- * own through a lens nobody told: if it drew into the window with depth. */
+ * own through a lens nobody told: if it drew into the window with depth. A glow
+ * needs none of that, only that the program draws something with depth, be it
+ * into a framebuffer of its own; and turned on while a program runs that began
+ * without, whose matrices were not followed, it goes over all it drew. */
 static void shade_last( TEB *teb, struct opengl_context *ctx )
 {
-    if (teb->glTable != &scene_funcs) return;
+#ifdef __SWITCH__
+    const BOOL bloom = &wine_nx_bloom && wine_nx_gl_ao_draw && __atomic_load_n( &wine_nx_bloom, __ATOMIC_RELAXED );
+    const BOOL depth = ctx->scene.cleared || (bloom && ctx->scene.aside);
+
+    if (teb->glTable != &scene_funcs)
+    {
+        if (bloom && depth) shade_scene( ctx, FALSE, TRUE );
+        return;
+    }
     if (gl_scene_last( &ctx->scene )) shade_scene( ctx, TRUE, TRUE );
-    else if (!ctx->scene.ever && ctx->scene.cleared) shade_scene( ctx, FALSE, TRUE );
+    else if (!ctx->scene.ever && depth) shade_scene( ctx, FALSE, TRUE );
+#endif
 }
 
 static BOOL is_wow64(void)
@@ -976,7 +998,11 @@ void wrap_glClear( TEB *teb, GLbitfield mask, PFN_glClear p_glClear )
     struct opengl_context *ctx;
 
     flush_context( teb, NULL );
-    if ((mask & GL_DEPTH_BUFFER_BIT) && (ctx = teb->glContext) && !ctx->draw_fbo) ctx->scene.cleared = 1;
+    if ((mask & GL_DEPTH_BUFFER_BIT) && (ctx = teb->glContext))
+    {
+        if (ctx->draw_fbo) ctx->scene.aside = 1;
+        else ctx->scene.cleared = 1;
+    }
     p_glClear( mask );
 }
 

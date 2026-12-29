@@ -18,7 +18,7 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 
-#include "gl_ao.h"
+#include "gl_bloom.h"
 
 static struct gl_scene followed;
 static void world_over( void );
@@ -38,6 +38,8 @@ static void *const hooks[] = { GL_SCENE_HOOKS( X ) };
 static struct gl_postfx_funcs f;
 static struct gl_ao_funcs g;
 static struct gl_ao ao;
+static struct gl_bloom bloom;
+static int shines;                  /* bloom is on too (gl_bloom.h) */
 static int mode, show, overs;       /* what is asked for; worlds that were over */
 static float over_seen[16];         /* and what the last one was seen through */
 static int over_view[4];
@@ -58,6 +60,11 @@ static void shade( int quick )
                      quick ? followed.view[2] : W, quick ? followed.view[3] : H, &lens, error, sizeof(error) ))
     {
         printf( "gl_ao: %s\n", error );
+        abort();
+    }
+    if (shines && !gl_bloom_draw( &f, &g, &bloom, shines, quick, 0, 0, W, H, error, sizeof(error) ))
+    {
+        printf( "gl_ao: bloom: %s\n", error );
         abort();
     }
 }
@@ -465,9 +472,11 @@ static void check_state( int quick )
     glDeleteBuffers( 1, &buffer );
     glDeleteTextures( 1, &texture );
     read_back( shaded );
-    if (quick) assert( !memcmp( other, shaded, sizeof(other) ) );
+    if (shines) assert( memcmp( other, shaded, sizeof(other) ) );
+    else if (quick) assert( !memcmp( other, shaded, sizeof(other) ) );
     else check_room( "through a guessed lens", view, 0 );
-    printf( "gl_ao: %s: every state of the program's is as it was\n", quick ? "between a program's calls" : "at its frame's end" );
+    printf( "gl_ao: %s: every state of the program's is as it was%s\n", quick ? "between a program's calls" : "at its frame's end",
+            shines ? " after bloom" : "" );
 }
 
 /* ------------------------------------------------------------------------- */
@@ -500,6 +509,7 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
     assert( eglMakeCurrent( display, surface, surface, context ) );
     assert( gl_postfx_load( &f, get ) && gl_ao_load( &g, get ) );
     memset( &ao, 0, sizeof(ao) );
+    memset( &bloom, 0, sizeof(bloom) );
     many = 0;
     if (samples)
     {
@@ -582,6 +592,10 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
         read_back( shaded );
         check_state( 1 );
         if (depth != 16) check_state( 0 );
+        shines = GL_BLOOM_STRONG;
+        check_state( 1 );
+        if (depth != 16) check_state( 0 );
+        shines = 0;
     }
     assert( !glGetError() );
     frame();

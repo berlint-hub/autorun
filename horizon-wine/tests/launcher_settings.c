@@ -664,6 +664,18 @@ static void test_settings( const char *dir )
     load_text( &kv, "gl-framegen=0\n" );
     launcher_settings_read( &kv, &settings );
     assert( !settings.film_grain );
+    /* Bloom. */
+    load_text( &kv, "bloom=Light\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.bloom == 1 );
+    settings.bloom = 3;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "bloom=strong\n" ) );
+    settings.bloom = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "bloom" ) );
+    load_text( &kv, "gl-framegen=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.bloom );
     assert( settings.gl_framegen == 0 );
     /* Adaptive: read and written by name. */
     load_text( &kv, "gl-framegen=adaptive\n" );

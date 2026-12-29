@@ -36,7 +36,7 @@
 #include "../../horizon-wine/source/gl_postfx.h"
 #include "../../horizon-wine/source/gl_framegen.h"
 #include "../../horizon-wine/source/gl_depth.h"
-#include "../../horizon-wine/source/gl_ao.h"
+#include "../../horizon-wine/source/gl_bloom.h"
 #include "../../horizon-wine/source/framegen_depth_keys.h"
 #include "../../horizon-wine/source/picture_place.h"
 #include "../../horizon-wine/source/scanlines.h"
@@ -1109,9 +1109,10 @@ static void nx_depth_part( const struct nx_osk_target *target )
     wine_nx_framegen_depth_part( from, size );
 }
 
-/* Ambient occlusion (gl_ao.h) over the program's world, before its status bar
- * and menus are drawn over that: opengl32 says when that is (unix_wgl.c), on
- * the program's thread, with the context current. */
+/* Ambient occlusion (gl_ao.h) and then bloom (gl_bloom.h) over the program's
+ * world, before its status bar and menus are drawn over that: opengl32 says
+ * when that is (unix_wgl.c), on the program's thread, with the context current. */
+extern int wine_nx_bloom __attribute__((weak));                     /* runtime.c: gl_bloom_mode */
 extern int wine_nx_ambient_occlusion __attribute__((weak));         /* runtime.c: gl_ao_mode, */
 extern int wine_nx_ambient_occlusion_view __attribute__((weak));    /* and gl_ao_show */
 extern int wine_nx_framegen_depth_view_left( void ) __attribute__((weak));  /* and that it is to be shown here */
@@ -1119,10 +1120,21 @@ extern int wine_nx_framegen_depth_adjusts[] __attribute__((weak));  /* framegen_
 
 struct nx_ao
 {
-    struct gl_ao ao;    /* the names it has in the context, gone with that */
-    BOOL late;          /* the last frame was at its end when it got it */
-    BOOL said, said_cost;
+    struct gl_ao ao;    /* the names they have in the context, gone with that */
+    struct gl_bloom bloom;
+    BOOL late;          /* the last frame was at its end when it got them */
+    BOOL said[3], said_cost, bloom_said[3], bloom_said_cost;    /* for each place in a frame, */
 };
+
+/* which is one of these. */
+static const char *nx_ao_place( const struct gl_scene *scene, BOOL last, int *which )
+{
+    static const char *const names[3] = { "before its 2D", "at the end of the frame",
+                                          "at the end of the frame, its matrices unknown" };
+
+    *which = !scene ? 2 : last ? 1 : 0;
+    return names[*which];
+}
 
 static struct gl_ao_funcs nx_ao_funcs;
 static struct gl_postfx_funcs nx_ao_postfx_funcs;  /* the swap's may be loading on Mesa's thread */
@@ -1139,7 +1151,7 @@ static BOOL nx_ao_ready( void )
         {
             const int all = gl_ao_load( &nx_ao_funcs, nx_postfx_get ) && gl_postfx_load( &nx_ao_postfx_funcs, nx_postfx_get );
 
-            if (!all) nx_log( "[NXGL] ambient occlusion off: the OpenGL driver lacks what it needs" );
+            if (!all) nx_log( "[NXGL] ambient occlusion and bloom off: the OpenGL driver lacks what they need" );
             __atomic_store_n( &loaded, all ? 1 : -1, __ATOMIC_RELEASE );
         }
         pthread_mutex_unlock( &lock );
@@ -1147,27 +1159,14 @@ static BOOL nx_ao_ready( void )
     return loaded > 0;
 }
 
-/* scene says what the program saw its world through, NULL that nobody knows;
- * view is where in the framebuffer that is, wide how much wider than the
- * program knows it was drawn (gl_widescreen.h). last: the frame is shown next.
- * Mesa's GL thread is not waited for where the program's matrices are known,
- * unless frames begin to end in the world: such a one may have been shown
- * between glBegin and glEnd, where nothing can be drawn. */
-void wine_nx_gl_ao_draw( struct opengl_context *context, const struct gl_scene *scene, const GLint view[4], float wide, BOOL last )
+static void nx_ao_shade( struct nx_ao *state, int mode, int show, const struct gl_scene *scene, const GLint view[4], float wide,
+                         BOOL last )
 {
-    const int mode = __atomic_load_n( &wine_nx_ambient_occlusion, __ATOMIC_RELAXED );
-    const int asked = __atomic_load_n( &wine_nx_ambient_occlusion_view, __ATOMIC_RELAXED );
-    const int show = !asked && wine_nx_framegen_depth_view_left() ? GL_AO_DISTANCE : asked;
-    struct nx_ao *state = context->shade;
     struct gl_ao_lens lens;
     char error[256];
-    BOOL late;
+    const char *place;
+    int which;
 
-    if (mode <= GL_AO_OFF || !nx_ao_ready()) return;
-    if (!state && !(state = context->shade = calloc( 1, sizeof(*state) ))) return;
-    late = state->late;
-    state->late = last;
-    if (last && (!late || !scene) && !gl_postfx_takes_calls( (void (*)( unsigned int, int * ))funcs->p_glGetIntegerv )) return;
     if (scene)
     {
         if (!gl_ao_lens_of( scene->seen, scene->range[0], scene->range[1], &lens )) return;
@@ -1187,21 +1186,69 @@ void wine_nx_gl_ao_draw( struct opengl_context *context, const struct gl_scene *
     if (gl_ao_draw( &nx_ao_postfx_funcs, &nx_ao_funcs, &state->ao, mode, show, scene != NULL, view[0], view[1], view[2], view[3],
                     &lens, error, sizeof(error) ))
     {
-        if (!state->said)
+        place = nx_ao_place( scene, last, &which );
+        if (!state->said[which])
             nx_log( "[NXGL] ambient occlusion (%s) over the game's world, %dx%d at %d,%d, %s: %.0f by %.0f degrees, depth format %x",
-                    gl_ao_mode_name( mode ), view[2], view[3], view[0], view[1],
-                    !scene ? "at the end of the frame through a guessed lens" : last ? "at the end of the frame" : "before its 2D",
-                    2.0 * atan( lens.slope[0] ) * 57.29578, 2.0 * atan( lens.slope[1] ) * 57.29578,
-                    gl_depth_formats[state->ao.format].internal );
-        state->said = TRUE;
-        if (!state->said_cost && state->ao.told == GL_AO_TOLD)
+                    gl_ao_mode_name( mode ), view[2], view[3], view[0], view[1], place, 2.0 * atan( lens.slope[0] ) * 57.29578,
+                    2.0 * atan( lens.slope[1] ) * 57.29578, gl_depth_formats[state->ao.format].internal );
+        state->said[which] = TRUE;
+        if (!state->said_cost && state->ao.cost.told == GL_AO_TOLD)
         {
             nx_log( "[NXGL] ambient occlusion (%s) takes the GPU %.2f ms a frame", gl_ao_mode_name( mode ),
-                    state->ao.cost / GL_AO_TOLD );
+                    state->ao.cost.cost / GL_AO_TOLD );
             state->said_cost = TRUE;
         }
     }
     else if (error[0]) nx_log( "[NXGL] ambient occlusion off: %s", error );
+}
+
+static void nx_bloom_shine( struct nx_ao *state, int mode, const struct gl_scene *scene, const GLint view[4], BOOL last )
+{
+    const char *place;
+    char error[256];
+    int which;
+
+    if (gl_bloom_draw( &nx_ao_postfx_funcs, &nx_ao_funcs, &state->bloom, mode, scene != NULL, view[0], view[1], view[2], view[3],
+                       error, sizeof(error) ))
+    {
+        place = nx_ao_place( scene, last, &which );
+        if (!state->bloom_said[which])
+            nx_log( "[NXGL] bloom (%s) over the game's picture, %dx%d at %d,%d, %s", gl_bloom_mode_name( mode ), view[2], view[3],
+                    view[0], view[1], place );
+        state->bloom_said[which] = TRUE;
+        if (!state->bloom_said_cost && state->bloom.cost.told == GL_AO_TOLD)
+        {
+            nx_log( "[NXGL] bloom takes the GPU %.2f ms a frame", state->bloom.cost.cost / GL_AO_TOLD );
+            state->bloom_said_cost = TRUE;
+        }
+    }
+    else if (error[0]) nx_log( "[NXGL] bloom off: %s", error );
+}
+
+/* scene says what the program saw its world through, NULL that nobody knows;
+ * view is where in the framebuffer that is, wide how much wider than the
+ * program knows it was drawn (gl_widescreen.h). last: the frame is shown next.
+ * Mesa's GL thread is not waited for where the program's matrices are known,
+ * unless frames begin to end in the world: such a one may have been shown
+ * between glBegin and glEnd, where nothing can be drawn. */
+void wine_nx_gl_ao_draw( struct opengl_context *context, const struct gl_scene *scene, const GLint view[4], float wide, BOOL last )
+{
+    const int mode = __atomic_load_n( &wine_nx_ambient_occlusion, __ATOMIC_RELAXED );
+    const int asked = __atomic_load_n( &wine_nx_ambient_occlusion_view, __ATOMIC_RELAXED );
+    const int show = !asked && wine_nx_framegen_depth_view_left() ? GL_AO_DISTANCE : asked;
+    /* Without a scene the window's depth buffer may not have been drawn with. */
+    const BOOL shaded = mode > GL_AO_OFF && (scene || context->scene.cleared);
+    const int bloom = shaded && show != GL_AO_PICTURE ? GL_BLOOM_OFF : __atomic_load_n( &wine_nx_bloom, __ATOMIC_RELAXED );
+    struct nx_ao *state = context->shade;
+    BOOL late;
+
+    if ((!shaded && bloom <= GL_BLOOM_OFF) || !nx_ao_ready()) return;
+    if (!state && !(state = context->shade = calloc( 1, sizeof(*state) ))) return;
+    late = state->late;
+    state->late = last;
+    if (last && (!late || !scene) && !gl_postfx_takes_calls( (void (*)( unsigned int, int * ))funcs->p_glGetIntegerv )) return;
+    if (shaded) nx_ao_shade( state, mode, show, scene, view, wide, last );
+    if (bloom > GL_BLOOM_OFF) nx_bloom_shine( state, bloom, scene, view, last );
 }
 
 static void nx_osk_draw( struct opengl_drawable *base )

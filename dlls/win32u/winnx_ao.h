@@ -34,8 +34,9 @@ enum { NX_AO_NEAR, NX_AO_LOW, NX_AO_MEDIUM, NX_AO_SMOOTH, NX_AO_APPLY, NX_AO_INS
 enum { NX_AO_TO_NEAR, NX_AO_TO_SHADE, NX_AO_TO_PICTURE, NX_AO_TARGETS };     /* what is drawn into: R32F, R8, the picture */
 enum { NX_AO_T_NEAR, NX_AO_T_OPEN, NX_AO_T_PICTURE, NX_AO_T_SMOOTH, NX_AO_TEXTURES };   /* half its size */
 
-/* For each image of the program's, as nx_aa_image. */
-struct nx_ao_image
+/* What is drawn over the program's picture in passes, this and bloom
+ * (winnx_bloom.h), has for each image of the program's, as nx_aa_image, */
+struct nx_over_image
 {
     VkImage image;
     VkImageView view;
@@ -47,67 +48,97 @@ struct nx_ao_image
     BOOL used;
 };
 
-struct nx_ao
+/* and for all of them. */
+struct nx_over
 {
-    BOOL ready, failed;
+    const char *name;
     uint32_t family, count;
     VkQueue queue;
     VkCommandPool pool;
-    VkSampler nearest, linear;
-    VkDescriptorSetLayout set_layout;
-    VkDescriptorPool descriptors;
-    VkDescriptorSet set;        /* for the passes in the half size */
-    VkPipelineLayout layout;
-    VkRenderPass passes[NX_AO_TARGETS];
-    VkPipeline pipelines[NX_AO_PIPELINES];
-    struct nx_aa_texture textures[NX_AO_TEXTURES];
-    VkFramebuffer framebuffers[NX_AO_TEXTURES];
-    struct nx_ao_image *per;
-    int said, without;          /* times what it goes by was said; frames without a depth buffer, one after the other */
+    VkRenderPass pass;          /* over the picture */
+    struct nx_over_image *per;
     VkQueryPool times;
     float period;
     double cost;
     uint32_t costs;
 };
 
-static VkImageUsageFlags nx_ao_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported )
+struct nx_ao
+{
+    BOOL ready, failed;
+    struct nx_over over;
+    VkSampler nearest, linear;
+    VkDescriptorSetLayout set_layout;
+    VkDescriptorPool descriptors;
+    VkDescriptorSet set;        /* for the passes in the half size */
+    VkPipelineLayout layout;
+    VkRenderPass passes[NX_AO_TO_PICTURE];
+    VkPipeline pipelines[NX_AO_PIPELINES];
+    struct nx_aa_texture textures[NX_AO_TEXTURES];
+    VkFramebuffer framebuffers[NX_AO_TEXTURES];
+    int said, without;          /* times what it goes by was said; frames without a depth buffer, one after the other */
+};
+
+/* What the program's images are to be made for besides, 0 if they cannot be drawn over: said if it is to be. */
+static VkImageUsageFlags nx_over_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported, const char *name, BOOL on )
 {
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     const VkFormat plain = nx_aa_plain( info->imageFormat );
     const char *why = NULL;
 
-    if (!nx_ao_on()) return 0;
     if (plain != VK_FORMAT_B8G8R8A8_UNORM && plain != VK_FORMAT_R8G8B8A8_UNORM && plain != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
         why = "its format";
     else if (info->imageArrayLayers != 1) why = "its layers";
     else if (info->imageExtent.width < 320 || info->imageExtent.height < 200) why = "its size";
     else if ((supported & usage) != usage) why = "the screen's images cannot be read and drawn in";
     if (!why) return usage;
-    nx_vk_trace( "[NXVK] ambient occlusion: not for a swapchain of %ux%u, format %d: %s", info->imageExtent.width,
-                 info->imageExtent.height, info->imageFormat, why );
+    if (on) nx_vk_trace( "[NXVK] %s: not for a swapchain of %ux%u, format %d: %s", name, info->imageExtent.width,
+                         info->imageExtent.height, info->imageFormat, why );
     return 0;
 }
 
+static VkImageUsageFlags nx_ao_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported )
+{
+    return nx_ao_on() ? nx_over_usage( info, supported, "ambient occlusion", TRUE ) : 0;
+}
+
 /* Waits for what was submitted, which the program's queue may still be at. */
+static void nx_over_wait( struct vulkan_device *device, const struct nx_over *over )
+{
+    uint32_t i;
+
+    for (i = 0; over->per && i < over->count; i++)
+        if (over->per[i].used) device->p_vkWaitForFences( device->host.device, 1, &over->per[i].fence, VK_TRUE, UINT64_MAX );
+}
+
+static void nx_over_release( struct vulkan_device *device, struct nx_over *over )
+{
+    const VkDevice host = device->host.device;
+    uint32_t i;
+
+    for (i = 0; over->per && i < over->count; i++)
+    {
+        device->p_vkDestroyFence( host, over->per[i].fence, NULL );
+        device->p_vkDestroySemaphore( host, over->per[i].done, NULL );
+        device->p_vkDestroyFramebuffer( host, over->per[i].framebuffer, NULL );
+        device->p_vkDestroyImageView( host, over->per[i].view, NULL );
+    }
+    free( over->per );
+    if (over->times) device->p_vkDestroyQueryPool( host, over->times, NULL );
+    device->p_vkDestroyRenderPass( host, over->pass, NULL );
+    if (over->pool) device->p_vkDestroyCommandPool( host, over->pool, NULL );
+}
+
 static void nx_ao_release( struct vulkan_device *device, struct nx_ao *ao )
 {
     const VkDevice host = device->host.device;
     uint32_t i;
 
-    for (i = 0; ao->per && i < ao->count; i++)
-        if (ao->per[i].used) device->p_vkWaitForFences( host, 1, &ao->per[i].fence, VK_TRUE, UINT64_MAX );
-    if (ao->per) wine_nx_framegen_depth_forget( host );     /* one of these fences may be what it waits for */
-    for (i = 0; ao->per && i < ao->count; i++)
-    {
-        device->p_vkDestroyFence( host, ao->per[i].fence, NULL );
-        device->p_vkDestroySemaphore( host, ao->per[i].done, NULL );
-        device->p_vkDestroyFramebuffer( host, ao->per[i].framebuffer, NULL );
-        device->p_vkDestroyImageView( host, ao->per[i].view, NULL );
-    }
-    free( ao->per );
-    if (ao->times) device->p_vkDestroyQueryPool( host, ao->times, NULL );
+    nx_over_wait( device, &ao->over );
+    if (ao->over.per) wine_nx_framegen_depth_forget( host );    /* one of its fences may be what it waits for */
+    nx_over_release( device, &ao->over );
     for (i = 0; i < NX_AO_PIPELINES; i++) device->p_vkDestroyPipeline( host, ao->pipelines[i], NULL );
-    for (i = 0; i < NX_AO_TARGETS; i++) device->p_vkDestroyRenderPass( host, ao->passes[i], NULL );
+    for (i = 0; i < NX_AO_TO_PICTURE; i++) device->p_vkDestroyRenderPass( host, ao->passes[i], NULL );
     device->p_vkDestroyPipelineLayout( host, ao->layout, NULL );
     device->p_vkDestroyDescriptorPool( host, ao->descriptors, NULL );
     device->p_vkDestroyDescriptorSetLayout( host, ao->set_layout, NULL );
@@ -120,7 +151,6 @@ static void nx_ao_release( struct vulkan_device *device, struct nx_ao *ao )
         device->p_vkDestroyImage( host, ao->textures[i].image, NULL );
         device->p_vkFreeMemory( host, ao->textures[i].memory, NULL );
     }
-    if (ao->pool) device->p_vkDestroyCommandPool( host, ao->pool, NULL );
     memset( ao, 0, sizeof(*ao) );
 }
 
@@ -163,7 +193,7 @@ static VkResult nx_ao_descriptors( struct vulkan_device *device, struct nx_ao *a
     VkPipelineLayoutCreateInfo pipeline_info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     VkDescriptorPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     VkDescriptorSetAllocateInfo set_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * (ao->count + 1)};
+    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * (ao->over.count + 1)};
     VkPushConstantRange range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(struct ao_constants)};
     VkDescriptorSetLayoutBinding bindings[4] = {{0}};
     VkResult res;
@@ -185,7 +215,7 @@ static VkResult nx_ao_descriptors( struct vulkan_device *device, struct nx_ao *a
     pipeline_info.setLayoutCount = pipeline_info.pushConstantRangeCount = 1;
     pipeline_info.pSetLayouts = &ao->set_layout;
     pipeline_info.pPushConstantRanges = &range;
-    pool_info.maxSets = ao->count + 1;
+    pool_info.maxSets = ao->over.count + 1;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &size;
     if ((res = device->p_vkCreateDescriptorSetLayout( device->host.device, &layout_info, NULL, &ao->set_layout )) ||
@@ -196,17 +226,20 @@ static VkResult nx_ao_descriptors( struct vulkan_device *device, struct nx_ao *a
     set_info.descriptorSetCount = 1;
     set_info.pSetLayouts = &ao->set_layout;
     if ((res = device->p_vkAllocateDescriptorSets( device->host.device, &set_info, &ao->set ))) return res;
-    for (i = 0; !res && i < ao->count; i++)
-        res = device->p_vkAllocateDescriptorSets( device->host.device, &set_info, &ao->per[i].set );
+    for (i = 0; !res && i < ao->over.count; i++)
+        res = device->p_vkAllocateDescriptorSets( device->host.device, &set_info, &ao->over.per[i].set );
     if (!res) nx_ao_write_set( device, ao, ao->set, NX_AO_T_OPEN, VK_NULL_HANDLE );
     return res;
 }
 
-/* Into a texture of its own nothing is kept that was there, and the next pass
- * reads it; the picture is drawn over, and presented. */
-static VkResult nx_ao_pass( struct vulkan_device *device, int target, VkFormat format, VkRenderPass *pass )
+/* A texture of its own, of which nothing is kept that was there, or that is
+ * drawn over: the next pass reads it; and the picture, which is drawn over and
+ * presented. */
+enum { NX_OVER_FRESH, NX_OVER_TEXTURE, NX_OVER_PICTURE };
+
+static VkResult nx_over_pass( struct vulkan_device *device, int target, VkFormat format, VkRenderPass *pass )
 {
-    const BOOL picture = target == NX_AO_TO_PICTURE;
+    const BOOL picture = target == NX_OVER_PICTURE;
     VkAttachmentDescription attachment = {0};
     VkAttachmentReference reference = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass = {0};
@@ -215,24 +248,27 @@ static VkResult nx_ao_pass( struct vulkan_device *device, int target, VkFormat f
 
     attachment.format = format;
     attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-    attachment.loadOp = picture ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.loadOp = target != NX_OVER_FRESH ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachment.initialLayout = picture ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.initialLayout = picture ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                             : target == NX_OVER_TEXTURE ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     attachment.finalLayout = picture ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &reference;
     /* The frame before may still read what this one draws over. */
     depends[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    depends[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    depends[0].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     depends[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     depends[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     depends[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     depends[1].dstSubpass = VK_SUBPASS_EXTERNAL;
     depends[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    depends[1].dstStageMask = picture ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    depends[1].dstStageMask = picture ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+                            : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     depends[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     depends[1].dstAccessMask = picture ? 0 : VK_ACCESS_SHADER_READ_BIT;
     info.attachmentCount = info.subpassCount = 1;
@@ -241,6 +277,54 @@ static VkResult nx_ao_pass( struct vulkan_device *device, int target, VkFormat f
     info.pSubpasses = &subpass;
     info.pDependencies = depends;
     return device->p_vkCreateRenderPass( device->host.device, &info, NULL, pass );
+}
+
+/* A triangle over all of a target of that size: blended as blend says. */
+static VkResult nx_over_pipeline( struct vulkan_device *device, VkShaderModule vert, const uint32_t *code, size_t size,
+                                  VkPipelineLayout layout, VkRenderPass pass, uint32_t width, uint32_t height,
+                                  const VkPipelineColorBlendAttachmentState *blend, VkPipeline *pipeline )
+{
+    const VkViewport viewport = {0, 0, width, height, 0.0f, 1.0f};
+    const VkRect2D scissor = {{0, 0}, {width, height}};
+    VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+    VkPipelineVertexInputStateCreateInfo vertex = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    VkPipelineViewportStateCreateInfo viewport_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo raster = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    VkPipelineMultisampleStateCreateInfo multisample = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    VkPipelineColorBlendStateCreateInfo blend_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkGraphicsPipelineCreateInfo info = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    VkResult res;
+
+    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[0].pName = stages[1].pName = "main";
+    if ((res = nx_menu_shader( device, code, size, &stages[1].module ))) return res;
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    viewport_state.viewportCount = viewport_state.scissorCount = 1;
+    viewport_state.pViewports = &viewport;
+    viewport_state.pScissors = &scissor;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.lineWidth = 1.0f;
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    blend_state.attachmentCount = 1;
+    blend_state.pAttachments = blend;
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vertex;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport_state;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &multisample;
+    info.pColorBlendState = &blend_state;
+    info.layout = layout;
+    info.renderPass = pass;
+    res = device->p_vkCreateGraphicsPipelines( device->host.device, VK_NULL_HANDLE, 1, &info, NULL, pipeline );
+    device->p_vkDestroyShaderModule( device->host.device, stages[1].module, NULL );
+    return res;
 }
 
 static VkResult nx_ao_pipelines( struct vulkan_device *device, const VkExtent2D *extent, struct nx_ao *ao )
@@ -254,72 +338,33 @@ static VkResult nx_ao_pipelines( struct vulkan_device *device, const VkExtent2D 
         { ao_apply_frag_spv, sizeof(ao_apply_frag_spv), NX_AO_TO_PICTURE },
         { ao_apply_frag_spv, sizeof(ao_apply_frag_spv), NX_AO_TO_PICTURE },
     };
-    VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
-    VkPipelineVertexInputStateCreateInfo vertex = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineInputAssemblyStateCreateInfo assembly = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    VkPipelineViewportStateCreateInfo viewport_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    VkPipelineRasterizationStateCreateInfo raster = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    VkPipelineMultisampleStateCreateInfo multisample = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blend = {0};
-    VkPipelineColorBlendStateCreateInfo blend_state = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    VkGraphicsPipelineCreateInfo info = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    VkViewport viewport = {0, 0, 0, 0, 0.0f, 1.0f};
-    VkRect2D scissor = {{0, 0}, {0, 0}};
     VkShaderModule vert = VK_NULL_HANDLE;
     VkResult res;
     int i;
 
     if ((res = nx_menu_shader( device, aa_vert_spv, sizeof(aa_vert_spv), &vert ))) return res;
-    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vert;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[0].pName = stages[1].pName = "main";
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    viewport_state.viewportCount = viewport_state.scissorCount = 1;
-    viewport_state.pViewports = &viewport;
-    viewport_state.pScissors = &scissor;
-    raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_NONE;
-    raster.lineWidth = 1.0f;
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     /* What is there times what is drawn. */
     blend.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
     blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
     blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    blend_state.attachmentCount = 1;
-    blend_state.pAttachments = &blend;
-    info.stageCount = 2;
-    info.pStages = stages;
-    info.pVertexInputState = &vertex;
-    info.pInputAssemblyState = &assembly;
-    info.pViewportState = &viewport_state;
-    info.pRasterizationState = &raster;
-    info.pMultisampleState = &multisample;
-    info.pColorBlendState = &blend_state;
-    info.layout = ao->layout;
     for (i = 0; !res && i < NX_AO_PIPELINES; i++)
     {
         const BOOL picture = shaders[i].target == NX_AO_TO_PICTURE;
 
-        if ((res = nx_menu_shader( device, shaders[i].code, shaders[i].size, &stages[1].module ))) break;
-        scissor.extent.width = picture ? extent->width : extent->width / 2;
-        scissor.extent.height = picture ? extent->height : extent->height / 2;
-        viewport.width = scissor.extent.width;
-        viewport.height = scissor.extent.height;
         blend.blendEnable = i == NX_AO_APPLY;
         blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | (picture ? VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT : 0);
-        info.renderPass = ao->passes[shaders[i].target];
-        res = device->p_vkCreateGraphicsPipelines( device->host.device, VK_NULL_HANDLE, 1, &info, NULL, &ao->pipelines[i] );
-        device->p_vkDestroyShaderModule( device->host.device, stages[1].module, NULL );
+        res = nx_over_pipeline( device, vert, shaders[i].code, shaders[i].size, ao->layout,
+                                picture ? ao->over.pass : ao->passes[shaders[i].target], picture ? extent->width : extent->width / 2,
+                                picture ? extent->height : extent->height / 2, &blend, &ao->pipelines[i] );
     }
     device->p_vkDestroyShaderModule( device->host.device, vert, NULL );
     return res;
 }
 
-static VkResult nx_ao_framebuffer( struct vulkan_device *device, VkRenderPass pass, VkImageView view, uint32_t width,
-                                   uint32_t height, VkFramebuffer *framebuffer )
+static VkResult nx_over_framebuffer( struct vulkan_device *device, VkRenderPass pass, VkImageView view, uint32_t width,
+                                     uint32_t height, VkFramebuffer *framebuffer )
 {
     VkFramebufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
 
@@ -331,17 +376,11 @@ static VkResult nx_ao_framebuffer( struct vulkan_device *device, VkRenderPass pa
     return device->p_vkCreateFramebuffer( device->host.device, &info, NULL, framebuffer );
 }
 
-static VkResult nx_ao_make( struct vulkan_device *device, struct swapchain *swapchain, struct nx_ao *ao )
+/* What there is for each of the program's images, on the queue it presents on. */
+static VkResult nx_over_make( struct vulkan_queue *queue, struct swapchain *swapchain, const char *name, struct nx_over *over )
 {
-    static const struct { VkFormat format; VkImageUsageFlags usage; int target; } textures[NX_AO_TEXTURES] =
-    {
-        { VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, NX_AO_TO_NEAR },
-        { VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, NX_AO_TO_SHADE },
-        { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT, -1 },
-        { VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, NX_AO_TO_SHADE },
-    };
+    struct vulkan_device *device = queue->device;
     const VkExtent2D *extent = &swapchain->nx_aa_extent;
-    const uint32_t across = extent->width / 2, down = extent->height / 2;
     VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     VkCommandBufferAllocateInfo cmd_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -352,36 +391,27 @@ static VkResult nx_ao_make( struct vulkan_device *device, struct swapchain *swap
     VkResult res;
     uint32_t i;
 
-    pool_info.queueFamilyIndex = ao->family;
+    over->name = name;
+    over->family = pool_info.queueFamilyIndex = queue->info.queueFamilyIndex;
+    over->queue = queue->host.queue;
+    if (!(device->queue_props[over->family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) return VK_ERROR_FEATURE_NOT_PRESENT;
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    if ((res = device->p_vkCreateCommandPool( device->host.device, &pool_info, NULL, &ao->pool ))) return res;
-    if ((res = nx_ao_pass( device, NX_AO_TO_NEAR, VK_FORMAT_R32_SFLOAT, &ao->passes[NX_AO_TO_NEAR] )) ||
-        (res = nx_ao_pass( device, NX_AO_TO_SHADE, VK_FORMAT_R8_UNORM, &ao->passes[NX_AO_TO_SHADE] )) ||
-        (res = nx_ao_pass( device, NX_AO_TO_PICTURE, swapchain->nx_aa_format, &ao->passes[NX_AO_TO_PICTURE] )))
+    if ((res = device->p_vkCreateCommandPool( device->host.device, &pool_info, NULL, &over->pool )) ||
+        (res = nx_over_pass( device, NX_OVER_PICTURE, swapchain->nx_aa_format, &over->pass )) ||
+        (res = nx_aa_images( device, swapchain, &over->count, NULL )))
         return res;
-    for (i = 0; i < NX_AO_TEXTURES; i++)
-    {
-        if ((res = nx_aa_texture( device, textures[i].format, across, down, textures[i].usage | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
-                                  &ao->textures[i] )))
-            return res;
-        if (textures[i].target >= 0 && (res = nx_ao_framebuffer( device, ao->passes[textures[i].target], ao->textures[i].view,
-                                                                 across, down, &ao->framebuffers[i] )))
-            return res;
-    }
-
-    if ((res = nx_aa_images( device, swapchain, &ao->count, NULL ))) return res;
-    if (!(images = calloc( ao->count, sizeof(*images) )) || !(ao->per = calloc( ao->count, sizeof(*ao->per) )))
+    if (!(images = calloc( over->count, sizeof(*images) )) || !(over->per = calloc( over->count, sizeof(*over->per) )))
     {
         free( images );
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    res = nx_aa_images( device, swapchain, &ao->count, images );
-    cmd_info.commandPool = ao->pool;
+    res = nx_aa_images( device, swapchain, &over->count, images );
+    cmd_info.commandPool = over->pool;
     cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cmd_info.commandBufferCount = 1;
-    for (i = 0; !res && i < ao->count; i++)
+    for (i = 0; !res && i < over->count; i++)
     {
-        struct nx_ao_image *per = &ao->per[i];
+        struct nx_over_image *per = &over->per[i];
 
         per->image = images[i];
         if ((res = device->p_vkCreateSemaphore( device->host.device, &semaphore_info, NULL, &per->done )) ||
@@ -389,36 +419,119 @@ static VkResult nx_ao_make( struct vulkan_device *device, struct swapchain *swap
             (res = device->p_vkAllocateCommandBuffers( device->host.device, &cmd_info, &per->cmd )) ||
             (res = nx_aa_view( device, per->image, swapchain->nx_aa_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &per->view )))
             break;
-        res = nx_ao_framebuffer( device, ao->passes[NX_AO_TO_PICTURE], per->view, extent->width, extent->height,
-                                 &per->framebuffer );
+        res = nx_over_framebuffer( device, over->pass, per->view, extent->width, extent->height, &per->framebuffer );
     }
     free( images );
-    if (res || (res = nx_ao_descriptors( device, ao )) || (res = nx_ao_pipelines( device, extent, ao ))) return res;
+    if (res) return res;
 
     device->physical_device->instance->p_vkGetPhysicalDeviceProperties( device->physical_device->host.physical_device,
                                                                         &properties );
-    ao->period = properties.limits.timestampPeriod;
+    over->period = properties.limits.timestampPeriod;
     query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    query_info.queryCount = 2 * ao->count;
-    if (device->queue_props[ao->family].timestampValidBits &&
-        device->p_vkCreateQueryPool( device->host.device, &query_info, NULL, &ao->times ))
-        ao->times = VK_NULL_HANDLE;
+    query_info.queryCount = 2 * over->count;
+    if (device->queue_props[over->family].timestampValidBits &&
+        device->p_vkCreateQueryPool( device->host.device, &query_info, NULL, &over->times ))
+        over->times = VK_NULL_HANDLE;
     return VK_SUCCESS;
 }
 
-static void nx_ao_draw( struct vulkan_device *device, struct nx_ao *ao, VkCommandBuffer cmd, int target, VkFramebuffer framebuffer,
-                        const VkExtent2D *extent, int pipeline, const VkDescriptorSet *set )
+static VkResult nx_ao_make( struct vulkan_queue *queue, struct swapchain *swapchain, struct nx_ao *ao )
 {
-    VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    static const struct { VkFormat format; VkImageUsageFlags usage; int target; } textures[NX_AO_TEXTURES] =
+    {
+        { VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, NX_AO_TO_NEAR },
+        { VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, NX_AO_TO_SHADE },
+        { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT, -1 },
+        { VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, NX_AO_TO_SHADE },
+    };
+    struct vulkan_device *device = queue->device;
+    const VkExtent2D *extent = &swapchain->nx_aa_extent;
+    const uint32_t across = extent->width / 2, down = extent->height / 2;
+    VkResult res;
+    uint32_t i;
 
-    pass.renderPass = ao->passes[target];
-    pass.framebuffer = framebuffer;
-    pass.renderArea.extent = *extent;
-    device->p_vkCmdBeginRenderPass( cmd, &pass, VK_SUBPASS_CONTENTS_INLINE );
-    device->p_vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ao->pipelines[pipeline] );
-    device->p_vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ao->layout, 0, 1, set, 0, NULL );
+    if ((res = nx_over_make( queue, swapchain, "ambient occlusion", &ao->over )) ||
+        (res = nx_over_pass( device, NX_OVER_FRESH, VK_FORMAT_R32_SFLOAT, &ao->passes[NX_AO_TO_NEAR] )) ||
+        (res = nx_over_pass( device, NX_OVER_FRESH, VK_FORMAT_R8_UNORM, &ao->passes[NX_AO_TO_SHADE] )))
+        return res;
+    for (i = 0; i < NX_AO_TEXTURES; i++)
+    {
+        if ((res = nx_aa_texture( device, textures[i].format, across, down, textures[i].usage | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                                  &ao->textures[i] )))
+            return res;
+        if (textures[i].target >= 0 && (res = nx_over_framebuffer( device, ao->passes[textures[i].target], ao->textures[i].view,
+                                                                   across, down, &ao->framebuffers[i] )))
+            return res;
+    }
+    if ((res = nx_ao_descriptors( device, ao ))) return res;
+    return nx_ao_pipelines( device, extent, ao );
+}
+
+static void nx_over_draw( struct vulkan_device *device, VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer framebuffer,
+                          uint32_t width, uint32_t height, VkPipeline pipeline, VkPipelineLayout layout, VkDescriptorSet set )
+{
+    VkRenderPassBeginInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+
+    info.renderPass = pass;
+    info.framebuffer = framebuffer;
+    info.renderArea.extent.width = width;
+    info.renderArea.extent.height = height;
+    device->p_vkCmdBeginRenderPass( cmd, &info, VK_SUBPASS_CONTENTS_INLINE );
+    device->p_vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
+    device->p_vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL );
     device->p_vkCmdDraw( cmd, 3, 1, 0, 0 );
     device->p_vkCmdEndRenderPass( cmd );
+}
+
+/* The program's picture in a texture of half its size, for how bright it is,
+ * and then it is to be drawn over. */
+static void nx_over_half( struct vulkan_device *device, const struct nx_over_image *per, VkImage half, const VkExtent2D *extent )
+{
+    const VkCommandBuffer cmd = per->cmd;
+    VkImageBlit blit = {{0}};
+
+    nx_aa_barrier( device, cmd, per->image, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL );
+    nx_aa_barrier( device, cmd, half, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL );
+    blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+    blit.dstOffsets[1].x = extent->width / 2;
+    blit.dstOffsets[1].y = extent->height / 2;
+    blit.srcOffsets[1].x = 2 * blit.dstOffsets[1].x;
+    blit.srcOffsets[1].y = 2 * blit.dstOffsets[1].y;
+    blit.srcOffsets[1].z = blit.dstOffsets[1].z = 1;
+    device->p_vkCmdBlitImage( cmd, per->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, half, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              1, &blit, VK_FILTER_LINEAR );
+    nx_aa_barrier( device, cmd, half, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL );
+    nx_aa_barrier( device, cmd, per->image, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL );
+}
+
+static VkResult nx_over_record( struct vulkan_device *device, const struct nx_over *over, uint32_t index )
+{
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    const VkCommandBuffer cmd = over->per[index].cmd;
+    VkResult res;
+
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if ((res = device->p_vkBeginCommandBuffer( cmd, &begin )) || !over->times) return res;
+    device->p_vkCmdResetQueryPool( cmd, over->times, 2 * index, 2 );
+    device->p_vkCmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, over->times, 2 * index );
+    return VK_SUCCESS;
+}
+
+static VkResult nx_over_recorded( struct vulkan_device *device, const struct nx_over *over, uint32_t index )
+{
+    const VkCommandBuffer cmd = over->per[index].cmd;
+
+    if (over->times) device->p_vkCmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, over->times, 2 * index + 1 );
+    return device->p_vkEndCommandBuffer( cmd );
 }
 
 /* Another frame's may be another depth buffer: recorded for each. */
@@ -426,13 +539,11 @@ static VkResult nx_ao_record( struct vulkan_device *device, struct swapchain *sw
                               const struct wine_nx_framegen_depth *depth, int mode, int show )
 {
     const VkExtent2D extent = swapchain->nx_aa_extent, half = { extent.width / 2, extent.height / 2 };
-    const struct nx_ao_image *per = &ao->per[index];
+    const struct nx_over_image *per = &ao->over.per[index];
     const VkCommandBuffer cmd = per->cmd;
-    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkMemoryBarrier drawn = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     struct ao_constants constants;
     struct gl_ao_lens lens;
-    VkImageBlit blit = {{0}};
     VkResult res;
 
     gl_ao_lens_guess( depth->turned, depth->values, depth->far_plane, extent.width, extent.height, &lens );
@@ -447,85 +558,88 @@ static VkResult nx_ao_record( struct vulkan_device *device, struct swapchain *sw
         /* Drawing into an sRGB image multiplies light, not what is stored. */
         .how = { 0.0f, 0.0f, nx_aa_plain( swapchain->nx_aa_format ) != swapchain->nx_aa_format ? 2.2f : 1.0f, show },
     };
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if ((res = device->p_vkBeginCommandBuffer( cmd, &begin ))) return res;
-    if (ao->times)
-    {
-        device->p_vkCmdResetQueryPool( cmd, ao->times, 2 * index, 2 );
-        device->p_vkCmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ao->times, 2 * index );
-    }
+    if ((res = nx_over_record( device, &ao->over, index ))) return res;
     /* The depth stays in the layout the program has it in, which the driver
      * makes nothing of; its next frame waits until this is read. */
     drawn.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     drawn.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     device->p_vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &drawn,
                                     0, NULL, 0, NULL );
-    /* The picture in half its size, for how bright it is. */
-    nx_aa_barrier( device, cmd, per->image, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL );
-    nx_aa_barrier( device, cmd, ao->textures[NX_AO_T_PICTURE].image, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-                   VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL );
-    blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
-    blit.srcOffsets[1].x = 2 * half.width;
-    blit.srcOffsets[1].y = 2 * half.height;
-    blit.dstOffsets[1].x = half.width;
-    blit.dstOffsets[1].y = half.height;
-    blit.srcOffsets[1].z = blit.dstOffsets[1].z = 1;
-    device->p_vkCmdBlitImage( cmd, per->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ao->textures[NX_AO_T_PICTURE].image,
-                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR );
-    nx_aa_barrier( device, cmd, ao->textures[NX_AO_T_PICTURE].image, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL );
-    nx_aa_barrier( device, cmd, per->image, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL );
+    nx_over_half( device, per, ao->textures[NX_AO_T_PICTURE].image, &extent );
     device->p_vkCmdPushConstants( cmd, ao->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants );
-    nx_ao_draw( device, ao, cmd, NX_AO_TO_NEAR, ao->framebuffers[NX_AO_T_NEAR], &half, NX_AO_NEAR, &per->set );
-    nx_ao_draw( device, ao, cmd, NX_AO_TO_SHADE, ao->framebuffers[NX_AO_T_OPEN], &half,
-                mode == GL_AO_LOW ? NX_AO_LOW : NX_AO_MEDIUM, &ao->set );
-    nx_ao_draw( device, ao, cmd, NX_AO_TO_SHADE, ao->framebuffers[NX_AO_T_SMOOTH], &half, NX_AO_SMOOTH, &ao->set );
-    nx_ao_draw( device, ao, cmd, NX_AO_TO_PICTURE, per->framebuffer, &extent, show == GL_AO_PICTURE ? NX_AO_APPLY : NX_AO_INSTEAD,
-                &per->set );
-    if (ao->times) device->p_vkCmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ao->times, 2 * index + 1 );
-    return device->p_vkEndCommandBuffer( cmd );
+    nx_over_draw( device, cmd, ao->passes[NX_AO_TO_NEAR], ao->framebuffers[NX_AO_T_NEAR], half.width, half.height,
+                  ao->pipelines[NX_AO_NEAR], ao->layout, per->set );
+    nx_over_draw( device, cmd, ao->passes[NX_AO_TO_SHADE], ao->framebuffers[NX_AO_T_OPEN], half.width, half.height,
+                  ao->pipelines[mode == GL_AO_LOW ? NX_AO_LOW : NX_AO_MEDIUM], ao->layout, ao->set );
+    nx_over_draw( device, cmd, ao->passes[NX_AO_TO_SHADE], ao->framebuffers[NX_AO_T_SMOOTH], half.width, half.height,
+                  ao->pipelines[NX_AO_SMOOTH], ao->layout, ao->set );
+    nx_over_draw( device, cmd, ao->over.pass, per->framebuffer, extent.width, extent.height,
+                  ao->pipelines[show == GL_AO_PICTURE ? NX_AO_APPLY : NX_AO_INSTEAD], ao->layout, per->set );
+    return nx_over_recorded( device, &ao->over, index );
 }
 
 /* All of it, on the program's queue. */
 static BOOL nx_ao_prepare( struct vulkan_queue *queue, struct swapchain *swapchain, struct nx_ao *ao )
 {
-    struct vulkan_device *device = queue->device;
-    VkResult res = VK_ERROR_FEATURE_NOT_PRESENT;
+    VkResult res;
 
-    nx_ao_release( device, ao );
-    ao->family = queue->info.queueFamilyIndex;
-    ao->queue = queue->host.queue;
-    if (device->queue_props[ao->family].queueFlags & VK_QUEUE_GRAPHICS_BIT) res = nx_ao_make( device, swapchain, ao );
-    if (!res) return ao->ready = TRUE;
+    nx_ao_release( queue->device, ao );
+    if (!(res = nx_ao_make( queue, swapchain, ao ))) return ao->ready = TRUE;
     nx_vk_trace( "[NXVK] ambient occlusion off: %d", res );
-    nx_ao_release( device, ao );
+    nx_ao_release( queue->device, ao );
     ao->failed = TRUE;
     return FALSE;
 }
 
-static void nx_ao_count( struct vulkan_device *device, struct nx_ao *ao, uint32_t index )
+/* What was done last for this image is long over, the image has been shown and
+ * acquired since; and what that took. */
+static BOOL nx_over_again( struct vulkan_device *device, struct nx_over *over, uint32_t index )
 {
     uint64_t times[2];
 
-    if (!ao->times || device->p_vkGetQueryPoolResults( device->host.device, ao->times, 2 * index, 2, sizeof(times), times,
-                                                       sizeof(times[0]), VK_QUERY_RESULT_64_BIT ))
-        return;
-    if (times[1] > times[0]) ao->cost += (times[1] - times[0]) * (double)ao->period / 1e6;
-    if (++ao->costs != 600) return;
-    nx_vk_trace( "[NXVK] ambient occlusion takes %.2f ms of the GPU a frame", ao->cost / ao->costs );
-    ao->cost = 0.0;
-    ao->costs = 0;
+    if (!over->per[index].used) return TRUE;
+    if (device->p_vkWaitForFences( device->host.device, 1, &over->per[index].fence, VK_TRUE, UINT64_MAX )) return FALSE;
+    over->per[index].used = FALSE;
+    if (!over->times || device->p_vkGetQueryPoolResults( device->host.device, over->times, 2 * index, 2, sizeof(times), times,
+                                                         sizeof(times[0]), VK_QUERY_RESULT_64_BIT ))
+        return TRUE;
+    if (times[1] > times[0]) over->cost += (times[1] - times[0]) * (double)over->period / 1e6;
+    if (++over->costs != 600) return TRUE;
+    nx_vk_trace( "[NXVK] %s takes %.2f ms of the GPU a frame", over->name, over->cost / over->costs );
+    over->cost = 0.0;
+    over->costs = 0;
+    return TRUE;
 }
 
-/* What the present waited for this waits for, and it for this. */
+/* What the present waited for the image's commands wait for; nx_over_waits makes it wait for them. */
+static BOOL nx_over_submit( struct vulkan_queue *queue, struct nx_over *over, uint32_t index, const VkPresentInfoKHR *present_info,
+                            struct mempool *pool )
+{
+    struct vulkan_device *device = queue->device;
+    struct nx_over_image *per = &over->per[index];
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkPipelineStageFlags *stages;
+    uint32_t i;
+
+    if (!(stages = mem_alloc( pool, sizeof(*stages) * (present_info->waitSemaphoreCount + 1) ))) return FALSE;
+    for (i = 0; i < present_info->waitSemaphoreCount; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    submit.waitSemaphoreCount = present_info->waitSemaphoreCount;
+    submit.pWaitSemaphores = present_info->pWaitSemaphores;
+    submit.pWaitDstStageMask = stages;
+    submit.commandBufferCount = submit.signalSemaphoreCount = 1;
+    submit.pCommandBuffers = &per->cmd;
+    submit.pSignalSemaphores = &per->done;
+    return !device->p_vkResetFences( device->host.device, 1, &per->fence ) &&
+           !device->p_vkQueueSubmit( queue->host.queue, 1, &submit, per->fence );
+}
+
+static void nx_over_waits( struct nx_over *over, uint32_t index, VkPresentInfoKHR *present_info )
+{
+    over->per[index].used = TRUE;
+    present_info->waitSemaphoreCount = 1;
+    present_info->pWaitSemaphores = &over->per[index].done;
+}
+
 static void nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info, struct swapchain *swapchain,
                            struct mempool *pool )
 {
@@ -534,45 +648,26 @@ static void nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present
     const int asked = &wine_nx_ambient_occlusion_view ? __atomic_load_n( &wine_nx_ambient_occlusion_view, __ATOMIC_RELAXED ) : 0;
     const int show = !asked && wine_nx_framegen_depth_view_left() ? GL_AO_DISTANCE : asked;
     const uint32_t index = present_info->pImageIndices[0];
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
     struct wine_nx_framegen_depth depth;
-    VkPipelineStageFlags *stages;
-    struct nx_ao_image *per;
+    struct nx_over_image *per;
     char report[600];
     struct nx_ao *ao;
     BOOL drawn = FALSE;
-    uint32_t i;
     int found;
 
     if (!swapchain->nx_ao_usable || swapchain->nx_displaced || mode == GL_AO_OFF) return;
     if (!swapchain->nx_ao && !(swapchain->nx_ao = calloc( 1, sizeof(*swapchain->nx_ao) ))) return;
     ao = swapchain->nx_ao;
     if (ao->failed) return;
-    if ((!ao->ready || ao->queue != queue->host.queue) && !nx_ao_prepare( queue, swapchain, ao )) return;
-    if (index >= ao->count) return;
-    per = &ao->per[index];
-    if (!(stages = mem_alloc( pool, sizeof(*stages) * (present_info->waitSemaphoreCount + 1) ))) return;
-    if (per->used)
-    {
-        /* Long done: the image has been shown and acquired since. */
-        if (device->p_vkWaitForFences( device->host.device, 1, &per->fence, VK_TRUE, UINT64_MAX )) return;
-        nx_ao_count( device, ao, index );
-        per->used = FALSE;
-    }
+    if ((!ao->ready || ao->over.queue != queue->host.queue) && !nx_ao_prepare( queue, swapchain, ao )) return;
+    if (index >= ao->over.count || !nx_over_again( device, &ao->over, index )) return;
+    per = &ao->over.per[index];
     found = wine_nx_framegen_depth_early( device->host.device, swapchain->nx_aa_extent.width, swapchain->nx_aa_extent.height, &depth );
     if (found)
     {
         nx_ao_write_set( device, ao, per->set, NX_AO_T_SMOOTH, depth.view );
-        for (i = 0; i < present_info->waitSemaphoreCount; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        submit.waitSemaphoreCount = present_info->waitSemaphoreCount;
-        submit.pWaitSemaphores = present_info->pWaitSemaphores;
-        submit.pWaitDstStageMask = stages;
-        submit.commandBufferCount = submit.signalSemaphoreCount = 1;
-        submit.pCommandBuffers = &per->cmd;
-        submit.pSignalSemaphores = &per->done;
         drawn = !nx_ao_record( device, swapchain, ao, index, &depth, mode, show ) &&
-                !device->p_vkResetFences( device->host.device, 1, &per->fence ) &&
-                !device->p_vkQueueSubmit( queue->host.queue, 1, &submit, per->fence );
+                nx_over_submit( queue, &ao->over, index, present_info, pool );
     }
     wine_nx_framegen_depth_end( drawn ? per->fence : VK_NULL_HANDLE );
     /* What it goes by is said when that is another, and when there is none for long. */
@@ -586,8 +681,5 @@ static void nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present
         else nx_vk_trace( "[NXVK] ambient occlusion: 600 frames without a depth buffer, %s", report );
         ao->said++;
     }
-    if (!drawn) return;
-    per->used = TRUE;
-    present_info->waitSemaphoreCount = 1;
-    present_info->pWaitSemaphores = &per->done;
+    if (drawn) nx_over_waits( &ao->over, index, present_info );
 }

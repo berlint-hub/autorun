@@ -196,7 +196,8 @@ The touchscreen works everywhere too.
   (**Widescreen 16:9**), anti-aliasing over an OpenGL, Vulkan or Direct3D game's picture
   (FXAA, with its quality preset, or CMAA2, with its edge threshold, colour edge
   detection and extra sharpening), soft shadows in corners that old games do not draw
-  (**Ambient occlusion**), FSR's sharpening, a render resolution forced on a
+  (**Ambient occlusion**), a glow round lamps, neon signs and fire (**Bloom**, in
+  three strengths), FSR's sharpening, a render resolution forced on a
   game whatever its own menu says (640 x 360 up to 1024 x 576, enlarged again,
   best by FSR 1.0: fewer pixels to draw), for an OpenGL game and, through its
   swapchain, a Direct3D one on DXVK or VKD3D,
@@ -403,6 +404,19 @@ a Vulkan or Direct3D game shows, the **Depth buffer** rows below it choose anoth
 buffer, turn it upside down or reverse it, for ambient occlusion as for frame
 generation. An old OpenGL game needs none of them: its window has one depth buffer and
 the game itself says what is in it, so they change nothing there.
+
+### Bloom
+
+**Bloom** (Off, Light, Medium or Strong; off until you turn it on) lets lamps, neon
+signs, fire and explosions shine onto what is round them, which games before 2004 or
+so do not draw themselves. Black stays black. The more of the picture is bright the
+less of it there is, so that a day does not turn to fog. It suits dark old games best;
+leave it off for one with a bloom of its own.
+
+It works in OpenGL, Vulkan and Direct3D games, and the settings menu switches it at
+once. An old OpenGL game that was started with it on gets it before its own status bar
+and menus, which stay clean; turned on later, and in all other games, white text can
+shine a little too.
 
 ### FPSLocker
 

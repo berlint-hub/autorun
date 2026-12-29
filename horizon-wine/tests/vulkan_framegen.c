@@ -201,7 +201,7 @@ void wine_nx_loupe_drawable_add( int delta ) { loupes += delta; }
 int wine_nx_fps_counter;
 
 /* "Ambient occlusion" and what to show of it. */
-int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view;
+int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_bloom;
 
 /* "Picture of another mode" and "Render resolution". */
 int wine_nx_picture_mode, wine_nx_render_width, wine_nx_render_height;
@@ -2276,6 +2276,7 @@ int postfx_reference( unsigned char *pixels, int width, int height, int blue_fir
                       int color_edges, int sharpening, int fxaa_preset );
 int ao_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int mode, int show,
                   int turned, int values, float far_plane );
+int bloom_reference( unsigned char *pixels, int width, int height, int blue_first, int mode );
 
 /* What the screen shows of picture, still, with the settings as they are. */
 static void smooth_shown( unsigned int width, unsigned int height, VkFormat format, const unsigned char *picture, int recreate,
@@ -2558,6 +2559,94 @@ static void test_occlusion( void )
     free( want );
     free( depth );
     free( larger );
+}
+
+/* Bloom over the program's picture: what is shown is what would be of a picture
+ * that OpenGL's shone over before it was drawn. */
+static void test_bloom( void )
+{
+    static const struct
+    {
+        unsigned int width, height;
+        VkFormat format;
+        int mode, framegen, aa, upscaling;
+        double mean;
+        const char *what;
+    } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, 0.1, "light" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 3, 0, 0, 0, 0.1, "strong" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 2, 0, 0, 0, 1.5, "medium, sRGB" },
+        { WIDTH, HEIGHT, VK_FORMAT_R8G8B8A8_UNORM, 2, 0, 0, 1, 0.1, "medium, red first, then FSR" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 3, 1, 1, 0, 0.1, "strong, then FXAA and frame generation" },
+    };
+    const unsigned int bytes = 4 * SCREEN_WIDTH * SCREEN_HEIGHT;
+    unsigned char *picture = malloc( bytes ), *shining = malloc( bytes ), *shown = malloc( bytes ), *want = malloc( bytes );
+    unsigned int c, i, x, y, most, steady, changed, reference = 1;
+    struct program p;
+    double mean;
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        const unsigned int width = cases[c].width, height = cases[c].height, pixels = width * height;
+        const VkExtent2D extent = { width, height };
+
+        /* A dark scene with two lamps, a white one and one with a colour. */
+        scene_draw( &extent, 0.0, picture );
+        for (i = 0; i < 4 * pixels; i++) picture[i] = picture[i] / 3;
+        for (y = height / 4; y < height / 4 + 30; y++)
+            for (x = 0; x < 50; x++)
+            {
+                memset( picture + 4 * (y * width + width / 5 + x), 255, 3 );
+                picture[4 * (y * width + width / 2 + x) + 1] = 250;
+            }
+        nx_upscaling_mode = cases[c].upscaling;
+        wine_nx_framegen_configure( cases[c].framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_vk_aa_configure( cases[c].aa, 0.07f, 0, 0, 12 );
+        wine_nx_bloom = cases[c].mode;
+        smooth_shown( width, height, cases[c].format, picture, c & 1, shown, &steady );
+        expect( steady <= 1, "%s: %u of 255 between its frames", cases[c].what, steady );
+        expect( logged( "bloom (" ), "%s: and it is said", cases[c].what );
+        wine_nx_bloom = 0;
+
+        memcpy( shining, picture, 4 * pixels );
+        if (reference && !bloom_reference( shining, width, height, nx_aa_plain( cases[c].format ) == VK_FORMAT_B8G8R8A8_UNORM,
+                                           cases[c].mode ))
+        {
+            printf( "        no OpenGL here to compare with\n" );
+            reference = 0;
+        }
+        if (!reference) continue;
+        for (i = changed = 0; i < pixels; i++) changed += shining[4 * i + 1] > picture[4 * i + 1] + 4;
+        expect( changed > pixels / 50, "%s: OpenGL's changes %u of %u pixels", cases[c].what, changed, pixels );
+        smooth_shown( width, height, cases[c].format, shining, 0, want, &steady );
+        mean = apart( shown, want, &most );
+        expect( most <= (cases[c].mean > 1.0 ? 16 : 4) && mean < cases[c].mean, "%s: %u of 255 off OpenGL's at most, %.4f on average",
+                cases[c].what, most, mean );
+    }
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
+    nx_upscaling_mode = 0;
+
+    /* On in a program that began without it, off, and another one. */
+    surface_extent = (VkExtent2D){ WIDTH, HEIGHT };
+    program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+    program_swapchain( &p, 0 );
+    for (i = 0; i < 4; i++)
+    {
+        const unsigned int before = p.frames;
+
+        wine_nx_bloom = (3 * i) % 4;
+        while (p.frames < before + 8) program_frame( &p, 0.0 );
+        expect( !swapchain_of( &p )->nx_bloom == !i, "step %u: it is made when it is turned on", i );
+    }
+    expect( !swapchain_of( &p )->nx_bloom->failed && !p.recreated, "all with one swapchain" );
+    program_close( &p, 0 );
+    wine_nx_bloom = 0;
+    free( picture );
+    free( shining );
+    free( shown );
+    free( want );
 }
 
 /* The frame rate counter, when DXVK's is on: the program's rate and the one
@@ -3989,7 +4078,7 @@ int main( int argc, char **argv )
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
         { "over", test_over }, { "scanlines", test_scanlines }, { "grain", test_grain }, { "smooth", test_smooth },
-        { "occlusion", test_occlusion },
+        { "occlusion", test_occlusion }, { "bloom", test_bloom },
         { "counter", test_counter }, { "displaced", test_displaced }, { "taken", test_taken }, { "unmade", test_unmade },
         { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },

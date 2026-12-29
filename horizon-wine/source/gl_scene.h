@@ -50,7 +50,8 @@ struct gl_scene
     int done;                   /* this frame's world is finished and was dealt with */
     int ever;                   /* the program has ever drawn with a perspective of the fixed pipeline's */
     int set;                    /* the perspective is this frame's own, not left from the one before */
-    int cleared;                /* the window's depth was cleared in this frame */
+    int cleared;                /* the window's depth was cleared in this frame, */
+    int aside;                  /* or that of a framebuffer of the program's own */
 };
 
 static inline void gl_scene_init( struct gl_scene *scene )
@@ -143,7 +144,7 @@ static inline int gl_scene_last( struct gl_scene *scene )
 /* And the next one begins, with the matrix that is there. */
 static inline void gl_scene_frame( struct gl_scene *scene )
 {
-    scene->done = scene->set = scene->cleared = 0;
+    scene->done = scene->set = scene->cleared = scene->aside = 0;
     scene->on = !scene->lost && gl_scene_perspective( scene->now );
 }
 

@@ -547,6 +547,15 @@ def build_menu(horizon_wine: Path) -> str:
         [("-", "Off"), ("shade", "Shadows alone"), ("distance", "Distance")],
     )
     emit_setting(
+        lines, "bloom", "program", "bloom", "now", 0, "-", "-",
+        "Bloom",
+        "Lamps, neon signs, fire and explosions shine onto what is round them, which older games do not draw themselves. "
+        "Black stays black, and a bright picture has less of it. In some games white text can shine a little too. Costs "
+        "little of the GPU's time. Leave it off for a game with a bloom of its own. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
         lines, "framegen-depth", "program", "framegen-depth", "now", 0, "-", "-",
         "Use the game's depth buffer",
         "Frame generation and Motion blur look at how far away everything is: sharper made frames and cleaner edges "
