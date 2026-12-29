@@ -615,6 +615,14 @@ def build_menu(horizon_wine: Path) -> str:
         unset="40%",
     )
     emit_setting(
+        lines, "film-grain", "program", "film-grain", "now", 0, "-", "-",
+        "Film grain",
+        "Fine moving noise, as film has it. It hides the steps in skies and fog and gives blurry textures of old games "
+        "some life; black and white stay clean. Light is hardly seen, Medium hides coarser steps. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
         lines, "scanlines", "program", "scanlines", "now", 0, "-", "-",
         "Scanlines",
         "Dark lines across the picture, as an old CRT monitor showed: they hide jagged edges and suit games of that "

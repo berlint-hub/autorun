@@ -652,8 +652,18 @@ static void test_settings( const char *dir )
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.scanlines = settings.scanlines_coarse = 0;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "scanline" ) );
+    /* Film grain. */
+    load_text( &kv, "film-grain=Medium\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.film_grain == 2 );
+    settings.film_grain = 3;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "film-grain=strong\n" ) );
+    settings.film_grain = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "film-grain" ) );
     load_text( &kv, "gl-framegen=0\n" );
     launcher_settings_read( &kv, &settings );
+    assert( !settings.film_grain );
     assert( settings.gl_framegen == 0 );
     /* Adaptive: read and written by name. */
     load_text( &kv, "gl-framegen=adaptive\n" );

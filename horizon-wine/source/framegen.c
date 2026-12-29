@@ -128,7 +128,7 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
 #define FG_SAMPLED    8         /* bindings 0 to 7 of a pass's set are pictures it reads, */
 #define FG_STORED     2         /* 8 and 9 ones it writes, */
 #define FG_BUFFERS    3         /* 10 what it counts, 11 the patches that wait, and 12 the camera's motion */
-#define FG_PUSH       80        /* bytes of parameters, at most */
+#define FG_PUSH       96        /* bytes of parameters, at most */
 #define FG_COUNTS     512       /* bytes of counts apart, */
 #define FG_LIST_AT    ((FG_IMAGES + FG_JOBS) * FG_COUNTS)       /* and where they end */
 /* The passes of one real frame: marks, overlay, crowd, the levels, for each
@@ -342,7 +342,8 @@ struct wine_nx_framegen
     uint64_t job_count;
     uint32_t image;                 /* the screen's image a refresh left without a picture has kept, */
     int has_image;                  /* for the next one, with its job's semaphore and fence */
-    int lined;                      /* the scanlines' setting the log knows of */
+    int lined, grained;             /* the scanlines' and film grain's settings the log knows of */
+    unsigned int grain_turn;        /* pictures with grain */
     double checked_at;
     double second;                  /* the frames shown since then, made ones among them */
     unsigned int second_shown, second_made;
@@ -2112,15 +2113,23 @@ static int choose( struct wine_nx_framegen *fg, double vsync, struct choice *cho
 }
 
 extern int wine_nx_scanlines __attribute__((weak));         /* win32u's (vulkan.c) */
+extern int wine_nx_film_grain __attribute__((weak));
 
-/* The scanlines a picture gets as it is written into the screen's image, all 0
+/* The scanlines and the grain a picture gets as it is written into the screen's image, all 0
  * for none. */
 static struct scanlines screen_lines( struct wine_nx_framegen *fg )
 {
     const int setting = &wine_nx_scanlines ? __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) : 0;
-    struct scanlines lines = { 0 };
+    const int grain = &wine_nx_film_grain ? __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED ) : 0;
+    struct scanlines lines;
 
-    if (!scanlines_for( setting, fg->info.screen.height, 0, &lines )) memset( &lines, 0, sizeof(lines) );
+    scanlines_for( setting, fg->info.screen.height, 0, &lines );
+    film_grain_for( grain, fg->grain_turn++, &lines );
+    if (grain != fg->grained)
+    {
+        fg->grained = grain;
+        if (grain) trace( "[FRAMEGEN] film grain in the pictures as they are written, strength %d", grain );
+    }
     if (setting != fg->lined)
     {
         fg->lined = setting;

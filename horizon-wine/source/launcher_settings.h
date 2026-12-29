@@ -327,6 +327,8 @@ struct launcher_settings
      * and whether they are far apart. */
     int scanlines;
     int scanlines_coarse;
+    /* Film grain under them: 0 none, else as strong as scanlines' labels say. */
+    int film_grain;
     int upscaling;
     int upscaling_sharpness;
     int anti_aliasing;  /* drawn over an OpenGL program's frame at its swap (gl_postfx.h) */
@@ -789,6 +791,10 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "scanlines", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
             if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->scanlines = i;
+    settings->film_grain = 0;
+    if (launcher_kv_get( kv, "film-grain", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
+            if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->film_grain = i;
     settings->scanlines_coarse = launcher_kv_get( kv, "scanline-spacing", value, sizeof(value) ) &&
                                  !strcasecmp( value, "coarse" );
     settings->lsfg_flow = 1;
@@ -895,6 +901,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->ambient_occlusion_view < 0 || settings->ambient_occlusion_view > 2 ||
         settings->scanlines < 0 || settings->scanlines >= LAUNCHER_SCANLINES_COUNT ||
         settings->scanlines_coarse < 0 || settings->scanlines_coarse > 1 ||
+        settings->film_grain < 0 || settings->film_grain >= LAUNCHER_SCANLINES_COUNT ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
         settings->anisotropy < 0 || settings->anisotropy >= LAUNCHER_ANISOTROPY_COUNT ||
         settings->audio_profile < 0 || settings->audio_profile >= LAUNCHER_AUDIO_PROFILE_COUNT ||
@@ -965,6 +972,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "ambient-occlusion", launcher_ambient_occlusion_values[settings->ambient_occlusion] ) &&
            launcher_kv_set( kv, "ambient-occlusion-view", launcher_ambient_occlusion_views[settings->ambient_occlusion_view] ) &&
            launcher_kv_set( kv, "scanlines", launcher_scanlines_values[settings->scanlines] ) &&
+           launcher_kv_set( kv, "film-grain", launcher_scanlines_values[settings->film_grain] ) &&
            launcher_kv_set( kv, "scanline-spacing", settings->scanlines_coarse ? "coarse" : NULL ) &&
            launcher_kv_set( kv, "upscaling", settings->upscaling ?
                             launcher_upscaling_values[settings->upscaling] : NULL ) &&

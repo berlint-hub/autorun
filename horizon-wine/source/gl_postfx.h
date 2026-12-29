@@ -157,6 +157,9 @@ struct gl_postfx
     int cmaa2_threshold_loc, cmaa2_contrast_loc, cmaa2_color_loc;
     int cmaa2_blur_loc, cmaa2_dampen_base_loc, cmaa2_dampen_div_loc, cmaa2_blend_dampen_loc;
     int fxaa_steps_loc, fxaa_step_count_loc;
+    /* Film grain (gl_postfx_grain). */
+    int grain_failed, grain_numbers, grain_height, grain_scene_width, grain_scene_height;
+    unsigned int grain, grain_scene, grain_fb, grain_array;
     /* The program's gamma ramp (gl_postfx_gamma). */
     int gamma_failed;
     int gamma_width, gamma_height;  /* of the picture's copy */
@@ -1573,6 +1576,80 @@ static inline int gl_postfx_gamma( const struct gl_postfx_funcs *f, struct gl_po
     f->BindTexture( GLPFX_TEXTURE_2D, texture1 );
     if (f->BindSampler) f->BindSampler( 1, sampler1 );
     f->ActiveTexture( GLPFX_TEXTURE0 );  /* what gl_postfx_restore puts back is the first unit's */
+    gl_postfx_restore( f, &saved );
+    return 1;
+}
+
+/* Film grain and scanlines over the back buffer of a surface of width x height:
+ * tools/scanlines.glsl's finish, for the numbers of a struct scanlines
+ * (scanlines.h), the window's lines counted from its top. 1 when it was drawn;
+ * 0 when it could not be, which error then says the first time. */
+static const char gl_postfx_grain_source[] =
+    "#version 130\n"
+    "uniform sampler2D frame;\n"
+    "uniform float number[7];\n"   /* period, dark, light, top, grain, least, turn */
+    "uniform float height;\n"
+    "out vec4 color;\n"
+    "void main()\n"
+    "{\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy), at = ivec2(p.x, int(height) - 1 - p.y);\n"
+    "    vec4 c = texelFetch(frame, p, 0);\n"
+    "    uint n = (uint(at.x) + (uint(at.y) << 12u) + (uint(number[6]) << 22u)) * 747796405u + 2891336453u;\n"
+    "    n = ((n >> ((n >> 28u) + 4u)) ^ n) * 277803737u; n ^= n >> 22u;\n"
+    "    float l = dot(c.rgb, vec3(0.299, 0.587, 0.114)), off = (float(n >> 16u) - float(n & 0xffffu)) / 65535.0;\n"
+    "    c.rgb = clamp(c.rgb + off * (number[4] * 4.0 * l * (1.0 - l) + number[5] * clamp(32.0 * min(l, 1.0 - l), 0.0, 1.0)), 0.0, 1.0);\n"
+    "    if (number[0] >= 1.0)\n"
+    "        c.rgb *= mix(number[1], number[2], min((0.5 - 0.5 * cos(6.28318530718 * mod(float(at.y), number[0]) / number[0])) / number[3], 1.0));\n"
+    "    color = c;\n"
+    "}\n";
+
+static inline int gl_postfx_grain( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
+                                   const float numbers[7], char *error, size_t error_size )
+{
+    struct gl_postfx_saved saved;
+
+    if (error_size) error[0] = 0;
+    if (fx->grain_failed || width <= 0 || height <= 0 || !gl_postfx_takes_calls( f->GetIntegerv )) return 0;
+    gl_postfx_save( f, &saved );
+    if (!fx->grain || !f->IsProgram( fx->grain ))
+    {
+        if (!(fx->grain = gl_postfx_program( f, gl_postfx_grain_source, error, error_size )))
+        {
+            fx->grain_failed = 1;
+            gl_postfx_restore( f, &saved );
+            return 0;
+        }
+        f->UseProgram( fx->grain );
+        f->Uniform1i( f->GetUniformLocation( fx->grain, "frame" ), 0 );
+        fx->grain_numbers = f->GetUniformLocation( fx->grain, "number" );
+        fx->grain_height = f->GetUniformLocation( fx->grain, "height" );
+    }
+    if (!fx->grain_array || !f->IsVertexArray( fx->grain_array )) f->GenVertexArrays( 1, &fx->grain_array );
+    f->BindVertexArray( fx->grain_array );
+    f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
+    if (f->BindSampler) f->BindSampler( 0, 0 );
+    gl_postfx_target( f, &fx->grain_scene, &fx->grain_fb, width, height,
+                      fx->grain_scene_width != width || fx->grain_scene_height != height );
+    fx->grain_scene_width = width;
+    fx->grain_scene_height = height;
+    if (saved.clip_origin == GLPFX_UPPER_LEFT) f->ClipControl( GLPFX_LOWER_LEFT, saved.clip_depth );
+    f->Disable( GLPFX_BLEND );
+    f->Disable( GLPFX_DEPTH_TEST );
+    f->Disable( GLPFX_STENCIL_TEST );
+    f->Disable( GLPFX_CULL_FACE );
+    f->Disable( GLPFX_SCISSOR_TEST );
+    f->Disable( GLPFX_RASTERIZER_DISCARD );
+    f->Disable( GLPFX_FRAMEBUFFER_SRGB );
+    f->Disable( GLPFX_COLOR_LOGIC_OP );
+    if (saved.alpha) f->Disable( GLPFX_ALPHA_TEST );
+    f->ColorMask( 1, 1, 1, 1 );
+    f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, 0 );
+    f->ReadBuffer( GLPFX_BACK );
+    f->BlitFramebuffer( 0, 0, width, height, 0, 0, width, height, GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
+    f->UseProgram( fx->grain );
+    f->Uniform1fv( fx->grain_numbers, 7, numbers );
+    f->Uniform1f( fx->grain_height, height );
+    gl_postfx_pass_sized( f, fx->grain, fx->grain_scene, 0, width, height );
     gl_postfx_restore( f, &saved );
     return 1;
 }

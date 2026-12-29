@@ -7352,6 +7352,7 @@ int main( int argc, char **argv )
         wine_nx_framegen_depth_configure( 0 );
         for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) wine_nx_framegen_depth_adjust( i, 0 );
         wine_nx_scanlines_configure( 0, 0 );
+        wine_nx_film_grain_configure( 0 );
         wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
         unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
@@ -7482,6 +7483,7 @@ int main( int argc, char **argv )
             wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_began = settings.ambient_occlusion;
             wine_nx_ambient_occlusion_view = settings.ambient_occlusion_view;
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
+            wine_nx_film_grain_configure( settings.film_grain );
             wine_nx_vk_aa_configure( settings.anti_aliasing, launcher_aa_thresholds[settings.anti_aliasing_threshold],
                                      settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,
                                      launcher_fxaa_presets[settings.fxaa_quality] );

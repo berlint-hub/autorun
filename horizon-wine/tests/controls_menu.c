@@ -65,6 +65,8 @@ unsigned int wine_nx_vk_presents;
 static int g_scanlines = -1, g_coarse = -1, g_blur = -1, g_depth = -1, g_framegen = -1, g_gl_framegen = -1;
 static char g_audio[32];
 
+static int g_grain = -1;
+void wine_nx_film_grain_configure( int strength ) { g_grain = strength; }
 void wine_nx_scanlines_configure( int strength, int coarse ) { g_scanlines = strength; g_coarse = coarse; }
 void wine_nx_framegen_blur_configure( int strength ) { g_blur = strength; }
 void wine_nx_framegen_depth_configure( int on ) { g_depth = on; }
@@ -734,6 +736,12 @@ int main( int argc, char **argv )
             assert( disk_cat != NULL );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "scanlines" ), 2 ) );
             assert( g_scanlines == 2 && g_coarse == 1 && has_line( PROGRAM, "scanlines=medium" ) );
+            for (int i = 1; i < 4; i++)
+            {
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "film-grain" ), i ) );
+                assert( g_grain == i );
+            }
+            assert( has_line( PROGRAM, "film-grain=strong" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "motion-blur" ), 1 ) );
             assert( g_blur == 1 && has_line( PROGRAM, "motion-blur=light" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "framegen-depth" ), 1 ) );
@@ -776,6 +784,7 @@ int main( int argc, char **argv )
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "gl-framegen" ), 1 ) );
             assert( g_framegen == 1 && g_gl_framegen == 1 && has_line( PROGRAM, "gl-framegen=1" ) );
             assert( carafeResetAll( disk_cat, true ) );
+            assert( g_grain == 0 && !has_line( PROGRAM, "film-grain=strong" ) );
             assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_depth == 0 && g_framegen == 0 && g_gl_framegen == 0 );
             for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) assert( !g_adjusts[i] );
             assert( !wine_nx_ambient_occlusion && !wine_nx_ambient_occlusion_view );

@@ -16,6 +16,8 @@ void wine_nx_vk_aa_configure(int anti_aliasing, float edge_threshold, int color_
 /* Scanlines over the finished picture (scanlines.h), after frame generation:
  * strength 0 off to 3 strong, coarse the lines far apart. */
 void wine_nx_scanlines_configure(int strength, int coarse);
+/* Film grain under them: 0 off to 3 strong. */
+void wine_nx_film_grain_configure(int strength);
 /* Frame generation: 0 off, 1 locked, 2 adaptive. wine_nx_framegen_configure is
  * framegen.c's, which every program's frames go through: it is read at each of
  * them, so Carafe's menu changes it at once for an OpenGL program
