@@ -135,7 +135,7 @@ assert 'BOOL paced = wine_nx_gl_present_state && wine_nx_gl_present_state() == 2
 assert 'BOOL overlay_visible = !paced && (' in draw and 'BOOL cursor_on = !paced && !overlay_visible && ' in draw
 assert 'int framegen = paced ? NX_FRAME_PLAIN : target->framegen;' in draw
 # Its thread holds the program's, by low latency's hook or its own.
-assert re.search(r'wine_nx_framegen_turn\(\)', frame)
+assert re.search(r'wine_nx_framegen_turn\( 0 \)', frame)
 # The two drivers of Mesa's are told before anyone opens its display: the
 # compositor, which is the first, and win32u. Whose the screen is follows the
 # surface on it (check_gl_surfaces.py runs that).

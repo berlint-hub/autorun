@@ -347,12 +347,17 @@ jobs:
           # Vulkan's frame generation: which moment each refresh shows, for
           # games of every pace in memory (source/framegen_pace.h).
           cc $flags -I source tests/framegen_pace.c -lm -o "$RUNNER_TEMP/framegen_pace"
+          # And when the program's next frame may begin, so that what the player
+          # does shows soon, with a program, a GPU and a screen in memory
+          # (source/framegen_turn.h).
+          cc $flags -I source tests/framegen_turn.c -lm -o "$RUNNER_TEMP/framegen_turn"
           "$RUNNER_TEMP/carafe_reports"
           "$RUNNER_TEMP/frame_pacing"
           "$RUNNER_TEMP/thread_profile"
           "$RUNNER_TEMP/low_latency"
           "$RUNNER_TEMP/refresh_auto"
           "$RUNNER_TEMP/framegen_pace"
+          "$RUNNER_TEMP/framegen_turn"
           # Stage 4: what the orchestrator decides (Carafe's own test), that it
           # does nothing behind its switch, and how the two settings reach it.
           cc -std=c11 -O2 -Wall -Wextra -Werror -I source tests/orchestrator.c source/orchestrator_policy.c \

@@ -232,9 +232,38 @@ static VkBufferImageCopy whole_copy( uint32_t width, uint32_t height )
     return copy;
 }
 
+/* The program's Low latency setting. */
+int wine_nx_low_latency = 1;
+
 /* A GPU that takes so many ms for what is handed to it with a fence: until then
  * the fence is not signalled for who only looks. */
 static struct { double takes; struct { VkFence fence; double at; } handed[64]; unsigned int count; } gpu;
+
+/* Or for each of the program's frames, one after the other: neither for who
+ * waits, and that is what its clock says. The pictures are done as they are. */
+static struct { double takes, done; double slots[FG_IMAGES]; } queued;
+
+/* The program's image the fence is of, FG_IMAGES for others. */
+static unsigned int slot_of( VkFence fence )
+{
+    unsigned int i;
+
+    for (i = 0; live && i < live->slot_count && (!fence || live->slots[i].fence != fence); i++) {}
+    return live && i < live->slot_count ? i : FG_IMAGES;
+}
+
+/* When the GPU is done with that image, 0 when it is. */
+static double queued_until( VkFence fence )
+{
+    const unsigned int slot = queued.takes > 0.0 ? slot_of( fence ) : FG_IMAGES;
+    double until = 0.0;
+
+    if (slot == FG_IMAGES) return 0.0;
+    pthread_mutex_lock( &queue_lock );
+    if (queued.slots[slot] > wine_nx_framegen_now()) until = queued.slots[slot];
+    pthread_mutex_unlock( &queue_lock );
+    return until;
+}
 
 static VkResult VKAPI_CALL hook_QueueSubmit( VkQueue to, uint32_t count, const VkSubmitInfo *infos, VkFence fence )
 {
@@ -245,6 +274,11 @@ static VkResult VKAPI_CALL hook_QueueSubmit( VkQueue to, uint32_t count, const V
     {
         gpu.handed[gpu.count % 64].fence = fence;
         gpu.handed[gpu.count++ % 64].at = wine_nx_framegen_now();
+    }
+    if (queued.takes > 0.0 && slot_of( fence ) < FG_IMAGES)
+    {
+        queued.done = fmax( queued.done, wine_nx_framegen_now() ) + queued.takes;
+        queued.slots[slot_of( fence )] = queued.done;
     }
     res = real.QueueSubmit( to, count, infos, fence );
     pthread_mutex_unlock( &queue_lock );
@@ -293,6 +327,7 @@ static VkResult VKAPI_CALL hook_GetFenceStatus( VkDevice of, VkFence fence )
         pthread_mutex_unlock( &queue_lock );
         if (at && wine_nx_framegen_now() < at + gpu.takes) return VK_NOT_READY;
     }
+    if (queued_until( fence )) return VK_NOT_READY;
     unsigned int i;
     int kept;
 
@@ -321,10 +356,30 @@ static VkResult VKAPI_CALL hook_WaitForFences( VkDevice of, uint32_t count, cons
         left = i < 3 && count == 2 && (int)i == screen.latest ? screen.images[i].done - wine_nx_framegen_now() : 0.0;
         pthread_mutex_unlock( &screen.lock );
         if (left > 0.0) sleep_for( left );
+        if ((left = queued_until( fences[f] )))
+        {
+            sleep_for( fmin( left, until ) - wine_nx_framegen_now() );
+            if (left > until) return VK_TIMEOUT;
+        }
         if (i == 3) res = real.WaitForFences( of, 1, &fences[f], all, timeout );
         if (res) return res;
     }
     return VK_SUCCESS;
+}
+
+/* The last stamp of a frame's: when the GPU was done with it. */
+static VkResult VKAPI_CALL hook_GetQueryPoolResults( VkDevice of, VkQueryPool from, uint32_t first, uint32_t count, size_t size,
+                                                     void *data, VkDeviceSize stride, VkQueryResultFlags flags )
+{
+    VkResult res = real.GetQueryPoolResults( of, from, first, count, size, data, stride, flags );
+
+    if (!res && queued.takes > 0.0 && count == 1 && first < FG_STAMPS * FG_IMAGES && first % FG_STAMPS == FG_STAMPS - 1)
+    {
+        pthread_mutex_lock( &queue_lock );
+        *(uint64_t *)data = (uint64_t)(queued.slots[first / FG_STAMPS] * 1000000.0);
+        pthread_mutex_unlock( &queue_lock );
+    }
+    return res;
 }
 
 static VkResult VKAPI_CALL hook_ResetFences( VkDevice of, uint32_t count, const VkFence *fences )
@@ -615,6 +670,7 @@ static PFN_vkVoidFunction VKAPI_CALL hook_device_proc( VkDevice of, const char *
     if (!strcmp( name, "vkGetFenceStatus" )) return (PFN_vkVoidFunction)hook_GetFenceStatus;
     if (!strcmp( name, "vkWaitForFences" )) return (PFN_vkVoidFunction)hook_WaitForFences;
     if (!strcmp( name, "vkResetFences" )) return (PFN_vkVoidFunction)hook_ResetFences;
+    if (!strcmp( name, "vkGetQueryPoolResults" )) return (PFN_vkVoidFunction)hook_GetQueryPoolResults;
     return test.GetDeviceProcAddr( of, name );
 }
 
@@ -913,7 +969,7 @@ struct run
     double shift, speed;        /* the scene's, a frame */
     double frame;               /* ms the program takes for one, at least */
     double uneven;              /* and how much that varies, either way */
-    int turns;                  /* Direct3D's: it is held at wine_nx_framegen_turn */
+    int turns;                  /* it is held at wine_nx_framegen_turn: Direct3D's (1) or OpenGL's (2) */
     double tic, began;          /* the world goes in tics of so many ms since then, speed is a tic's */
     int forget;                 /* and frame generation is kept from finding them */
     int words;                  /* the text over the scene is another after so many frames */
@@ -942,7 +998,7 @@ static VkResult program_run( struct program *p, struct wine_nx_framegen *fg, str
         swing = (i % 3 == 1) ? how->uneven : (i % 3 == 2) ? -how->uneven : 0.0;
         /* The scene is where it is at the frame's moment. */
         if (!how->tic) how->shift += how->speed;
-        if (how->turns) wine_nx_framegen_turn();
+        if (how->turns) wine_nx_framegen_turn( how->turns == 1 );
         if (how->frame)
         {
             next += how->frame;
@@ -1074,7 +1130,7 @@ static void locked( int turns )
             stats.pictures_made > 20 && stats.picture[0] > 0.0 && stats.picture[1] > 0.0 && stats.picture[3] > 0.0,
             "the GPU says what each part of %u frames and %u pictures takes", stats.works, stats.pictures );
     wine_nx_framegen_destroy( fg );
-    expect( !wine_nx_framegen_turn() && !wine_nx_framegen_active(), "nothing to wait for without it" );
+    expect( !wine_nx_framegen_turn( 1 ) && !wine_nx_framegen_active(), "nothing to wait for without it" );
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
     screen_close();
@@ -1082,6 +1138,7 @@ static void locked( int turns )
 
 static void test_locked( void ) { locked( 0 ); }
 static void test_locked_turns( void ) { locked( 1 ); }
+static void test_locked_swaps( void ) { locked( 2 ); }
 
 /* One that is slower than the screen, 1.6 refreshes a frame and unevenly. */
 static void test_adaptive( void )
@@ -1235,7 +1292,7 @@ static double driver_frames( struct driver *d, double speed, unsigned int frames
         d->frames[d->in++ % 8].due = wine_nx_framegen_now() + (i % 2 ? 30.0 : 6.0);
         pthread_cond_broadcast( &d->moved );
         pthread_mutex_unlock( &d->lock );
-        if (i >= without) wine_nx_framegen_turn();
+        if (i >= without) wine_nx_framegen_turn( 0 );
     }
     return shift;
 }
@@ -1270,7 +1327,7 @@ static void test_driver( void )
         pthread_mutex_lock( &d.lock );
         d.forget = !i;
         pthread_mutex_unlock( &d.lock );
-        if (i == 2) wine_nx_framegen_turn();
+        if (i == 2) wine_nx_framegen_turn( 0 );
         /* It takes some forty frames to tell that the beginnings have moved on. */
         from = driver_frames( &d, speed, i > 1 ? 60 : i ? 24 : 12, i == 3 ? 2 : 0 ) - 40.0;
         show_report();
@@ -1391,6 +1448,64 @@ static void test_deep( void )
     gpu.takes = 0.0;
     wine_nx_framegen_blur_configure( WINE_NX_FRAMEGEN_BLUR_OFF );
     wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
+/* One whose GPU has more to do for a frame than there is time for in a refresh,
+ * and that would be ahead of it by as many frames as it may: it is let go on
+ * when the GPU is nearly done, no later, so there are as many frames as before.
+ * Not at Direct3D's present: DXVK and wined3d see to that themselves. */
+static void test_queue( void )
+{
+    enum { AHEAD, OPENGL, VULKAN, DIRECT3D, WAYS };
+    static const struct { const char *name; int low, turns; } ways[WAYS] =
+        { { "low latency off", 0, 2 }, { "OpenGL", 1, 2 }, { "Vulkan", 1, 0 }, { "Direct3D", 1, 1 } };
+    double took[WAYS], behind[WAYS], from;
+    unsigned int held[WAYS], i;
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct stats stats;
+    struct program p;
+    struct run how;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    queued.takes = 1.3 * PERIOD;
+    p.draws = 0.4 * PERIOD;
+    for (i = 0; i < WAYS; i++)
+    {
+        memset( &how, 0, sizeof(how) );
+        how.speed = 7.0;
+        how.turns = ways[i].turns;
+        wine_nx_low_latency = ways[i].low;
+        fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_ADAPTIVE );
+        CHECK( program_run( &p, fg, &how, 30 ) );
+        show_report();
+        from = wine_nx_framegen_now();
+        CHECK( program_run( &p, fg, &how, 24 ) );
+        took[i] = (wine_nx_framegen_now() - from) / 24.0;
+        stats = stats_of( fg );
+        show_report();
+        behind[i] = stats.behind / stats.refreshes;
+        held[i] = stats.holds;
+        wine_nx_framegen_destroy( fg );
+        memset( p.shown_before, 0, sizeof(p.shown_before) );
+    }
+    for (i = OPENGL; i <= VULKAN; i++)
+    {
+        expect( held[i] > 20 && !held[AHEAD], "%s: held for the GPU %u times of 24", ways[i].name, held[i] );
+        expect( behind[i] < behind[AHEAD] - 1.5 * queued.takes, "%s: %.0f ms behind, %.0f without that", ways[i].name, behind[i],
+                behind[AHEAD] );
+        expect( took[i] < 1.04 * queued.takes, "%s: %.1f ms a frame, the GPU's are %.1f", ways[i].name, took[i], queued.takes );
+    }
+    expect( !held[DIRECT3D], "Direct3D: not held for the GPU" );
+    queued.takes = 0.0;
+    wine_nx_low_latency = 1;
     program_close( &p );
     wine_nx_framegen_device_destroy( dev );
     screen_close();
@@ -2599,7 +2714,7 @@ static void test_end( void )
     expect( !res, "whose fence is reached all the same: %d", res );
     res = wine_nx_framegen_create( dev, &info, &other );
     expect( res == VK_ERROR_FEATURE_NOT_PRESENT && !other, "nor another swapchain: %d", res );
-    expect( !wine_nx_framegen_turn(), "nor a turn" );
+    expect( !wine_nx_framegen_turn( 0 ), "nor a turn" );
     wine_nx_framegen_set_vsync( fg, 0 );
     wine_nx_framegen_release( fg, 1, &drawn );
     wine_nx_framegen_halt( fg );
@@ -2717,8 +2832,9 @@ int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*test)( void ); } tests[] =
     {
-        { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "adaptive", test_adaptive },
-        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "deep", test_deep }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
+        { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "swaps", test_locked_swaps },
+        { "adaptive", test_adaptive },
+        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "deep", test_deep }, { "queue", test_queue }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
         { "late", test_late }, { "load", test_load }, { "fsr", test_scaled_fsr },
         { "blur", test_blur }, { "blurfsr", test_blur_fsr },
 #ifdef HAVE_BLIT

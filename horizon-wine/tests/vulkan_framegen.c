@@ -3394,7 +3394,7 @@ static VkResult zink_frame( struct zink *z, double speed )
     else CHECK( res );
     z->shift += speed;
     /* the program's thread after its swap (low_latency.c) */
-    if (wine_nx_framegen_active()) wine_nx_framegen_turn();
+    if (wine_nx_framegen_active()) wine_nx_framegen_turn( 0 );
     return res;
 }
 
@@ -3805,7 +3805,7 @@ static void nvc0_frame( struct nvc0 *gl, double speed )
     }
     nvc0_follow( gl );
     gl->shift += speed;
-    if (wine_nx_framegen_active()) wine_nx_framegen_turn();
+    if (wine_nx_framegen_active()) wine_nx_framegen_turn( 0 );
 }
 
 /* The device nvc0's pictures are shown with stays until the program ends, and

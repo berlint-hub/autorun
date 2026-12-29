@@ -130,9 +130,9 @@ void wine_nx_framegen_release( struct wine_nx_framegen *fg, uint32_t count, cons
 void wine_nx_framegen_set_vsync( struct wine_nx_framegen *fg, int vsync );
 
 /* At Direct3D's present or OpenGL's swap on the program's thread: waits until
- * its next frame's turn, when frames are generated for it. Returns 0 when they
- * are not. */
-int wine_nx_framegen_turn( void );
+ * its next frame's turn, when frames are generated for it (framegen_turn.h
+ * says when that is). Returns 0 when they are not. */
+int wine_nx_framegen_turn( int direct3d );
 /* Whether a swapchain goes through here now. */
 int wine_nx_framegen_active( void );
 /* The frames shown in the last second, made ones among them; 0 without. */
