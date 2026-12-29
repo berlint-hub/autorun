@@ -96,14 +96,15 @@ static const struct opengl_funcs *widescreen_funcs( const struct opengl_funcs *f
     return funcs;
 }
 
-/* Ambient occlusion (gl_ao.h, ambient-occlusion= in the program's settings)
- * and bloom (gl_bloom.h, bloom=) go over a program's world before its 2D is
- * drawn over that. Its contexts
- * get another function table, with the functions of gl_scene.h, that say when
- * that is, over what they would have otherwise. */
+/* Ambient occlusion (gl_ao.h, ambient-occlusion= in the program's settings),
+ * distance fog (gl_fog.h, distance-fog=) and bloom (gl_bloom.h, bloom=) go
+ * over a program's world before its 2D is drawn over that. Its contexts get
+ * another function table, with the functions of gl_scene.h, that say when that
+ * is, over what they would have otherwise. */
 #ifdef __SWITCH__
 extern int wine_nx_ambient_occlusion __attribute__((weak));     /* runtime.c */
 extern int wine_nx_bloom __attribute__((weak));
+extern int wine_nx_distance_fog __attribute__((weak));
 extern void wine_nx_gl_ao_draw( struct opengl_context *ctx, const struct gl_scene *scene, const GLint view[4], float wide,
                                 BOOL last ) __attribute__((weak));     /* win32u's winnx_opengl.c */
 #endif
@@ -130,7 +131,7 @@ static const struct opengl_funcs *shaded_funcs( const struct opengl_funcs *funcs
     static const struct opengl_funcs *from;
 
     if (!&wine_nx_ambient_occlusion || !wine_nx_gl_ao_draw || !funcs->p_glLoadMatrixf) return funcs;
-    if (!wine_nx_ambient_occlusion && !wine_nx_bloom) return funcs;
+    if (!wine_nx_ambient_occlusion && !wine_nx_bloom && !wine_nx_distance_fog) return funcs;
     pthread_mutex_lock( &lock );
     if (!from)
     {

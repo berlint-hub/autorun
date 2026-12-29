@@ -556,6 +556,16 @@ def build_menu(horizon_wine: Path) -> str:
         unset="off",
     )
     emit_setting(
+        lines, "distance-fog", "program", "distance-fog", "now", 0, "-", "-",
+        "Distance fog",
+        "Haze over what is far away in an old OpenGL game (Quake's and its kin), in the colours of the scene: a dark "
+        "hall stays dark, and the sky has none. A look alone, it does not make the game faster. Leave it off for a game "
+        "with fog of its own. Takes effect immediately in a game that was started with it, Bloom or Ambient occlusion "
+        "on, else from its next start.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
         lines, "framegen-depth", "program", "framegen-depth", "now", 0, "-", "-",
         "Use the game's depth buffer",
         "Frame generation and Motion blur look at how far away everything is: sharper made frames and cleaner edges "

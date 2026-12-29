@@ -61,6 +61,7 @@ void wine_nx_graphics_configure( int frame_limit, int vsync )
 /* What follows a setting while the game runs. */
 int wine_nx_low_latency = 1, wine_nx_auto_refresh;
 int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_ambient_occlusion_began, wine_nx_bloom;
+int wine_nx_distance_fog, wine_nx_distance_fog_began;
 unsigned int wine_nx_vk_presents;
 static int g_scanlines = -1, g_coarse = -1, g_blur = -1, g_depth = -1, g_framegen = -1, g_gl_framegen = -1;
 static char g_audio[32];
@@ -742,8 +743,10 @@ int main( int argc, char **argv )
                 assert( g_grain == i );
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "bloom" ), i ) );
                 assert( wine_nx_bloom == i );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "distance-fog" ), i ) );
+                assert( wine_nx_distance_fog == i );
             }
-            assert( has_line( PROGRAM, "bloom=strong" ) );
+            assert( has_line( PROGRAM, "bloom=strong" ) && has_line( PROGRAM, "distance-fog=strong" ) );
             assert( has_line( PROGRAM, "film-grain=strong" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "motion-blur" ), 1 ) );
             assert( g_blur == 1 && has_line( PROGRAM, "motion-blur=light" ) );
@@ -789,6 +792,7 @@ int main( int argc, char **argv )
             assert( carafeResetAll( disk_cat, true ) );
             assert( g_grain == 0 && !has_line( PROGRAM, "film-grain=strong" ) );
             assert( wine_nx_bloom == 0 && !has_line( PROGRAM, "bloom=strong" ) );
+            assert( wine_nx_distance_fog == 0 && !has_line( PROGRAM, "distance-fog=strong" ) );
             assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_depth == 0 && g_framegen == 0 && g_gl_framegen == 0 );
             for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) assert( !g_adjusts[i] );
             assert( !wine_nx_ambient_occlusion && !wine_nx_ambient_occlusion_view );

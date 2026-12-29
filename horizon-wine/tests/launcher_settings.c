@@ -676,6 +676,18 @@ static void test_settings( const char *dir )
     load_text( &kv, "gl-framegen=0\n" );
     launcher_settings_read( &kv, &settings );
     assert( !settings.bloom );
+    /* Distance fog. */
+    load_text( &kv, "distance-fog=Medium\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.distance_fog == 2 );
+    settings.distance_fog = 3;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "distance-fog=strong\n" ) );
+    settings.distance_fog = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "distance-fog" ) );
+    load_text( &kv, "gl-framegen=0\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( !settings.distance_fog );
     assert( settings.gl_framegen == 0 );
     /* Adaptive: read and written by name. */
     load_text( &kv, "gl-framegen=adaptive\n" );

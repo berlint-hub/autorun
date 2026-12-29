@@ -543,8 +543,21 @@ anyway, and its textures are made when it is first on. `tests/gl_bloom.c` holds 
 black and what is not bright stay as they are, the glow's colour and shape, and
 what a day gains; `tests/vulkan_framegen.c` (`bloom`) holds Vulkan's to OpenGL's.
 
+The Distance fog setting (`distance-fog=light`, `medium` or `strong`, also in Carafe's
+menu) lays air before what is far away (`horizon-wine/source/gl_fog.h`): so much of it
+for each pixel as the way to it through the air makes, `1 - exp(-way / range)`, up to a
+most. The way and not the depth, which would change as a view turns. Its colour is a mean
+of what is far away, kept in a picture of one pixel that follows the frames slowly. The
+sky has none: it is where no depth was drawn, or on a plane that passes the eye 575 near
+planes off, as the box id Tech 2 draws round it.
+
+It is for OpenGL games alone whose projection matrix is followed (above), after ambient
+occlusion, whose copy of the depth it takes, and before bloom and the game's 2D.
+`[NXGL] distance fog` says where it goes and what it costs. `tests/gl_fog.c` holds that
+what is near, the sky and black stay as they are and that there is more of it further off.
+
 What is done to a picture comes in this order: the game's own frame, its ambient
-occlusion, its bloom, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
+occlusion, its distance fog, its bloom, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
 frame generation, film grain, scanlines, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the
