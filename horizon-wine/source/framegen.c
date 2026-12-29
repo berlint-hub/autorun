@@ -141,7 +141,15 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
 #define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2 + 2)
 #define FG_JOB_SETS   8
 #define FG_ROUNDS(l)  ((l) == 1 ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
-#define FG_STAMPS     5         /* of the GPU's clock in the work for a frame, and for a picture */
+/* The parts of the GPU's work for a frame, and of that for a picture, one after the other: its clock is looked at before
+ * the first and after each. */
+enum
+{
+    PART_MARKS, PART_OVERLAY, PART_FINEST, PART_LEVELS, PART_COARSE, PART_PATCH = PART_COARSE + FG_LEVELS - 1, PART_SLOPE,
+    PART_CHESS, PART_JUDGE, PART_PACE, PART_FIELDS, PARTS
+};
+enum { PART_CHOOSE, PART_MIX, PART_STREAK, PART_REACH, PART_BLUR, PART_SHOW, PICTURE_PARTS };
+#define FG_STAMPS     (PARTS + 1)
 
 #define FG_INSTANCE_FUNCS(F) F(GetPhysicalDeviceMemoryProperties) F(GetPhysicalDeviceProperties) \
     F(GetPhysicalDeviceQueueFamilyProperties)
@@ -300,7 +308,7 @@ struct stats
     unsigned int turns, holds;              /* the program asked when it may go on, and was held for the GPU, */
     double hold;                            /* for so long */
     double over, back;      /* of that, for what goes over the picture; when the busy ones' image came back after a refresh */
-    double work[FG_STAMPS - 1], picture[FG_STAMPS - 1]; /* the GPU's ms from stamp to stamp */
+    double work[PARTS], picture[PICTURE_PARTS];     /* the GPU's ms */
     unsigned int near, camera;              /* frames with a depth buffer; and the camera's motion came out of it; how many */
     double fit;                             /* patches went as it says, as parts of those looked at, added up */
     double again;                                       /* parts of the finest level's patches done again, added up */
@@ -1283,9 +1291,55 @@ static VkImageView level_view( struct wine_nx_framegen *fg, struct slot *slot, u
     return l <= 2 ? slot->level[l - 1].view : fg->feature[now][l].view;
 }
 
+/* The GPU's clock once it is through with what comes before: at first, */
+static void stamp_first( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query, unsigned int parts )
+{
+    if (!fg->queries) return;
+    fg->device->vk.CmdResetQueryPool( cmd, fg->queries, query, parts + 1 );
+    fg->device->vk.CmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fg->queries, query );
+}
+
+/* and after a part. */
+static void stamp( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query, unsigned int part )
+{
+    if (fg->queries) fg->device->vk.CmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fg->queries, query + 1 + part );
+}
+
+/* The one stamp of a frame that is not looked at: that the GPU is done with it. */
+static void stamp_last( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query )
+{
+    if (fg->queries) fg->device->vk.CmdResetQueryPool( cmd, fg->queries, query + PARTS, 1 );
+    stamp( fg, cmd, query, PARTS - 1 );
+}
+
+/* When the GPU was done with so many parts, in ms of its own clock; 0 when it did not say. */
+static double stamps_end( struct wine_nx_framegen *fg, uint32_t query, unsigned int parts )
+{
+    uint64_t time;
+
+    if (!fg->queries || fg->device->vk.GetQueryPoolResults( fg->device->info.device, fg->queries, query + parts, 1,
+                                                            sizeof(time), &time, sizeof(time), VK_QUERY_RESULT_64_BIT ))
+        return 0.0;
+    return time * fg->device->tick;
+}
+
+/* The ms each of them took, added to sums; 0 when the GPU did not say. */
+static int stamps_read( struct wine_nx_framegen *fg, uint32_t query, unsigned int parts, double *sums )
+{
+    uint64_t times[FG_STAMPS];
+    unsigned int i;
+
+    if (!fg->queries || fg->device->vk.GetQueryPoolResults( fg->device->info.device, fg->queries, query, parts + 1,
+                                                            sizeof(times), times, sizeof(times[0]), VK_QUERY_RESULT_64_BIT ))
+        return 0;
+    for (i = 0; i < parts; i++) if (times[i + 1] < times[i]) return 0;
+    for (i = 0; i < parts; i++) sums[i] += (times[i + 1] - times[i]) * fg->device->tick;
+    return times[parts] > times[0];
+}
+
 /* What the frame in slot shows, for the ones to come: what keeps its place on
  * the screen, and the levels the search goes through. */
-static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *slot, struct bound *set )
+static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *slot, struct bound *set, uint32_t query )
 {
     const uint32_t width = fg->info.extent.width, height = fg->info.extent.height, *one = fg->size[1];
     const unsigned int now = fg->seen & 1;
@@ -1303,10 +1357,12 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
                           .stored = { fg->state.view, fg->marks[now].view }, .width = one[0], .height = one[1], PUSH(marks) };
     run( fg, slot->work, set++, &pass );
     pass_barrier( fg, slot->work );
+    stamp( fg, slot->work, query, PART_MARKS );
     pass = (struct pass){ .which = PASS_OVERLAY, .sampled = { fg->marks[now].view, fg->marks[!now].view },
                           .stored = { slot->overlay.view }, .width = one[0], .height = one[1], PUSH(overlay) };
     run( fg, slot->work, set++, &pass );
     pass_barrier( fg, slot->work );
+    stamp( fg, slot->work, query, PART_OVERLAY );
     pass = (struct pass){ .which = PASS_CROWD, .sampled = { slot->overlay.view }, .stored = { slot->crowd.view },
                           .width = (width + 7) / 8, .height = (height + 7) / 8, PUSH(crowd) };
     run( fg, slot->work, set++, &pass );
@@ -1314,6 +1370,7 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
                           .stored = { slot->level[0].view }, .width = one[0], .height = one[1], PUSH(finest) };
     run( fg, slot->work, set++, &pass );
     pass_barrier( fg, slot->work );
+    stamp( fg, slot->work, query, PART_FINEST );
     for (l = 2; l <= FG_LEVELS; l++)
     {
         level.size[0] = fg->size[l][0];
@@ -1326,18 +1383,18 @@ static struct bound *record_features( struct wine_nx_framegen *fg, struct slot *
         run( fg, slot->work, set++, &pass );
         pass_barrier( fg, slot->work );
     }
+    stamp( fg, slot->work, query, PART_LEVELS );
     return set;
 }
 
 /* How near the things in the frame in slot are, out of the depth buffer it was
  * drawn with, or out of the frame itself (gl_depth.h). The buffer stays in the
- * layout the program has it in, which the driver makes nothing of, and the
- * program's next frame waits until it is read. */
+ * layout the program has it in, which the driver makes nothing of. */
 static struct bound *record_nearness( struct wine_nx_framegen *fg, struct slot *slot,
                                       const struct wine_nx_framegen_depth *depth, struct bound *set )
 {
     const uint32_t across = (fg->size[1][0] + 1) / 2, down = (fg->size[1][1] + 1) / 2;
-    VkMemoryBarrier drawn = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER }, read = drawn;
+    VkMemoryBarrier drawn = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     struct { float from[2], step[2], inside, turned, values, far_plane; } push =
         { { depth->from[0], depth->from[1] }, { depth->size[0] * 2.0f * fg->scale_down / fg->info.extent.width,
                                                 depth->size[1] * 2.0f * fg->scale_down / fg->info.extent.height },
@@ -1351,55 +1408,7 @@ static struct bound *record_nearness( struct wine_nx_framegen *fg, struct slot *
                                        0, 1, &drawn, 0, NULL, 0, NULL );
     set->sampled[0] = VK_NULL_HANDLE;       /* another buffer's view may have the same name */
     run( fg, slot->work, set++, &pass );
-    read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    fg->device->vk.CmdPipelineBarrier( slot->work, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                       0, 1, &read, 0, NULL, 0, NULL );
     return set;
-}
-
-/* The GPU's clock, once it is through with what comes before. */
-static void stamp( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query )
-{
-    if (fg->queries) fg->device->vk.CmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fg->queries, query );
-}
-
-static void stamp_first( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query )
-{
-    if (fg->queries) fg->device->vk.CmdResetQueryPool( cmd, fg->queries, query, FG_STAMPS );
-    stamp( fg, cmd, query );
-}
-
-/* The one stamp of a frame that is not looked at: that the GPU is done with it. */
-static void stamp_last( struct wine_nx_framegen *fg, VkCommandBuffer cmd, uint32_t query )
-{
-    if (fg->queries) fg->device->vk.CmdResetQueryPool( cmd, fg->queries, query + FG_STAMPS - 1, 1 );
-    stamp( fg, cmd, query + FG_STAMPS - 1 );
-}
-
-/* When the GPU was done, in ms of its own clock; 0 when it did not say. */
-static double stamps_end( struct wine_nx_framegen *fg, uint32_t query )
-{
-    uint64_t time;
-
-    if (!fg->queries || fg->device->vk.GetQueryPoolResults( fg->device->info.device, fg->queries, query + FG_STAMPS - 1, 1,
-                                                            sizeof(time), &time, sizeof(time), VK_QUERY_RESULT_64_BIT ))
-        return 0.0;
-    return time * fg->device->tick;
-}
-
-/* The ms from each of them to the next, added to sums; 0 when the GPU did not say. */
-static int stamps_read( struct wine_nx_framegen *fg, uint32_t query, double sums[FG_STAMPS - 1] )
-{
-    uint64_t times[FG_STAMPS];
-    unsigned int i;
-
-    if (!fg->queries || fg->device->vk.GetQueryPoolResults( fg->device->info.device, fg->queries, query, FG_STAMPS,
-                                                            sizeof(times), times, sizeof(times[0]), VK_QUERY_RESULT_64_BIT ))
-        return 0;
-    for (i = 1; i < FG_STAMPS; i++) if (times[i] < times[i - 1]) return 0;
-    for (i = 1; i < FG_STAMPS; i++) sums[i - 1] += (times[i] - times[i - 1]) * fg->device->tick;
-    return times[FG_STAMPS - 1] > times[0];
 }
 
 /* How the picture in slot came of the one in before, and the other way: from
@@ -1453,7 +1462,6 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
         patch.above = !top;
         patch.coarse[0] = top ? 1.0f : 1.0f / (fg->cells[l + 1][0] * 8 * scale);
         patch.coarse[1] = top ? 1.0f : 1.0f / (fg->cells[l + 1][1] * 8 * scale);
-        if (l == 1) stamp( fg, slot->work, query + 2 );
         for (d = 0; d < 2; d++)
         {
             patch.way = d ? -1.0f : 1.0f;
@@ -1466,6 +1474,7 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
             run( fg, slot->work, set++, &pass );
         }
         pass_barrier( fg, slot->work );
+        if (l == 1) stamp( fg, slot->work, query, PART_PATCH );
         /* The lists of either way and colour, one after the other; every level's take the places of the one's above. */
         for (d = 0; d < 2; d++)
         {
@@ -1478,6 +1487,7 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
             run( fg, slot->work, set++, &pass );
         }
         pass_barrier( fg, slot->work );
+        if (l == 1) stamp( fg, slot->work, query, PART_SLOPE );
         /* What is found goes where it was. As many groups as there could be work for: those without any end at once. */
         for (i = 0; i < FG_ROUNDS(l); i++)
         {
@@ -1496,8 +1506,8 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
             pass_barrier( fg, slot->work );
         }
         set += 2;
+        stamp( fg, slot->work, query, l == 1 ? PART_CHESS : PART_COARSE + FG_LEVELS - l );
     }
-    stamp( fg, slot->work, query + 3 );
     dense.size[0] = fg->size[1][0];
     dense.size[1] = fg->size[1][1];
     judge.cells[0] = dense.cells[0] = fg->cells[1][0];
@@ -1506,18 +1516,20 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     pass = (struct pass){ .which = PASS_JUDGE, .sampled = { fg->patch[1][0].view, before->field[1].view }, .counts = counts,
                           .width = fg->cells[1][0], .height = fg->cells[1][1], PUSH(judge) };
     run( fg, slot->work, set++, &pass );
-    pass_barrier( fg, slot->work );
-    pass = (struct pass){ .which = PASS_PACE, .counts = counts, .width = 1, .height = 1, PUSH(time) };
-    run( fg, slot->work, set++, &pass );
-    pass_barrier( fg, slot->work );
     dense.camera = before->has_near && slot->has_near;
     if (dense.camera)
     {
+        /* at the same time: the one has all of the picture to do, the other so many rounds in one group */
         pass = (struct pass){ .which = PASS_CAMERA, .sampled = { fg->patch[1][0].view, before->near.view }, .exact = 3,
                               .camera = 1, .width = 1, .height = 1, PUSH(camera) };
         run( fg, slot->work, set++, &pass );
-        pass_barrier( fg, slot->work );
     }
+    pass_barrier( fg, slot->work );
+    stamp( fg, slot->work, query, PART_JUDGE );
+    pass = (struct pass){ .which = PASS_PACE, .counts = counts, .width = 1, .height = 1, PUSH(time) };
+    run( fg, slot->work, set++, &pass );
+    pass_barrier( fg, slot->work );
+    stamp( fg, slot->work, query, PART_PACE );
     for (d = 0; d < 2; d++)
     {
         dense.way = d ? -1.0f : 1.0f;
@@ -1555,25 +1567,27 @@ static VkResult record_work( struct wine_nx_framegen *fg, struct slot *slot, int
     slot->timed = features;
     if (features)
     {
-        stamp_first( fg, slot->work, query );
+        stamp_first( fg, slot->work, query, PARTS );
         slot->has_near = depth != NULL;
-        if (depth) set = record_nearness( fg, slot, depth, set );
         /* the state and the marks of the frame before, written on this queue */
         pass_barrier( fg, slot->work );
-        set = record_features( fg, slot, set );
-        stamp( fg, slot->work, query + 1 );
+        /* while the marks are made, which have nothing to do with it */
+        if (depth) set = record_nearness( fg, slot, depth, set );
+        set = record_features( fg, slot, set, query );
         if (motion)
         {
             counts.pace = timing->pace;
             memcpy( fg->counts_mapped + (slot - fg->slots) * FG_COUNTS, &counts, sizeof(counts) );
             record_motion( fg, slot, &fg->slots[fg->last], timing, set, query );
         }
-        else for (i = 2; i < 4; i++) stamp( fg, slot->work, query + i );
+        else for (i = PART_COARSE; i < PART_FIELDS; i++) stamp( fg, slot->work, query, i );
+        /* The program's next frame goes over the depth buffer that was read. */
         after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
         vk->CmdPipelineBarrier( slot->work, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL );
-        stamp( fg, slot->work, query + 4 );
+                                (depth && depth->image ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) |
+                                VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL );
+        stamp( fg, slot->work, query, PART_FIELDS );
     }
     else stamp_last( fg, slot->work, query );
     return vk->EndCommandBuffer( slot->work );
@@ -1705,7 +1719,7 @@ static void look_at_gpu( struct wine_nx_framegen *fg )
             return;
         }
         frame->over = 1;
-        if (!fg->offsets || !(frame->done = stamps_end( fg, FG_STAMPS * frame->slot ))) continue;
+        if (!fg->offsets || !(frame->done = stamps_end( fg, FG_STAMPS * frame->slot, PARTS ))) continue;
         frame->done += fg->offset[0] < fg->offset[1] ? fg->offset[0] : fg->offset[1];
         if (frame->done < frame->at || frame->done > wine_nx_framegen_now() + 1.0)
         {
@@ -2172,7 +2186,7 @@ static unsigned int look_at_frames( struct wine_nx_framegen *fg )
         if (fg->making) place_frame( fg, frame, told, told ? counts.further : 0.0 );
         frame->apart = frame->stamp - fg->ready_stamp;
         fg->ready_stamp = frame->stamp;
-        if (slot->timed) fg->stats.works += stamps_read( fg, FG_STAMPS * frame->slot, fg->stats.work );
+        if (slot->timed) fg->stats.works += stamps_read( fg, FG_STAMPS * frame->slot, PARTS, fg->stats.work );
     }
     return i;
 }
@@ -2430,7 +2444,7 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
                              VK_ACCESS_SHADER_WRITE_BIT );
     vk->CmdPipelineBarrier( job->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                             1, &seen, 0, NULL, 1, &barrier );
-    stamp_first( fg, job->cmd, query );
+    stamp_first( fg, job->cmd, query, PICTURE_PARTS );
     job->timed = 1;
     if (choice->t > 0.0)
     {
@@ -2441,14 +2455,14 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
                               .width = across, .height = down, PUSH(choose) };
         run( fg, job->cmd, &job->sets[0], &pass );
         pass_barrier( fg, job->cmd );
-        stamp( fg, job->cmd, query + 1 );
+        stamp( fg, job->cmd, query, PART_CHOOSE );
         pass = (struct pass){ .which = PASS_MIX, .stored = { direct ? fg->screen_view[image] : fg->made.view },
                               .sampled = { earlier->picture.view, later->picture.view, fg->motion.view, fg->shares.view,
                                            earlier->level[1].view, later->level[1].view, later->overlay.view },
                               .width = width, .height = height, PUSH(mix) };
         run( fg, job->cmd, &job->sets[1], &pass );
         if (!direct) pass_barrier( fg, job->cmd );
-        stamp( fg, job->cmd, query + 2 );
+        stamp( fg, job->cmd, query, PART_MIX );
         plain = fg->made.view;
         light = fg->made_linear;
         if (job->checked)
@@ -2461,7 +2475,7 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
             run( fg, job->cmd, &job->sets[2], &pass );
         }
     }
-    else for (i = 1; i < 3; i++) stamp( fg, job->cmd, query + i );
+    else for (i = PART_CHOOSE; i <= PART_MIX; i++) stamp( fg, job->cmd, query, i );
     if (choice->smear > 0.0f)
     {
         /* One of the program's own has a next one, whose field from here on
@@ -2475,10 +2489,12 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
                               .width = across, .height = down, PUSH(streak) };
         run( fg, job->cmd, &job->sets[4], &pass );
         pass_barrier( fg, job->cmd );
+        stamp( fg, job->cmd, query, PART_STREAK );
         pass = (struct pass){ .which = PASS_REACH, .stored = { fg->reach.view }, .sampled = { fg->streak.view },
                               .width = across, .height = down, PUSH(reach) };
         run( fg, job->cmd, &job->sets[5], &pass );
         pass_barrier( fg, job->cmd );
+        stamp( fg, job->cmd, query, PART_REACH );
         pass = (struct pass){ .which = PASS_BLUR, .sampled = { plain, fg->reach.view },
                               .stored = { fg->same_size ? fg->screen_view[image] : fg->blurred.view },
                               .width = width, .height = height, PUSH(blur) };
@@ -2488,7 +2504,8 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
         light = fg->blurred_linear;
         direct = fg->same_size;
     }
-    stamp( fg, job->cmd, query + 3 );
+    else for (i = PART_STREAK; i < PART_BLUR; i++) stamp( fg, job->cmd, query, i );
+    stamp( fg, job->cmd, query, PART_BLUR );
     if (fg->same_size && !direct)
     {
         pass = (struct pass){ .which = PASS_COPY, .sampled = { plain }, .stored = { fg->screen_view[image] },
@@ -2496,7 +2513,7 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
         run( fg, job->cmd, &job->sets[3], &pass );
     }
     else if (!fg->same_size) scale_picture( fg, job, fg->info.scale_linear ? light : plain, fg->screen_view[image], &lines );
-    stamp( fg, job->cmd, query + 4 );
+    stamp( fg, job->cmd, query, PART_SHOW );
     if (viewed)
     {
         const int far_plane = __atomic_load_n( &wine_nx_framegen_depth_adjusts[WINE_NX_DEPTH_FAR], __ATOMIC_RELAXED );
@@ -2531,7 +2548,7 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     const char *what = "the screen's next image";
     struct choice choice;
     VkSemaphore done;
-    double ended, back = 0.0, made = 0.0, end = 0.0, picture[FG_STAMPS - 1] = { 0.0 };
+    double ended, back = 0.0, made = 0.0, end = 0.0, picture[PICTURE_PARTS] = { 0.0 };
     struct sums sums;
     uint32_t image;
     VkResult res = VK_SUCCESS;
@@ -2630,8 +2647,10 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     ended = wine_nx_framegen_now();
     if (!res && job->timed)
     {
-        timed = stamps_read( fg, FG_STAMPS * (FG_IMAGES + (uint32_t)(job - fg->jobs)), picture );
-        end = stamps_end( fg, FG_STAMPS * (FG_IMAGES + (uint32_t)(job - fg->jobs)) );
+        const uint32_t query = FG_STAMPS * (FG_IMAGES + (uint32_t)(job - fg->jobs));
+
+        timed = stamps_read( fg, query, PICTURE_PARTS, picture );
+        end = stamps_end( fg, query, PICTURE_PARTS );
     }
 
     if (!take( fg, &fg->lock )) return;
@@ -2666,7 +2685,7 @@ static void refresh( struct wine_nx_framegen *fg, double vsync, double woke )
     }
     if (timed)
     {
-        for (i = 0; i < FG_STAMPS - 1; i++) fg->stats.picture[i] += picture[i];
+        for (i = 0; i < PICTURE_PARTS; i++) fg->stats.picture[i] += picture[i];
         fg->stats.pictures++;
         fg->stats.pictures_made += choice.t > 0.0;
         fg->stats.pictures_blurred += choice.smear > 0.0f;
@@ -3050,6 +3069,14 @@ static void __attribute__((format(printf, 4, 5))) add( char *text, size_t size, 
     *used = more < 0 ? more : *used + more;
 }
 
+static double sum_of( const double *parts, unsigned int first, unsigned int last )
+{
+    double sum = 0.0;
+
+    while (first <= last) sum += parts[first++];
+    return sum;
+}
+
 int wine_nx_framegen_report( char *line, size_t size )
 {
     static const char *const modes[] = { "off", "locked", "adaptive" };
@@ -3060,7 +3087,7 @@ int wine_nx_framegen_report( char *line, size_t size )
     struct framegen_turn turns;
     struct stats stats;
     struct lately lately[FG_LATELY];
-    double now = wine_nx_framegen_now(), seconds, period, looks, *work = stats.work, *picture = stats.picture, making_one, each, off[3];
+    double now = wine_nx_framegen_now(), seconds, period, looks, *work = stats.work, *picture = stats.picture, all, each, off[3];
     unsigned int making, pixels, outside, at_once, late, count, kind, best = 1, i;
     char buffer[600];
     int used = 0;
@@ -3140,17 +3167,22 @@ int wine_nx_framegen_report( char *line, size_t size )
     }
 
     /* The log cuts a line off after a thousand characters. */
-    for (i = 0; i < FG_STAMPS - 1; i++) work[i] /= stats.works ? stats.works : 1;
-    making_one = stats.pictures_made ? 1.0 / stats.pictures_made : 0.0;
+    all = sum_of( picture, 0, PART_SHOW ) / (stats.pictures ? stats.pictures : 1);
+    for (i = 0; i < PARTS; i++) work[i] /= stats.works ? stats.works : 1;
+    for (i = 0; i < PICTURE_PARTS; i++)
+    {
+        const unsigned int of = i <= PART_MIX ? stats.pictures_made : i <= PART_BLUR ? stats.pictures_blurred : stats.pictures;
+
+        picture[i] /= of ? of : 1;
+    }
     if (stats.works || stats.pictures)
         add( line, size, &used, "\n[FRAMEGEN] the GPU's %.2f ms a frame (%.2f to look at it, %.2f + %.2f to search, %.2f for the "
              "fields; %.0f%% of the patches done again) and %.2f a picture (%.2f + %.2f to make one, %.2f to show it)",
-             work[0] + work[1] + work[2] + work[3], work[0], work[1], work[2], work[3],
-             stats.seen ? 100.0 * stats.again / stats.seen : 0.0,
-             stats.pictures ? (picture[0] + picture[1] + picture[2] + picture[3]) / stats.pictures : 0.0,
-             picture[0] * making_one, picture[1] * making_one, stats.pictures ? picture[3] / stats.pictures : 0.0 );
+             sum_of( work, 0, PART_FIELDS ), sum_of( work, 0, PART_LEVELS ), sum_of( work, PART_COARSE, PART_PATCH - 1 ),
+             sum_of( work, PART_PATCH, PART_CHESS ), sum_of( work, PART_JUDGE, PART_FIELDS ),
+             stats.seen ? 100.0 * stats.again / stats.seen : 0.0, all, picture[PART_CHOOSE], picture[PART_MIX], picture[PART_SHOW] );
     if (stats.pictures_blurred)
-        add( line, size, &used, ", %.2f of motion blur in %u%% of them", picture[2] / stats.pictures_blurred,
+        add( line, size, &used, ", %.2f of motion blur in %u%% of them", sum_of( picture, PART_STREAK, PART_BLUR ),
              100 * stats.pictures_blurred / stats.pictures );
     if (stats.checks && pixels)
     {
@@ -3158,6 +3190,18 @@ int wine_nx_framegen_report( char *line, size_t size )
         add( line, size, &used, "%s a made one is %.1f of 255 from the one before and %.1f from the one after, they %.1f apart, "
              "brightness %.0f", stats.works || stats.pictures ? ";" : "\n[FRAMEGEN]", stats.earlier / each, stats.later / each,
              stats.apart / each, stats.light / each );
+    }
+    if (stats.works)
+    {
+        add( line, size, &used, "\n[FRAMEGEN] its parts in microseconds: marks %.0f, overlay %.0f, levels %.0f + %.0f, search",
+             1000 * work[PART_MARKS], 1000 * work[PART_OVERLAY], 1000 * work[PART_FINEST], 1000 * work[PART_LEVELS] );
+        for (i = PART_COARSE; i < PART_PATCH; i++) add( line, size, &used, " %.0f +", 1000 * work[i] );
+        add( line, size, &used, " (%.0f + %.0f + %.0f), judge %.0f, pace %.0f, fields %.0f", 1000 * work[PART_PATCH],
+             1000 * work[PART_SLOPE], 1000 * work[PART_CHESS], 1000 * work[PART_JUDGE], 1000 * work[PART_PACE],
+             1000 * work[PART_FIELDS] );
+        if (stats.pictures_blurred)
+            add( line, size, &used, ", blur %.0f + %.0f + %.0f", 1000 * picture[PART_STREAK], 1000 * picture[PART_REACH],
+                 1000 * picture[PART_BLUR] );
     }
     if (__atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED ) && stats.seen)
     {
