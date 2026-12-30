@@ -55,6 +55,8 @@
 #include "launcher_game_settings.h"
 #include "launcher_text_edit.h"
 #include "launcher_ai.h"
+#include "launcher_logs.h"
+#include "log_upload.h"
 #include "autorun_install.h"
 #include "steamgriddb.h"
 #include "dxvk_releases.h"
@@ -1839,7 +1841,7 @@ enum program_row
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_AI_CONTROLS, ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
-    ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, PROGRAM_ROWS
+    ROW_HIDE, ROW_LIBRARY, ROW_GAME_FIX, ROW_RESET_SETTINGS, ROW_OTHER_PROGRAM, ROW_EDIT_FILE, ROW_SEND_LOGS, PROGRAM_ROWS
 };
 
 static int file_browser_pick( struct launcher *l, char *target, size_t size );
@@ -1975,6 +1977,21 @@ static void ai_config( struct launcher *l, const struct program *p )
     snprintf( game, sizeof(game), "%s (%.40s)", p->title, file_name( p->path ) );
     ai = (struct launcher_ai){ url, key, model, game, language, ai_ask_key, l };
     launcher_ai_set( &ai );
+}
+
+/* A game's logs into the user's repository (launcher_logs.h): its name and the
+ * token from the look file (log-repo, log-token). */
+static void send_logs( struct launcher *l, const struct program *p )
+{
+    char repo[300] = "", token[400] = "", ai[256] = "", artwork[512] = "";
+    const char *const secrets[] = { ai, artwork };
+    struct launcher_logs logs = { l->options->runtime_dir, p->path, p->title, repo, token, secrets, 2 };
+
+    launcher_kv_get( &l->look, "log-repo", repo, sizeof(repo) );
+    launcher_kv_get( &l->look, "log-token", token, sizeof(token) );
+    launcher_kv_get( &l->look, "ai-key", ai, sizeof(ai) );
+    launcher_kv_get( &l->look, "steamgriddb-key", artwork, sizeof(artwork) );
+    launcher_logs_send( &l->ui, &logs );
 }
 
 /* The models offered by name; OpenRouter's names, which ai_edit.c makes
@@ -2820,6 +2837,12 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         snprintf( row->value, sizeof(row->value), "%s",
                   state_text( p->settings.profile, l->options->profile, "On", "Off", buffer, sizeof(buffer) ) );
 
+        ADD_ROW( ROW_SEND_LOGS, SECTION_DIAGNOSTICS, "Send the logs to Claude",
+                 "Puts the logs of this game's last run and its settings into your private GitHub repository (Settings, "
+                 "System: Log repository and Log token), where Claude can read them once you tell it. You see what goes "
+                 "first; a repository that is not private gets nothing." );
+        row->kind = UI_ROW_ACTION;
+
         if (l->options->vulkan)
         {
             ADD_ROW( ROW_GRAPHICS_DRIVER, SECTION_GRAPHICS, "OpenGL driver",
@@ -3425,6 +3448,10 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             launcher_text_edit( ui, picked, file_name( picked ) );
             break;
         }
+
+        case ROW_SEND_LOGS:
+            if (action == UI_ACTION_CHOOSE) send_logs( l, p );
+            break;
 
         case ROW_AI_CONTROLS:
         {
@@ -4284,7 +4311,7 @@ enum settings_row
     SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS, SET_PICTURE, SET_MODE_EMULATION,
     SET_AUTO_AUDIO_PROFILE, SET_HEADPHONE_CROSSFEED, SET_HANDHELD_SPEAKER,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
-    SET_AI_KEY, SET_AI_MODEL, SET_AI_LANGUAGE, SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
+    SET_AI_KEY, SET_AI_MODEL, SET_AI_LANGUAGE, SET_LOG_REPO, SET_LOG_TOKEN, SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
 #ifdef WINE_NX_SWAP_POC
     SET_SWAP_SIZE,
 #endif
@@ -4494,6 +4521,8 @@ static void settings_menu( struct launcher *l )
             [SET_AI_KEY] = SET_SECTION_SYSTEM,
             [SET_AI_MODEL] = SET_SECTION_SYSTEM,
             [SET_AI_LANGUAGE] = SET_SECTION_SYSTEM,
+            [SET_LOG_REPO] = SET_SECTION_SYSTEM,
+            [SET_LOG_TOKEN] = SET_SECTION_SYSTEM,
             [SET_REOPEN] = SET_SECTION_SYSTEM,
             [SET_DLLS] = SET_SECTION_SYSTEM,
             [SET_UPDATE] = SET_SECTION_SYSTEM,
@@ -4620,6 +4649,19 @@ static void settings_menu( struct launcher *l )
                                   "either key.";
         rows[SET_AI_MODEL].adjustable = 0;
         rows[SET_AI_LANGUAGE].adjustable = 0;
+        snprintf( rows[SET_LOG_REPO].label, sizeof(rows[0].label), "Log repository" );
+        snprintf( rows[SET_LOG_REPO].value, sizeof(rows[0].value), "%s",
+                  launcher_kv_get( &l->look, "log-repo", path, sizeof(path) ) && path[0] ? path : "Not set" );
+        rows[SET_LOG_REPO].help = "A private GitHub repository of yours, as owner/name, for Send the logs to Claude in a "
+                                  "game's options, Diagnostics.";
+        rows[SET_LOG_REPO].adjustable = 0;
+        snprintf( rows[SET_LOG_TOKEN].label, sizeof(rows[0].label), "Log token" );
+        snprintf( rows[SET_LOG_TOKEN].value, sizeof(rows[0].value), "%s",
+                  launcher_kv_get( &l->look, "log-token", path, sizeof(path) ) && path[0] ? "Configured" : "Not set" );
+        rows[SET_LOG_TOKEN].help = "A fine-grained GitHub token for the log repository only, with the permission Contents: "
+                                   "Read and write. It is long: a line log-token=... in sdmc:/switch/wine/launcher.txt, "
+                                   "written while Autorun is not running, does the same. Tell it to nobody.";
+        rows[SET_LOG_TOKEN].adjustable = 0;
         {
             int tone;
 
@@ -4750,6 +4792,32 @@ static void settings_menu( struct launcher *l )
             if (action == UI_ACTION_CHOOSE && launcher_platform_prompt( "AI API key (blank removes)", key, key, sizeof(key) ))
             {
                 launcher_kv_set( &l->look, "ai-key", key[0] ? key : NULL );
+                save_look( l );
+            }
+            break;
+        }
+        case SET_LOG_REPO:
+        {
+            char text[300] = "", repo[200] = "";
+            launcher_kv_get( &l->look, "log-repo", text, sizeof(text) );
+            if (action != UI_ACTION_CHOOSE ||
+                !launcher_platform_prompt( "Log repository: owner/name (blank removes)", text, text, sizeof(text) )) break;
+            if (text[0] && !log_upload_repo( text, repo, sizeof(repo) ))
+            {
+                ui_message( ui, "Log repository", "It has the form owner/name, as in the page's address on GitHub." );
+                break;
+            }
+            launcher_kv_set( &l->look, "log-repo", repo[0] ? repo : NULL );
+            save_look( l );
+            break;
+        }
+        case SET_LOG_TOKEN:
+        {
+            /* What is set is not shown: a picture of the screen would give it away. */
+            char token[400] = "";
+            if (action == UI_ACTION_CHOOSE && launcher_platform_prompt( "GitHub token (blank removes)", "", token, sizeof(token) ))
+            {
+                launcher_kv_set( &l->look, "log-token", token[0] ? token : NULL );
                 save_look( l );
             }
             break;
