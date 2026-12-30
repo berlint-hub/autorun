@@ -1582,16 +1582,17 @@ static inline int gl_postfx_gamma( const struct gl_postfx_funcs *f, struct gl_po
     return 1;
 }
 
-/* Film grain and scanlines over the back buffer of a surface of width x height:
+/* Film grain, scanlines and the screen's edges over the back buffer of a surface of width x height:
  * tools/scanlines.glsl's finish, for the numbers of a struct scanlines
  * (scanlines.h), the window's lines counted from its top. 1 when it was drawn;
  * 0 when it could not be, which error then says the first time. */
 static const char gl_postfx_grain_source[] =
     "#version 130\n"
     "uniform sampler2D frame;\n"
-    "uniform float number[7];\n"   /* period, dark, light, top, grain, least, turn */
+    "uniform float number[12];\n"  /* struct scanlines */
     "uniform float height;\n"
     "out vec4 color;\n"
+    SCREEN_EDGE_GLSL
     "void main()\n"
     "{\n"
     "    ivec2 p = ivec2(gl_FragCoord.xy), at = ivec2(p.x, int(height) - 1 - p.y);\n"
@@ -1602,13 +1603,15 @@ static const char gl_postfx_grain_source[] =
     "    c.rgb = clamp(c.rgb + off * (number[4] * 4.0 * l * (1.0 - l) + number[5] * clamp(32.0 * min(l, 1.0 - l), 0.0, 1.0)), 0.0, 1.0);\n"
     "    if (number[0] >= 1.0)\n"
     "        c.rgb *= mix(number[1], number[2], min((0.5 - 0.5 * cos(6.28318530718 * mod(float(at.y), number[0]) / number[0])) / number[3], 1.0));\n"
+    "    c.rgb *= screen_edge(vec4(number[8], number[9], number[10], number[11]), gl_FragCoord.xy);\n"
     "    color = c;\n"
     "}\n";
 
 static inline int gl_postfx_grain( const struct gl_postfx_funcs *f, struct gl_postfx *fx, int width, int height,
                                    const struct scanlines *lines, char *error, size_t error_size )
 {
-    const float numbers[7] = { lines->period, lines->dark, lines->light, lines->top, lines->grain, lines->least, lines->turn };
+    const float numbers[12] = { lines->period, lines->dark, lines->light, lines->top, lines->grain, lines->least,
+                                lines->turn, 0.0f, lines->shade, lines->radius, lines->width, lines->height };
     struct gl_postfx_saved saved;
 
     if (error_size) error[0] = 0;
@@ -1650,7 +1653,7 @@ static inline int gl_postfx_grain( const struct gl_postfx_funcs *f, struct gl_po
     f->ReadBuffer( GLPFX_BACK );
     f->BlitFramebuffer( 0, 0, width, height, 0, 0, width, height, GLPFX_COLOR_BUFFER_BIT, GLPFX_NEAREST );
     f->UseProgram( fx->grain );
-    f->Uniform1fv( fx->grain_numbers, 7, numbers );
+    f->Uniform1fv( fx->grain_numbers, 12, numbers );
     f->Uniform1f( fx->grain_height, height );
     gl_postfx_pass_sized( f, fx->grain, fx->grain_scene, 0, width, height );
     gl_postfx_restore( f, &saved );

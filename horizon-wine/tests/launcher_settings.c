@@ -660,10 +660,24 @@ static void test_settings( const char *dir )
     assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "film-grain=strong\n" ) );
     settings.film_grain = 4;
     assert( !launcher_settings_write( &kv, &settings ) );
-    assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "film-grain" ) );
+    settings.film_grain = 0;
+    settings.vignette = 1;
+    settings.rounded_corners = 3;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "vignette=light\n" ) &&
+            strstr( kv.text, "rounded-corners=large\n" ) );
+    load_text( &kv, "film-grain=light\nvignette=Strong\nrounded-corners=Small\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.vignette == 3 && settings.rounded_corners == 1 );
+    settings.vignette = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.vignette = 0;
+    settings.rounded_corners = -1;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "film-grain" ) && !strstr( kv.text, "vignette" ) &&
+            !strstr( kv.text, "rounded-corners" ) );
     load_text( &kv, "gl-framegen=0\n" );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.film_grain );
+    assert( !settings.film_grain && !settings.vignette && !settings.rounded_corners );
     /* Bloom. */
     load_text( &kv, "bloom=Light\n" );
     launcher_settings_read( &kv, &settings );

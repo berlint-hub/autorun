@@ -144,6 +144,7 @@ assert 'BOOL bar_on = !paced && !overlay_visible && wine_nx_hotbar_frame( width,
 # Frame generation of Vulkan's draws them itself, over what it shows.
 assert 'BOOL scan_on = !paced && scanlines_for(' in overlays
 assert 'int grain = paced ? 0 : ' in overlays
+assert 'BOOL edges_on = !paced && screen_edges_for(' in overlays and 'else if (scan_on || edges_on)' in overlays
 # Vulkan's and Direct3D's: the same settings, before the scaling and frame
 # generation, never for the frames Zink presents.
 assert re.search(r'wine_nx_vk_aa_configure\( settings\.anti_aliasing, launcher_aa_thresholds\[settings\.anti_aliasing_threshold\],\s*'

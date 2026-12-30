@@ -518,6 +518,18 @@ or a scaler with either have it beside the scanlines (`tools/scanlines.glsl`),
 and without those the picture is copied and drawn again with both, by
 `nx_scan_present` (`tools/film_grain.frag`) and `gl_postfx_grain`.
 
+The Vignette setting (`vignette`: `light`, `medium` or `strong`) takes 0.25,
+0.45 or 0.65 of the brightness from the corners of the screen, a third of that
+from the middle of its sides and nothing from its middle: r³, with r the
+distance from the middle, 1 at a corner. Rounded corners (`rounded-corners`:
+`small`, `medium` or `large`) makes black what lies outside of an arc of 3, 5.5
+or 9 % of the screen's height, smoothed over a pixel. Both are followed at once
+from Carafe's menu. They depend on the place alone, so they go where the
+scanlines do, over them: in the same blended triangle (`tools/scanlines.frag`,
+`scanlines_gl_fragment`), in film grain's pass, or in the shader that writes the
+screen's image, without a pass or a copy of their own. The magnifier, the menu,
+the cursor and the frame rate are drawn after them and are not darkened.
+
 The Ambient occlusion setting (`ambient-occlusion=low` or `medium`, also in
 Carafe's menu) darkens places that little light from around can reach, out of
 nothing but the game's depth buffer. It is GTAO (Jimenez and others, "Practical
@@ -597,15 +609,15 @@ what is near, the sky and black stay as they are and that there is more of it fu
 
 What is done to a picture comes in this order: the game's own frame, its ambient
 occlusion, its distance fog, its bloom, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
-frame generation, film grain, scanlines, then the magnifier, the
+frame generation, film grain, scanlines, the vignette and the rounded corners, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the
 frame rate it shows is over the scanlines. LSFG-VK works on the upscaled
 picture, and what goes over a picture is drawn over each one it shows
 (`nx_lsfg_overlay`), not into what it makes them from.
 `tests/vulkan_framegen.c` (`scanlines`) holds the lines to the picture without
-them for each of these ways, `grain` the grain to the same numbers worked out on
-the processor, and `tests/gl_postfx.c` OpenGL's.
+them for each of these ways, `grain` and `edges` the grain, the vignette and
+the corners to the same numbers worked out on the processor, and `tests/gl_postfx.c` OpenGL's.
 
 The same Anti-aliasing settings hold for a Vulkan game and a Direct3D one on
 DXVK or VKD3D. `dlls/win32u/winnx_aa.h` does it as a frame is presented, in the

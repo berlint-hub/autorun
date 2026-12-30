@@ -1,5 +1,5 @@
 /* win32u's plain scaler (blit_comp_spv in dlls/win32u/vulkan.c) for frame
- * generation, which has the scanlines and the film grain in it. */
+ * generation, which has the scanlines, the film grain and the screen's edges in it. */
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
@@ -12,6 +12,7 @@ layout(push_constant) uniform pushConstants {
     vec2 extents;
     layout(offset = 96) vec4 lines;
     layout(offset = 112) vec4 grain;
+    layout(offset = 128) vec4 edge;
 } c;
 #include "scanlines.glsl"
 
@@ -22,5 +23,5 @@ void main()
     /* from light to sRGB */
     vec3 o = mix( pow( light, vec3( 5.0 / 12.0 ) ) * 1.055 - 0.055, light * 12.92, lessThanEqual( light, vec3( 0.0031308 ) ) );
 
-    imageStore( outImage, id, vec4( finish( o, c.lines, c.grain, id ), 1.0 ) );
+    imageStore( outImage, id, vec4( finish( o, c.lines, c.grain, c.edge, id ), 1.0 ) );
 }

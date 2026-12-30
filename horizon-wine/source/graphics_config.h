@@ -18,6 +18,9 @@ void wine_nx_vk_aa_configure(int anti_aliasing, float edge_threshold, int color_
 void wine_nx_scanlines_configure(int strength, int coarse);
 /* Film grain under them: 0 off to 3 strong. */
 void wine_nx_film_grain_configure(int strength);
+/* The screen's edges, over both: a vignette, 0 off to 3 strong, and round corners, 0 off to 3 large. */
+void wine_nx_vignette_configure(int strength);
+void wine_nx_round_corners_configure(int size);
 /* Frame generation: 0 off, 1 locked, 2 adaptive. wine_nx_framegen_configure is
  * framegen.c's, which every program's frames go through: it is read at each of
  * them, so Carafe's menu changes it at once for an OpenGL program

@@ -546,6 +546,7 @@ static void test_scanlines( void )
         f.Enable( GLPFX_BLEND );
         blend( 0x0306, 0x0300, 0, 1 );  /* GL_DST_COLOR, GL_SRC_COLOR; the alpha stays */
         uniform4( f.GetUniformLocation( program, "lines" ), lines.period, lines.dark, lines.light, lines.top );
+        uniform4( f.GetUniformLocation( program, "edge" ), 0, 0, 0, 0 );
         f.Uniform1f( f.GetUniformLocation( program, "height" ), H );
         f.DrawArrays( GLPFX_TRIANGLES, 0, 3 );
         f.Disable( GLPFX_BLEND );
@@ -569,6 +570,81 @@ static void test_scanlines( void )
     f.UseProgram( 0 );
     f.BindVertexArray( 0 );
     printf( "scanlines: of whole lines on every screen, dark and brighter ones as asked\n" );
+}
+
+/* What screen_edge says, worked out here. */
+static float edge_at( const struct scanlines *lines, int x, int y )
+{
+    float fx = fabsf( x + 0.5f - W / 2.0f ), fy = fabsf( y + 0.5f - H / 2.0f ), by = 1.0f;
+    float r = (fx * fx * 4 / (W * W) + fy * fy * 4 / (H * H)) / 2;
+    float dx = fmaxf( fx - W / 2.0f + lines->radius, 0.0f ), dy = fmaxf( fy - H / 2.0f + lines->radius, 0.0f );
+
+    by -= lines->shade * powf( r, 1.5f );
+    if (lines->radius > 0.0f) by *= fminf( fmaxf( 0.5f + lines->radius - sqrtf( dx * dx + dy * dy ), 0.0f ), 1.0f );
+    return by;
+}
+
+/* The vignette and the round corners: alone and with scanlines, blended, and
+ * with film grain in its pass. */
+static void test_edges( struct gl_postfx *fx )
+{
+    void (*blend)( unsigned int, unsigned int, unsigned int, unsigned int ) = get( "glBlendFuncSeparate" );
+    void (*uniform4)( int, float, float, float, float ) = get( "glUniform4f" );
+    struct scanlines lines;
+    unsigned int program, array;
+    char error[512];
+
+    assert( !scanlines_for( 0, H, 0, &lines ) && !screen_edges_for( 0, 0, W, H, &lines ) && !screen_edges_for( 4, -1, W, H, &lines ) );
+    assert( !lines.shade && !lines.radius && !lines.width );
+    assert( screen_edges_for( 0, ROUND_CORNERS_SMALL, 1280, 720, &lines ) && lines.radius == 22 && !lines.shade );
+    assert( screen_edges_for( VIGNETTE_LIGHT, 0, 1280, 720, &lines ) && !lines.radius && lines.shade > 0 );
+    program = gl_postfx_program( &f, scanlines_gl_fragment, error, sizeof(error) );
+    assert( program );
+    f.GenVertexArrays( 1, &array );
+    for (int k = 0; k < 16 * 3; k++)
+    {
+        const int vignette = k & 3, corners = k >> 2 & 3, lined = k >> 4 == 1, grain = k >> 4 == 2;
+
+        scanlines_for( lined ? SCANLINES_LIGHT : 0, H, 0, &lines );
+        if (!screen_edges_for( vignette, corners, W, H, &lines ) && !lined && !grain) continue;
+        glClearColor_( 1, 1, 1, 1 );    /* grain leaves white alone */
+        glClear_( GLPFX_COLOR_BUFFER_BIT );
+        if (grain)
+        {
+            film_grain_for( FILM_GRAIN_STRONG, k, &lines );
+            assert( gl_postfx_grain( &f, fx, W, H, &lines, error, sizeof(error) ) );
+        }
+        else
+        {
+            f.BindVertexArray( array );
+            f.UseProgram( program );
+            f.Enable( GLPFX_BLEND );
+            blend( 0x0306, 0x0300, 0, 1 );
+            uniform4( f.GetUniformLocation( program, "lines" ), lines.period, lines.dark, lines.light, lines.top );
+            uniform4( f.GetUniformLocation( program, "edge" ), lines.shade, lines.radius, lines.width, lines.height );
+            f.Uniform1f( f.GetUniformLocation( program, "height" ), H );
+            f.DrawArrays( GLPFX_TRIANGLES, 0, 3 );
+            f.Disable( GLPFX_BLEND );
+        }
+        no_error();
+        read_back();
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+                float by = lined ? (y % (int)lines.period ? lines.light : lines.dark) : 1.0f;
+                int want = (int)(fminf( edge_at( &lines, x, y ) * by, 1.0f ) * 255.0f + 0.5f), got = pixels[H - 1 - y][x][1];
+
+                if (lined && lines.period != 2) continue;
+                assert( abs( got - want ) <= 1 && pixels[H - 1 - y][x][0] == got && pixels[H - 1 - y][x][2] == got );
+                assert( pixels[H - 1 - y][x][3] == 255 );
+            }
+        if (corners) assert( !pixels[0][0][1] && !pixels[0][W - 1][1] && !pixels[H - 1][0][1] && !pixels[H - 1][W - 1][1] );
+        if (!lined) assert( pixels[H / 2][W / 2][1] >= 254 );
+    }
+    f.UseProgram( 0 );
+    f.BindVertexArray( 0 );
+    f.DeleteProgram( program );
+    printf( "vignette and round corners: alone, with the scanlines and with film grain; the middle as it was\n" );
 }
 
 /* Film grain: Vulkan's numbers, and black and white as they are. */
@@ -905,6 +981,7 @@ int main( void )
     test_gamma( &fx );
     test_place( &fx, "in the program's context", context, context );
     test_grain( &fx );
+    test_edges( &fx );
     test_state( &fx );
     test_alpha_test( &fx );
     test_compute_state( &fx );

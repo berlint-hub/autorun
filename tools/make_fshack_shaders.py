@@ -5,7 +5,7 @@ tools/fshack_easu.comp and tools/fshack_rcas.comp become the arrays in
 dlls/win32u/fshack_fsr_spv.h, which fshack_fsr.h includes: Wine's build does not
 run glslangValidator. The last pass is there twice, and the plain scaler once
 more (tools/fshack_blit.comp), for frame generation with the scanlines in them;
-tools/film_grain.frag is vulkan.c's own. Run this after changing either shader; --check only says
+tools/film_grain.frag and tools/scanlines.frag are vulkan.c's own. Run this after changing either shader; --check only says
 whether the header is what they compile to.
 """
 from pathlib import Path
@@ -16,7 +16,8 @@ import tempfile
 root = Path(__file__).resolve().parent.parent
 shaders = [('easu_comp_spv', root / 'tools/fshack_easu.comp', []), ('rcas_comp_spv', root / 'tools/fshack_rcas.comp', []),
            ('rcas_lines_comp_spv', root / 'tools/fshack_rcas.comp', ['-DSCANLINES']),
-           ('blit_lines_comp_spv', root / 'tools/fshack_blit.comp', []), ('film_grain_frag_spv', root / 'tools/film_grain.frag', [])]
+           ('blit_lines_comp_spv', root / 'tools/fshack_blit.comp', []), ('film_grain_frag_spv', root / 'tools/film_grain.frag', []),
+           ('scanlines_frag_spv', root / 'tools/scanlines.frag', [])]
 header = root / 'dlls/win32u/fshack_fsr_spv.h'
 
 

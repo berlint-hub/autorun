@@ -75,6 +75,8 @@ extern void wine_nx_framegen_depth_configure(int on) __attribute__((weak));
 extern void wine_nx_framegen_depth_adjust(int what, int value) __attribute__((weak));
 extern void wine_nx_scanlines_configure(int strength, int coarse) __attribute__((weak));
 extern void wine_nx_film_grain_configure(int strength) __attribute__((weak));
+extern void wine_nx_vignette_configure(int strength) __attribute__((weak));
+extern void wine_nx_round_corners_configure(int size) __attribute__((weak));
 /* Ambient occlusion (runtime.c), read at each frame, and whether the game began with it. */
 extern int wine_nx_ambient_occlusion __attribute__((weak));
 extern int wine_nx_ambient_occlusion_view __attribute__((weak));
@@ -1168,6 +1170,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
                    || strcasecmp(key, "auto-refresh") == 0 || strcasecmp(key, "scanlines") == 0
                    || strcasecmp(key, "motion-blur") == 0 || strcasecmp(key, "framegen-depth") == 0
                    || strcasecmp(key, "ambient-occlusion") == 0 || strcasecmp(key, "film-grain") == 0
+                   || strcasecmp(key, "vignette") == 0 || strcasecmp(key, "rounded-corners") == 0
                    || strcasecmp(key, "bloom") == 0 || strcasecmp(key, "distance-fog") == 0
                    || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
@@ -1962,6 +1965,20 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             wine_nx_film_grain_configure(strength);
         }
         note("[CARAFE] settings menu: film grain %s while the game runs", strength ? val : "off");
+    } else if (strcasecmp(setting->key, "vignette") == 0) {
+        int strength = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
+            : strcasecmp(val, "strong") == 0 ? 3 : 0;
+        if (wine_nx_vignette_configure != NULL) {
+            wine_nx_vignette_configure(strength);
+        }
+        note("[CARAFE] settings menu: vignette %s while the game runs", strength ? val : "off");
+    } else if (strcasecmp(setting->key, "rounded-corners") == 0) {
+        int size = strcasecmp(val, "small") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
+            : strcasecmp(val, "large") == 0 ? 3 : 0;
+        if (wine_nx_round_corners_configure != NULL) {
+            wine_nx_round_corners_configure(size);
+        }
+        note("[CARAFE] settings menu: rounded corners %s while the game runs", size ? val : "off");
     } else if (strcasecmp(setting->key, "bloom") == 0) {
         /* The game's next frame has it. */
         int mode = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2

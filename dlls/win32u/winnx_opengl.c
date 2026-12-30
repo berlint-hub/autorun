@@ -287,7 +287,7 @@ struct nx_osk_gl
     unsigned int fps_shown_made;  /* and the rate of frames shown with it, made ones too; 0 for none */
     BOOL menu_failed;
     GLuint scan_program;
-    GLint scan_lines, scan_height;
+    GLint scan_lines, scan_edge, scan_height;
     BOOL scan_failed;
     int width, height;
     unsigned int generation;
@@ -510,6 +510,7 @@ static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, const struct sca
     if (lines)
     {
         p_glUniform4f( osk->scan_lines, lines->period, lines->dark, lines->light, lines->top );
+        p_glUniform4f( osk->scan_edge, lines->shade, lines->radius, lines->width, lines->height );
         p_glUniform1f( osk->scan_height, height );
     }
     p_glBindVertexArray( osk->menu_array );
@@ -552,7 +553,7 @@ static BOOL nx_menu_gl_draw( struct nx_osk_gl *osk, const struct wine_nx_osk_fra
     return nx_quad_gl_draw( osk, osk->texture, NULL, frame->x, frame->y, frame->width, frame->height, height );
 }
 
-/* Scanlines over the finished picture in the window's framebuffer, which is
+/* Scanlines and the screen's edges over the finished picture in the window's framebuffer, which is
  * bound, without scissor or sRGB. */
 static void nx_scan_gl_draw( struct nx_osk_gl *osk, const struct scanlines *lines, EGLint width, EGLint height )
 {
@@ -571,10 +572,11 @@ static void nx_scan_gl_draw( struct nx_osk_gl *osk, const struct scanlines *line
             return;
         }
         osk->scan_lines = p_glGetUniformLocation( osk->scan_program, "lines" );
+        osk->scan_edge = p_glGetUniformLocation( osk->scan_program, "edge" );
         osk->scan_height = p_glGetUniformLocation( osk->scan_program, "height" );
     }
     if (!nx_quad_gl_draw( osk, 0, lines, 0, 0, width, height, height )) return;
-    if (!memcmp( &logged, lines, sizeof(logged) ) && logged_height == height) return;
+    if (!lines->period || (!memcmp( &logged, lines, sizeof(logged) ) && logged_height == height)) return;
     logged = *lines;
     logged_height = height;
     nx_log( "[NXGL] scanlines over the finished picture, %dx%d: a dark line every %d, %d %% as bright", (int)width,
@@ -1475,17 +1477,21 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     BOOL bar_on = !paced && !overlay_visible && wine_nx_hotbar_frame( width, height, &frame );
     struct scanlines lines = { 0 };
     BOOL scan_on = !paced && scanlines_for( __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ), height, 0, &lines );
+    int vignette = __atomic_load_n( &wine_nx_vignette, __ATOMIC_RELAXED );
+    int corners = __atomic_load_n( &wine_nx_round_corners, __ATOMIC_RELAXED );
+    BOOL edges_on = !paced && screen_edges_for( vignette, corners, width, height, &lines );
     int grain = paced ? 0 : __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED );
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.width) || target->render_scaled;
     int framegen = paced ? NX_FRAME_PLAIN : target->framegen;
+    static int edges_logged;
     BOOL depth_on = paced && nx_depth_wanted() && nx_swap_interval_kept();
     BOOL made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma &&
-        !framegen && !depth_on)
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on &&
+        !target->gamma && !framegen && !depth_on)
         return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
     {
@@ -1493,8 +1499,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !grain && !postfx_on && !target->gamma &&
-        !framegen && !depth_on)
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on &&
+        !target->gamma && !framegen && !depth_on)
         return;
     /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
      * name of ours would look deleted. This frame goes without; the next is as
@@ -1510,6 +1516,12 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     }
 
     pthread_mutex_lock( &nx_osk_gl_lock );
+    if (edges_on && edges_logged != (vignette | corners << 4))
+    {
+        edges_logged = vignette | corners << 4;
+        nx_log( "[NXGL] vignette of strength %d and corners of %d pixels over the finished picture, %dx%d", vignette,
+                (int)lines.radius, (int)width, (int)height );
+    }
     if (!__atomic_load_n( &p_glBlitFramebuffer, __ATOMIC_ACQUIRE ))
     {
         PFN_glBindFramebuffer bind_fb;
@@ -1570,7 +1582,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
 
         /* Over the finished picture, made or the program's, and under all else. */
         if (grain && nx_grain_draw( osk, grain, &lines, width, height )) { /* the lines are in it */ }
-        else if (scan_on)
+        else if (scan_on || edges_on)
         {
             p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
             if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );

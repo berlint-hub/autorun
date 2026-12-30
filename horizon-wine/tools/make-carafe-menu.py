@@ -575,6 +575,22 @@ def build_menu(horizon_wine: Path) -> str:
         [("-", "Fine"), ("coarse", "Coarse")],
         unset="fine",
     )
+    emit_setting(
+        lines, "vignette", "program", "vignette", "now", 0, "-", "-",
+        "Vignette",
+        "The picture gets darker towards the edges and corners of the screen, as through a lens or on an old monitor; "
+        "its middle stays as it is. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "rounded-corners", "program", "rounded-corners", "now", 0, "-", "-",
+        "Rounded corners",
+        "Rounds the corners of the screen in black, as those of an old monitor were. A Large corner can cover what a "
+        "game shows there. Takes effect immediately.",
+        [("-", "Off"), ("small", "Small"), ("medium", "Medium"), ("large", "Large")],
+        unset="off",
+    )
     lines.append("end")
     lines.append(f"group\tframe-generation\t-\t{t15('Frame generation')}")
     lines.append(f"page\tmade-frames\t{t15('Frame generation')}")

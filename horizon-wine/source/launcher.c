@@ -1835,7 +1835,7 @@ enum program_row
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
-    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_ANISOTROPY,
+    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_VIGNETTE, ROW_ROUNDED_CORNERS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_AI_CONTROLS, ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
@@ -3161,6 +3161,23 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                           launcher_scanline_spacing_labels[p->settings.scanlines_coarse] );
                 row->choices = 2;
             }
+
+            ADD_ROW( ROW_VIGNETTE, SECTION_POST_PROCESSING, "Vignette",
+                     "The picture gets darker towards the edges and corners of the screen, as through a lens or on an old "
+                     "monitor; its middle stays as it is. For OpenGL, Vulkan and Direct3D games, over the finished picture "
+                     "and under the menu and the frame rate. It costs next to nothing. The menu over a running game changes "
+                     "it at once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.vignette] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
+            ADD_ROW( ROW_ROUNDED_CORNERS, SECTION_POST_PROCESSING, "Rounded corners",
+                     "Rounds the corners of the screen in black, as those of an old monitor were. Small takes hardly "
+                     "anything of the picture; a Large corner can cover what a game shows there. For OpenGL, Vulkan and "
+                     "Direct3D games. It costs next to nothing. The menu over a running game changes it at once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_corners_labels[p->settings.rounded_corners] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
         }
 
         /* mesa-switch's nvc0 and NVK read these for each sampler
@@ -4109,12 +4126,16 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         case ROW_FILM_GRAIN:
         case ROW_SCANLINES:
         case ROW_SCANLINE_SPACING:
+        case ROW_VIGNETTE:
+        case ROW_ROUNDED_CORNERS:
         {
             const int spacing = id == ROW_SCANLINE_SPACING, count = spacing ? 2 : LAUNCHER_SCANLINES_COUNT;
-            const char *const *labels = spacing ? launcher_scanline_spacing_labels : launcher_scanlines_labels;
+            const char *const *labels = spacing ? launcher_scanline_spacing_labels
+                                      : id == ROW_ROUNDED_CORNERS ? launcher_corners_labels : launcher_scanlines_labels;
             int *setting = spacing ? &p->settings.scanlines_coarse : id == ROW_FILM_GRAIN ? &p->settings.film_grain
                          : id == ROW_BLOOM ? &p->settings.bloom : id == ROW_DISTANCE_FOG ? &p->settings.distance_fog
-                         : &p->settings.scanlines;
+                         : id == ROW_VIGNETTE ? &p->settings.vignette
+                         : id == ROW_ROUNDED_CORNERS ? &p->settings.rounded_corners : &p->settings.scanlines;
 
             if (action == UI_ACTION_RESET) *setting = 0;
             else if (action == UI_ACTION_CHOOSE)

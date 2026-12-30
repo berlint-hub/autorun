@@ -7462,6 +7462,8 @@ int main( int argc, char **argv )
         for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) wine_nx_framegen_depth_adjust( i, 0 );
         wine_nx_scanlines_configure( 0, 0 );
         wine_nx_film_grain_configure( 0 );
+        wine_nx_vignette_configure( 0 );
+        wine_nx_round_corners_configure( 0 );
         wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
         unsetenv( "NOUVEAU_SWITCH_TEX_ANISO" );
         unsetenv( "NOUVEAU_SWITCH_TEX_HQ" );
@@ -7598,6 +7600,8 @@ int main( int argc, char **argv )
             wine_nx_distance_fog_began = settings.distance_fog || settings.bloom || settings.ambient_occlusion;
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
             wine_nx_film_grain_configure( settings.film_grain );
+            wine_nx_vignette_configure( settings.vignette );
+            wine_nx_round_corners_configure( settings.rounded_corners );
             wine_nx_vk_aa_configure( settings.anti_aliasing, launcher_aa_thresholds[settings.anti_aliasing_threshold],
                                      settings.anti_aliasing_color_edges, settings.anti_aliasing_sharpening,
                                      launcher_fxaa_presets[settings.fxaa_quality] );

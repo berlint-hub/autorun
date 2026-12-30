@@ -40,7 +40,7 @@ void main()
 
     if (any( greaterThan( abs( at - c.centre ), c.reach ) )) o = vec3( 0.0 );
 #ifdef SCANLINES
-    o = finish( o, c.lines, c.grain, id );
+    o = finish( o, c.lines, c.grain, c.edge, id );
 #endif
     imageStore( outImage, id, vec4( o, 1.0 ) );
 }
