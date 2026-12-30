@@ -285,6 +285,14 @@ my %deferred_calls =
      "glMemoryBarrier" => "", "glTextureBarrier" => "", "glTextureBarrierNV" => "", "glBeginQuery" => "",
      "glEndQuery" => "", "glBeginQueryIndexed" => "", "glEndQueryIndexed" => "", "glQueryCounter" => "",
     );
+# Calls that read the program's arrays when the host runs them, deferred
+# between glBegin and glEnd alone, which sends them (private.h,
+# UNIX_DEFER_ELEMENT): a vertex of Quake 2's models each.
+my %element_calls =
+    (
+     "glArrayElement" => 1,
+     "glArrayElementEXT" => 1,
+    );
 # Calls that go nowhere when they would set what is already set: Doom 3's
 # program environment parameters (private.h, program_env_unchanged), deferred,
 # and its texture priorities (priorities_unchanged), which leave before their
@@ -1050,6 +1058,11 @@ sub generate_win_thunk($$)
         $ret .= "    if ($filtered_calls{$name}) return;\n" if defined $filtered_calls{$name};
         if ($field) { $ret .= "    if ((status = UNIX_DEFER_DATA( $name, &args, $field, $size ))) WARN( \"$name returned %#lx\\n\", status );\n"; }
         else { $ret .= "    if ((status = UNIX_DEFER( $name, &args ))) WARN( \"$name returned %#lx\\n\", status );\n"; }
+    }
+    elsif (defined $element_calls{$name})
+    {
+        die "$name is not a void function" unless is_void_func($func);
+        $ret .= "    if ((status = UNIX_DEFER_ELEMENT( $name, &args ))) WARN( \"$name returned %#lx\\n\", status );\n";
     }
     else
     {

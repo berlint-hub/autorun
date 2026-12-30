@@ -3447,6 +3447,7 @@ void flush_call_batch( struct call_batch *batch )
     if ((status = WINE_UNIX_CALL( unix_flush_calls, &args ))) WARN( "flush_calls returned %#lx\n", status );
     batch->flushing = 0;
     batch->used = 0;
+    batch->elements = FALSE;
 }
 
 /* The host runs the call made after a batch in the crossing that sends the
@@ -3462,6 +3463,20 @@ static void probe_call_batch_then(void)
     call_batch_then = !WINE_UNIX_CALL( unix_flush_calls, &args ) && args.batch.size == FLUSH_CALLS_THEN;
 }
 
+/* The program's word that its arrays stay as they are, for the context it was
+ * given in (private.h, UNIX_DEFER_ELEMENT): until it takes it back, or
+ * another context becomes current. */
+static void note_locked_arrays( struct call_batch *batch, enum unix_funcs func, const void *params )
+{
+    if (func == unix_glLockArraysEXT)
+    {
+        const struct glLockArraysEXT_params *lock = params;
+        batch->locked_context = lock->first >= 0 && lock->count > 0 ? NtCurrentTeb()->glCurrentRC : NULL;
+    }
+    else if (func == unix_glUnlockArraysEXT || func == unix_wglMakeContextCurrentARB || func == unix_wglDeleteContext)
+        batch->locked_context = NULL;
+}
+
 /* A call that is not deferred: what the batch holds runs first, and with a
  * host that can, in the same crossing, which returns the call's status. */
 NTSTATUS call_after_batch( enum unix_funcs func, void *params )
@@ -3470,6 +3485,7 @@ NTSTATUS call_after_batch( enum unix_funcs func, void *params )
     struct flush_calls_then_params args;
     NTSTATUS status;
 
+    if (batch) note_locked_arrays( batch, func, params );
     if (!batch || !batch->used || batch->flushing) return WINE_UNIX_CALL( func, params );
     if (!call_batch_then)
     {
@@ -3485,6 +3501,7 @@ NTSTATUS call_after_batch( enum unix_funcs func, void *params )
     status = WINE_UNIX_CALL( unix_flush_calls, &args );
     batch->flushing = 0;
     batch->used = 0;
+    batch->elements = FALSE;
     return status;
 }
 
@@ -3529,6 +3546,14 @@ NO_BUILTIN_MEMCPY NTSTATUS defer_call_slow( enum unix_funcs func, void *params, 
         *(const void **)(copy + ((const unsigned char *)field - (const unsigned char *)params)) = copy + params_size;
     }
     batch->used += need;
+    if (func == unix_glBegin) batch->begun = TRUE;
+    else if (func == unix_glEnd)
+    {
+        batch->begun = FALSE;
+        /* What the vertices are read from is the program's again. */
+        if (batch->elements && (!batch->locked_context || batch->locked_context != teb->glCurrentRC))
+            flush_call_batch( batch );
+    }
     return STATUS_SUCCESS;
 }
 
