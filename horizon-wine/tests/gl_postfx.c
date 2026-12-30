@@ -638,7 +638,8 @@ static void test_edges( struct gl_postfx *fx )
                 assert( abs( got - want ) <= 1 && pixels[H - 1 - y][x][0] == got && pixels[H - 1 - y][x][2] == got );
                 assert( pixels[H - 1 - y][x][3] == 255 );
             }
-        if (corners) assert( !pixels[0][0][1] && !pixels[0][W - 1][1] && !pixels[H - 1][0][1] && !pixels[H - 1][W - 1][1] );
+        /* an arc of two or three pixels goes through the corner's own */
+        if (lines.radius >= 4.0f && corners) assert( !pixels[0][0][1] && !pixels[0][W - 1][1] && !pixels[H - 1][0][1] && !pixels[H - 1][W - 1][1] );
         if (!lined) assert( pixels[H / 2][W / 2][1] >= 254 );
     }
     f.UseProgram( 0 );
