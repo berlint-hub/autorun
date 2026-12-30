@@ -510,7 +510,7 @@ static BOOL nx_quad_gl_draw( struct nx_osk_gl *osk, GLuint tex, const struct sca
     if (lines)
     {
         p_glUniform4f( osk->scan_lines, lines->period, lines->dark, lines->light, lines->top );
-        p_glUniform4f( osk->scan_edge, lines->shade, lines->radius, lines->width, lines->height );
+        p_glUniform4f( osk->scan_edge, lines->reach, lines->radius, lines->width, lines->height );
         p_glUniform1f( osk->scan_height, height );
     }
     p_glBindVertexArray( osk->menu_array );
@@ -1519,8 +1519,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     if (edges_on && edges_logged != (vignette | corners << 4))
     {
         edges_logged = vignette | corners << 4;
-        nx_log( "[NXGL] vignette of strength %d and corners of %d pixels over the finished picture, %dx%d", vignette,
-                (int)lines.radius, (int)width, (int)height );
+        nx_log( "[NXGL] vignette of %d pixels and corners of %d over the finished picture, %dx%d",
+                (int)lines.reach, (int)lines.radius, (int)width, (int)height );
     }
     if (!__atomic_load_n( &p_glBlitFramebuffer, __ATOMIC_ACQUIRE ))
     {

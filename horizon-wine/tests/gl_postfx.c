@@ -576,10 +576,11 @@ static void test_scanlines( void )
 static float edge_at( const struct scanlines *lines, int x, int y )
 {
     float fx = fabsf( x + 0.5f - W / 2.0f ), fy = fabsf( y + 0.5f - H / 2.0f ), by = 1.0f;
-    float r = (fx * fx * 4 / (W * W) + fy * fy * 4 / (H * H)) / 2;
+    float ix = fmaxf( fx - W / 2.0f + lines->reach, 0.0f ), iy = fmaxf( fy - H / 2.0f + lines->reach, 0.0f );
     float dx = fmaxf( fx - W / 2.0f + lines->radius, 0.0f ), dy = fmaxf( fy - H / 2.0f + lines->radius, 0.0f );
 
-    by -= lines->shade * powf( r, 1.5f );
+    if (lines->reach > 0.0f)
+        by -= powf( fminf( sqrtf( ix * ix + iy * iy ) / (sqrtf( 2.0f ) * lines->reach - (sqrtf( 2.0f ) - 1.0f) * lines->radius), 1.0f ), 4.0f );
     if (lines->radius > 0.0f) by *= fminf( fmaxf( 0.5f + lines->radius - sqrtf( dx * dx + dy * dy ), 0.0f ), 1.0f );
     return by;
 }
@@ -595,9 +596,9 @@ static void test_edges( struct gl_postfx *fx )
     char error[512];
 
     assert( !scanlines_for( 0, H, 0, &lines ) && !screen_edges_for( 0, 0, W, H, &lines ) && !screen_edges_for( 4, -1, W, H, &lines ) );
-    assert( !lines.shade && !lines.radius && !lines.width );
-    assert( screen_edges_for( 0, ROUND_CORNERS_SMALL, 1280, 720, &lines ) && lines.radius == 22 && !lines.shade );
-    assert( screen_edges_for( VIGNETTE_LIGHT, 0, 1280, 720, &lines ) && !lines.radius && lines.shade > 0 );
+    assert( !lines.reach && !lines.radius && !lines.width );
+    assert( screen_edges_for( 0, ROUND_CORNERS_SMALL, 1280, 720, &lines ) && lines.radius == 22 && !lines.reach );
+    assert( screen_edges_for( VIGNETTE_LIGHT, 0, 1280, 720, &lines ) && !lines.radius && lines.reach == 158 );
     program = gl_postfx_program( &f, scanlines_gl_fragment, error, sizeof(error) );
     assert( program );
     f.GenVertexArrays( 1, &array );
@@ -621,7 +622,7 @@ static void test_edges( struct gl_postfx *fx )
             f.Enable( GLPFX_BLEND );
             blend( 0x0306, 0x0300, 0, 1 );
             uniform4( f.GetUniformLocation( program, "lines" ), lines.period, lines.dark, lines.light, lines.top );
-            uniform4( f.GetUniformLocation( program, "edge" ), lines.shade, lines.radius, lines.width, lines.height );
+            uniform4( f.GetUniformLocation( program, "edge" ), lines.reach, lines.radius, lines.width, lines.height );
             f.Uniform1f( f.GetUniformLocation( program, "height" ), H );
             f.DrawArrays( GLPFX_TRIANGLES, 0, 3 );
             f.Disable( GLPFX_BLEND );

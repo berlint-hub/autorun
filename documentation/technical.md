@@ -518,10 +518,11 @@ or a scaler with either have it beside the scanlines (`tools/scanlines.glsl`),
 and without those the picture is copied and drawn again with both, by
 `nx_scan_present` (`tools/film_grain.frag`) and `gl_postfx_grain`.
 
-The Vignette setting (`vignette`: `light`, `medium` or `strong`) takes 0.25,
-0.45 or 0.65 of the brightness from the corners of the screen, a third of that
-from the middle of its sides and nothing from its middle: r³, with r the
-distance from the middle, 1 at a corner. Rounded corners (`rounded-corners`:
+The Vignette setting (`vignette`: `light`, `medium` or `strong`) is a soft shadow
+that goes 22, 32 or 44 % of the screen's height into the picture. It multiplies
+by 1 - t⁴: t is 1 at the arc of a rounded corner, so that the corner's black goes
+over into the picture, 0.71 to 0.8 at the middle of a side, and 0 from where the
+shadow ends on inwards. Rounded corners (`rounded-corners`:
 `small`, `medium` or `large`) makes black what lies outside of an arc of 3, 5.5
 or 9 % of the screen's height, smoothed over a pixel. Both are followed at once
 from Carafe's menu. They depend on the place alone, so they go where the

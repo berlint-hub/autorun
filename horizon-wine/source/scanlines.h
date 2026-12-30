@@ -32,7 +32,7 @@ struct scanlines
 {
     float period, dark, light, top;
     float grain, least, turn, linear;
-    float shade, radius, width, height;
+    float reach, radius, width, height;
 };
 
 /* Film grain, under the lines: noise that is another one in each picture, the
@@ -60,8 +60,9 @@ static inline int film_grain_for( int setting, unsigned int turn, struct scanlin
     return 1;
 }
 
-/* The screen's edges, over the lines: a vignette, darker the farther from the
- * middle, and corners as round as a tube's, black outside of them. Both only
+/* The screen's edges, over the lines: corners as round as a tube's, black
+ * outside of them, and a vignette, a soft shadow that goes from their black over
+ * into the picture and leaves its middle alone. Both only
  * darken, by the place alone, so they come with the lines and cost what those
  * do. They are the screen's, not the picture's: bars beside one count as it. */
 enum { VIGNETTE_OFF, VIGNETTE_LIGHT, VIGNETTE_MEDIUM, VIGNETTE_STRONG, VIGNETTE_STRENGTHS };
@@ -74,15 +75,15 @@ extern int wine_nx_vignette, wine_nx_round_corners;
 /* For a screen of that size, into lines, which scanlines_for has set; 0 for none. */
 static inline int screen_edges_for( int vignette, int corners, int width, int height, struct scanlines *lines )
 {
-    /* What a corner loses; the middle of a side a third of it, that of the picture nothing. */
-    static const float shades[VIGNETTE_STRENGTHS] = { 0.0f, 0.25f, 0.45f, 0.65f };
+    /* How far from the edges it goes, of the screen's height; most of it is in the nearest half. */
+    static const float reaches[VIGNETTE_STRENGTHS] = { 0.0f, 0.22f, 0.32f, 0.44f };
     /* Of the screen's height: 22, 40 and 65 pixels of 720. */
     static const float radii[ROUND_CORNERS_SIZES] = { 0.0f, 0.03f, 0.055f, 0.09f };
 
     if (vignette < 0 || vignette >= VIGNETTE_STRENGTHS) vignette = VIGNETTE_OFF;
     if (corners < 0 || corners >= ROUND_CORNERS_SIZES) corners = ROUND_CORNERS_OFF;
     if ((!vignette && !corners) || width <= 0 || height <= 0) return 0;
-    lines->shade = shades[vignette];
+    lines->reach = (int)(reaches[vignette] * height + 0.5f);
     lines->radius = (int)(radii[corners] * height + 0.5f);
     lines->width = width;
     lines->height = height;
@@ -124,7 +125,11 @@ static inline int scanlines_for( int setting, int height, int linear, struct sca
     "{\n" \
     "    vec2 most = 0.5 * edge.zw, from = abs(at - most);\n" \
     "    float by = 1.0;\n" \
-    "    if (edge.x > 0.0) { vec2 p = from / most; float r = 0.5 * dot(p, p); by -= edge.x * r * sqrt(r); }\n" \
+    "    if (edge.x > 0.0)\n" \
+    "    {\n" \
+    "        float t = min(length(max(from - most + edge.x, 0.0)) / (1.41421 * edge.x - 0.41421 * edge.y), 1.0);\n" \
+    "        t *= t; by -= t * t;\n" \
+    "    }\n" \
     "    if (edge.y > 0.0) by *= clamp(0.5 + edge.y - length(max(from - most + edge.y, 0.0)), 0.0, 1.0);\n" \
     "    return by;\n" \
     "}\n"

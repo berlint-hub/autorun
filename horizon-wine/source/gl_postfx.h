@@ -1611,7 +1611,7 @@ static inline int gl_postfx_grain( const struct gl_postfx_funcs *f, struct gl_po
                                    const struct scanlines *lines, char *error, size_t error_size )
 {
     const float numbers[12] = { lines->period, lines->dark, lines->light, lines->top, lines->grain, lines->least,
-                                lines->turn, 0.0f, lines->shade, lines->radius, lines->width, lines->height };
+                                lines->turn, 0.0f, lines->reach, lines->radius, lines->width, lines->height };
     struct gl_postfx_saved saved;
 
     if (error_size) error[0] = 0;
