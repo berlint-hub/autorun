@@ -2329,7 +2329,7 @@ static struct scanlines screen_lines( struct wine_nx_framegen *fg )
     scanlines_for( setting, fg->info.screen.height, 0, &lines );
     if (screen_edges_for( vignette, corners, fg->info.screen.width, fg->info.screen.height, &lines ) &&
         fg->edged != (vignette | corners << 4))
-        trace( "[FRAMEGEN] vignette of strength %d and corners of %d pixels in the pictures as they are written", vignette,
+        trace( "[FRAMEGEN] vignette of %d pixels and corners of %d in the pictures as they are written", (int)lines.reach,
                (int)lines.radius );
     fg->edged = vignette | corners << 4;
     film_grain_for( grain, fg->grain_turn++, &lines );

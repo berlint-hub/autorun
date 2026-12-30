@@ -5942,8 +5942,8 @@ static void nx_scan_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
             nx_vk_trace( "[NXVK] film grain over the finished picture, %ux%u, strength %d", swapchain->nx_extent.width,
                          swapchain->nx_extent.height, grain );
         if (edges)
-            nx_vk_trace( "[NXVK] vignette of strength %d and corners of %d pixels over the finished picture, %ux%u", vignette,
-                         (int)lines.radius, swapchain->nx_extent.width, swapchain->nx_extent.height );
+            nx_vk_trace( "[NXVK] vignette of %d pixels and corners of %d over the finished picture, %ux%u",
+                         (int)lines.reach, (int)lines.radius, swapchain->nx_extent.width, swapchain->nx_extent.height );
     }
     index = present_info->pImageIndices[0];
     if (index >= scan->count) return;

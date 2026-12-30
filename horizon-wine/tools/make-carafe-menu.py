@@ -578,8 +578,9 @@ def build_menu(horizon_wine: Path) -> str:
     emit_setting(
         lines, "vignette", "program", "vignette", "now", 0, "-", "-",
         "Vignette",
-        "The picture gets darker towards the edges and corners of the screen, as through a lens or on an old monitor; "
-        "its middle stays as it is. Takes effect immediately.",
+        "A soft shadow from the corners and edges of the screen into the picture, black in the corners; its middle stays "
+        "as it is. With Rounded corners it takes their shape and hides their hard edge. Light keeps to the corners, "
+        "Strong goes farther in. Takes effect immediately.",
         [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
         unset="off",
     )

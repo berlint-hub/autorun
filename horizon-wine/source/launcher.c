@@ -3163,8 +3163,9 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             }
 
             ADD_ROW( ROW_VIGNETTE, SECTION_POST_PROCESSING, "Vignette",
-                     "The picture gets darker towards the edges and corners of the screen, as through a lens or on an old "
-                     "monitor; its middle stays as it is. For OpenGL, Vulkan and Direct3D games, over the finished picture "
+                     "A soft shadow from the corners and edges of the screen into the picture, black in the corners, as on "
+                     "an old monitor; its middle stays as it is. With Rounded corners it takes their shape and hides their "
+                     "hard edge. Light keeps to the corners, Strong goes farther in. For OpenGL, Vulkan and Direct3D games, over the finished picture "
                      "and under the menu and the frame rate. It costs next to nothing. The menu over a running game changes "
                      "it at once." );
             row->kind = UI_ROW_DROPDOWN;

@@ -21,13 +21,18 @@ vec3 film_grain(vec3 c, vec4 grain, ivec2 at)
 }
 
 /* The Vignette and Rounded corners settings (struct scanlines' last four), at a
- * pixel's middle: what a corner loses, the corners' radius, the screen's size.
+ * pixel's middle: how far the vignette goes, the corners' radius, the screen's size.
  * SCREEN_EDGE_GLSL is the same. */
 float screen_edge(vec4 edge, vec2 at)
 {
     vec2 most = 0.5 * edge.zw, from = abs(at - most);
     float by = 1.0;
-    if (edge.x > 0.0) { vec2 p = from / most; float r = 0.5 * dot(p, p); by -= edge.x * r * sqrt(r); }
+    if (edge.x > 0.0)
+    {
+        /* 1 at the arc of a corner, where it is black, and less at the sides */
+        float t = min(length(max(from - most + edge.x, 0.0)) / (1.41421 * edge.x - 0.41421 * edge.y), 1.0);
+        t *= t; by -= t * t;
+    }
     if (edge.y > 0.0) by *= clamp(0.5 + edge.y - length(max(from - most + edge.y, 0.0)), 0.0, 1.0);
     return by;
 }

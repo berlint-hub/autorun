@@ -2317,8 +2317,11 @@ static unsigned int apart_from_edges( const unsigned char *shot, const unsigned 
         for (x = 0; x < SCREEN_WIDTH; x++)
         {
             const double fx = fabs( x + 0.5 - SCREEN_WIDTH / 2.0 ), dx = fmax( fx - SCREEN_WIDTH / 2.0 + lines->radius, 0.0 );
-            const double u = fx / (SCREEN_WIDTH / 2.0), v = fy / (SCREEN_HEIGHT / 2.0);
-            double by = 1.0 - lines->shade * pow( (u * u + v * v) / 2.0, 1.5 );
+            const double u = fmax( fx - SCREEN_WIDTH / 2.0 + lines->reach, 0.0 ), v = fmax( fy - SCREEN_HEIGHT / 2.0 + lines->reach, 0.0 );
+            double by = 1.0;
+
+            if (lines->reach > 0.0)
+                by -= pow( fmin( sqrt( u * u + v * v ) / (sqrt( 2.0 ) * lines->reach - (sqrt( 2.0 ) - 1.0) * lines->radius), 1.0 ), 4.0 );
 
             if (lines->radius > 0.0) by *= fmin( fmax( 0.5 + lines->radius - sqrt( dx * dx + dy * dy ), 0.0 ), 1.0 );
             for (k = 0; k < 3; k++)
