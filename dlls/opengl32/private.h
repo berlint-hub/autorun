@@ -183,7 +183,12 @@ struct call_batch
     LONG object_generation;
     HGLRC object_context;
     unsigned int object_epoch;  /* from 1; the entries of the others are empty */
-    unsigned int padding;
+    /* glArrayElement (UNIX_DEFER_ELEMENT): between glBegin and glEnd, as the
+     * calls put here say; the batch holds one, whose vertex the host has yet
+     * to read; the context the program holds its arrays locked in. */
+    unsigned int begun;
+    unsigned int elements;
+    HGLRC locked_context;
     struct object_cache_entry objects[OBJECT_CACHE_SIZE];
     unsigned char data[0x4000];
 };
@@ -311,6 +316,28 @@ static inline BOOL program_env_unchanged4( GLenum target, GLuint index, GLfloat 
     (keeps_program_env( unix_ ## func ) ? (void)0 : forget_program_env(), \
      call_after_batch( unix_ ## func, params ))
 #define UNIX_DEFER( func, params ) defer_call( unix_ ## func, params, sizeof(*(params)), NULL, 0 )
+/* glArrayElement, a call for every vertex of Quake 2's models, reads the
+ * program's arrays when the host runs it. Between glBegin and glEnd it may
+ * all the same wait in the batch: what a change to the arrays there does to
+ * it is not defined. So glEnd sends a batch that holds one (wgl.c,
+ * defer_call_slow), before the program may change them again, unless it has
+ * promised not to, with glLockArraysEXT. Anywhere else it crosses at once. */
+static inline BOOL defers_elements(void)
+{
+    struct call_batch *batch = NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
+    return batch && batch->begun && !batch->flushing;
+}
+
+static inline void element_deferred(void)
+{
+    struct call_batch *batch = NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_CALL_BATCH];
+    batch->elements = TRUE;
+}
+
+/* The mark comes after the call: putting it in may have sent the batch. */
+#define UNIX_DEFER_ELEMENT( func, params ) \
+    (defers_elements() ? (void)defer_call( unix_ ## func, params, sizeof(*(params)), NULL, 0 ), element_deferred(), \
+                         STATUS_SUCCESS : UNIX_CALL( func, params ))
 /* With an array the call reads, which goes into the batch: field is the
  * parameter pointing at it, size its size in bytes. */
 /* The size of count elements of each bytes, or one no batch takes for a
@@ -332,6 +359,7 @@ static inline void flush_calls(void) {}
 static inline BOOL program_env_unchanged( GLenum target, GLuint index, const GLfloat *params ) { return FALSE; }
 static inline BOOL program_env_unchanged4( GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w ) { return FALSE; }
 #define UNIX_DEFER( func, params ) UNIX_CALL( func, params )
+#define UNIX_DEFER_ELEMENT( func, params ) UNIX_CALL( func, params )
 #define UNIX_DEFER_DATA( func, params, field, size ) UNIX_CALL( func, params )
 
 #endif

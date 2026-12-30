@@ -64,7 +64,7 @@ void WINAPI glArrayElement( GLint i )
     struct glArrayElement_params args = { .teb = NtCurrentTeb(), .i = i };
     NTSTATUS status;
     TRACE( "i %d\n", i );
-    if ((status = UNIX_CALL( glArrayElement, &args ))) WARN( "glArrayElement returned %#lx\n", status );
+    if ((status = UNIX_DEFER_ELEMENT( glArrayElement, &args ))) WARN( "glArrayElement returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 
@@ -3236,7 +3236,7 @@ static void WINAPI glArrayElementEXT( GLint i )
     struct glArrayElementEXT_params args = { .teb = NtCurrentTeb(), .i = i };
     NTSTATUS status;
     TRACE( "i %d\n", i );
-    if ((status = UNIX_CALL( glArrayElementEXT, &args ))) WARN( "glArrayElementEXT returned %#lx\n", status );
+    if ((status = UNIX_DEFER_ELEMENT( glArrayElementEXT, &args ))) WARN( "glArrayElementEXT returned %#lx\n", status );
     set_context_attribute( -1 /* unsupported */, NULL, 0 );
 }
 

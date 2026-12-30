@@ -55,7 +55,13 @@ for name, data in deferred.items():
     # Only the parameters and nothing written back: the call returns nothing,
     # and its thunk reads no result after it.
     assert 'args.ret' not in thunk and 'return args' not in thunk, name
-assert thunks.count('UNIX_DEFER') == len(deferred)
+# glArrayElement reads the program's arrays: deferred between glBegin and
+# glEnd alone, by a macro of its own, and by no other call.
+elements = re.findall(r'"(gl\w+)" => 1', make_opengl[make_opengl.index('my %element_calls ='):].split(');')[0])
+assert elements == ['glArrayElement', 'glArrayElementEXT'], elements
+assert re.findall(r'UNIX_DEFER_ELEMENT\( (\w+), &args \)', thunks) == elements
+assert not set(elements) & set(deferred)
+assert thunks.count('UNIX_DEFER') == len(deferred) + len(elements)
 # An array of a count of elements: a count the host would refuse, or one whose
 # size would wrap around 32 bits, crosses at once rather than copied short.
 # An array whose size depends on its pname: four values for the pnames named.
@@ -180,20 +186,24 @@ typedef int GLsizei; typedef unsigned char BOOLEAN;
 enum { GL_EXT_gpu_program_parameters, GL_EXTENSION_COUNT };
 struct opengl_funcs { void (*p_glProgramEnvParameters4fvEXT)( GLenum target, GLuint index, GLsizei count, const GLfloat *params ); };
 struct opengl_context { BOOLEAN extensions[GL_EXTENSION_COUNT]; };
-typedef struct { void *glReserved1[29]; const struct opengl_funcs *glTable; struct opengl_context *glContext; } TEB;
+typedef struct { void *glReserved1[29]; HGLRC glCurrentRC; const struct opengl_funcs *glTable; struct opengl_context *glContext; } TEB;
 static TEB teb;
 static TEB *NtCurrentTeb(void) { return &teb; }
 /* The unix side's 32-bit TEB is the test's own. */
 static TEB *test_teb64( PTR32 teb32 ) { (void)teb32; return &teb; }
 #define get_teb64 test_teb64
 enum unix_funcs { unix_glBindTexture, unix_glProgramEnvParameter4fvARB, unix_glGetError, unix_flush_calls, unix_glCallList,
-                  unix_glBegin, unix_glEnd, KEPT_CALLS funcs_count };
+                  unix_glBegin, unix_glEnd, unix_glArrayElement, unix_glLockArraysEXT, unix_glUnlockArraysEXT,
+                  unix_wglMakeContextCurrentARB, unix_wglDeleteContext, KEPT_CALLS funcs_count };
 struct flush_calls_params { TEB *teb; void *data; unsigned int size; };
 struct glBindTexture_params { TEB *teb; GLenum target; GLuint texture; };
 struct glProgramEnvParameter4fvARB_params { TEB *teb; GLenum target; GLuint index; const GLfloat *params; };
 struct glGetError_params { TEB *teb; GLenum ret; };
 struct glCallList_params { TEB *teb; GLuint list; };
 struct glBegin_params { TEB *teb; GLenum mode; };
+struct glEnd_params { TEB *teb; };
+struct glArrayElement_params { TEB *teb; int i; };
+struct glLockArraysEXT_params { TEB *teb; int first; int count; };
 /* The batch below 4 GB, as a 32-bit program's heap is. */
 static void *low_calloc( size_t count, size_t size )
 {
@@ -251,8 +261,21 @@ static NTSTATUS get_error( void *args )
 static NTSTATUS never( void *args ) { (void)args; abort(); }
 static NTSTATUS call_list( void *args ) { (void)args; note( "list" ); return STATUS_SUCCESS; }
 static NTSTATUS begin( void *args ) { (void)args; note( "begin" ); return STATUS_SUCCESS; }
+static NTSTATUS end( void *args ) { (void)args; note( "end" ); return STATUS_SUCCESS; }
+/* The program's array, read when the host runs the call. */
+static int vertices[8];
+static NTSTATUS array_element( void *args )
+{
+    char text[32];
+    snprintf( text, sizeof(text), "v%d", vertices[((struct glArrayElement_params *)args)->i] );
+    note( text );
+    return STATUS_SUCCESS;
+}
+static NTSTATUS lock( void *args ) { (void)args; note( "lock" ); return STATUS_SUCCESS; }
+static NTSTATUS unlock( void *args ) { (void)args; note( "unlock" ); return STATUS_SUCCESS; }
+static NTSTATUS current( void *args ) { (void)args; note( "current" ); return STATUS_SUCCESS; }
 const unixlib_entry_t __wine_unix_call_wow64_funcs[funcs_count] = { bind_texture, env_parameter, get_error, never, call_list,
-                                                                    begin };
+                                                                    begin, end, array_element, lock, unlock, current };
 /* A host from before FLUSH_CALLS_THEN: it runs the batch of the first three
  * fields alone, and a flush of nothing does nothing. */
 static int old_host;
@@ -308,6 +331,15 @@ static void begin_call(void)
     struct glBegin_params args = { &teb, 4 };
     assert( !UNIX_DEFER( glBegin, &args ) );
 }
+static void end_call(void) { struct glEnd_params args = { &teb }; assert( !UNIX_DEFER( glEnd, &args ) ); }
+static void element( int i ) { struct glArrayElement_params args = { &teb, i }; assert( !UNIX_DEFER_ELEMENT( glArrayElement, &args ) ); }
+static void lock_call( int first, int count )
+{
+    struct glLockArraysEXT_params args = { &teb, first, count };
+    assert( !UNIX_CALL( glLockArraysEXT, &args ) );
+}
+static void unlock_call(void) { struct glEnd_params args = { &teb }; assert( !UNIX_CALL( glUnlockArraysEXT, &args ) ); }
+static void current_call(void) { struct glEnd_params args = { &teb }; assert( !UNIX_CALL( wglMakeContextCurrentARB, &args ) ); }
 /* As the thunk of glProgramEnvParameter4fvARB is. */
 static void env_thunk( GLenum target, GLuint index, const GLfloat *v )
 {
@@ -477,13 +509,72 @@ int main( void )
     assert( !strcmp( seen, "env3=1,2,3,4 bind9 error env3=1,2,3,5 env3=1,2,3,5 env24=1,2,3,4 env24=1,2,3,4 "
                            "env3=1,2,3,4 env3=1,2,3,4 list env3=1,2,3,4 env3=1,2,3,5 begin env3=1,2,3,4 " ) );
 
+    /* glArrayElement: between glBegin and glEnd in the batch, which glEnd
+     * sends, so the vertices are what the arrays hold there whatever the
+     * program writes to them after it; outside, at once. */
+    for (i = 0; i < 8; i++) vertices[i] = 10 + i;
+    end_call();
+    flush_calls();
+    reset();
+    bind( 1 ); element( 0 );
+    assert( crossings == 1 && !strcmp( seen, "bind1 v10 " ) );
+    reset();
+    begin_call(); element( 1 ); bind( 2 ); element( 2 ); element( 3 );
+    assert( crossings == 0 );
+    end_call();
+    assert( crossings == 1 && !strcmp( seen, "begin v11 bind2 v12 v13 end " ) );
+    vertices[1] = 99;
+    element( 1 );
+    assert( crossings == 2 && !strcmp( seen, "begin v11 bind2 v12 v13 end v99 " ) );
+    /* Without one, glEnd sends nothing; nor for one an error sent before. */
+    reset();
+    begin_call(); bind( 3 ); end_call();
+    assert( crossings == 0 );
+    begin_call(); element( 4 ); error_call(); end_call();
+    assert( crossings == 1 && !strcmp( seen, "begin bind3 end begin v14 error " ) );
+    /* A strip longer than a batch: none lost, sent at its end. */
+    flush_calls();
+    reset();
+    begin_call();
+    for (i = 0; i < 2000; i++) element( i % 8 );
+    end_call();
+    assert( crossings > 2 && crossings < 10 && !((struct call_batch *)teb.glReserved1[WINE_GL_RESERVED_CALL_BATCH])->used );
+    {
+        const char *p = seen;
+        unsigned int n = 0;
+        while ((p = strstr( p, " v" ))) { assert( atoi( p + 2 ) == vertices[n % 8] ); n++; p++; }
+        assert( n == 2000 && !strcmp( seen + strlen( seen ) - 5, " end " ) );
+    }
+    /* Arrays locked in the current context stay as they are until they are
+     * unlocked: strips cross together. Not for a range that is none, nor in
+     * another context, nor after one became current. */
+    teb.glCurrentRC = (HGLRC)0x10000;
+    reset();
+    lock_call( 0, 8 );
+    for (i = 0; i < 3; i++) { begin_call(); element( i ); end_call(); }
+    assert( crossings == 1 );
+    unlock_call();
+    vertices[0] = 55;
+    assert( crossings == 2 && !strcmp( seen, "lock begin v10 end begin v99 end begin v12 end unlock " ) );
+    begin_call(); element( 0 ); end_call();
+    assert( crossings == 3 );
+    reset();
+    lock_call( 0, 0 ); begin_call(); element( 0 ); end_call();
+    assert( crossings == 2 );
+    lock_call( 0, 8 ); teb.glCurrentRC = (HGLRC)0x20000; begin_call(); element( 0 ); end_call();
+    assert( crossings == 4 );
+    lock_call( 0, 8 ); current_call(); begin_call(); element( 0 ); end_call();
+    assert( crossings == 7 );
+    teb.glCurrentRC = NULL;
+
     /* Batching off (WINE_NX_GL_BATCH=0): each call crosses by itself. */
     munmap( teb.glReserved1[WINE_GL_RESERVED_CALL_BATCH], sizeof(struct call_batch) );
     teb.glReserved1[WINE_GL_RESERVED_CALL_BATCH] = NULL;
     call_batch_disabled = 1;
     reset();
     bind( 1 ); bind( 2 );
-    assert( crossings == 2 && !strcmp( seen, "bind1 bind2 " ) && !teb.glReserved1[WINE_GL_RESERVED_CALL_BATCH] );
+    begin_call(); element( 0 ); end_call();
+    assert( crossings == 5 && !strcmp( seen, "bind1 bind2 begin v55 end " ) && !teb.glReserved1[WINE_GL_RESERVED_CALL_BATCH] );
 
     /* A batch that is not one is refused, and nothing past it is read. */
     {
@@ -618,7 +709,8 @@ int main( void )
 }
 '''
 
-extra = [k for k in kept if k not in ('glBindTexture', 'glProgramEnvParameter4fvARB', 'glGetError', 'glCallList', 'glBegin', 'glEnd')]
+extra = [k for k in kept if k not in ('glBindTexture', 'glProgramEnvParameter4fvARB', 'glGetError', 'glCallList', 'glBegin', 'glEnd',
+                                     'glLockArraysEXT', 'glUnlockArraysEXT')]
 fixture = fixture.replace('KEPT_CALLS', ''.join(f'unix_{k}, ' for k in extra))
 source = (fixture + 'typedef NTSTATUS (*unixlib_entry_t)( void *args );\n'
           'extern const unixlib_entry_t __wine_unix_call_wow64_funcs[funcs_count];\n' +
