@@ -2301,6 +2301,125 @@ static void test_grain( void )
     free( ramp );
 }
 
+/* How far a picture is from the one without the screen's edges and scanlines,
+ * with those lines says, at the most, of 255; linear: blended as light. */
+static unsigned int apart_from_edges( const unsigned char *shot, const unsigned char *without, const struct scanlines *lines,
+                                      int linear )
+{
+    unsigned int x, y, k, worst = 0;
+
+    for (y = 0; y < SCREEN_HEIGHT; y++)
+    {
+        const double bright = lines->period ? fmin( (0.5 - 0.5 * cos( 2.0 * M_PI * (y % (int)lines->period) / lines->period )) / lines->top, 1.0 ) : 0.0;
+        const double line = lines->period ? lines->dark + (lines->light - lines->dark) * bright : 1.0;
+        const double fy = fabs( y + 0.5 - SCREEN_HEIGHT / 2.0 ), dy = fmax( fy - SCREEN_HEIGHT / 2.0 + lines->radius, 0.0 );
+
+        for (x = 0; x < SCREEN_WIDTH; x++)
+        {
+            const double fx = fabs( x + 0.5 - SCREEN_WIDTH / 2.0 ), dx = fmax( fx - SCREEN_WIDTH / 2.0 + lines->radius, 0.0 );
+            const double u = fx / (SCREEN_WIDTH / 2.0), v = fy / (SCREEN_HEIGHT / 2.0);
+            double by = 1.0 - lines->shade * pow( (u * u + v * v) / 2.0, 1.5 );
+
+            if (lines->radius > 0.0) by *= fmin( fmax( 0.5 + lines->radius - sqrt( dx * dx + dy * dy ), 0.0 ), 1.0 );
+            for (k = 0; k < 3; k++)
+            {
+                double want = without[4 * (y * SCREEN_WIDTH + x) + k] / 255.0;
+                unsigned int off;
+
+                if (linear)
+                {
+                    want = want <= 0.04045 ? want / 12.92 : pow( (want + 0.055) / 1.055, 2.4 );
+                    want = fmin( want * by * by * line, 1.0 );
+                    want = want <= 0.0031308 ? want * 12.92 : 1.055 * pow( want, 1.0 / 2.4 ) - 0.055;
+                }
+                else want = fmin( want * by * line, 1.0 );
+                off = abs( (int)(want * 255.0 + 0.5) - shot[4 * (y * SCREEN_WIDTH + x) + k] );
+                if (off > worst) worst = off;
+            }
+        }
+    }
+    return worst;
+}
+
+/* The vignette and the round corners are the screen's, once, whoever writes the
+ * picture into it, alone and with scanlines. */
+static void test_edges( void )
+{
+    static const struct { uint32_t width, height; VkFormat format; int framegen, blur, lsfg, upscaling; const char *what; } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0, 0, "the program's picture" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0, 1, "after FSR" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 0, 0, 0, 0, "sRGB" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, "after frame generation" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 1, 0, 0, "after motion blur alone" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 1, "after frame generation and FSR" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, "after frame generation and the plain scaler" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 2, 0, "shown by LSFG-VK" },
+    };
+    /* The picture is white: film grain leaves that alone, and its pass has the edges too. */
+    static const struct { int vignette, corners, scanlines, grain; } sets[] =
+        { { 2, 0, 0, 0 }, { 0, 1, 0, 0 }, { 3, 3, 1, 0 }, { 1, 2, 0, 1 }, { 0, 0, 0, 0 } };
+    unsigned char *without = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT ), *white = malloc( 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    unsigned int c, i, k, most, off, checked;
+    struct scanlines lines;
+    struct program p;
+
+    memset( white, 255, 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        const int linear = cases[c].format == VK_FORMAT_B8G8R8A8_SRGB;
+
+        nx_upscaling_mode = cases[c].upscaling;
+        lsfg_on = cases[c].lsfg != 0;
+        lsfg_takes = cases[c].lsfg == 2;
+        wine_nx_framegen_configure( cases[c].framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_framegen_blur_configure( cases[c].blur ? WINE_NX_FRAMEGEN_BLUR_MEDIUM : 0 );
+        wine_nx_vignette_configure( 0 );
+        wine_nx_round_corners_configure( 0 );
+        drawn_picture = white;
+        program_open( &p, cases[c].width, cases[c].height, cases[c].format );
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+        record_shots( 1 );
+        while (shots() < 3) program_frame( &p, 0.0 );
+        record_shots( 0 );
+        memcpy( without, screen.shots[screen.shot_count - 1].pixels, 4 * SCREEN_WIDTH * SCREEN_HEIGHT );
+        expect( !swapchain_of( &p )->nx_scan, "%s: nothing is made for them while they are off", cases[c].what );
+        for (k = 0; k < ARRAY_SIZE(sets); k++)
+        {
+            wine_nx_vignette_configure( sets[k].vignette );
+            wine_nx_round_corners_configure( sets[k].corners );
+            wine_nx_scanlines_configure( sets[k].scanlines, 0 );
+            wine_nx_film_grain_configure( sets[k].grain );
+            for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+            record_shots( 1 );
+            for (i = 0; i < 6 || shots() < 6; i++) program_frame( &p, 0.0 );
+            record_shots( 0 );
+            scanlines_for( wine_nx_scanlines, SCREEN_HEIGHT, linear, &lines );
+            screen_edges_for( sets[k].vignette, sets[k].corners, SCREEN_WIDTH, SCREEN_HEIGHT, &lines );
+            for (i = checked = most = 0; i < screen.shot_count; i++)
+            {
+                if (!screen.shots[i].fresh) continue;
+                off = apart_from_edges( screen.shots[i].pixels, without, &lines, linear && !sets[k].grain );
+                if (off > most) most = off;
+                checked++;
+            }
+            expect( checked >= 3 && most <= 2, "%s, vignette %d, corners %d, scanlines %d, grain %d: %u of 255 off at most in %u pictures",
+                    cases[c].what, sets[k].vignette, sets[k].corners, sets[k].scanlines, sets[k].grain, most, checked );
+        }
+        lsfg.taken = 0;
+        expect( !logged( "could not" ), "%s: all of it could be set up", cases[c].what );
+        expect( !swapchain_of( &p )->nx_scan == (cases[c].framegen || cases[c].blur),
+                "%s: a pass of its own only where nothing else writes the picture", cases[c].what );
+        program_close( &p, 0 );
+    }
+    drawn_picture = NULL;
+    lsfg_on = lsfg_takes = nx_upscaling_mode = 0;
+    wine_nx_framegen_blur_configure( 0 );
+    free( without );
+    free( white );
+}
+
 /* What needs smoothing: triangles and stripes of every slope and thin lines,
  * each pixel all of one colour or of another, up to the picture's border. */
 static void jagged_draw( unsigned int width, unsigned int height, unsigned char *pixels )
@@ -4144,7 +4263,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*test)( void ); int alone; } tests[] =
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
-        { "over", test_over }, { "scanlines", test_scanlines }, { "grain", test_grain }, { "smooth", test_smooth },
+        { "over", test_over }, { "scanlines", test_scanlines }, { "grain", test_grain }, { "edges", test_edges }, { "smooth", test_smooth },
         { "occlusion", test_occlusion }, { "bloom", test_bloom },
         { "counter", test_counter }, { "displaced", test_displaced }, { "taken", test_taken }, { "unmade", test_unmade },
         { "device", test_device }, { "refused", test_refused },

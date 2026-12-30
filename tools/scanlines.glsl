@@ -20,8 +20,20 @@ vec3 film_grain(vec3 c, vec4 grain, ivec2 at)
     return clamp(c + off * (grain.x * 4.0 * l * (1.0 - l) + grain.y * clamp(32.0 * min(l, 1.0 - l), 0.0, 1.0)), 0.0, 1.0);
 }
 
-/* Both, in their order. */
-vec3 finish(vec3 c, vec4 lines, vec4 grain, ivec2 at)
+/* The Vignette and Rounded corners settings (struct scanlines' last four), at a
+ * pixel's middle: what a corner loses, the corners' radius, the screen's size.
+ * SCREEN_EDGE_GLSL is the same. */
+float screen_edge(vec4 edge, vec2 at)
 {
-    return film_grain(c, grain, at) * scanline(lines, at.y);
+    vec2 most = 0.5 * edge.zw, from = abs(at - most);
+    float by = 1.0;
+    if (edge.x > 0.0) { vec2 p = from / most; float r = 0.5 * dot(p, p); by -= edge.x * r * sqrt(r); }
+    if (edge.y > 0.0) by *= clamp(0.5 + edge.y - length(max(from - most + edge.y, 0.0)), 0.0, 1.0);
+    return by;
+}
+
+/* All of them, in their order. */
+vec3 finish(vec3 c, vec4 lines, vec4 grain, vec4 edge, ivec2 at)
+{
+    return film_grain(c, grain, at) * (scanline(lines, at.y) * screen_edge(edge, vec2(at) + 0.5));
 }

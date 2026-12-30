@@ -26,11 +26,13 @@ extern int wine_nx_scanlines;
 
 /* What the shaders take: the lines from one dark one to the next, what the dark
  * one and the brightest are multiplied by, and how bright the formula makes
- * the brightest; and the film grain (film_grain_for). */
+ * the brightest; the film grain (film_grain_for); and the screen's edges
+ * (screen_edges_for). */
 struct scanlines
 {
     float period, dark, light, top;
     float grain, least, turn, linear;
+    float shade, radius, width, height;
 };
 
 /* Film grain, under the lines: noise that is another one in each picture, the
@@ -55,6 +57,35 @@ static inline int film_grain_for( int setting, unsigned int turn, struct scanlin
     lines->grain = most[setting];
     lines->least = 1.5f / 255.0f;
     lines->turn = turn % FILM_GRAIN_TURNS;
+    return 1;
+}
+
+/* The screen's edges, over the lines: a vignette, darker the farther from the
+ * middle, and corners as round as a tube's, black outside of them. Both only
+ * darken, by the place alone, so they come with the lines and cost what those
+ * do. They are the screen's, not the picture's: bars beside one count as it. */
+enum { VIGNETTE_OFF, VIGNETTE_LIGHT, VIGNETTE_MEDIUM, VIGNETTE_STRONG, VIGNETTE_STRENGTHS };
+enum { ROUND_CORNERS_OFF, ROUND_CORNERS_SMALL, ROUND_CORNERS_MEDIUM, ROUND_CORNERS_LARGE, ROUND_CORNERS_SIZES };
+
+void wine_nx_vignette_configure( int strength );        /* as the ones above */
+void wine_nx_round_corners_configure( int size );
+extern int wine_nx_vignette, wine_nx_round_corners;
+
+/* For a screen of that size, into lines, which scanlines_for has set; 0 for none. */
+static inline int screen_edges_for( int vignette, int corners, int width, int height, struct scanlines *lines )
+{
+    /* What a corner loses; the middle of a side a third of it, that of the picture nothing. */
+    static const float shades[VIGNETTE_STRENGTHS] = { 0.0f, 0.25f, 0.45f, 0.65f };
+    /* Of the screen's height: 22, 40 and 65 pixels of 720. */
+    static const float radii[ROUND_CORNERS_SIZES] = { 0.0f, 0.03f, 0.055f, 0.09f };
+
+    if (vignette < 0 || vignette >= VIGNETTE_STRENGTHS) vignette = VIGNETTE_OFF;
+    if (corners < 0 || corners >= ROUND_CORNERS_SIZES) corners = ROUND_CORNERS_OFF;
+    if ((!vignette && !corners) || width <= 0 || height <= 0) return 0;
+    lines->shade = shades[vignette];
+    lines->radius = (int)(radii[corners] * height + 0.5f);
+    lines->width = width;
+    lines->height = height;
     return 1;
 }
 
@@ -87,69 +118,36 @@ static inline int scanlines_for( int setting, int height, int linear, struct sca
     return 1;
 }
 
+/* tools/scanlines.glsl's screen_edge, for OpenGL's shaders. */
+#define SCREEN_EDGE_GLSL \
+    "float screen_edge(vec4 edge, vec2 at)\n" \
+    "{\n" \
+    "    vec2 most = 0.5 * edge.zw, from = abs(at - most);\n" \
+    "    float by = 1.0;\n" \
+    "    if (edge.x > 0.0) { vec2 p = from / most; float r = 0.5 * dot(p, p); by -= edge.x * r * sqrt(r); }\n" \
+    "    if (edge.y > 0.0) by *= clamp(0.5 + edge.y - length(max(from - most + edge.y, 0.0)), 0.0, 1.0);\n" \
+    "    return by;\n" \
+    "}\n"
+
 /* Blended as 2 * this * the picture (DST_COLOR, SRC_COLOR), so that a line can
  * get brighter too. */
 #ifdef SCANLINES_GL
 static const char scanlines_gl_fragment[] =
     "#version 130\n"
-    "uniform vec4 lines;\n"
+    "uniform vec4 lines, edge;\n"
     "uniform float height;\n"
     "out vec4 color;\n"
+    SCREEN_EDGE_GLSL
     "void main()\n"
     "{\n"
-    "    float turn = 6.28318530718 * mod(height - 1.0 - floor(gl_FragCoord.y), lines.x) / lines.x;\n"
-    "    color = vec4(vec3(0.5 * mix(lines.y, lines.z, min((0.5 - 0.5 * cos(turn)) / lines.w, 1.0))), 1.0);\n"
+    "    float by = screen_edge(edge, gl_FragCoord.xy);\n"
+    "    if (lines.x >= 1.0)\n"
+    "    {\n"
+    "        float turn = 6.28318530718 * mod(height - 1.0 - floor(gl_FragCoord.y), lines.x) / lines.x;\n"
+    "        by *= mix(lines.y, lines.z, min((0.5 - 0.5 * cos(turn)) / lines.w, 1.0));\n"
+    "    }\n"
+    "    color = vec4(vec3(0.5 * by), 1.0);\n"
     "}\n";
-#endif
-
-#ifdef SCANLINES_VULKAN
-/* glslangValidator -V --target-env vulkan1.0, spirv-opt --strip-debug -O:
- *     #version 450
- *     layout(push_constant) uniform lines { float period, dark, light, top; };
- *     layout(location = 0) out vec4 color;
- *     void main()
- *     {
- *         float turn = 6.28318530718 * mod(floor(gl_FragCoord.y), period) / period;
- *         color = vec4(vec3(0.5 * mix(dark, light, min((0.5 - 0.5 * cos(turn)) / top, 1.0))), 1.0);
- *     }
- */
-static const uint32_t scanlines_frag_spv[] = {
-    0x07230203,0x00010000,0x0008000b,0x0000003b,0x00000000,0x00020011,0x00000001,0x0006000b,
-    0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
-    0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x0000000c,0x00000021,0x00030010,
-    0x00000004,0x00000007,0x00040047,0x0000000c,0x0000000b,0x0000000f,0x00030047,0x00000013,
-    0x00000002,0x00050048,0x00000013,0x00000000,0x00000023,0x00000000,0x00050048,0x00000013,
-    0x00000001,0x00000023,0x00000004,0x00050048,0x00000013,0x00000002,0x00000023,0x00000008,
-    0x00050048,0x00000013,0x00000003,0x00000023,0x0000000c,0x00040047,0x00000021,0x0000001e,
-    0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00030016,0x00000006,
-    0x00000020,0x0004002b,0x00000006,0x00000009,0x40c90fdb,0x00040017,0x0000000a,0x00000006,
-    0x00000004,0x00040020,0x0000000b,0x00000001,0x0000000a,0x0004003b,0x0000000b,0x0000000c,
-    0x00000001,0x00040015,0x0000000d,0x00000020,0x00000000,0x0004002b,0x0000000d,0x0000000e,
-    0x00000001,0x00040020,0x0000000f,0x00000001,0x00000006,0x0006001e,0x00000013,0x00000006,
-    0x00000006,0x00000006,0x00000006,0x00040020,0x00000014,0x00000009,0x00000013,0x0004003b,
-    0x00000014,0x00000015,0x00000009,0x00040015,0x00000016,0x00000020,0x00000001,0x0004002b,
-    0x00000016,0x00000017,0x00000000,0x00040020,0x00000018,0x00000009,0x00000006,0x00040020,
-    0x00000020,0x00000003,0x0000000a,0x0004003b,0x00000020,0x00000021,0x00000003,0x0004002b,
-    0x00000006,0x00000022,0x3f000000,0x0004002b,0x00000016,0x00000023,0x00000001,0x0004002b,
-    0x00000016,0x00000026,0x00000002,0x0004002b,0x00000016,0x0000002d,0x00000003,0x0004002b,
-    0x00000006,0x00000031,0x3f800000,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,
-    0x000200f8,0x00000005,0x00050041,0x0000000f,0x00000010,0x0000000c,0x0000000e,0x0004003d,
-    0x00000006,0x00000011,0x00000010,0x0006000c,0x00000006,0x00000012,0x00000001,0x00000008,
-    0x00000011,0x00050041,0x00000018,0x00000019,0x00000015,0x00000017,0x0004003d,0x00000006,
-    0x0000001a,0x00000019,0x0005008d,0x00000006,0x0000001b,0x00000012,0x0000001a,0x00050085,
-    0x00000006,0x0000001c,0x00000009,0x0000001b,0x00050088,0x00000006,0x0000001f,0x0000001c,
-    0x0000001a,0x00050041,0x00000018,0x00000024,0x00000015,0x00000023,0x0004003d,0x00000006,
-    0x00000025,0x00000024,0x00050041,0x00000018,0x00000027,0x00000015,0x00000026,0x0004003d,
-    0x00000006,0x00000028,0x00000027,0x0006000c,0x00000006,0x0000002a,0x00000001,0x0000000e,
-    0x0000001f,0x00050085,0x00000006,0x0000002b,0x00000022,0x0000002a,0x00050083,0x00000006,
-    0x0000002c,0x00000022,0x0000002b,0x00050041,0x00000018,0x0000002e,0x00000015,0x0000002d,
-    0x0004003d,0x00000006,0x0000002f,0x0000002e,0x00050088,0x00000006,0x00000030,0x0000002c,
-    0x0000002f,0x0007000c,0x00000006,0x00000032,0x00000001,0x00000025,0x00000030,0x00000031,
-    0x0008000c,0x00000006,0x00000033,0x00000001,0x0000002e,0x00000025,0x00000028,0x00000032,
-    0x00050085,0x00000006,0x00000034,0x00000022,0x00000033,0x00070050,0x0000000a,0x0000003a,
-    0x00000034,0x00000034,0x00000034,0x00000031,0x0003003e,0x00000021,0x0000003a,0x000100fd,
-    0x00010038
-};
 #endif
 
 #endif

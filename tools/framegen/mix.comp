@@ -11,7 +11,7 @@ layout(binding = 4) uniform sampler2D open_a;
 layout(binding = 5) uniform sampler2D open_b;
 layout(binding = 6) uniform sampler2D overlay;
 layout(binding = 8) uniform writeonly image2D result;
-PARAMS { vec2 px; vec2 cell; vec2 cells; vec2 open; vec2 open_from; ivec2 frame; float t; float late; vec4 lines, grain; };
+PARAMS { vec2 px; vec2 cell; vec2 cells; vec2 open; vec2 open_from; ivec2 frame; float t; float late; vec4 lines, grain, edge; };
 #include "../scanlines.glsl"
 #include "shares.glsl"
 const float SHARP = 30.0 * 1.442695;    /* misfits as powers of two: how many times what a motion brings is halved for its own */
@@ -65,5 +65,5 @@ void main()
         float fits = SHARP * mix(2.0 * GAP + d, mix(0.15, 0.08, on.b * much), m.b) - c.a;
         c.rgb = mix(c.rgb, still, max(max(1.0 / (1.0 + exp2(fits)), on.r), max(gone, had * much)));
     }
-    imageStore(result, at, vec4(finish(c.rgb, lines, grain, at), 1.0));
+    imageStore(result, at, vec4(finish(c.rgb, lines, grain, edge, at), 1.0));
 }

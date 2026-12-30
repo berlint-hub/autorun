@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory() as temp:
     settings = {(file, key): texts for (file, key, _), texts in by_kind['setting'].items()}
     ids = {(file, key): sid for (file, key, sid) in by_kind['setting']}
     values = by_kind['value']
-    assert len(settings) == 179, len(settings)
+    assert len(settings) == 181, len(settings)
     # Low latency is on with no line in the file, and followed at once.
     assert setting_modes[('program', 'low-latency')] == 'now'
     assert values[('low-latency', '-')][0][EN] == 'Enabled' and values[('low-latency', '0')][0][EN] == 'Disabled'
@@ -164,6 +164,9 @@ with tempfile.TemporaryDirectory() as temp:
     # Film grain too.
     assert setting_modes[('program', 'film-grain')] == 'now' and values[('film-grain', '-')][0][EN] == 'Off'
     assert [value for (sid, value) in values if sid == 'film-grain'] == ['-', 'light', 'medium', 'strong']
+    assert setting_modes[('program', 'vignette')] == setting_modes[('program', 'rounded-corners')] == 'now'
+    assert [value for (sid, value) in values if sid == 'vignette'] == ['-', 'light', 'medium', 'strong']
+    assert [value for (sid, value) in values if sid == 'rounded-corners'] == ['-', 'small', 'medium', 'large']
     # And bloom.
     assert setting_modes[('program', 'bloom')] == 'now' and values[('bloom', '-')][0][EN] == 'Off'
     assert [value for (sid, value) in values if sid == 'bloom'] == ['-', 'light', 'medium', 'strong']
@@ -324,7 +327,8 @@ with tempfile.TemporaryDirectory() as temp:
     for name in ('post-processing', 'frame-generation'):
         row_is('group', (name,), 0, None)
     assert grouped['effects'] == ['ambient-occlusion', 'ambient-occlusion-view', 'bloom', 'distance-fog', 'motion-blur',
-                                  'film-grain', 'scanlines', 'scanline-spacing']
+                                  'film-grain', 'scanlines', 'scanline-spacing',
+                                  'vignette', 'rounded-corners']
     assert grouped['made-frames'] == ['gl-framegen', 'lsfg', 'lsfg-performance', 'lsfg-flow']
     assert len(grouped['depth-buffer']) == 7 and all(key.startswith('framegen-depth') for key in grouped['depth-buffer'])
     for page, names in (('memory', ['dxvk-memory']), ('frames', ['dxvk-frames']),
@@ -361,5 +365,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 179 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 181 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))

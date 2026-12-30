@@ -2,11 +2,11 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D picture;
 layout(binding = 8) uniform writeonly image2D result;
-PARAMS { vec2 size, unused; vec4 lines, grain; };
+PARAMS { vec2 size, unused; vec4 lines, grain, edge; };
 #include "../scanlines.glsl"
 void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, ivec2(size)))) return;
-    imageStore(result, at, vec4(finish(texelFetch(picture, at, 0).rgb, lines, grain, at), 1.0));
+    imageStore(result, at, vec4(finish(texelFetch(picture, at, 0).rgb, lines, grain, edge, at), 1.0));
 }

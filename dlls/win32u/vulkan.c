@@ -96,7 +96,6 @@ extern void wine_nx_loupe_drawable_add( int delta );
 #ifdef __SWITCH__
 #include "../../horizon-wine/source/picture_place.h"
 extern int wine_nx_picture_mode __attribute__((weak));  /* runtime.c: one of enum picture_mode */
-#define SCANLINES_VULKAN
 #include "../../horizon-wine/source/scanlines.h"
 
 /* The Scanlines setting (scanlines.h), winnx_opengl.c's as well. Read at each
@@ -115,6 +114,20 @@ void wine_nx_film_grain_configure( int strength )
 {
     if (strength < FILM_GRAIN_OFF || strength >= FILM_GRAIN_STRENGTHS) strength = FILM_GRAIN_OFF;
     __atomic_store_n( &wine_nx_film_grain, strength, __ATOMIC_RELAXED );
+}
+
+int wine_nx_vignette, wine_nx_round_corners;
+
+void wine_nx_vignette_configure( int strength )
+{
+    if (strength < VIGNETTE_OFF || strength >= VIGNETTE_STRENGTHS) strength = VIGNETTE_OFF;
+    __atomic_store_n( &wine_nx_vignette, strength, __ATOMIC_RELAXED );
+}
+
+void wine_nx_round_corners_configure( int size )
+{
+    if (size < ROUND_CORNERS_OFF || size >= ROUND_CORNERS_SIZES) size = ROUND_CORNERS_OFF;
+    __atomic_store_n( &wine_nx_round_corners, size, __ATOMIC_RELAXED );
 }
 #endif
 
@@ -5548,8 +5561,8 @@ static void nx_osk_present( struct vulkan_queue *queue, VkPresentInfoKHR *presen
 
 #include "winnx_aa.h"
 
-/* Scanlines (horizon-wine/source/scanlines.h) over the image this present
- * shows. Drawn over a finished picture, so they need nothing but the image
+/* Scanlines and the screen's edges, a vignette and round corners
+ * (horizon-wine/source/scanlines.h), over the image this present shows. Drawn over a finished picture, so they need nothing but the image
  * itself: a command buffer for each, recorded once and again when the setting
  * changes, and a semaphore, which is free again when the image comes back.
  *
@@ -5570,7 +5583,7 @@ struct nx_scan_image
 struct nx_scan_overlay
 {
     uint32_t count, family;
-    int setting, grain;         /* what the command buffers draw */
+    int setting, grain, edges;  /* what the command buffers draw */
     unsigned int turn;
     BOOL ready, failed;
     struct nx_aa_texture copy;  /* with grain: the picture, and the shader's way to it */
@@ -5875,6 +5888,8 @@ static void nx_scan_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
 {
     const int setting = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED );
     int grain = __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED );
+    const int vignette = __atomic_load_n( &wine_nx_vignette, __ATOMIC_RELAXED );
+    const int corners = __atomic_load_n( &wine_nx_round_corners, __ATOMIC_RELAXED ), edges = vignette | corners << 4;
     struct vulkan_device *device = queue->device;
     const uint32_t family = queue->info.queueFamilyIndex;
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -5885,18 +5900,20 @@ static void nx_scan_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     uint32_t index, i;
     BOOL light;
 
-    if ((!setting && !grain) || present_info->swapchainCount != 1) return;
+    if ((!setting && !grain && !edges) || present_info->swapchainCount != 1) return;
     swapchain = swapchain_from_handle( client_swapchains[0] );
     if (!swapchain->nx_menu_drawable) return;
     if (!swapchain->nx_readable) grain = 0;
     light = swapchain->nx_format != nx_aa_plain( swapchain->nx_format );
     /* with grain the lines too go over what is stored */
-    if (!scanlines_for( setting, swapchain->nx_extent.height, light && !grain, &lines ) && !grain) return;
-    if (grain) lines.linear = light;
+    if (!scanlines_for( setting, swapchain->nx_extent.height, light && !grain, &lines ) && !grain && !edges) return;
+    screen_edges_for( vignette, corners, swapchain->nx_extent.width, swapchain->nx_extent.height, &lines );
+    lines.linear = light;
     if (!swapchain->nx_scan && !(swapchain->nx_scan = calloc( 1, sizeof(*swapchain->nx_scan) ))) return;
     scan = swapchain->nx_scan;
     if (scan->failed) return;
-    if (!scan->ready || scan->family != family || scan->setting != setting || scan->grain != grain)
+    if (!scan->ready || scan->family != family || scan->setting != setting || scan->grain != grain ||
+        scan->edges != edges)
     {
         BOOL good = TRUE;
 
@@ -5909,13 +5926,14 @@ static void nx_scan_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
         scan->grain = grain;
         if (!good || !nx_scan_record( device, swapchain, scan, lines ))
         {
-            nx_vk_trace( "[NXVK] scanlines and film grain: they could not be set up, the picture stays without" );
+            nx_vk_trace( "[NXVK] scanlines, film grain and the screen's edges: they could not be set up, the picture stays without" );
             nx_scan_release( device, scan );
             scan->failed = TRUE;
             return;
         }
         scan->ready = TRUE;
         scan->setting = setting;
+        scan->edges = edges;
         if (setting)
             nx_vk_trace( "[NXVK] scanlines over the finished picture, %ux%u: a dark line every %d, %d %% as bright",
                          swapchain->nx_extent.width, swapchain->nx_extent.height, (int)lines.period,
@@ -5923,6 +5941,9 @@ static void nx_scan_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
         if (grain)
             nx_vk_trace( "[NXVK] film grain over the finished picture, %ux%u, strength %d", swapchain->nx_extent.width,
                          swapchain->nx_extent.height, grain );
+        if (edges)
+            nx_vk_trace( "[NXVK] vignette of strength %d and corners of %d pixels over the finished picture, %ux%u", vignette,
+                         (int)lines.radius, swapchain->nx_extent.width, swapchain->nx_extent.height );
     }
     index = present_info->pImageIndices[0];
     if (index >= scan->count) return;

@@ -329,6 +329,9 @@ struct launcher_settings
     int scanlines_coarse;
     /* Film grain under them: 0 none, else as strong as scanlines' labels say. */
     int film_grain;
+    /* The screen's edges over all of them: a vignette, strong as those, and how large round corners are. */
+    int vignette;
+    int rounded_corners;
     int bloom;          /* what is bright shines onto what is round it (gl_bloom.h): 0 off, likewise */
     int distance_fog;   /* over what is far away in an OpenGL program's world (gl_fog.h): 0 off, likewise */
     int upscaling;
@@ -427,6 +430,9 @@ static const char *const launcher_ambient_occlusion_values[] = { NULL, "low", "m
 static const char *const launcher_ambient_occlusion_views[] = { NULL, "shade", "distance" };
 static const char *const launcher_scanlines_labels[] = { "Off", "Light", "Medium", "Strong" };
 static const char *const launcher_scanlines_values[] = { NULL, "light", "medium", "strong" };
+/* As many as those. */
+static const char *const launcher_corners_labels[] = { "Off", "Small", "Medium", "Large" };
+static const char *const launcher_corners_values[] = { NULL, "small", "medium", "large" };
 static const char *const launcher_scanline_spacing_labels[] = { "Fine", "Coarse" };
 static const char *const launcher_anti_aliasing_values[] = { "off", "fxaa", "cmaa2" };
 static const char *const launcher_render_resolution_labels[] =
@@ -797,6 +803,13 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     if (launcher_kv_get( kv, "film-grain", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
             if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->film_grain = i;
+    settings->vignette = settings->rounded_corners = 0;
+    if (launcher_kv_get( kv, "vignette", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
+            if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->vignette = i;
+    if (launcher_kv_get( kv, "rounded-corners", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
+            if (!strcasecmp( value, launcher_corners_values[i] )) settings->rounded_corners = i;
     settings->bloom = 0;
     if (launcher_kv_get( kv, "bloom", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
@@ -912,6 +925,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->scanlines < 0 || settings->scanlines >= LAUNCHER_SCANLINES_COUNT ||
         settings->scanlines_coarse < 0 || settings->scanlines_coarse > 1 ||
         settings->film_grain < 0 || settings->film_grain >= LAUNCHER_SCANLINES_COUNT ||
+        settings->vignette < 0 || settings->vignette >= LAUNCHER_SCANLINES_COUNT ||
+        settings->rounded_corners < 0 || settings->rounded_corners >= LAUNCHER_SCANLINES_COUNT ||
         settings->bloom < 0 || settings->bloom >= LAUNCHER_SCANLINES_COUNT ||
         settings->distance_fog < 0 || settings->distance_fog >= LAUNCHER_SCANLINES_COUNT ||
         settings->render_resolution < 0 || settings->render_resolution >= LAUNCHER_RENDER_RESOLUTION_COUNT ||
@@ -985,6 +1000,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "ambient-occlusion-view", launcher_ambient_occlusion_views[settings->ambient_occlusion_view] ) &&
            launcher_kv_set( kv, "scanlines", launcher_scanlines_values[settings->scanlines] ) &&
            launcher_kv_set( kv, "film-grain", launcher_scanlines_values[settings->film_grain] ) &&
+           launcher_kv_set( kv, "vignette", launcher_scanlines_values[settings->vignette] ) &&
+           launcher_kv_set( kv, "rounded-corners", launcher_corners_values[settings->rounded_corners] ) &&
            launcher_kv_set( kv, "bloom", launcher_scanlines_values[settings->bloom] ) &&
            launcher_kv_set( kv, "distance-fog", launcher_scanlines_values[settings->distance_fog] ) &&
            launcher_kv_set( kv, "scanline-spacing", settings->scanlines_coarse ? "coarse" : NULL ) &&

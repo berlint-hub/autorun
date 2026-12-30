@@ -204,8 +204,8 @@ The touchscreen works everywhere too.
   swapchain, a Direct3D one on DXVK or VKD3D,
   anisotropic filtering forced up to 16x and the drivers' texture filtering
   optimization turned off for the highest quality, **Scanlines** as an old CRT
-  monitor had them and **Film grain**, each in three strengths, and
-  **Frame generation**. They stand under **Graphics**, in **Display**,
+  monitor had them, **Film grain** and a **Vignette**, each in three strengths,
+  **Rounded corners** like an old monitor's, and **Frame generation**. They stand under **Graphics**, in **Display**,
   **Post-processing** and **Frame generation**; the settings menu over a running
   game has the last two as pages of its **Graphics** tab;
 - pick the CPU translator (FEX or Box64), and give it its own controls;

@@ -16,5 +16,6 @@ layout(push_constant) uniform pushConstants {
 #ifdef SCANLINES
     layout(offset = 96) vec4 lines;
     layout(offset = 112) vec4 grain;
+    layout(offset = 128) vec4 edge;
 #endif
 } c;
