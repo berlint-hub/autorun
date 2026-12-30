@@ -1383,6 +1383,10 @@ changes, and fails if the pinned text moves.
   once a program that asks once a frame was told of no error for 60 frames
   (an error in the rest of the frame is what a later call returns).
   `MESA_GLTHREAD_ASYNC_GET=false` has both wait, as before.
+  What the GL thread does at the end of a frame (overlays, effects, the depth
+  buffer's copy, the present) goes through the dispatch table the context has
+  then, also when the frame's last batch began between glBegin and glEnd: in
+  build 608 it was refused there, and Anachronox flickered once a second.
 - Every OpenGL call of a 32-bit program crosses from its x86 opengl32 into
   the unix side: FEX's bridge, the runtime's unix call dispatcher and its
   kernel state, some 17% of Doom 3's main thread at its 25000 calls a frame.
