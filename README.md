@@ -275,6 +275,41 @@ back. What goes to the service is the game's name, what you ask, and the file
 out) or the controls. A free model may keep what it is sent; its answers can be
 wrong, so look the changes over.
 
+### Sending a game's logs to Claude
+
+**Send the logs to Claude**, under **Diagnostics** in a game's options, puts the
+logs of the game's last run into a private GitHub repository of yours, where
+Claude (or anyone you give access) can read them. Nobody is told by itself: say
+that they are there. It needs two things, once:
+
+1. A **private** repository on GitHub, empty or not, and its name in
+   **Settings**, **System**, **Log repository**, as `owner/name`.
+2. A token for it in **Log token**: on GitHub **Settings**, **Developer
+   settings**, **Personal access tokens**, **Fine-grained tokens**, **Generate new
+   token**. Under **Repository access** choose **Only select repositories** and
+   that one repository, and under **Permissions** give **Contents** the access
+   **Read and write**. It is long to type, so it can be written into
+   `sdmc:/switch/wine/launcher.txt` instead, while the launcher is not running:
+
+   ```
+   log-repo=owner/name
+   log-token=github_pat_...
+   ```
+
+You see the list of files before anything goes, and can add a few words on what
+happened. What goes, compressed, is the log of the game's last run, the
+profiler's blocks, the trace and the program's own output when they are from the
+same run, the game's settings, arguments and controls, and Autorun's
+`settings.json` and `keys.txt`. Of a file above 64 MB the first 8 and the last
+56 MB go. The keys of `launcher.txt`, and whatever looks like a key of GitHub,
+OpenRouter or Anthropic, are starred out, and `launcher.txt` itself never goes.
+Autorun asks GitHub first whether the repository is private and sends nothing if
+it is not. The token is kept unencrypted on the card, like the other keys: keep
+it to that one repository, and delete it on GitHub if the card gets lost.
+
+Each time makes a folder of its own, `logs/<game>/<date>_<time>`, in UTC;
+`about.txt` in it is written last, so where it stands everything arrived.
+
 ### Carafe's builds of DXVK and FEX
 
 Two downloads come from this repository's own releases instead of the projects

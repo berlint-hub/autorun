@@ -6,6 +6,7 @@
 # Needs Homebrew's sdl2 (sdl2-compat), sdl3, sdl2_ttf and libpng.
 set -eu
 export SDL_AUDIODRIVER=dummy
+export no_proxy=127.0.0.1 NO_PROXY=127.0.0.1
 # Homebrew's SDL2 is sdl2-compat, which opens SDL3 by name: somewhere the
 # loader looks without being told, which /opt/homebrew/lib is not.
 [ -d /opt/homebrew/lib ] && export DYLD_FALLBACK_LIBRARY_PATH="/opt/homebrew/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
@@ -98,8 +99,15 @@ clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-
     "$horizon_wine/tests/launcher_fex_upgrade.c" "$horizon_wine/source/launcher_graphics.c" "$horizon_wine/source/dxvk_options.c" \
     $(sdl2-config --libs) -o "$build/launcher_fex_upgrade"
 "$build/launcher_fex_upgrade"
+# Send the logs to Claude asks tests/log_server.py, never GitHub.
+mkdir "$build/log-got"
+python3 "$horizon_wine/tests/log_server.py" "$build/log-port" "$build/log-got" &
+log_server=$!
+trap 'kill $log_server 2>/dev/null; rm -rf "$build"' EXIT HUP INT TERM
+for i in $(seq 100); do [ -f "$build/log-port" ] && break; sleep 0.1; done
 clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
     -I "$horizon_wine/source" $(sdl2-config --cflags) -I/opt/homebrew/include -I/opt/homebrew/opt/openssl/include \
+    -DLOG_UPLOAD_API="\"http://127.0.0.1:$(cat "$build/log-port")\"" -DLOG_UPLOAD_PROTOCOLS="\"http\"" \
     "$horizon_wine/tests/launcher_host.c" "$horizon_wine/source/launcher.c" "$horizon_wine/source/launcher_catalog.c" "$horizon_wine/source/launcher_ui.c" "$horizon_wine/source/launcher_audio.c" \
     "$horizon_wine/source/game_settings.c" "$horizon_wine/source/launcher_game_settings.c" \
     "$horizon_wine/source/launcher_text_edit.c" \
@@ -108,10 +116,10 @@ clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-
     "$horizon_wine/source/fex_build.c" \
     "$horizon_wine/source/launcher_forwarder.c" "$horizon_wine/source/launcher_image.c" \
     "$horizon_wine/source/launcher_setup.c" "$horizon_wine/source/setup_boot.c" \
-    "$horizon_wine/source/steamgriddb.c" "$horizon_wine/source/ai_edit.c" "$horizon_wine/source/launcher_ai.c" "$horizon_wine/source/launcher_artwork.c" \
+    "$horizon_wine/source/steamgriddb.c" "$horizon_wine/source/ai_edit.c" "$horizon_wine/source/launcher_ai.c" "$horizon_wine/source/log_upload.c" "$horizon_wine/source/launcher_logs.c" "$horizon_wine/source/launcher_artwork.c" \
     "$horizon_wine/source/launcher_svg.c" \
     "$build/forwarder-icon.c" \
-    $(sdl2-config --libs) -L/opt/homebrew/lib -lSDL2_ttf -lpng -lturbojpeg -lcurl -L/opt/homebrew/opt/openssl/lib -lcrypto -lm -o "$build/launcher_host"
+    $(sdl2-config --libs) -L/opt/homebrew/lib -lSDL2_ttf -lpng -lturbojpeg -lcurl -lz -L/opt/homebrew/opt/openssl/lib -lcrypto -lm -o "$build/launcher_host"
 # sdl2-compat looks for SDL3 next to the program, not in Homebrew's lib folder.
 ln -s /opt/homebrew/lib/libSDL3.0.dylib "$build/libSDL3.dylib"
 
@@ -391,10 +399,9 @@ echo "launcher host run: Home history row, taps, swipes, boundaries, header focu
 
 # The AI help, asking tests/ai_server.py: what comes back over the network, then
 # a game's file changed and its controls mapped, and the controls put back.
-export no_proxy=127.0.0.1 NO_PROXY=127.0.0.1
 python3 "$horizon_wine/tests/ai_server.py" "$build/ai-port" "$build/ai-log.txt" &
 ai_server=$!
-trap 'kill $ai_server 2>/dev/null; rm -rf "$build"' EXIT HUP INT TERM
+trap 'kill $ai_server $log_server 2>/dev/null; rm -rf "$build"' EXIT HUP INT TERM
 for i in $(seq 100); do [ -f "$build/ai-port" ] && break; sleep 0.1; done
 ai_url="http://127.0.0.1:$(cat "$build/ai-port")"
 clang -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -439,8 +446,57 @@ sort "$build/card-ai-back/sdmc:/switch/wine/drive_c/Game/a.wine-nx.txt" | cmp - 
 if grep -q hush "$build/ai-log.txt"; then echo "a password went to the service"; exit 1; fi
 grep -q 'Language of the NOTE: Czech' "$build/ai-log.txt"
 kill $ai_server
-trap 'rm -rf "$build"' EXIT HUP INT TERM
+trap 'kill $log_server 2>/dev/null; rm -rf "$build"' EXIT HUP INT TERM
 echo "launcher host run: the AI changes a game's file, keeps the one before, maps its controls and puts them back"
+
+# Options, Diagnostics, Send the logs to Claude: the last run's log and what is
+# from the same time go, with the game's settings; nothing to a repository
+# that others can read, and nothing without a yes.
+for run in send public no; do
+    logcard="$build/card-logs-$run/sdmc:/switch/wine"
+    mkdir -p "$logcard/drive_c/Game" "$logcard/logs" "$logcard/config"
+    printf 'version=3\nnext-id=2\n\n[game 1]\npath=sdmc:/switch/wine/drive_c/Game/My game.exe\ntitle=My game\nadded-order=1\nlaunched-order=1\nfavorite=0\n' \
+        > "$logcard/launcher-library-v2.ini"
+    printf 'frame-limit=30\n' > "$logcard/drive_c/Game/My game.wine-nx.txt"
+    printf '%s\n' '-level 1' > "$logcard/drive_c/Game/My game.args.txt"
+    echo '{"x": 1}' > "$logcard/config/settings.json"
+    echo 'an older run' > "$logcard/logs/My-game.log"
+    echo 'of the older run' > "$logcard/logs/jit-blocks.txt"
+    touch -t 202601011000 "$logcard/logs/My-game.log" "$logcard/logs/jit-blocks.txt"
+    echo 'the last run, with the key steam-grid-key in it' > "$logcard/logs/My-game_profiler.log"
+    touch -t 202601021000 "$logcard/logs/My-game_profiler.log"
+    echo 'of the last run' > "$logcard/logs/horizon-trace.log"
+    touch -t 202601021001 "$logcard/logs/horizon-trace.log"
+    echo 'of another game' > "$logcard/logs/Other.log"
+    repo=me/logs; [ $run != public ] || repo=me/public
+    printf 'steamgriddb-key=steam-grid-key\nlog-repo=%s\nlog-token=token-of-the-logs\n' $repo > "$logcard/launcher.txt"
+    rm -f "$build/log-got/requests.txt"
+    {
+        echo "wait 20"
+        # Options; the sections: General, ..., Diagnostics; its third row.
+        printf 'key y\nwait 5\n'
+        for i in 1 2 3 4 5; do printf 'key down\nwait 2\n'; done
+        printf 'key right\nwait 5\nkey down\nwait 2\nkey down\nwait 5\nshot %s/logs-row.png\nkey a\nwait 5\nshot %s/logs-ask.png\n' "$shots" "$shots"
+        if [ $run = no ]; then echo "key b"; else printf 'type It stops, after steam-grid-key\nkey a\n'; fi
+        printf 'wait 60\nshot %s/logs-%s.png\nkey a\nwait 5\n' "$shots" $run
+    } > "$build/logs-script.txt"
+    ( cd "$build/card-logs-$run" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/logs-script.txt" \
+        > "$build/logs-out.txt" 2>&1 ) || { cat "$build/logs-out.txt"; exit 1; }
+    case $run in
+    send)
+        sent="$(cd "$build/log-got/logs/My-game/"* && ls | tr '\n' ' ')" || { cat "$build/logs-out.txt"; exit 1; }
+        [ "$sent" = "My-game_profiler.log.gz about.txt game.args.txt.gz game.wine-nx.txt.gz horizon-trace.log.gz settings.json.gz " ] || {
+            cat "$build/logs-out.txt"; echo "sent: $sent"; exit 1; }
+        gzip -dc "$build/log-got/logs/My-game/"*/My-game_profiler.log.gz | grep -qx 'the last run, with the key \*\{14\} in it'
+        grep -qx 'Note: It stops, after \*\{14\}' "$build/log-got/logs/My-game/"*/about.txt
+        ;;
+    public) grep -c . "$build/log-got/requests.txt" | grep -qx 1; ! grep -q PUT "$build/log-got/requests.txt" || exit 1 ;;
+    no) [ ! -f "$build/log-got/requests.txt" ] || exit 1 ;;
+    esac
+done
+kill $log_server
+trap 'rm -rf "$build"' EXIT HUP INT TERM
+echo "launcher host run: a game's last logs go to the private repository, without the keys, and nowhere else"
 
 # Settings -> Controls -> Hotbar: turned on, its first place given F2 and a
 # name, another given a key too and emptied again.
