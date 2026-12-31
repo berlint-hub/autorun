@@ -254,6 +254,16 @@ static inline uint64_t nx_prof_pair_key( uint32_t inner, uint32_t outer )
     return ((uint64_t)inner << 32) | outer;
 }
 
+/* The program's call in a chain of count runtime callers, innermost first: the
+ * last is the dispatcher every call comes through, the one before it the call
+ * (gl_glReadPixels), and the third what that called. A chain that was cut off
+ * (full) or is too short to tell names none. */
+static inline uint64_t nx_prof_entry_key( const uint32_t *sites, unsigned int count, int full )
+{
+    if (full || count < 3) return nx_prof_pair_key( NX_PROF_NO_SITE, NX_PROF_NO_SITE );
+    return nx_prof_pair_key( sites[count - 3], sites[count - 2] );
+}
+
 enum nx_prof_kind
 {
     NX_PROF_X86,     /* translated guest code */
@@ -271,7 +281,10 @@ enum nx_prof_kind
 /* For a system call sample, the two calls past those in the chain: who waits
  * in a condition variable's wait, glthread's fence or a queue of its. */
 #define NX_PROF_WAIT_CHAIN  (NX_PROF_KINDS + 3)
-#define NX_PROF_TABLES      (NX_PROF_KINDS + 4)
+/* And the outermost: which of the program's calls the wait is for, such as
+ * glReadPixels, however deep in the driver the thread stands. */
+#define NX_PROF_WAIT_ENTRY  (NX_PROF_KINDS + 4)
+#define NX_PROF_TABLES      (NX_PROF_KINDS + 5)
 
 static inline enum nx_prof_kind nx_prof_classify( int translated, int in_runtime, int svc )
 {

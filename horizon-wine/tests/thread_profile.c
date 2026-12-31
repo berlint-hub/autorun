@@ -57,6 +57,15 @@ int main(void)
     stack[2] = 0x1030; stack[3] = 0x4000a0;   /* frame at 0x1010 */
     stack[6] = 0x1050; stack[7] = 0x4000b0;   /* frame at 0x1030 */
     stack[10] = 0x1008; stack[11] = 0x4000c0; /* frame at 0x1050 */
+    {
+        /* The dispatcher is the outermost, the program's call the one below it. */
+        static const uint32_t sites[] = { 1, 2, 3, 4, 5 };
+
+        assert( nx_prof_entry_key( sites, 5, 0 ) == nx_prof_pair_key( 3, 4 ) );
+        assert( nx_prof_entry_key( sites, 3, 0 ) == nx_prof_pair_key( 1, 2 ) );
+        assert( nx_prof_entry_key( sites, 5, 1 ) == nx_prof_pair_key( NX_PROF_NO_SITE, NX_PROF_NO_SITE ) );
+        assert( nx_prof_entry_key( sites, 2, 0 ) == nx_prof_pair_key( NX_PROF_NO_SITE, NX_PROF_NO_SITE ) );
+    }
     n = nx_prof_callers( 0x400090, 0x1010, 0x1000, 0x1000 + sizeof(stack), read_stack, callers, 8 );
     assert( n == 4 && callers[0] == 0x400090 && callers[1] == 0x4000a0 && callers[2] == 0x4000b0 &&
             callers[3] == 0x4000c0 );

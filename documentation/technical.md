@@ -433,6 +433,8 @@ core. So that a sampled thread keeps its part of a core it shares, the sampler
 gives out turns by priority (58 instead of 59, `source/sampled_turns.h`), and a
 thread's `[PROF]` line ends with how often it was `ready without a core`: it
 could have run and had to wait for another thread.
+For a thread in a system call `waits from` names the two calls above the wait,
+and `waits for` which of the program's own calls it is in, glReadPixels, say.
 DLLs that fail to load are logged (`[NXLDR]`, and
 Wine's `err:` lines) even without verbose traces, and so are files a program
 could not open (`[FS]`, with how it asked), the first overlapped socket

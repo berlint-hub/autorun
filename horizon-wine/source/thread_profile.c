@@ -58,6 +58,7 @@
 #define NX_PROF_SVC_LOCK         0x1a  /* svcArbitrateLock */
 #define NX_PROF_CORES_ROUNDS     64    /* the cores of the threads sampled are asked again every so many rounds */
 #define NX_PROF_DEPTH        8
+#define NX_PROF_CALL_DEPTH   40    /* from a wait deep in Mesa out to the program's call */
 #define NX_PROF_LINE         1000
 #define NX_PROF_MAX_REQUESTS 1024
 
@@ -880,13 +881,13 @@ static int readable( uint64_t address, MemoryInfo *info )
 }
 
 /* Both walks run while the thread is paused: memory reads and system calls. */
-static unsigned int walk_callers( const ThreadContext *ctx, uint64_t *callers )
+static unsigned int walk_callers( const ThreadContext *ctx, uint64_t *callers, unsigned int max )
 {
     MemoryInfo info;
 
     if (!readable( ctx->sp, &info )) return 0;
     return nx_prof_callers( ctx->lr, ctx->fp, ctx->sp > info.addr ? ctx->sp : info.addr, info.addr + info.size,
-                            read_word, callers, NX_PROF_DEPTH );
+                            read_word, callers, max );
 }
 
 #define CARAFE_SCAN_WORDS 512
@@ -1242,7 +1243,7 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
                     unsigned int x86_count )
 {
     uintptr_t pc = ctx->pc.x;
-    uint32_t sites[4] = { NX_PROF_NO_SITE, NX_PROF_NO_SITE, NX_PROF_NO_SITE, NX_PROF_NO_SITE };
+    uint32_t sites[NX_PROF_CALL_DEPTH] = { NX_PROF_NO_SITE, NX_PROF_NO_SITE, NX_PROF_NO_SITE, NX_PROF_NO_SITE };
     int native = in_runtime( pc );
     unsigned int i, n = 0;
     enum nx_prof_kind kind;
@@ -1285,7 +1286,7 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
 
     /* The two calls outside the sample's own function: a system call's key
      * already names the stub's caller. */
-    for (i = kind == NX_PROF_SVC && count && callers[0] == ctx->lr ? 1 : 0; i < count && n < 4; i++)
+    for (i = kind == NX_PROF_SVC && count && callers[0] == ctx->lr ? 1 : 0; i < count && n < NX_PROF_CALL_DEPTH; i++)
     {
         if (!in_runtime( callers[i] )) break;
         sites[n++] = (uint32_t)(callers[i] - runtime_base);
@@ -1298,6 +1299,9 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
     {
         sample->chain = nx_prof_pair_key( sites[2], sites[3] );
         nx_prof_add( &target->tables[NX_PROF_WAIT_CHAIN], sample->chain );
+        key = nx_prof_entry_key( sites, n, i == NX_PROF_CALL_DEPTH );
+        if (key != nx_prof_pair_key( NX_PROF_NO_SITE, NX_PROF_NO_SITE ))
+            nx_prof_add( &target->tables[NX_PROF_WAIT_ENTRY], key );
     }
 }
 
@@ -1306,7 +1310,7 @@ extern Handle carafe_native_thread_handle( const char *name ) __attribute__((wea
 
 static void sampler( void *arg )
 {
-    uint64_t callers[NX_PROF_DEPTH];
+    uint64_t callers[NX_PROF_CALL_DEPTH];
     uint32_t x86_callers[NX_PROF_DEPTH];
     uint32_t stage_chains[NX_PROF_ALL_TARGETS][NX_PROF_STAGE_DEPTH];
     unsigned int stage_counts[NX_PROF_ALL_TARGETS], stage_anchors[NX_PROF_ALL_TARGETS];
@@ -1365,7 +1369,7 @@ static void sampler( void *arg )
             translated = fex = 0;
             if (R_SUCCEEDED( rc ))
             {
-                count = walk_callers( &ctx, callers );
+                count = walk_callers( &ctx, callers, NX_PROF_CALL_DEPTH );
                 if (&wine_nx_box64_pc_to_x86) translated = wine_nx_box64_pc_to_x86( ctx.pc.x, &x86 );
                 if (!translated) translated = fex = fex_pc_to_x86( &ctx, &x86, &block );
                 part = -1;
@@ -1636,7 +1640,7 @@ void wine_nx_threads_report_stalled( void )
         }
         for (tries = 0; R_FAILED( rc = svcGetThreadContext3( &ctx, handle ) ) && tries < 4; tries++)
             svcSleepThread( 0 );
-        frames = R_SUCCEEDED( rc ) ? walk_callers( &ctx, callers ) : 0;
+        frames = R_SUCCEEDED( rc ) ? walk_callers( &ctx, callers, NX_PROF_DEPTH ) : 0;
         tid = registry[i].tid;
         kind = registry[i].kind;
         if (R_SUCCEEDED( rc ) && kind == 'w')
@@ -1797,7 +1801,7 @@ static void report_stages( const struct nx_prof_target *target, char *line )
 static void profile_report( const struct nx_prof_row *rows, unsigned int count )
 {
     static const char *const table_names[NX_PROF_TABLES] = { "x86", "pe", "native", "svc", "callers", "x86 callers",
-                                                             "x86 frames", "waits from" };
+                                                             "x86 frames", "waits from", "waits for" };
     char line[NX_PROF_LINE + 24], name[128], outer[128];
     unsigned int i, j, k, shown, top[12];
     int len;

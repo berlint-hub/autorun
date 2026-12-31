@@ -2112,6 +2112,17 @@ void __cdecl NTDLL_longjmp( _JUMP_BUFFER *buf, int retval )
     rec.ExceptionAddress = NULL;
     rec.NumberParameters = 1;
     rec.ExceptionInformation[0] = (DWORD_PTR)buf;
+    /* No frame to unwind to (MinGW's setjmp passes none): straight to the
+     * buffer, as on x86-64. An unwind would go past the stack's last frame. */
+    if (!buf->Frame)
+    {
+        CONTEXT context;
+
+        RtlCaptureContext( &context );
+        if (RtlIsEcCode( buf->Rip )) context.Rcx = retval;  /* x0 */
+        else context.Rax = retval;
+        RtlRestoreContext( &context, &rec );
+    }
     RtlUnwind( (void *)buf->Frame, (void *)buf->Rip, &rec, IntToPtr(retval) );
 }
 

@@ -167,7 +167,7 @@ static void svcSleepThread( int64_t ns )
 }
 
 /* What is no part of this: the walks of the stacks, and the tables. */
-static unsigned int walk_callers( const ThreadContext *ctx, uint64_t *callers ) { (void)ctx; (void)callers; return 0; }
+static unsigned int walk_callers( const ThreadContext *ctx, uint64_t *callers, unsigned int max ) { (void)ctx; (void)callers; (void)max; return 0; }
 static int fex_pc_to_x86( const ThreadContext *ctx, uintptr_t *x86, uint64_t *block ) { (void)ctx; (void)x86; (void)block; return 0; }
 static int fex_entry_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *block ) { (void)pc; (void)x86; (void)block; return 0; }
 static int fex_scan_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *block ) { (void)pc; (void)x86; (void)block; return 0; }
