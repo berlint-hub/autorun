@@ -1,13 +1,16 @@
 #!/bin/sh
-# FEX-2612.1 for 32-bit programs (libwow64fex.dll) with Carafe's patches, built
-# against this checkout's side of the ABI (horizon-wine/fex), the way the DLL
-# fork builds the stock one: its Horizon patch (horizon-2612.patch) first, then
+# FEX-2612.1 with Carafe's patches, for 32-bit programs (libwow64fex.dll) and
+# for 64-bit ones (libarm64ecfex.dll), built against this checkout's side of the
+# ABI (horizon-wine/fex), the way the DLL fork builds the stock ones: its Horizon patch (horizon-2612.patch) first, then
 # Carafe's series from carafe/dlls/fex, carried from FEX-2609 to FEX-2611.1 and
 # FEX-2612.1. A patch of the series that horizon-2612.patch already holds (it
 # has 0001 to 0003, 0005, 0013, 0023, 0024, 0028 and 0029, as upstream's has
 # most of them) is passed over; any other that does not apply stops the build.
 #
 #   build-fex.sh <FEX checkout to make> <build directory> [experimental]
+#
+# The DLLs are Bin/libwow64fex.dll and x64/Bin/libarm64ecfex.dll in the build
+# directory, which package.py takes.
 #
 # With "experimental", the patches of carafe/dlls/fex-experimental go on top,
 # in order; every one of them has to apply. That is the build experiments are
@@ -30,7 +33,8 @@ revision=89de358992ff7d14a789010f320d067866d9697d
 if [ -n "${WINE_NX_LLVM_MINGW:-}" ]; then
     export PATH="$WINE_NX_LLVM_MINGW/bin:$PATH"
 fi
-for tool in git cmake ninja python3 llvm-strip aarch64-w64-mingw32-clang aarch64-w64-mingw32-clang++; do
+for tool in git cmake ninja python3 llvm-strip aarch64-w64-mingw32-clang aarch64-w64-mingw32-clang++ \
+        arm64ec-w64-mingw32-clang arm64ec-w64-mingw32-clang++; do
     command -v "$tool" >/dev/null || { echo "Missing $tool; set WINE_NX_LLVM_MINGW." >&2; exit 1; }
 done
 
@@ -105,13 +109,18 @@ fi
 
 # Newer CMake refuses the old minimum versions some of FEX's externals name.
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-cmake -S "$src" -B "$build" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE="$src/Data/CMake/toolchain_mingw.cmake" \
-    -DMINGW_TRIPLE=aarch64-w64-mingw32 -DCMAKE_BUILD_TYPE=Release \
-    -DOVERRIDE_VERSION=FEX-2612.1 -DOVERRIDE_HASH="$revision" \
-    -DENABLE_LTO=$lto -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF \
-    -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DTUNE_CPU=$tune \
-    -DFEX_HORIZON=ON -DFEX_HORIZON_ABI_DIR="$horizon_wine/fex"
-cmake --build "$build" --target wow64fex -j "${WINE_NX_JOBS:-4}"
-ls -l "$build/Bin/libwow64fex.dll"
+build_module()
+{
+    cmake -S "$src" -B "$1" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$src/Data/CMake/toolchain_mingw.cmake" \
+        -DMINGW_TRIPLE="$2" -DCMAKE_BUILD_TYPE=Release \
+        -DOVERRIDE_VERSION=FEX-2612.1 -DOVERRIDE_HASH="$revision" \
+        -DENABLE_LTO=$lto -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF \
+        -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DTUNE_CPU=$tune \
+        -DFEX_HORIZON=ON -DFEX_HORIZON_ABI_DIR="$horizon_wine/fex"
+    cmake --build "$1" --target "$3" -j "${WINE_NX_JOBS:-4}"
+}
+build_module "$build" aarch64-w64-mingw32 wow64fex
+build_module "$build/x64" arm64ec-w64-mingw32 arm64ecfex
+ls -l "$build/Bin/libwow64fex.dll" "$build/x64/Bin/libarm64ecfex.dll"
 echo "FEX: built for CPU \"$tune\", link-time optimization $lto"

@@ -325,9 +325,10 @@ patches. Both are in a game's options and neither is on by default.
   one you pick, as the other DXVK sources do. **DXVK options** then also shows
   what only this build reads (background pipeline compilation, the Direct3D 9
   front end and effect threads, the frame limiter's methods).
-- **Emulation, FEX build, Carafe** does the same for FEX. It is there for 32-bit
-  games set to FEX; 64-bit games keep Autorun's FEX. **FEX options** then also
-  shows what only this build reads. Choosing **Autorun** again, or pressing the
+- **Emulation, FEX build, Carafe** does the same for FEX, for 32-bit
+  and 64-bit games set to FEX. **FEX options** then also shows what only this
+  build reads. 64-bit games have it from version `2612-3` on (**Experimental**
+  from `2612-8`), and only those versions are listed for them. Choosing **Autorun** again, or pressing the
   reset button on the row, goes back.
 
 They are built by the `carafe dlls` workflow from `carafe/dlls`; a fork that

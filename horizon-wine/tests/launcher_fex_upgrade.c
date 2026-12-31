@@ -118,6 +118,13 @@ int dxvk_release_installed( enum dxvk_source source, const char *runtime_dir, un
     return version[0] && selected.installed;
 }
 
+/* 64-bit programs have a FEX from 2611-2 on here. */
+int dxvk_release_for_machine( enum dxvk_source source, unsigned short machine, const char *version )
+{
+    (void)source;
+    return machine != 0x8664 || !strcmp( version, "2611-2" ) || newer( version, "2611-2" );
+}
+
 int dxvk_root_version( enum dxvk_source source, const char *runtime_dir, unsigned short machine, char *version, size_t size )
 {
     (void)source; (void)runtime_dir; (void)machine;
@@ -211,7 +218,7 @@ static void start( const char *const *have, const char *const *cache, const char
     assert( (g = launcher_graphics_create( &ui, "/nowhere" )) );
     snprintf( version, sizeof(version), "%s", chosen );
     began = SDL_GetTicks();
-    assert( launcher_graphics_ensure_fex( g, 2, version ) );
+    assert( launcher_graphics_ensure_fex( g, 0x014c, 2, version ) );
     assert( SDL_GetTicks() - began < 5500 );
     if (strcmp( version, expected ) || installs != expected_installs)
     {
@@ -222,6 +229,27 @@ static void start( const char *const *have, const char *const *cache, const char
     assert( !messages );
     /* A version chosen by hand does not ask for the list at all. */
     if (chosen[0]) assert( !__atomic_load_n( &fresh_requests, __ATOMIC_RELAXED ) );
+    launcher_graphics_destroy( g );
+}
+
+/* A 64-bit program gets no release from before there was a FEX for it. */
+static void start_x64( const char *const *list, const char *expected )
+{
+    static struct ui ui;
+    struct launcher_graphics *g;
+    char version[32] = "";
+
+    set_list( installed, NULL );
+    set_list( cached, list );
+    set_list( fresh, list );
+    fresh_delay_ms = 50;
+    installs = messages = 0;
+    memset( &ui, 0, sizeof(ui) );
+    ui.running = 1;
+    assert( (g = launcher_graphics_create( &ui, "/nowhere" )) );
+    assert( launcher_graphics_ensure_fex( g, 0x8664, 2, version ) == (expected != NULL) );
+    assert( installs == (expected != NULL) && messages == !expected );
+    assert( !strcmp( version, expected ? expected : "" ) );
     launcher_graphics_destroy( g );
 }
 
@@ -245,6 +273,8 @@ int main( void )
     start( old, list, list, 5000, "", "2611-2", 1 );
     /* None on the card: the newest release, as before. */
     start( NULL, stale, list, 50, "", "2611-2", 1 );
+    start_x64( list, "2611-2" );
+    start_x64( stale, NULL );
     SDL_Quit();
     printf( "launcher FEX builds: a newer release for the newest, the limit, a chosen version and none installed passed\n" );
     return 0;

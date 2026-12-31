@@ -1,0 +1,35 @@
+Autorun: with SlimReturnPoints (0021) the code after a call does not store its block's header, and the exception
+handler finds the block from the host PC. Only the WoW64 module does that: in the one for 64-bit programs
+SyncBlockHeader does nothing, so a fault after a call would be laid to the block that was called. The option does
+nothing there now, as BridgeReturn (0017) and JumpTables (0018) do not. Neither does IndirectCallCache (0016): a
+call there may go to ARM64EC code, which the dispatcher tells from x86 code and the cache's linker does not, so it
+would have translated it. MIT, as the file it changes.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -119,7 +119,12 @@
+     uint64_t HostCode;
+   };
+   fextl::vector<ARMEmitter::ForwardLabel> PendingCallCaches;
++#ifdef ARCHITECTURE_arm64ec
++  // The linker would translate an ARM64EC target, which only the dispatcher tells apart.
++  static constexpr bool IndirectCallCache() { return false; }
++#else
+   FEX_CONFIG_OPT(IndirectCallCache, INDIRECTCALLCACHE);
++#endif
+ 
+   struct PendingJumpTableCase {
+     ARMEmitter::BiDirectionalLabel* Target;
+@@ -697,7 +702,12 @@
+   void EmitSuspendInterruptCheck();
+ 
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool StoreHeader);
++#ifdef ARCHITECTURE_arm64ec
++  // Only WOW64's exception handler finds the block from the host PC.
++  static constexpr bool SlimReturnPoints() { return false; }
++#else
+   FEX_CONFIG_OPT(SlimReturnPoints, SLIMRETURNPOINTS);
++#endif
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 

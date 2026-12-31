@@ -32,9 +32,12 @@ struct release_backend
     const char *tag;
     /* Versions end in a build number after a dash, as 3.1.1-1. */
     int numbered;
-    /* The machine of the DLLs for 32-bit programs when it is not theirs, and
-     * no x64 folder: FEX for them is an ARM64 module. */
+    /* The machine of the DLLs for 32-bit programs when it is not theirs: FEX
+     * for them is an ARM64 module. */
     unsigned short machine32;
+    /* The first version with DLLs for 64-bit programs too, when the ones
+     * before it had none; NULL when all have them. */
+    const char *x64_since;
 };
 static const char *const vkd3d_dlls[] = { "d3d12.dll", "d3d12core.dll" };
 
@@ -61,7 +64,7 @@ static const char *const sarek_dlls[] =
 
 static const struct release_backend dxvk_backend = {
     "dxvk", "doitsujin/dxvk", "https://github.com/doitsujin/dxvk/", "dxvk", "gz",
-    "dxvk", "dxvk64", dxvk_dlls, sizeof(dxvk_dlls) / sizeof(dxvk_dlls[0]), 0, NULL, 0, 0
+    "dxvk", "dxvk64", dxvk_dlls, sizeof(dxvk_dlls) / sizeof(dxvk_dlls[0]), 0, NULL, 0, 0, NULL
 };
 /* DXVK-Sarek as this fork builds it (carafe/dlls/build-sarek.sh): berlint-hub/
  * dxvk-sarek, pythonlover02's with what the Switch needs, released in this
@@ -70,28 +73,30 @@ static const struct release_backend dxvk_backend = {
 static const struct release_backend sarek_backend = {
     "dxvk-sarek", WINE_NX_CARAFE_DLLS_REPO, SAREK_RELEASES, "dxvk-sarek", "gz",
     "dxvk-sarek", "dxvk-sarek64", sarek_dlls, sizeof(sarek_dlls) / sizeof(sarek_dlls[0]), 0,
-    "dxvk-sarek-", 1, 0
+    "dxvk-sarek-", 1, 0, NULL
 };
 static const struct release_backend gplasync_backend = {
     "dxvk-gplasync", "43488626", "https://gitlab.com/Ph42oN/dxvk-gplasync/", "dxvk-gplasync", "gz",
-    "dxvk-gplasync", "dxvk-gplasync64", dxvk_dlls, sizeof(dxvk_dlls) / sizeof(dxvk_dlls[0]), 1, NULL, 1, 0
+    "dxvk-gplasync", "dxvk-gplasync64", dxvk_dlls, sizeof(dxvk_dlls) / sizeof(dxvk_dlls[0]), 1, NULL, 1, 0, NULL
 };
 /* DXVK and FEX with Carafe's patches, built by this repository's workflow and
  * released in it under tags that begin with their names (carafe/dlls). */
 #define CARAFE_RELEASES "https://github.com/" WINE_NX_CARAFE_DLLS_REPO "/"
-static const char *const fex_dlls[] = { "libwow64fex.dll" };
+/* The module of 32-bit programs and that of 64-bit ones, an ARM64EC image, whose
+ * header says x64: each is a DLL of its own folder's machine only. */
+static const char *const fex_dlls[] = { "libwow64fex.dll", "libarm64ecfex.dll" };
 static const struct release_backend carafe_backend = {
     "dxvk-carafe", WINE_NX_CARAFE_DLLS_REPO, CARAFE_RELEASES, "dxvk-carafe", "gz",
     "dxvk-carafe", "dxvk-carafe64", dxvk_dlls, sizeof(dxvk_dlls) / sizeof(dxvk_dlls[0]), 0,
-    "dxvk-carafe-", 1, 0
+    "dxvk-carafe-", 1, 0, NULL
 };
 static const struct release_backend fex_carafe_backend = {
     "fex-carafe", WINE_NX_CARAFE_DLLS_REPO, CARAFE_RELEASES, "fex-carafe", "gz",
-    "fex-carafe", NULL, fex_dlls, 1, 0, "fex-carafe-", 1, 0xaa64
+    "fex-carafe", "fex-carafe64", fex_dlls, 2, 0, "fex-carafe-", 1, 0xaa64, "2612-3"
 };
 static const struct release_backend fex_experimental_backend = {
     "fex-experimental", WINE_NX_CARAFE_DLLS_REPO, CARAFE_RELEASES, "fex-experimental", "gz",
-    "fex-experimental", NULL, fex_dlls, 1, 0, "fex-experimental-", 1, 0xaa64
+    "fex-experimental", "fex-experimental64", fex_dlls, 2, 0, "fex-experimental-", 1, 0xaa64, "2612-8"
 };
 static const struct release_backend *const dxvk_backends[DXVK_BACKEND_COUNT] = {
     &dxvk_backend, &sarek_backend, &gplasync_backend, &carafe_backend, &fex_carafe_backend,
@@ -99,7 +104,7 @@ static const struct release_backend *const dxvk_backends[DXVK_BACKEND_COUNT] = {
 };
 static const struct release_backend vkd3d_backend = {
     "vkd3d", "HansKristian-Work/vkd3d-proton", "https://github.com/HansKristian-Work/vkd3d-proton/",
-    "vkd3d-proton", "zst", "vkd3d", "vkd3d64", vkd3d_dlls, 2, 0, NULL, 0, 0
+    "vkd3d-proton", "zst", "vkd3d", "vkd3d64", vkd3d_dlls, 2, 0, NULL, 0, 0, NULL
 };
 
 static size_t receive_data( void *data, size_t size, size_t count, void *opaque )
@@ -830,6 +835,14 @@ static int verify_digest( const struct buffer *body, const char *expected )
 
 /* Why an install failed, in the log: the message on the screen names no step
  * and no file. */
+static int compare_versions( const char *a, const char *b );
+
+/* Whether a release has DLLs for programs of a machine. */
+static int release_for_machine( const struct release_backend *backend, unsigned short machine, const char *version )
+{
+    return machine != 0x8664 || (backend->x64 && (!backend->x64_since || compare_versions( version, backend->x64_since ) >= 0));
+}
+
 static void install_trace( const struct release_backend *backend, const struct dxvk_release *release,
                            const char *why, int error )
 {
@@ -848,10 +861,11 @@ static enum dxvk_result backend_install_release( const struct release_backend *b
     struct buffer body;
     enum dxvk_result result;
     int x32_files = 0, x64_files = 0, io_error = 0;
-    const int both = backend->x64 != NULL;
+    int both;
 
     if (!runtime_dir || !release || !launcher_dxvk_version_valid( release->version ) ||
         strncmp( release->url, backend->prefix, strlen(backend->prefix) )) return DXVK_INVALID_RESPONSE;
+    both = release_for_machine( backend, 0x8664, release->version );
     if ((size_t)snprintf( cache, sizeof(cache), "%s/cache", runtime_dir ) >= sizeof(cache) ||
         !make_directories( cache ) ||
         (size_t)snprintf( archive_path, sizeof(archive_path), "%s/%s-%s.download", cache,
@@ -1150,6 +1164,12 @@ void dxvk_resolve_version( enum dxvk_source source, const char *runtime_dir, uns
 {
     if (source < 0 || source >= DXVK_BACKEND_COUNT) { memset( selected, 0, sizeof(*selected) ); return; }
     backend_resolve_version( dxvk_backends[source], runtime_dir, machine, requested, selected );
+}
+
+int dxvk_release_for_machine( enum dxvk_source source, unsigned short machine, const char *version )
+{
+    return source >= 0 && source < DXVK_BACKEND_COUNT && version &&
+           release_for_machine( dxvk_backends[source], machine, version );
 }
 
 int dxvk_release_newer( enum dxvk_source source, const char *candidate, const char *installed )

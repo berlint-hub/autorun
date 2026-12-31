@@ -296,7 +296,24 @@ static void test_installed( const char *root )
     assert( dxvk_release_path( DXVK_BACKEND_FEX_CARAFE, root, 0x014c, "2609-1", path, sizeof(path) ) );
     assert( !strncmp( path, root, strlen( root ) ) &&
             !strcmp( path + strlen( root ), "/drive_c/fex-carafe/versions/2609-1" ) );
-    assert( !dxvk_release_path( DXVK_BACKEND_FEX_CARAFE, root, 0x8664, "2609-1", path, sizeof(path) ) );
+
+    /* 64-bit programs have one from 2612-3 on, 2612-8 for the experimental: a
+     * version from before it is neither installed for them nor offered. */
+    assert( !dxvk_release_installed( DXVK_BACKEND_FEX_CARAFE, root, 0x8664, "2609-1" ) );
+    assert( dxvk_release_for_machine( DXVK_BACKEND_FEX_CARAFE, 0x014c, "2609-1" ) );
+    assert( !dxvk_release_for_machine( DXVK_BACKEND_FEX_CARAFE, 0x8664, "2609-1" ) );
+    assert( !dxvk_release_for_machine( DXVK_BACKEND_FEX_CARAFE, 0x8664, "2612-2" ) );
+    assert( dxvk_release_for_machine( DXVK_BACKEND_FEX_CARAFE, 0x8664, "2612-3" ) );
+    assert( !dxvk_release_for_machine( DXVK_BACKEND_FEX_EXPERIMENTAL, 0x8664, "2612-7" ) );
+    assert( dxvk_release_for_machine( DXVK_BACKEND_FEX_EXPERIMENTAL, 0x8664, "2612-10" ) );
+    assert( dxvk_release_for_machine( DXVK_SOURCE_OFFICIAL, 0x8664, "2.7" ) );
+    dll( root, "drive_c/fex-carafe64/versions/2612-3/libarm64ecfex.dll", 0x8664, 700, 'x' );
+    dxvk_resolve_version( DXVK_BACKEND_FEX_CARAFE, root, 0x8664, "", &v );
+    assert( v.installed && !strcmp( v.version, "2612-3" ) );
+    assert( dxvk_release_path( DXVK_BACKEND_FEX_CARAFE, root, 0x8664, "2612-3", path, sizeof(path) ) );
+    assert( !strcmp( path + strlen( root ), "/drive_c/fex-carafe64/versions/2612-3" ) );
+    dxvk_resolve_version( DXVK_BACKEND_FEX_CARAFE, root, 0x014c, "", &v );
+    assert( v.installed && !strcmp( v.version, "2609-2" ) );
     assert( !dxvk_release_path( DXVK_BACKEND_COUNT, root, 0x014c, "2609-1", path, sizeof(path) ) );
     /* The experimental FEX is kept apart: Carafe's versions are not its own. */
     dxvk_resolve_version( DXVK_BACKEND_FEX_EXPERIMENTAL, root, 0x014c, "", &v );
@@ -362,6 +379,24 @@ static void test_archive( const char *root )
     io_error = 0;
     assert( !extract_archive( &fex_carafe_backend, archive, x32, NULL, &x32_files, &x64_files, &io_error ) && !io_error );
 
+    /* FEX for both kinds of program: each folder takes its own module only. */
+    snprintf( archive, sizeof(archive), "%s/fex-carafe-9999-3.tar.gz", root );
+    assert( (out = gzopen( archive, "wb" )) );
+    tar_file( out, "fex-carafe-9999-3/x32/libwow64fex.dll", pe, pe_image( pe, 3000, 0xaa64, 'f' ) );
+    tar_file( out, "fex-carafe-9999-3/x64/libarm64ecfex.dll", pe, pe_image( pe, 3100, 0x8664, 'e' ) );
+    assert( gzwrite( out, (memset( pe, 0, 1024 ), pe), 1024 ) == 1024 );
+    assert( gzclose( out ) == Z_OK );
+    snprintf( x64, sizeof(x64), "%s/fex-x64", root );
+    assert( make_directory( x64 ) );
+    x32_files = x64_files = 0;
+    assert( extract_archive( &fex_carafe_backend, archive, x32, x64, &x32_files, &x64_files, &io_error ) );
+    assert( x32_files == 1 && x64_files == 1 && !io_error );
+    assert( is_dll( x64, "libarm64ecfex.dll", 3100, 'e' ) && !exists( x32, "libarm64ecfex.dll" ) );
+    assert( validate_payload( &fex_carafe_backend, x32, 0x014c, "9999-3" ) );
+    assert( validate_payload( &fex_carafe_backend, x64, 0x8664, "9999-3" ) );
+    assert( !validate_payload( &fex_carafe_backend, x32, 0x8664, "9999-3" ) );
+    assert( !validate_payload( &fex_carafe_backend, x64, 0x014c, "9999-3" ) );
+
     snprintf( archive, sizeof(archive), "%s/dxvk-carafe-9.9.9-1.tar.gz", root );
     assert( (out = gzopen( archive, "wb" )) );
     tar_file( out, "dxvk-carafe-9.9.9-1/x32/d3d9.dll", pe, pe_image( pe, 300, 0x014c, 'd' ) );
@@ -382,6 +417,7 @@ static void test_archive( const char *root )
 }
 
 #define SYSTEM "drive_c/windows/system32/libwow64fex.dll"
+#define SYSTEM64 "drive_c/windows/system32/libarm64ecfex.dll"
 #define STOCK  "drive_c/fex-carafe/stock-libwow64fex.dll"
 #define MARKED "drive_c/fex-carafe/in-system32.txt"
 
@@ -397,25 +433,25 @@ static void test_system32( const char *root )
     snprintf( none, sizeof(none), "%s/drive_c/fex-carafe/versions/2609-7/libwow64fex.dll", root );
 
     /* A card with no FEX at all, and a program on the stock one: nothing to do. */
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
     assert( !exists( root, SYSTEM ) && !exists( root, MARKED ) );
 
     dll( root, SYSTEM, 0xaa64, 600, 's' );
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
     assert( is_dll( root, SYSTEM, 600, 's' ) && !exists( root, STOCK ) );
 
     /* A Carafe build that is not on the card leaves system32 alone. */
-    assert( wine_nx_fex_build_select( root, none, &changed ) == FEX_BUILD_NO_CARAFE && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, none, &changed ) == FEX_BUILD_NO_CARAFE && !changed );
     assert( is_dll( root, SYSTEM, 600, 's' ) && !exists( root, MARKED ) );
 
     /* The first program on Carafe's: the stock DLL is kept, Carafe's stands in. */
-    assert( wine_nx_fex_build_select( root, one, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, one, &changed ) == FEX_BUILD_CARAFE && changed );
     assert( is_dll( root, SYSTEM, 700, 'a' ) && is_dll( root, STOCK, 600, 's' ) && exists( root, MARKED ) );
     assert( !exists( root, SYSTEM ".new" ) && !exists( root, STOCK ".new" ) );
     /* The next one on the same build copies nothing. */
-    assert( wine_nx_fex_build_select( root, one, &changed ) == FEX_BUILD_CARAFE && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, one, &changed ) == FEX_BUILD_CARAFE && !changed );
     /* Another Carafe build: the kept stock DLL is not overwritten with a Carafe one. */
-    assert( wine_nx_fex_build_select( root, two, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, two, &changed ) == FEX_BUILD_CARAFE && changed );
     assert( is_dll( root, SYSTEM, 800, 'b' ) && is_dll( root, STOCK, 600, 's' ) );
     /* The installed release still counts as installed: the stock copy beside
      * the versions is not taken for a release. */
@@ -423,41 +459,41 @@ static void test_system32( const char *root )
     assert( !dxvk_release_installed( DXVK_BACKEND_FEX_CARAFE, root, 0x014c, "" ) );
 
     /* Back to the stock one, as the launcher asks for when it opens. */
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && changed );
     assert( is_dll( root, SYSTEM, 600, 's' ) && !exists( root, MARKED ) );
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
 
     /* A Windows DLLs update replaced what was in system32 while a Carafe build
      * stood there: what is there now is the stock DLL, a newer one. */
-    assert( wine_nx_fex_build_select( root, one, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, one, &changed ) == FEX_BUILD_CARAFE && changed );
     dll( root, SYSTEM, 0xaa64, 640, 'u' );
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
     assert( is_dll( root, SYSTEM, 640, 'u' ) && !exists( root, MARKED ) );
     /* And the next Carafe program keeps the newer one, not the copy from before. */
-    assert( wine_nx_fex_build_select( root, one, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, one, &changed ) == FEX_BUILD_CARAFE && changed );
     dll( root, SYSTEM, 0xaa64, 660, 'v' );
-    assert( wine_nx_fex_build_select( root, two, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, two, &changed ) == FEX_BUILD_CARAFE && changed );
     assert( is_dll( root, SYSTEM, 800, 'b' ) && is_dll( root, STOCK, 660, 'v' ) );
 
     /* The release in system32 was removed from the card: its size still says
      * that system32 holds it, and the stock DLL comes back. */
     assert( !remove( two ) );
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && changed );
     assert( is_dll( root, SYSTEM, 660, 'v' ) );
     dll( root, "drive_c/fex-carafe/versions/2609-2/libwow64fex.dll", 0xaa64, 800, 'b' );
 
     /* No copy of the stock DLL: a Carafe build stays, and it is said. */
-    assert( wine_nx_fex_build_select( root, two, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, two, &changed ) == FEX_BUILD_CARAFE && changed );
     {
         char path[1024];
         snprintf( path, sizeof(path), "%s/" STOCK, root );
         assert( !remove( path ) );
     }
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_NO_STOCK && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_NO_STOCK && !changed );
     assert( is_dll( root, SYSTEM, 800, 'b' ) && exists( root, MARKED ) );
     /* Until the DLLs are downloaded again. */
     dll( root, SYSTEM, 0xaa64, 600, 's' );
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
     assert( !exists( root, MARKED ) );
 
     /* A card that never had the stock FEX can still run on Carafe's. */
@@ -466,12 +502,24 @@ static void test_system32( const char *root )
         snprintf( path, sizeof(path), "%s/" SYSTEM, root );
         assert( !remove( path ) );
     }
-    assert( wine_nx_fex_build_select( root, one, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, one, &changed ) == FEX_BUILD_CARAFE && changed );
     assert( is_dll( root, SYSTEM, 700, 'a' ) && !exists( root, STOCK ) );
-    assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_NO_STOCK );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_NO_STOCK );
 
-    assert( wine_nx_fex_build_select( NULL, NULL, &changed ) == FEX_BUILD_IO );
-    assert( wine_nx_fex_build_select( root, one, NULL ) == FEX_BUILD_CARAFE );
+    assert( wine_nx_fex_build_select( NULL, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_IO );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, one, NULL ) == FEX_BUILD_CARAFE );
+
+    /* The module of 64-bit programs comes and goes on its own. */
+    dll( root, "drive_c/fex-carafe64/versions/2612-3/libarm64ecfex.dll", 0x8664, 700, 'x' );
+    snprintf( one, sizeof(one), "%s/drive_c/fex-carafe64/versions/2612-3/libarm64ecfex.dll", root );
+    dll( root, SYSTEM64, 0x8664, 900, 't' );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_ARM64EC, NULL, &changed ) == FEX_BUILD_STOCK && !changed );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_ARM64EC, one, &changed ) == FEX_BUILD_CARAFE && changed );
+    assert( is_dll( root, SYSTEM64, 700, 'x' ) && is_dll( root, SYSTEM, 700, 'a' ) );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_NO_STOCK );
+    assert( is_dll( root, SYSTEM64, 700, 'x' ) );
+    assert( wine_nx_fex_build_select( root, FEX_MODULE_ARM64EC, NULL, &changed ) == FEX_BUILD_STOCK && changed );
+    assert( is_dll( root, SYSTEM64, 900, 't' ) && is_dll( root, SYSTEM, 700, 'a' ) );
 }
 
 /* The newest release of a source, downloaded and installed as the launcher does. */
@@ -525,6 +573,21 @@ static int live( const char *root, enum dxvk_source source, const char *name, un
     return 0;
 }
 
+/* The module of 64-bit programs out of the FEX release live() installed. */
+static int live_x64( const char *root, enum dxvk_source source )
+{
+    struct dxvk_version v;
+    char path[1024], file[1100];
+
+    dxvk_resolve_version( source, root, 0x014c, "", &v );
+    if (!dxvk_release_for_machine( source, 0x8664, v.version )) return 0;
+    if (!dxvk_release_path( source, root, 0x8664, v.version, path, sizeof(path) )) return 1;
+    snprintf( file, sizeof(file), "%s/libarm64ecfex.dll", path );
+    if (!valid_pe( file, 0x8664 )) return 1;
+    printf( "  installed: %s\n", file + strlen( root ) + 1 );
+    return 0;
+}
+
 int main( int argc, char **argv )
 {
     char root[] = "carafe-dlls-XXXXXX";
@@ -556,12 +619,13 @@ int main( int argc, char **argv )
             dxvk_resolve_version( DXVK_BACKEND_FEX_CARAFE, root, 0x014c, "", &v );
             assert( dxvk_release_path( DXVK_BACKEND_FEX_CARAFE, root, 0x014c, v.version, path, sizeof(path) ) );
             snprintf( file, sizeof(file), "%s/libwow64fex.dll", path );
-            assert( wine_nx_fex_build_select( root, file, &changed ) == FEX_BUILD_CARAFE && changed );
+            assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, file, &changed ) == FEX_BUILD_CARAFE && changed );
             snprintf( path, sizeof(path), "%s/" SYSTEM, root );
             assert( same_content( path, file ) == 1 && valid_pe( path, 0xaa64 ) );
-            assert( wine_nx_fex_build_select( root, NULL, &changed ) == FEX_BUILD_STOCK && changed );
+            assert( wine_nx_fex_build_select( root, FEX_MODULE_WOW64, NULL, &changed ) == FEX_BUILD_STOCK && changed );
             assert( is_dll( root, SYSTEM, 600, 's' ) );
         }
+        if (!fex) fex = live_x64( root, DXVK_BACKEND_FEX_CARAFE );
         /* The experimental FEX, in a folder of its own beside Carafe's. */
         experimental = live( root, DXVK_BACKEND_FEX_EXPERIMENTAL, "FEX Experimental", 0x014c, "libwow64fex.dll", 0xaa64 );
         if (!experimental && !fex)
@@ -575,6 +639,7 @@ int main( int argc, char **argv )
             assert( v.installed && dxvk_release_path( DXVK_BACKEND_FEX_EXPERIMENTAL, root, 0x014c, v.version, other, sizeof(other) ) );
             assert( strcmp( one, other ) );
         }
+        if (!experimental) experimental = live_x64( root, DXVK_BACKEND_FEX_EXPERIMENTAL );
         if (experimental == 1) fex = 1;
         /* DXVK-Sarek from berlint-hub/dxvk-sarek (build-sarek.sh), with
          * ddraw.dll for 32-bit programs and none for 64-bit ones. */

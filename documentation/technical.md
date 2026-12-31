@@ -46,7 +46,7 @@ runtime; the full package now ships the Mesa 26 one.
   Box64; without it, FEX). FEX is the default in the AMD64 runtime: its CPU
   modules, `libwow64fex.dll` for WoW64 and `libarm64ecfex.dll` for ARM64EC,
   come from the DLL repository, built from a FEX release with Autorun's
-  Horizon patch (`horizon-wine/fex`, see Building); a 32-bit program can run
+  Horizon patch (`horizon-wine/fex`, see Building); a program can run
   Carafe's FEX build instead, which the runtime puts in `system32` before it
   starts (`source/fex_build.c`). Box64 is the other, and the only one in the
   x86-only runtime: `dlls/winebox64` is the WoW64 CPU DLL, while
@@ -1166,7 +1166,8 @@ screen.
 
 `check-fex-core.sh` runs FEX's own checks of the patch (the lookup caches, the
 code buffers, self-modifying code, the faults of POP, x87 floats stored and
-reloaded, x87 compares and the maths on floats, the CPU features) on
+reloaded, x87 compares and the maths on floats, SSE maths on single floats, the CPU
+features) on
 FEX-2612.1, with `WINE_NX_FEX_SERIES=carafe` or `experimental` on the build a
 card downloads. On an ARM64 Linux host they run natively; elsewhere they are
 built with clang for `aarch64-linux-gnu` (the libraries of

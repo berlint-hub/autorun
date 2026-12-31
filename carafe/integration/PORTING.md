@@ -361,9 +361,9 @@ already does it for DXVK, Sarek, GPLAsync and VKD3D-Proton.
 |---|---|
 | Carafe's 25 FEX and 22 DXVK patches, the pins, the build scripts and the packer | `carafe/dlls/` |
 | The build and the releases `fex-carafe-<version>` and `dxvk-carafe-<version>`, each holding `<tag>.tar.gz`; then the launcher's own code downloads and installs what was released | `.github/workflows/carafe-dlls.yml` |
-| Two more release sources, in the repository named by `WINE_NX_CARAFE_DLLS_REPO`. Its releases are told apart by what their tags begin with. FEX's archive has one folder, and its DLL is an ARM64 one | `horizon-wine/source/dxvk_releases.c`, `.h` |
+| Two more release sources, in the repository named by `WINE_NX_CARAFE_DLLS_REPO`. Its releases are told apart by what their tags begin with. FEX's archive has `x32/libwow64fex.dll`, an ARM64 DLL, and from `2612-3` (experimental `2612-8`) on `x64/libarm64ecfex.dll`, an ARM64EC one | `horizon-wine/source/dxvk_releases.c`, `.h` |
 | **Game Settings, Graphics, DXVK version, DXVK Carafe**; `dxvk-source=carafe` in a program's settings; installed in `drive_c/dxvk-carafe` and `dxvk-carafe64` | `launcher_graphics.c`, `launcher_settings.h`, `launcher.c` |
-| **Game Settings, Emulation, FEX build** (32-bit programs on FEX): Autorun or Carafe; `fex-build=carafe` and `fex-version=`; installed in `drive_c/fex-carafe/versions` | `launcher_graphics.c`, `launcher_settings.h`, `launcher.c` |
+| **Game Settings, Emulation, FEX build** (programs on FEX): Autorun or Carafe; `fex-build=carafe` and `fex-version=`; installed in `drive_c/fex-carafe/versions` and, for 64-bit programs, `drive_c/fex-carafe64/versions` | `launcher_graphics.c`, `launcher_settings.h`, `launcher.c` |
 | The FEX a program is set to is the file in system32 when it starts, and the stock one is back when the launcher opens | `horizon-wine/source/fex_build.c`, `runtime.c`, `launcher.c` |
 | A program set to the newest release of Carafe's or the experimental build (`fex-version=` empty) starts on the newest release, not only the newest on the card: a newer stable one in the release list is installed as it starts, with four seconds at most to ask; a version chosen by hand is kept | `horizon-wine/source/launcher_graphics.c` (`launcher_graphics_ensure_fex`), `tests/launcher_fex_upgrade.c` |
 | The ten DXVK options only Carafe's build reads (patches `0060`, `0068`–`0071`, `0082`), shown and written for that source only | `horizon-wine/source/dxvk_options.c` |
@@ -378,7 +378,12 @@ DLL is copied to `drive_c/fex-carafe/stock-libwow64fex.dll`, and
 the launcher opens, the stock DLL goes back before the Windows DLLs check runs,
 so that check never finds a file it would want to replace. If a DLL update
 replaces the file anyway, what is in system32 no longer matches the record and
-is taken for the stock DLL, which it is.
+is taken for the stock DLL, which it is. A 64-bit program's module,
+`libarm64ecfex.dll`, comes and goes the same way with a copy and a record of its
+own (`stock-libarm64ecfex.dll`, `in-system32-x64.txt`). It has Carafe's patches
+too, but five of them do nothing in it (`0016`, `0017`, `0018`, `0021` and the
+experimental `0008`: a call may lead to ARM64EC code there, and faults are found
+another way), so a 64-bit program is not offered their options.
 
 **The experimental FEX.** A third choice of **FEX build**, Experimental
 (`fex-build=experimental`), is Carafe's build with the patches of
@@ -410,7 +415,8 @@ removed release, no stock copy), `tests/dxvk_releases.c`,
 `launcher.c` and `launcher_graphics.c` compile against SDL's headers.
 Checked by the workflows: both DLL sets build; `package.py` refuses a FEX that
 imports anything but `ntdll.dll` and `wow64.dll` or lacks a `BTCpu` export that
-`dlls/wow64/syscall.c` asks for; and `tests/carafe_dlls.c live` downloads and
+`dlls/wow64/syscall.c` asks for, and one for 64-bit programs that is not ARM64EC
+or lacks an export of `dlls/winebox64ec/winebox64ec.spec`; and `tests/carafe_dlls.c live` downloads and
 installs the real releases with the launcher's code.
 
 Not checked, because it needs a console: that a game runs on either build, the

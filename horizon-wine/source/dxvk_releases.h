@@ -19,10 +19,10 @@ enum dxvk_source
     DXVK_SOURCE_GPLASYNC,
     DXVK_SOURCE_CARAFE,     /* DXVK with Carafe's patches */
     DXVK_SOURCE_COUNT,
-    /* Not a DXVK, but released, listed and installed like one: FEX for 32-bit
-     * programs with Carafe's patches. A program's settings never name it as
-     * their DXVK source; the catalog and install calls below take it, with
-     * the 32-bit machine. */
+    /* Not a DXVK, but released, listed and installed like one: FEX with
+     * Carafe's patches, for 32-bit programs and, from 2612-3 on (experimental
+     * 2612-8), for 64-bit ones. A program's settings never name it as their
+     * DXVK source; the catalog and install calls below take it. */
     DXVK_BACKEND_FEX_CARAFE = DXVK_SOURCE_COUNT,
     /* The same again with what is being tried on top of Carafe's patches
      * (carafe/dlls/fex-experimental), released and kept apart from it, so that
@@ -83,6 +83,9 @@ int dxvk_root_version( enum dxvk_source source, const char *runtime_dir, unsigne
 void dxvk_resolve_version( enum dxvk_source source, const char *runtime_dir, unsigned short machine, const char *requested,
                            struct dxvk_version *selected );
 const char *dxvk_result_message( enum dxvk_result result );
+/* Whether a release of the source has DLLs for programs of a machine: the first
+ * FEX releases had none for 64-bit ones. */
+int dxvk_release_for_machine( enum dxvk_source source, unsigned short machine, const char *version );
 /* Whether candidate is a stable release of the source newer than installed
  * (any stable one when installed is empty), in the version menus' order. */
 int dxvk_release_newer( enum dxvk_source source, const char *candidate, const char *installed );

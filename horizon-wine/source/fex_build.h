@@ -1,10 +1,11 @@
 /*
- * Which FEX a 32-bit program runs on.
+ * Which FEX a program runs on.
  *
- * wow64.dll loads its CPU module by one name from one place, system32's
- * libwow64fex.dll, and both come from the DLL repository. The build with
- * Carafe's patches (carafe/dlls) is a release the launcher installs beside it,
- * under drive_c/fex-carafe/versions, so running a program on it means having
+ * FEX is loaded by one name from one place, system32's libwow64fex.dll for a
+ * 32-bit program and its libarm64ecfex.dll for a 64-bit one, and both come from
+ * the DLL repository. The build with Carafe's patches (carafe/dlls) is a
+ * release the launcher installs beside them, under drive_c/fex-carafe/versions
+ * and drive_c/fex-carafe64/versions, so running a program on it means having
  * that file in system32 when the program starts. This puts the wanted one
  * there, a program at a time: the stock DLL is kept in drive_c/fex-carafe while
  * a Carafe build stands in for it, and goes back when a program wants it.
@@ -14,6 +15,13 @@
  */
 #ifndef WINE_NX_FEX_BUILD_H
 #define WINE_NX_FEX_BUILD_H
+
+enum fex_module
+{
+    FEX_MODULE_WOW64,     /* libwow64fex.dll, of 32-bit programs */
+    FEX_MODULE_ARM64EC,   /* libarm64ecfex.dll, of 64-bit ones */
+    FEX_MODULE_COUNT
+};
 
 enum fex_build_result
 {
@@ -25,8 +33,9 @@ enum fex_build_result
     FEX_BUILD_IO,         /* a file could not be read or written; system32 is as it was */
 };
 
-/* carafe: the Carafe libwow64fex.dll the program is to run on, or NULL for the
- * stock one. *changed is set when system32's file was replaced. */
-enum fex_build_result wine_nx_fex_build_select( const char *runtime_dir, const char *carafe, int *changed );
+/* carafe: the Carafe build of the module the program is to run on, or NULL for
+ * the stock one. *changed is set when system32's file was replaced. */
+enum fex_build_result wine_nx_fex_build_select( const char *runtime_dir, enum fex_module module,
+                                                const char *carafe, int *changed );
 
 #endif

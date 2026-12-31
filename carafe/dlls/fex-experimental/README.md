@@ -1,6 +1,6 @@
 # The experimental FEX
 
-Patches tried out on top of Carafe's FEX for 32-bit programs. The build is
+Patches tried out on top of Carafe's FEX. The build is
 FEX-2612.1, `horizon-wine/fex/horizon-2612.patch`, the series in `../fex`, and
 then every `*.patch` in this folder in name order (`../build-fex.sh ...
 experimental`). With no patch here it is Carafe's build under another name.
@@ -12,7 +12,7 @@ set to it are not touched by anything here.
 
 ## What each version tries
 
-| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-8`, then `fex=2612-1` and `fex=2612-2`) |
+| Version | On top of Carafe's build (`fex=2609-1` up to `2609-6`, then `fex=2611-1` up to `fex=2611-8`, then `fex=2612-1` to `fex=2612-3`) |
 | --- | --- |
 | `2609-1` | Nothing: Carafe's build under another name. Its release was removed once `2609-4` came, to keep the list short. |
 | `2609-2` | FEX's own code compiled for the console's CPU (`-mcpu=cortex-a57`). No patch: the translated code is the same, the translator and its helpers are tuned for the A57. (Link-time optimization was tried with it and does not link, see `../build-fex.sh`.) |
@@ -35,6 +35,7 @@ set to it are not touched by anything here.
 | `2612-5` | `2612-4` and `0008`: translated code checks for a suspend only once a thread of the game has been suspended. On Horizon nothing but itself stops a thread in translated code, so every block's entry, every return and every loop wrote to a page the suspender can protect. A game that suspends none of its threads while it plays now runs without all of those, and the first `SuspendThread` puts them into the code there is. In a log of Doom 3 with the Phobos mod, translated again, the game's thread runs 6% fewer instructions. **FEX_LAZYSUSPENDCHECKS** in a game's FEX options turns it off, and the code is that of `2612-4` then. Tested by `horizon-wine/tests/fex_lazy_suspend.cpp`. The disk cache starts over. |
 | `2612-6` | `2612-5` and `0009` to `0012`. `0009`: the status word, `AX` and the flags an x87 compare leaves behind are made on the ways out of the jump that read them, and nowhere else. `0010`: a compare of bytes or words is one instruction when a program reads only equal, above or below, or a signed condition of it, as it nearly always does. `0011`: `FISTP` looks at the rounding once instead of converting in all four. `0012`: a jump on zero, on one bit or on the sign is the test itself, also with other instructions between the two. In the log of Doom 3 with the Phobos mod, translated again, the game's thread runs 5.8% fewer instructions than with `2612-5`. Every result is what it was (`horizon-wine/tests/fex_x87_compare.cpp`, `fex_narrow_compare.cpp` and `fex_lazy_suspend.cpp`, and some 600,000 random pieces of code against a real x86 CPU). The disk cache starts over. |
 | `2612-7` | `2612-6` on top of Carafe's `fex=2612-2`, with `0032`: a section of code is executable to the end of its last page, as it is mapped. Programs patched later (cracks, fixes, translations) keep code of their own behind the section's `VirtualSize` there, and FEX raised an access violation when they jumped to it. |
+| `2612-8` | `2612-7` on top of Carafe's `fex=2612-3`, and `0013`; the first for 64-bit programs too (`x64/libarm64ecfex.dll`). `0013`: SSE maths on single floats (`ADDSS`, `MULSS`, `CVTSI2SS`, ...) keeps the upper part of the register with one more instruction each time, and is done without it where nothing can still read that part, or where it is zero already. The loop RealRTCW computes its shiny surfaces with has 6 of those left of 28; all the blocks a log of the game had, translated again, run 1.6% fewer instructions than on Autorun's own FEX, 1.2% without `0013`. Every result is what it was (`horizon-wine/tests/fex_scalar_floats.cpp`, and 336,000 random pieces of SSE code with and without it). The disk cache starts over. |
 
 A game with **FEX options, disk cache** on keeps translated code on the card.
 The cache does not know which FEX filled it, so from `2609-5` on the version is
@@ -45,7 +46,7 @@ To try something:
 
 1. Add a patch against the tree the Carafe series leaves, named like those
    (`0001-fex-what-it-does.patch`).
-2. Raise `fex-experimental` in `../versions.txt` (`2612-7`, `2612-8`, ...): a
+2. Raise `fex-experimental` in `../versions.txt` (`2612-9`, `2612-10`, ...): a
    card sees a new release only under a new version.
 3. Push. The `carafe dlls` workflow builds and releases it, and the launcher
    lists it under Experimental.
