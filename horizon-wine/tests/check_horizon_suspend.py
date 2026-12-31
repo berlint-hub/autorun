@@ -509,7 +509,8 @@ static Result svcGetThreadContext3(ThreadContext *ctx, Handle handle) {
     return failure == 2;
 }
 static void svcSleepThread(unsigned long ns) { (void)ns; }
-static unsigned walk_callers(const ThreadContext *ctx, uint64_t *callers) {
+static unsigned walk_callers(const ThreadContext *ctx, uint64_t *callers, unsigned max) {
+    (void)max;
     assert(paused); callers[0] = ctx->lr; return 1;
 }
 static int x86_registers(uint64_t teb, uint32_t *eip, uint32_t *esp, uint32_t *ebp) {
