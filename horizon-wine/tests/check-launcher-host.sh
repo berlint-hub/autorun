@@ -496,6 +496,31 @@ for run in send public no; do
 done
 kill $log_server
 trap 'rm -rf "$build"' EXIT HUP INT TERM
+
+# Settings, System, Logs on the card: the newest file goes after a yes, the
+# next stays after a no; then all, but the launcher's own and what is not a file.
+for run in one all; do
+    logcard="$build/card-files-$run/sdmc:/switch/wine"
+    mkdir -p "$logcard/logs/folder"
+    for name in old.log new.log middle.log autorun_runtime.log; do echo "$name" > "$logcard/logs/$name"; done
+    touch -t 202601011000 "$logcard/logs/old.log"; touch -t 202601021000 "$logcard/logs/middle.log"
+    {
+        printf 'wait 25\nkey up\nwait 5\nkey right\nkey right\nkey right\nkey right\nkey a\nwait 15\n'
+        for key in down down down down right down down down; do printf 'key %s\nwait 3\n' $key; done
+        printf 'shot %s/log-files-row.png\nkey a\nwait 10\nshot %s/log-files.png\n' "$shots" "$shots"
+        if [ $run = one ]; then
+            printf 'key a\nwait 5\nshot %s/log-files-ask.png\nkey a\nwait 5\nkey a\nwait 5\nkey b\nwait 5\nkey b\nwait 5\n' "$shots"
+        else
+            printf 'key down\nkey down\nkey down\nwait 5\nkey a\nwait 5\nkey a\nwait 10\nkey a\nwait 5\n'
+        fi
+    } > "$build/files-script.txt"
+    ( cd "$build/card-files-$run" && SDL_VIDEODRIVER=dummy "$build/launcher_host" "$font" "$build/files-script.txt" \
+        > "$build/files-out.txt" 2>&1 ) || { cat "$build/files-out.txt"; exit 1; }
+    left="$(cd "$logcard/logs" && ls | tr '\n' ' ')"
+    expected="autorun_runtime.log folder "; [ $run = all ] || expected="autorun_runtime.log folder middle.log old.log "
+    [ "$left" = "$expected" ] || { cat "$build/files-out.txt"; echo "left: $left"; exit 1; }
+done
+echo "launcher host run: a log is deleted from Settings after a yes, and all of them, but the launcher's own"
 echo "launcher host run: a game's last logs go to the private repository, without the keys, and nowhere else"
 
 # Settings -> Controls -> Hotbar: turned on, its first place given F2 and a
