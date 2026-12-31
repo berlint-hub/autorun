@@ -10,7 +10,9 @@
  * the world is finished. So it is when a view follows that is much smaller, as
  * of a face or a weapon in the status bar. The matrix also says exactly how
  * wide the view is and what the depth buffer's values mean, and glDepthRange
- * which part of them.
+ * which part of them: the one its world was drawn with. A program that gives
+ * the world one part and what lies over it others, as Warcraft III, may say the
+ * next one's before its matrix, with the viewport.
  *
  * That may be a framebuffer of the program's own, which it copies into the
  * window at the end, as RealRTCW's does for its gamma. It is told apart from a
@@ -42,7 +44,9 @@ struct gl_scene
     int lost;                   /* now is not known */
     int mode_known, projection; /* whether projection says what glMatrixMode is */
     int listing;                /* a display list is being made */
-    float range[2];             /* glDepthRange */
+    float given[2];             /* glDepthRange */
+    float range[2];             /* and what it was for the perspective in effect */
+    int more, before;           /* perspectives that came once the frame's world was dealt with, and the last frame's */
     int on;                     /* a perspective is in effect: */
     float seen[16];             /* this one, */
     int view[4];                /* and the program's viewport with it */
@@ -66,7 +70,7 @@ static inline void gl_scene_init( struct gl_scene *scene )
 {
     memset( scene, 0, sizeof(*scene) );
     for (int i = 0; i < 16; i += 5) scene->now[i] = 1.0f;
-    scene->range[1] = 1.0f;
+    scene->given[1] = scene->range[1] = 1.0f;
 }
 
 static inline int gl_scene_perspective( const float m[16] )
@@ -91,7 +95,9 @@ static inline void gl_scene_take( struct gl_scene *scene )
     if (!scene->waits) return;
     memcpy( scene->seen, scene->next, sizeof(scene->seen) );
     memcpy( scene->view, scene->port, sizeof(scene->view) );
+    memcpy( scene->range, scene->given, sizeof(scene->range) );
     scene->waits = scene->ready = 0;
+    if (scene->done) scene->more++;
     scene->on = scene->ever = scene->set = 1;
     scene->in = scene->target;
 }
@@ -173,6 +179,16 @@ static inline void gl_scene_settle( struct gl_scene *scene )
     if (scene->ready) gl_scene_take( scene );
 }
 
+/* glDepthRange. After a viewport of its own it is for a matrix that is still
+ * to come, not for what was drawn so far; else for more of the same world, as
+ * for the player's hands and back. */
+static inline void gl_scene_depths( struct gl_scene *scene, double z_near, double z_far )
+{
+    scene->given[0] = z_near < 0.0 ? 0.0 : z_near > 1.0 ? 1.0 : z_near;
+    scene->given[1] = z_far < 0.0 ? 0.0 : z_far > 1.0 ? 1.0 : z_far;
+    if (!scene->moved && !scene->waits) memcpy( scene->range, scene->given, sizeof(scene->range) );
+}
+
 /* The program goes from a framebuffer of its own to the window, of width x
  * height: 1 if its world was drawn there to the end. */
 static inline int gl_scene_leaves( const struct gl_scene *scene, int width, int height )
@@ -193,6 +209,8 @@ static inline void gl_scene_frame( struct gl_scene *scene )
 {
     scene->done = scene->done_in = scene->set = scene->cleared = scene->aside = scene->own = 0;
     scene->on = !scene->lost && gl_scene_perspective( scene->now );
+    scene->before = scene->more;
+    scene->more = 0;
 }
 
 #endif /* WINE_NX_GL_SCENE_H */
@@ -341,11 +359,7 @@ static void gl_scene_DepthRange( GLdouble z_near, GLdouble z_far )
 {
     struct gl_scene *scene = GL_SCENE_STATE();
 
-    if (scene && !scene->listing)
-    {
-        scene->range[0] = z_near < 0.0 ? 0.0 : z_near > 1.0 ? 1.0 : z_near;
-        scene->range[1] = z_far < 0.0 ? 0.0 : z_far > 1.0 ? 1.0 : z_far;
-    }
+    if (scene && !scene->listing) gl_scene_depths( scene, z_near, z_far );
     GL_SCENE_CALL( DepthRange )( z_near, z_far );
 }
 

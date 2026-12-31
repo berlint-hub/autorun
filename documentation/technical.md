@@ -553,6 +553,9 @@ An OpenGL game's goes over the world before its status bar and menus are drawn
 (`horizon-wine/source/gl_scene.h`). opengl32 follows the projection matrix: where a
 perspective gives way to none, or to a much smaller view, the world is finished,
 and the same matrix says how wide the view is and what the depth's values mean.
+Which part of the depth buffer the world has (`glDepthRange`) is kept as it was
+while that was drawn: Warcraft III gives each layer of its picture a part of its
+own and sets the next one's before the matrix.
 Only a game with the setting on gets the function table that does so
 (`shaded_funcs` in `dlls/opengl32/unix_wgl.c`). One that draws its world to the end
 gets it as the frame is shown, and so does one that has its matrices in shaders of
