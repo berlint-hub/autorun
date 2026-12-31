@@ -2000,7 +2000,8 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
     } else if (strcasecmp(setting->key, "motion-blur") == 0) {
         /* The next picture of the screen follows it. Without frame generation too, but
          * a Vulkan or Direct3D program must have begun with one of the two on. */
-        int strength = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2 : 0;
+        int strength = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
+            : strcasecmp(val, "strong") == 0 ? 3 : 0;
         bool later = strength && &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
             && !(wine_nx_framegen_active != NULL && wine_nx_framegen_active());
         if (wine_nx_framegen_blur_configure != NULL) {

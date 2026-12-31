@@ -316,7 +316,7 @@ struct launcher_settings
      * first: frames made between its own; 1 for every frame, the program held
      * to half the screen's rate, 2 while it is slower than the screen. */
     int gl_framegen;
-    int motion_blur;    /* of its pictures: 0 off, 1 light, 2 medium */
+    int motion_blur;    /* of its pictures: 0 off, 1 light, 2 medium, 3 strong */
     int framegen_depth; /* it looks at the game's depth buffer */
     int framegen_depth_adjust[FRAMEGEN_DEPTH_KEYS]; /* and what is said of that by hand (framegen_depth_keys.h) */
     /* Ambient occlusion out of the game's depth buffer (gl_ao.h): 0 off, 1 low,
@@ -385,7 +385,7 @@ enum {
     LAUNCHER_FXAA_COUNT = 4,
     LAUNCHER_SCANLINES_COUNT = 4,
     LAUNCHER_GL_FRAMEGEN_COUNT = 3,
-    LAUNCHER_MOTION_BLUR_COUNT = 3,
+    LAUNCHER_MOTION_BLUR_COUNT = 4,
     LAUNCHER_AMBIENT_OCCLUSION_COUNT = 3,
     LAUNCHER_RENDER_RESOLUTION_COUNT = 5,
     LAUNCHER_ANISOTROPY_COUNT = 6,
@@ -423,8 +423,8 @@ static const int launcher_fxaa_presets[] = { 12, 10, 13, 15 };
  * was first written), or adaptive. */
 static const char *const launcher_gl_framegen_labels[] = { "Disabled", "2x, locked (30 to 60)", "Adaptive" };
 static const char *const launcher_gl_framegen_values[] = { NULL, "1", "adaptive" };
-static const char *const launcher_motion_blur_labels[] = { "Off", "Light", "Medium" };
-static const char *const launcher_motion_blur_values[] = { NULL, "light", "medium" };
+static const char *const launcher_motion_blur_labels[] = { "Off", "Light", "Medium", "Strong" };
+static const char *const launcher_motion_blur_values[] = { NULL, "light", "medium", "strong" };
 static const char *const launcher_ambient_occlusion_labels[] = { "Off", "Low", "Medium" };
 static const char *const launcher_ambient_occlusion_values[] = { NULL, "low", "medium" };
 static const char *const launcher_ambient_occlusion_views[] = { NULL, "shade", "distance" };

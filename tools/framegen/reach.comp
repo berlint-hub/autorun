@@ -11,7 +11,7 @@ void main()
     vec2 uv = (vec2(at) + 0.5) / size, v = texelFetch(streak, at, 0).rg; float far = length(v), least = 1.0;
     if (far > 0.4)
     {
-        float n = min(ceil(0.4 * far), 5.0); vec2 way = v / far, by = v / n * px;
+        float n = min(ceil(0.4 * far), 8.0); vec2 way = v / far, by = v / n * px;
         for (float i = 0.75; i < n; i += 1.0)
         {
             float a = abs(dot(textureLod(streak, uv + i * by, 0.0).rg, way)), b = abs(dot(textureLod(streak, uv - i * by, 0.0).rg, way));

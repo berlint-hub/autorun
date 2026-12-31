@@ -1,0 +1,50 @@
+/* How far the picture goes as a whole, from the frame before to this one, by its coarsest level: every way of so many texels
+ * is tried on all of it. That is where the search begins too (first.comp): one that knows only what went on before and no
+ * motion at all gets no further than a texel or two of that level in a pair, and a player who turns at once goes further.
+ * One group, which reads the two pictures once. */
+layout(local_size_x = 128) in;
+layout(binding = 0) uniform sampler2D earlier;
+layout(binding = 1) uniform sampler2D later;
+#include "counts.glsl"
+PARAMS { ivec2 size; float scale; };
+const ivec2 MOST = ivec2(48, 30), FAR = ivec2(10, 5);   /* texels of a picture, more are left out; and how far it may go */
+const int WIDE = 2 * FAR.x + 1, WAYS = WIDE * (2 * FAR.y + 1), AT_ONCE = 6;
+shared uint old[MOST.x * MOST.y], new[MOST.x * MOST.y];
+shared float off[256];
+/* the brightness, and how much of it is seen: not overlay */
+uint of(vec4 c) { return packUnorm2x16(vec2(c.r / max(c.a, 1e-3), c.a)); }
+void main()
+{
+    int me = int(gl_LocalInvocationIndex); ivec2 its = min(size, MOST), from = (size - its) / 2; int all_ = its.x * its.y;
+    for (int i = me; i < all_; i += 128)
+    {
+        ivec2 p = from + ivec2(i % its.x, i / its.x); vec4 a = texelFetch(earlier, p, 0), b = texelFetch(later, p, 0); old[i] = of(a); new[i] = of(b);
+    }
+    barrier();
+    for (int way = me; way < WAYS; way += 128)
+    {
+        /* every other texel, as on a chess board, of those that are in both */
+        ivec2 to = ivec2(way % WIDE, way / WIDE) - FAR, first = max(-to, ivec2(0)), last = its - max(to, ivec2(0)); vec2 sum = vec2(0.0);
+        int by = to.y * its.x + to.x;
+        for (int y = first.y; y < last.y; y++)
+            for (int x = first.x + ((first.x + y) & 1); x < last.x; x += 2 * AT_ONCE)
+            {
+                uint a[AT_ONCE], b[AT_ONCE];
+                UNROLL for (int k = 0; k < AT_ONCE; k++) { int i = y * its.x + min(x + 2 * k, last.x - 1); a[k] = old[i]; b[k] = new[i + by]; }
+                UNROLL for (int k = 0; k < AT_ONCE; k++) { vec2 c = unpackUnorm2x16(a[k]), d = unpackUnorm2x16(b[k]); float w = c.y * d.y * float(x + 2 * k < last.x); sum += w * vec2(min(abs(c.x - d.x), 0.08), 1.0); }
+            }
+        /* Little that is in both may be alike by chance. A short way is as good as a longer one that is hardly better. */
+        off[way] = sum.y < 0.2 * float(all_) ? 1.0 : sum.x / sum.y + 0.0005 * length(vec2(to));
+    }
+    barrier();
+    if (me != 0) return;
+    int best = WAYS / 2; for (int i = 0; i < WAYS; i++) if (off[i] < off[best]) best = i;
+    /* between the texels, by the ones beside it */
+    ivec2 at = ivec2(best % WIDE, best / WIDE); vec2 part = vec2(0.0), low, high; float is = off[best];
+    if (all(greaterThan(at, ivec2(0))) && all(lessThan(at, 2 * FAR)))
+    {
+        low = vec2(off[best - 1], off[best - WIDE]); high = vec2(off[best + 1], off[best + WIDE]);
+        part = clamp(0.5 * (low - high) / max(low + high - 2.0 * is, vec2(1e-5)), vec2(-0.5), vec2(0.5));
+    }
+    whole = (vec2(at - FAR) + part) * scale;
+}

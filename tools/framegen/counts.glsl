@@ -13,4 +13,5 @@ layout(std430, binding = 10) buffer counts
     float pace;         /* the time between the two frames, in those between the two before: the processor's word, or this */
     RATIOS;             /* 16 for each doubling, from a quarter up to four times */
     uint waiting[20];   /* so many patches of either colour, for each direction of each level */
+    vec2 whole;         /* how far the picture goes as a whole, in pixels (whole.comp) */
 };

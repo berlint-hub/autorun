@@ -1630,6 +1630,52 @@ static void test_cut( void )
     screen_close();
 }
 
+/* A player who stands and turns at once, a fifth of the picture from one frame
+ * to the next: that is no other scene, and the pictures between them are the
+ * scene half way. */
+static void test_start( void )
+{
+    struct wine_nx_framegen_device *dev;
+    struct wine_nx_framegen_info info;
+    struct wine_nx_framegen *fg;
+    struct program p;
+    double shift = 184.0, before = 200.0, at, apart, worst = 0.0;
+    unsigned int i, cuts, between = 0;
+
+    screen_open( WIDTH, HEIGHT );
+    program_open( &p );
+    dev = fg_device();
+    info = fg_info();
+    fg = fg_open( dev, &info, WINE_NX_FRAMEGEN_LOCKED );
+    for (i = 0; i < 58; i++)
+    {
+        if (i == 10) record_shots( 1 );
+        /* It goes a little first: what never has may be an overlay. Then twice to the one side, and twice to the other. */
+        if (i < 8) shift += 2.0;
+        if (i > 10 && i % 12 < 2) shift += i / 12 % 2 ? 64.0 : -64.0;
+        CHECK( program_frame( &p, fg, 0, shift ) );
+    }
+    record_shots( 0 );
+    cuts = stats_of( fg ).cuts;
+    show_report();
+    for (i = 0; i < screen.shot_count; i++)
+    {
+        if (!screen.shots[i].fresh) continue;
+        at = scene_where( screen.shots[i].pixels, screen.width, 0, 0.0, 400.0, &apart );
+        if (verbose > 1) printf( "        shot %3u: at %7.2f, %5.1f off\n", i, at, apart );
+        if (apart > worst) worst = apart;
+        between += fabs( at - before ) > 16.0 && fabs( at - before ) < 48.0 && fabs( remainder( at - 200.0, 64.0 ) ) > 16.0;
+        before = at;
+    }
+    expect( !cuts, "%u cuts seen, and there are none", cuts );
+    expect( between >= 6, "%u pictures half way at 8 turns", between );
+    expect( worst < 14.0, "each is the scene, %.1f of 255 off at most", worst );
+    wine_nx_framegen_destroy( fg );
+    program_close( &p );
+    wine_nx_framegen_device_destroy( dev );
+    screen_close();
+}
+
 /* How far, in 255ths, a picture is from these words over the scene at shift:
  * the letters, and what is round them, which has nothing of other words. */
 static void hud_apart( const unsigned char *pixels, int words, double shift, double *letters, double *beside )
@@ -1949,6 +1995,7 @@ static double blur_apart( const unsigned char *pixels, double shift, double over
  * it keeps its edges. Medium's is as long as the scene goes on in a refresh. */
 static void blurred( struct wine_nx_framegen *fg, struct program *p, const char *name, struct run *how, int blur, double refresh )
 {
+    const double over = (blur == WINE_NX_FRAMEGEN_BLUR_STRONG ? 2.0 : 0.5 * blur) * refresh;
     double before, at, rough, should, letters, beside, apart, worst = 0.0, text = 0.0, least = 1e9, most = 0.0, ought = 0.0;
     unsigned int i, count = 0;
     struct stats stats;
@@ -1968,7 +2015,7 @@ static void blurred( struct wine_nx_framegen *fg, struct program *p, const char 
 
         if (!screen.shots[i].fresh) continue;
         before = at = scene_where( pixels, screen.width, 0, count ? before - 8.0 : before, before + 9.0 * how->speed, NULL );
-        apart = blur_apart( pixels, at, 0.5 * blur * refresh, &rough, &should );
+        apart = blur_apart( pixels, at, over, &rough, &should );
         hud_apart( pixels, 0, at, &letters, &beside );
         if (verbose > 1) printf( "        shot %3u: at %7.2f, %5.2f off, %5.2f rough of %5.2f, the letters %.1f off\n",
                                  i, at, apart, rough, should, letters );
@@ -1981,7 +2028,7 @@ static void blurred( struct wine_nx_framegen *fg, struct program *p, const char 
     }
     ought /= count ? count : 1;
     expect( count > 20, "%s: %u pictures looked at", name, count );
-    expect( worst < 9.0, "%s: each is the scene over %.1f pixels, %.1f of 255 off at most", name, 0.5 * blur * refresh, worst );
+    expect( worst < 9.0, "%s: each is the scene over %.1f pixels, %.1f of 255 off at most", name, over, worst );
     expect( least > 0.75 * ought && most < 1.3 * ought, "%s: as rough as that, %.1f to %.1f of %.1f", name, least, most, ought );
     expect( text < 6.0, "%s: the letters are as sharp as ever, %.1f off at most", name, text );
     expect( blur ? stats.pictures_blurred + 2 >= stats.pictures && stats.picture[2] > 0.0 : !stats.pictures_blurred,
@@ -2009,6 +2056,7 @@ static void test_blur( void )
     blurred( fg, &p, "medium", &how, WINE_NX_FRAMEGEN_BLUR_MEDIUM, 6.0 );
     blurred( fg, &p, "off", &how, WINE_NX_FRAMEGEN_BLUR_OFF, 6.0 );
     blurred( fg, &p, "light", &how, WINE_NX_FRAMEGEN_BLUR_LIGHT, 6.0 );
+    blurred( fg, &p, "strong", &how, WINE_NX_FRAMEGEN_BLUR_STRONG, 6.0 );
     /* no frame is made at the screen's rate, and the blur is the same */
     wine_nx_framegen_configure( WINE_NX_FRAMEGEN_ADAPTIVE );
     how.speed = 6.0;
@@ -3129,7 +3177,7 @@ int main( int argc, char **argv )
     {
         { "calls", test_calls }, { "locked", test_locked }, { "turns", test_locked_turns }, { "swaps", test_locked_swaps },
         { "adaptive", test_adaptive },
-        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "deep", test_deep }, { "queue", test_queue }, { "off", test_off }, { "cut", test_cut }, { "hud", test_hud },
+        { "tics", test_tics }, { "driver", test_driver }, { "fast", test_fast }, { "deep", test_deep }, { "queue", test_queue }, { "off", test_off }, { "cut", test_cut }, { "start", test_start }, { "hud", test_hud },
         { "late", test_late }, { "load", test_load }, { "fsr", test_scaled_fsr },
         { "blur", test_blur }, { "blurfsr", test_blur_fsr },
 #ifdef HAVE_BLIT

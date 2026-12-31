@@ -1,0 +1,3 @@
+/* As patch.comp, for the coarsest level: the picture as a whole may have gone that way (whole.comp). */
+#define FIRST
+#include "patch.comp"

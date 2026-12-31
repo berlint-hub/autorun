@@ -104,7 +104,7 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 #define FG_HOLD       100.0     /* but it is held for that no longer than this, in ms */
 #define FG_OFFSETS    128       /* pictures that say how far apart the GPU's clock and the processor's are, before some are forgotten */
 #define FG_EVEN       0.12      /* two frames are whole refreshes apart, give or take this part */
-#define FG_SMEAR      0.04f     /* motion blur: a picture is smeared by at most this part of its width */
+#define FG_SMEAR      0.04f     /* motion blur: a picture is smeared by at most this part of its width for each refresh */
 #define FG_KNOWN      6         /* frames looked at before what keeps its place on the screen is told apart */
 #define FG_MOVES      0.1f      /* of the picture, for there to be anything to tell the camera's motion by */
 #define FG_LATELY     48        /* frames the log has the times of, */
@@ -112,7 +112,7 @@ _Static_assert( NX_GPU_FORMAT_RGBA_8888 == PIXEL_FORMAT_RGBA_8888 && NX_GPU_FORM
 
 enum
 {
-    PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_CHESS,
+    PASS_MARKS, PASS_OVERLAY, PASS_CROWD, PASS_FEATURE1, PASS_FEATURE, PASS_WHOLE, PASS_FIRST, PASS_PATCH, PASS_GUESS, PASS_SLOPE, PASS_CHESS,
     PASS_JUDGE, PASS_PACE, PASS_NEARNESS, PASS_CAMERA, PASS_DENSE, PASS_CHOOSE, PASS_MIX, PASS_STREAK, PASS_REACH, PASS_BLUR, PASS_COPY,
     PASS_CHECK, PASS_VIEW, PASSES
 };
@@ -122,7 +122,8 @@ enum
 #define FG_PASS(name, rows) { framegen_##name##_spv, sizeof(framegen_##name##_spv), rows }
 static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes[PASSES] =
 {
-    FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8), FG_PASS(patch, 4),
+    FG_PASS(marks, 8), FG_PASS(overlay, 8), FG_PASS(crowd, 8), FG_PASS(feature1, 8), FG_PASS(feature, 8),
+    FG_PASS(whole, 1), FG_PASS(first, 4), FG_PASS(patch, 4),
     FG_PASS(guess, 4), FG_PASS(slope, 4), FG_PASS(chess, 1), FG_PASS(judge, 4), FG_PASS(pace, 1), FG_PASS(nearness, 8),
     FG_PASS(camera, 1), FG_PASS(dense, 4),
     FG_PASS(choose, 8), FG_PASS(mix, 8), FG_PASS(streak, 8), FG_PASS(reach, 8), FG_PASS(blur, 8), FG_PASS(copy, 8), FG_PASS(check, 8),
@@ -135,12 +136,12 @@ static const struct { const uint32_t *code; size_t size; uint32_t rows; } passes
 #define FG_PUSH       112       /* bytes of parameters, at most */
 #define FG_COUNTS     512       /* bytes of counts apart, */
 #define FG_LIST_AT    ((FG_IMAGES + FG_JOBS) * FG_COUNTS)       /* and where they end */
-/* The passes of one real frame: marks, overlay, crowd, the levels, for each
- * level a patch, a slope and a chess both ways, the judge, the pace, how near
+/* The passes of one real frame: marks, overlay, crowd, the levels, how far
+ * all of it goes, for each level a patch, a slope and a chess both ways, the judge, the pace, how near
  * things are, the camera's motion, and a field both ways. Chess goes in rounds, all with the one set. */
-#define FG_WORK_SETS  (3 + FG_LEVELS + 6 * FG_LEVELS + 2 + 2 + 2)
+#define FG_WORK_SETS  (3 + FG_LEVELS + 1 + 6 * FG_LEVELS + 2 + 2 + 2)
 #define FG_JOB_SETS   8
-#define FG_ROUNDS(l)  ((l) == 1 ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
+#define FG_ROUNDS(l)  ((l) == 1 || (l) == FG_LEVELS ? 4 : 2)    /* of a level's chess, on the patches of the one colour or the other */
 /* The parts of the GPU's work for a frame, and of that for a picture, one after the other: its clock is looked at before
  * the first and after each. */
 enum
@@ -221,6 +222,7 @@ struct counts                       /* counts.glsl */
     float pace;
     uint32_t ratios[64];
     uint32_t waiting[4 * FG_LEVELS];
+    float whole[2];
 };
 struct camera { float its[24], sure, unit; uint32_t fit, all; float moves; };       /* camera.glsl */
 struct sums { uint32_t earlier, later, apart, light; };         /* check.comp */
@@ -1432,6 +1434,7 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
     const float width = fg->info.extent.width, height = fg->info.extent.height;
     const unsigned int now = fg->seen & 1;
     struct { float texel[2], pixel[2], frame[2], cells[2], field[2], coarse[2], scale, above, history, way, turn, pace; } patch;
+    struct { int32_t size[2]; float scale; } whole;
     struct { float cells[2], scale; uint32_t which, from[2]; } slope;
     struct { float texel[2], pixel[2], cell[2], beside[2], scale; uint32_t which, from; } chess;
     struct { float size[2], cells[2], field[2], scale, history, way, camera; } dense;
@@ -1475,10 +1478,21 @@ static void record_motion( struct wine_nx_framegen *fg, struct slot *slot, struc
         patch.above = !top;
         patch.coarse[0] = top ? 1.0f : 1.0f / (fg->cells[l + 1][0] * 8 * scale);
         patch.coarse[1] = top ? 1.0f : 1.0f / (fg->cells[l + 1][1] * 8 * scale);
+        if (top)
+        {
+            whole.size[0] = size[0];
+            whole.size[1] = size[1];
+            whole.scale = scale;
+            pass = (struct pass){ .which = PASS_WHOLE, .sampled = { level[0], level[1] }, .counts = counts,
+                                  .width = 1, .height = 1, PUSH(whole) };
+            run( fg, slot->work, set++, &pass );
+            pass_barrier( fg, slot->work );
+        }
         for (d = 0; d < 2; d++)
         {
             patch.way = d ? -1.0f : 1.0f;
-            pass = (struct pass){ .which = l == 2 || l == 3 ? PASS_GUESS : PASS_PATCH, .border = 3,
+            pass = (struct pass){ .which = top ? PASS_FIRST : l == 2 || l == 3 ? PASS_GUESS : PASS_PATCH, .border = 3,
+                                  .counts = top ? counts : 0,
                                   .stored = { fg->patch[l][d].view, fg->grow[l][d][0].view },
                                   .sampled = { level[d], level[!d], top ? level[d] : fg->patch[l + 1][d].view,
                                                top ? level[d] : fg->grow[l + 1][d][1].view,
@@ -2220,14 +2234,20 @@ struct choice
     int next;                       /* the slot of the frame after one shown as it is, if it was searched; or -1 */
 };
 
+/* How many of the screen's refreshes a picture is looked at for. */
+static double blur_refreshes( int blur )
+{
+    return blur == WINE_NX_FRAMEGEN_BLUR_STRONG ? 2.0 : 0.5 * blur;
+}
+
 /* Under fg->lock: motion blur of a picture made between frame and the one
  * before it, or of frame itself. As if the screen's own refresh were the time
- * it is looked at, or half of it: how fast the program is makes no difference
+ * it is looked at, or half of it, or twice that: how fast the program is makes no difference
  * then, nor whether the picture is made or not. */
 static float smear( const struct wine_nx_framegen *fg, const struct frame *frame, double apart )
 {
     const int blur = __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED );
-    const double part = 0.5 * blur * fg->period;
+    const double part = blur_refreshes( blur ) * fg->period;
 
     if (!blur || !fg->looking || !frame->motion || frame->cut || !frame->known || apart < 1.0) return 0.0f;
     return (float)(part < apart ? part / apart : 1.0);
@@ -2442,7 +2462,8 @@ static VkResult record_picture( struct wine_nx_framegen *fg, struct job *job, co
         { { 1.0f / width, 1.0f / height }, { (float)across / width, (float)down / height }, { across, down },
           { open[0], open[1] }, { back[0] + 0.5f * open[0], back[1] + 0.5f * open[1] }, { width, height },
           (float)choice->t, (float)choice->t - 0.5f, { 0 }, none };
-    struct { float size[2], share, most, made; } streak = { { across, down }, choice->smear, FG_SMEAR * width, choice->t > 0.0 };
+    struct { float size[2], share, most, made; } streak = { { across, down }, choice->smear,
+        FG_SMEAR * width * (float)fmax( blur_refreshes( __atomic_load_n( &wine_nx_framegen_blur, __ATOMIC_RELAXED ) ), 1.0 ), choice->t > 0.0 };
     struct { float size[2], px[2]; } reach = { { across, down }, { 1.0f / width, 1.0f / height } };
     struct { float px[2]; int32_t frame[2]; struct scanlines lines; } blur =
         { { 1.0f / width, 1.0f / height }, { width, height }, fg->same_size ? lines : none };
@@ -3041,7 +3062,7 @@ void wine_nx_framegen_configure( int mode )
 
 void wine_nx_framegen_blur_configure( int strength )
 {
-    __atomic_store_n( &wine_nx_framegen_blur, strength < 0 || strength > WINE_NX_FRAMEGEN_BLUR_MEDIUM ? 0 : strength,
+    __atomic_store_n( &wine_nx_framegen_blur, strength < 0 || strength > WINE_NX_FRAMEGEN_BLUR_STRONG ? 0 : strength,
                       __ATOMIC_RELAXED );
 }
 

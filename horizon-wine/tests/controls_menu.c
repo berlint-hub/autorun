@@ -779,6 +779,8 @@ int main( int argc, char **argv )
             assert( has_line( PROGRAM, "bloom=strong" ) && has_line( PROGRAM, "distance-fog=strong" ) );
             assert( has_line( PROGRAM, "film-grain=strong" ) );
             assert( has_line( PROGRAM, "vignette=strong" ) && has_line( PROGRAM, "rounded-corners=large" ) );
+            assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "motion-blur" ), 3 ) );
+            assert( g_blur == 3 && has_line( PROGRAM, "motion-blur=strong" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "motion-blur" ), 1 ) );
             assert( g_blur == 1 && has_line( PROGRAM, "motion-blur=light" ) );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "framegen-depth" ), 1 ) );

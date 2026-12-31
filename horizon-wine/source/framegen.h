@@ -26,10 +26,11 @@ enum { WINE_NX_FRAMEGEN_OFF, WINE_NX_FRAMEGEN_LOCKED, WINE_NX_FRAMEGEN_ADAPTIVE 
 extern int wine_nx_framegen;
 void wine_nx_framegen_configure( int mode );
 /* Motion blur of every picture shown, along the motion the frames are made
- * from: as if each were looked at for half of a refresh of the screen, or for
- * all of it. With frame generation off too: the program's frames go through
+ * from: as if each were looked at for half of a refresh of the screen, for all
+ * of it, or for two. With frame generation off too: the program's frames go through
  * here then as they come, and none are made. May change at any time. */
-enum { WINE_NX_FRAMEGEN_BLUR_OFF, WINE_NX_FRAMEGEN_BLUR_LIGHT, WINE_NX_FRAMEGEN_BLUR_MEDIUM };
+enum { WINE_NX_FRAMEGEN_BLUR_OFF, WINE_NX_FRAMEGEN_BLUR_LIGHT, WINE_NX_FRAMEGEN_BLUR_MEDIUM,
+       WINE_NX_FRAMEGEN_BLUR_STRONG };
 extern int wine_nx_framegen_blur;
 void wine_nx_framegen_blur_configure( int strength );
 /* Whether a program's frames are to go through here: for either of the two. */

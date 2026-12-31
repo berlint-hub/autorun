@@ -661,15 +661,20 @@ texels both ways, from the earlier frame to the later and back: each begins with
 what is known (a level up, the pair before, the neighbours, the other
 direction), is bettered by gradient steps, and has how the motion grows across
 the patch and how it speeds up (what comes nearer goes further in the later
-half). A judge counts the patches that fit nothing and the neighbours that
-disagree: with many of both the pair is a change of scene, and nothing is made
-between its frames. A picture is made in two passes: which of the motions goes
-through a place at that moment, and which of the two frames shows it, is chosen
-at a quarter of the width and height (`choose.comp` looks where the motions found here
-come from, and what they are there; both from half way between the two frames' where
-they say much the same, as with a long way each alone would look past the place, and
-what only one frame shows at the picture's edges was taken from the other), and each
-pixel then reads both frames
+half). Where that begins, at the coarsest level, all of the picture is tried at
+once first: `whole.comp` compares its two frames there, 40x23 texels, for each of
+231 ways it could have gone, up to 320 pixels to the side and 160 up or down. A
+player who turns at once goes further in a frame than a patch gets from the motion
+before or from none, by a step or two of its own, and the first pairs of a turn
+were made of anything or taken for another scene. A judge counts the patches that
+fit nothing and the neighbours that disagree: with many of both the pair is a
+change of scene, and nothing is made between its frames. A picture is made in two
+passes: which of the motions goes through a place at that moment, and which of the
+two frames shows it, is chosen at a quarter of the width and height (`choose.comp`
+looks where the motions found here come from, and what they are there; both from
+half way between the two frames' where they say much the same, as with a long way
+each alone would look past the place, and what only one frame shows at the
+picture's edges was taken from the other), and each pixel then reads both frames
 once, a little nearer to the texel next to it than it is: halfway between two a
 picture loses its finest detail, and made ones would look softer than the
 game's own. Where two motions meet and what they bring together does not fit, a
@@ -688,10 +693,10 @@ shown so too, as is what fits nothing in the other frame either way. The shaders
 are in `tools/framegen`, compiled into `framegen_spv.h` by
 `tools/make_framegen_shaders.py`.
 
-Motion blur (`motion-blur=light` or `medium`, also in Carafe's menu while the
+Motion blur (`motion-blur=light`, `medium` or `strong`, also in Carafe's menu while the
 game runs) is three passes more for each picture, after it is made and before it is
 scaled. `streak.comp` says how far each four by four pixels go while the picture
-is looked at, half a refresh of the screen or a whole one, whatever the game's
+is looked at, half a refresh of the screen, a whole one or two, whatever the game's
 rate, so that a made picture and one of the game's own are blurred alike: for a
 made one from the motion it was made with, for one of the game's own from the
 better of the motions to its two neighbours, and to the one before alone while
@@ -699,10 +704,10 @@ there is no next. What is marked as overlay has none, a mark or two alone do not
 count, and where no motion fits, that of what is round there is taken: a sharp
 spot would stand out. With frame generation off the game's frames go through
 `framegen.c` all the same (`wine_nx_framegen_wanted`): searched, blurred and shown as
-they come, at most as many as the screen shows, none made. The automatic refresh rate rests then too. A twenty-fifth of the picture's width is the most.
+they come, at most as many as the screen shows, none made. The automatic refresh rate rests then too. A twenty-fifth of the picture's width is the most, twice that when it is strong.
 `reach.comp` finds the places on whose whole way everything goes as far as they
 do, which are most of a picture: there `blur.comp` need not ask that of each
-pixel, which is half of its reads. It is the mean of up to eleven reads along that way, in light rather
+pixel, which is half of its reads. It is the mean of up to seventeen reads along that way, in light rather
 than in the values stored, and only of what goes as far itself, so that the
 overlay, a weapon and a car the camera follows keep their edges and leave nothing
 in what goes by behind them. Where nothing moves the picture is copied as it is.
