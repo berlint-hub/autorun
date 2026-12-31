@@ -34,7 +34,7 @@ export -f run_one
 cd "$horizon_wine"
 wine="-DWINE_UNIX_LIB -D__WINESRC__ -I ../include -I ../include/wine"
 printf '%s\n' \
-    backing_heap box64_code_arena box64_options \
+    backing_heap box64_code_arena box64_options overflow_heap \
     "carafe_hid $wine -include source/carafe_hid_kernel.h -I ../dlls/winebus.sys -I tests/xinput-shims source/carafe_hid.c ../dlls/winebus.sys/hid.c ../dlls/hidparse.sys/main.c" \
     fallout_startup ff7remake gears_startup \
     ground_zeroes_startup gtaiv_startup horizon_file_view horizon_object_dirs horizon_pipe_messages horizon_registry \

@@ -20,6 +20,7 @@ void wine_nx_native_free_cached( void *const *pointers, unsigned int count, size
 size_t wine_nx_native_heap_free_lower_bound(void);
 size_t wine_nx_native_heap_free_estimate( size_t *lower_bound );
 size_t wine_nx_native_heap_free_exact(void);
+unsigned int wine_nx_native_heap_overflowed(void);
 void wine_nx_native_heap_note_small_allocation( size_t size );
 void wine_nx_native_heap_stats( struct wine_nx_native_heap_stats *stats );
 /* Takes pages a program before this one left lent out of the heap for good:

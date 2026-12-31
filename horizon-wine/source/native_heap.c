@@ -7,6 +7,7 @@
 #include "backing_heap.h"
 #include "heap_snapshot.h"
 #include "native_heap.h"
+#include "overflow_heap.h"
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
 #include "shader_alloc_cache.h"
 #endif
@@ -30,11 +31,39 @@ static size_t cached_small_free;
 static unsigned long long small_allocated, cached_allocated;
 static size_t small_used;
 static __thread unsigned int allocation_depth;
+static struct overflow_heap overflow;
+static unsigned int overflow_used;
 
 static size_t small_allocation_size( struct _reent *reent, void *pointer )
 {
     /* Newlib's usable size excludes one word of the allocated chunk. */
     return pointer ? __real__malloc_usable_size_r( reent, pointer ) + sizeof(size_t) : 0;
+}
+
+/* Newlib's heap has met the aligned one and has no piece of this size: from the
+ * aligned heap's holes. RealRTCW's translator was refused 256 KB so, with 272 MB
+ * free in them. */
+static void *allocate_overflow( struct _reent *reent, size_t alignment, size_t size )
+{
+    void *result = NULL;
+
+    __malloc_lock( reent );
+    if (heap.blocks)
+        result = overflow_alloc( &overflow, &heap, (uintptr_t)__real__sbrk_r( reent, 0 ), alignment, size );
+    if (result)
+    {
+        __atomic_fetch_add( &overflow_used, 1, __ATOMIC_RELAXED );
+        __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
+    }
+    else reent->_errno = ENOMEM;
+    __malloc_unlock( reent );
+    return result;
+}
+
+/* The small allocations newlib's heap had no room for. */
+unsigned int wine_nx_native_heap_overflowed(void)
+{
+    return __atomic_load_n( &overflow_used, __ATOMIC_RELAXED );
 }
 
 void *wine_nx_native_malloc( struct _reent *reent, size_t size )
@@ -51,6 +80,7 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+    if (!result && !allocation_depth) return allocate_overflow( reent, 16, size );
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
     return result;
@@ -74,6 +104,11 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     if (!result && size && count <= SIZE_MAX / size && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+    if (!result && !allocation_depth && (!size || count <= SIZE_MAX / size))
+    {
+        if ((result = allocate_overflow( reent, 16, count * size ))) memset( result, 0, count * size );
+        return result;
+    }
     if (!allocation_depth && result)
         __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
     return result;
@@ -147,6 +182,7 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
         if (!result && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+        if (!result && !allocation_depth) return allocate_overflow( reent, alignment < 16 ? 16 : alignment, size );
         if (!allocation_depth && result)
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ), __ATOMIC_RELAXED );
         return result;
@@ -276,7 +312,8 @@ void __wrap__free_r( struct _reent *reent, void *pointer )
         return;
     }
     __malloc_lock( reent );
-    backing_free( &heap, pointer );
+    if (overflow_owns( pointer )) overflow_free( &overflow, &heap, pointer );
+    else backing_free( &heap, pointer );
     __atomic_store_n( &backing_start, heap.base + (size_t)heap.bottom * BACKING_UNIT, __ATOMIC_RELEASE );
     __malloc_unlock( reent );
 }
@@ -285,6 +322,7 @@ size_t __wrap__malloc_usable_size_r( struct _reent *reent, void *pointer )
 {
     size_t size;
     if (!owns_pointer( pointer )) return __real__malloc_usable_size_r( reent, pointer );
+    if (overflow_owns( pointer )) return overflow_size( pointer );
     __malloc_lock( reent );
     size = backing_size( &heap, pointer );
     __malloc_unlock( reent );
@@ -318,11 +356,28 @@ retry:
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
         if (!result && size && !allocation_depth && wine_nx_shader_alloc_trim()) goto retry;
 #endif
+        if (!result && size && !allocation_depth)
+        {
+            if (!(result = allocate_overflow( reent, 16, size )) || !pointer) return result;
+            previous -= sizeof(size_t);
+            memcpy( result, pointer, size < previous ? size : previous );
+            __wrap__free_r( reent, pointer );
+            return result;
+        }
         if (!allocation_depth && (result || !size))
             __atomic_fetch_add( &small_used, small_allocation_size( reent, result ) - previous, __ATOMIC_RELAXED );
         return result;
     }
     if (!size) { __wrap__free_r( reent, pointer ); return NULL; }
+    if (overflow_owns( pointer ))
+    {
+        previous = overflow_size( pointer );
+        if (size <= previous && size > previous / 4) return pointer;
+        if (!(result = wine_nx_native_malloc( reent, size ))) return size <= previous ? pointer : NULL;
+        memcpy( result, pointer, size < previous ? size : previous );
+        __wrap__free_r( reent, pointer );
+        return result;
+    }
     __malloc_lock( reent );
     previous = backing_size( &heap, pointer );
     result = backing_resize( &heap, pointer, size ) ? pointer : NULL;

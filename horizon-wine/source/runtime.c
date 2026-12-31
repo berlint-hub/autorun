@@ -2639,8 +2639,13 @@ static void runtime_report_interpreter(void)
         /* Mesa's shader cache: given to keep and not written yet
          * (mesa_cache_queue.c), only while there is either. */
         extern int wine_nx_mesa_cache_progress( char *buffer, size_t size ) __attribute__((weak));
-        char vk[96] = "";
+        extern unsigned int wine_nx_native_heap_overflowed(void) __attribute__((weak));
+        char vk[128] = "";
 
+        /* Small allocations served from the holes between large ones, once the
+         * heap for the small had no room to grow. */
+        if (&wine_nx_native_heap_overflowed && wine_nx_native_heap_overflowed())
+            snprintf( vk, sizeof(vk), " heap_overflow=%u", wine_nx_native_heap_overflowed() );
         if (&wine_nx_mesa_cache_progress) wine_nx_mesa_cache_progress( vk + strlen( vk ), sizeof(vk) - strlen( vk ) );
         struct mallinfo heap = mallinfo();
         extern char *fake_heap_start, *fake_heap_end;

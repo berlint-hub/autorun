@@ -57,8 +57,10 @@ static void cache_resize_and_pressure(void)
     for (unsigned int i = 0; i < 128; i++) assert(c[i] == 0x67);
     assert(__wrap__realloc_r(_REENT, c, 4000) == c);
     fail_allocations = 2;
-    assert(!__wrap__realloc_r(_REENT, c, 1048576));
-    assert(!fail_allocations && !cache.bytes);
+    /* Refused after the cache was given up: out of the aligned heap. */
+    c = __wrap__realloc_r(_REENT, c, 1048576);
+    assert(c && owns_pointer(c));
+    assert(!fail_allocations && cache.bytes); /* the block it was copied from */
     for (unsigned int i = 0; i < 128; i++) assert(c[i] == 0x67);
     __wrap__free_r(_REENT, c);
     fail_allocations = 1;
