@@ -1,0 +1,246 @@
+Experimental: an engine's float to integer helper, called through a pointer, is
+the conversion.
+MIT, as the files it changes.
+
+The engines of Quake III's family hand their renderer a table of functions, and
+one of them is CVTTSS2SI EAX, XMM0 and RET. The renderer calls it for every
+vertex of everything a light falls on, three times each. The call through a
+pointer, the lookup of its target, the entry of the block and the return are some
+forty instructions, eight loads and two indirect branches around the one
+conversion. In a log of RealRTCW that loop and that function took a quarter of
+the time the game's translated code ran.
+
+A call through a pointer in a register or beside one, with a single float just
+put in XMM0 and a return point that reads EAX, compares the first bytes of the
+function it leads to with those two instructions, and converts in place if they
+are the same: sixteen instructions and no call. The bytes are read every time, so
+nothing is assumed of the pointer or of the code behind it, and anything else is
+called as before. 64-bit programs only.
+
+Checked by horizon-wine/tests/fex_float_to_int_call.cpp.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -796,6 +796,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           }
+ 
+           Thread->OpDispatcher->SetForceTSO(ForceTSO);
++          Thread->OpDispatcher->SetPreviousOp(i ? DecodedInfo - 1 : nullptr);
+           // Experimental: a block that starts at the C runtime's float to
+           // integer helper is that conversion and a return, and ends there.
+           InlinedHelper = i == 0 && Thread->OpDispatcher->InlineFloatToIntHelper(Block.Entry);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -524,9 +524,145 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
+   }
+ }
+ 
++// Experimental: whether a call through a pointer looks like one of a float to
++// integer helper: the instruction before it leaves a float in XMM0, and what it
++// returns to reads EAX before it is written and has no use for XMM0.
++bool OpDispatchBuilder::CallsFloatToInt(OpcodeArgs) const {
++  using namespace FEXCore::X86State;
++
++  if (!Is64BitMode || !GuestBlocks || !PreviousOp || Op->Src[0].IsRIPRelative() || Op->Src[0].IsRIPRelativeRelocation()) {
++    return false;
++  }
++
++  // 0F map opcode of an instruction, its mandatory prefix in the upper byte.
++  const auto VectorOp = [](FEXCore::X86Tables::DecodedOp Inst) -> uint32_t {
++    const auto* Code = reinterpret_cast<const uint8_t*>(Inst->PC);
++    uint32_t Prefix {}, At {};
++    while (At < Inst->InstSize && (Code[At] == 0xf3 || Code[At] == 0xf2 || Code[At] == 0x66)) {
++      Prefix = Code[At++];
++    }
++    if (At < Inst->InstSize && (Code[At] & 0xf0) == 0x40) {
++      ++At;
++    }
++    return At + 1 < Inst->InstSize && Code[At] == 0x0f ? Prefix << 8 | Code[At + 1] : 0;
++  };
++  const auto IsRegister = [](const FEXCore::X86Tables::DecodedOperand& Operand, uint32_t Register) {
++    return Operand.IsGPR() && Operand.Data.GPR.GPR == Register;
++  };
++
++  if (!IsRegister(PreviousOp->Dest, REG_XMM_0)) {
++    return false;
++  }
++  switch (VectorOp(PreviousOp)) {
++  case 0x0028:                                        // MOVAPS
++  case 0xf310:                                        // MOVSS
++  case 0xf351:                                        // SQRTSS
++  case 0xf358: case 0xf359: case 0xf35c: case 0xf35d: // ADDSS, MULSS, SUBSS, MINSS
++  case 0xf35e: case 0xf35f:                           // DIVSS, MAXSS
++  case 0xf25a:                                        // CVTSD2SS
++    break;
++  default: return false;
++  }
++
++  const uint64_t NextRIP = Op->PC + Op->InstSize;
++  const auto Next = std::find_if(GuestBlocks->begin(), GuestBlocks->end(), [NextRIP](const auto& Block) { return Block.Entry == NextRIP; });
++  if (Next == GuestBlocks->end()) {
++    return false;
++  }
++
++  bool OverwroteXMM0 {false};
++  for (uint64_t i = 0; i < std::min<uint64_t>(Next->NumInstructions, 10); ++i) {
++    const auto* Inst = &Next->DecodedInstructions[i];
++    if (!Inst->TableInfo) {
++      return false;
++    }
++    if (!OverwroteXMM0) {
++      for (const auto& Source : Inst->Src) {
++        if (IsRegister(Source, REG_XMM_0)) {
++          return false;
++        }
++      }
++      if (IsRegister(Inst->Dest, REG_XMM_0)) {
++        const auto Vector = VectorOp(Inst);
++        if (Vector != 0x0028 && Vector != 0x6628 && Vector != 0xf310 && Vector != 0xf210) {
++          return false;
++        }
++        OverwroteXMM0 = true;
++      }
++    }
++    for (const auto& Source : Inst->Src) {
++      if (IsRegister(Source, REG_RAX)) {
++        return true;
++      }
++    }
++    if (IsRegister(Inst->Dest, REG_RAX)) {
++      // CMP, TEST and arithmetic read it; MOV, LEA and XOR of itself do not.
++      const uint8_t Opcode = Inst->OPRaw;
++      return Opcode < 0x30 || (Opcode >= 0x38 && Opcode <= 0x3d) || (Opcode >= 0x80 && Opcode <= 0x85);
++    }
++  }
++  return false;
++}
++
++// Experimental: the float to integer helper of a table of functions, in place.
++//
++// Engines hand their modules a table of functions, and in the family of Quake III
++// one of them turns a float into an integer:
++//
++//   call [rbx+0x118]   ->   cvttss2si eax, xmm0
++//                           ret
++//
++// It is called three times for every vertex a light falls on. The call through a
++// pointer, the lookup of its target, the entry of the block and the return are
++// some forty instructions and two indirect branches around one conversion.
++//
++// Nothing is assumed of the pointer. Its target's first bytes are read each time,
++// as the call would fetch them, and only if they are those two instructions is
++// the conversion done here; anything else is called as before. The bytes are read
++// eight at a time from an aligned address, so no page is touched but the one the
++// call would run from, and a helper that does not start at such an address is
++// called.
++void OpDispatchBuilder::InlineFloatToIntCall(OpcodeArgs, Ref CallReturnBlock) {
++  // F3 0F 2C C0 C3 and any three bytes behind it.
++  constexpr uint64_t Helper = 0xc3'c0'2c'0f'f3ULL << 24;
++
++  CalculateDeferredFlags();
++  auto CurrentBlock = GetCurrentBlock();
++
++  Ref Target = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
++  Ref Code = _LoadMemGPR(OpSize::i64Bit, _And(OpSize::i64Bit, Target, _InlineConstant(~7ULL)), OpSize::i64Bit);
++  // Zero if the bytes are the helper's and the target is aligned.
++  Ref Difference = _Xor(OpSize::i64Bit, _Lshl(OpSize::i64Bit, Code, _InlineConstant(24)), Constant(Helper));
++  Difference = _Bfi(OpSize::i64Bit, 3, 0, Difference, Target);
++  auto IsHelper = CondJump(Difference, CondClass::EQ);
++
++  // At the end, so that the return of a call that is made still falls through to
++  // the block behind it.
++  auto HelperBlock = CreateNewCodeBlockAtEnd();
++  SetTrueJumpTarget(IsHelper, HelperBlock);
++  SetCurrentCodeBlock(HelperBlock);
++  StartNewBlock();
++  {
++    Ref Float = LoadXMMRegister(0);
++    StoreGPRRegister(X86State::REG_RAX, CVTFPR_To_GPRImpl(OpSize::i32Bit, Float, OpSize::i32Bit, false), OpSize::i64Bit);
++    Jump(CallReturnBlock);
++  }
++
++  auto CallBlock = CreateNewCodeBlockAfter(CurrentBlock);
++  SetFalseJumpTarget(IsHelper, CallBlock);
++  SetCurrentCodeBlock(CallBlock);
++  StartNewBlock();
++}
++
+ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
+   BlockSetRIP = true;
+ 
++  // Its return point is in this code.
++  if (auto Return = JumpTargets.find(Op->PC + Op->InstSize);
++      Return != JumpTargets.end() && Return->second.IsEntryPoint && CallsFloatToInt(Op)) {
++    InlineFloatToIntCall(Op, Return->second.BlockEntry);
++  }
++
+   const auto Size = OpSizeFromSrc(Op);
+   Ref JMPPCOffset = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+ 
+@@ -4262,6 +4398,8 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
+   Is64BitMode = _Is64BitMode;
+   LOGMAN_THROW_A_FMT(Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+   IsMonoBackpatcherBlock = MonoBackpatcherBlock;
++  GuestBlocks = Blocks;
++  PreviousOp = nullptr;
+   auto IRHeader = _IRHeader(InvalidNode, RIP, 0, NumInstructions, 0, 0);
+   CreateJumpBlocks(Blocks);
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -395,6 +395,8 @@ public:
+   void LEAVEOp(OpcodeArgs);
+   void CALLOp(OpcodeArgs);
+   void CALLAbsoluteOp(OpcodeArgs);
++  bool CallsFloatToInt(OpcodeArgs) const;
++  void InlineFloatToIntCall(OpcodeArgs, Ref CallReturnBlock);
+   void CondJUMPOp(OpcodeArgs);
+   void CondJUMPRCXOp(OpcodeArgs);
+   void LoopOp(OpcodeArgs);
+@@ -1227,6 +1229,11 @@ public:
+     Multiblock = _Multiblock;
+   }
+ 
++  // Experimental: the instruction before the one that comes next, in its block.
++  void SetPreviousOp(FEXCore::X86Tables::DecodedOp Op) {
++    PreviousOp = Op;
++  }
++
+   void SetJumpTables(const fextl::map<uint64_t, FEXCore::Frontend::Decoder::JumpTable>* _JumpTables) {
+     JumpTables = _JumpTables;
+   }
+@@ -1670,6 +1677,7 @@ private:
+                                     const X86Tables::DecodedOperand& Src1Op, const X86Tables::DecodedOperand& Src2Op);
+ 
+   Ref CVTFPR_To_GPRImpl(OpcodeArgs, Ref Src, IR::OpSize SrcElementSize, bool HostRoundingMode);
++  Ref CVTFPR_To_GPRImpl(IR::OpSize GPRSize, Ref Src, IR::OpSize SrcElementSize, bool HostRoundingMode);
+ 
+   Ref Vector_CVT_Float_To_Int32Impl(OpcodeArgs, IR::OpSize DstSize, Ref Src, IR::OpSize SrcSize, IR::OpSize SrcElementSize,
+                                     bool HostRoundingMode, bool ZeroUpperHalf);
+@@ -2748,6 +2756,8 @@ private:
+ 
+   bool Multiblock {};
+   const fextl::map<uint64_t, FEXCore::Frontend::Decoder::JumpTable>* JumpTables {};
++  const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* GuestBlocks {};
++  FEXCore::X86Tables::DecodedOp PreviousOp {};
+   bool Is64BitMode {};
+   uint64_t Entry {};
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -2599,8 +2599,10 @@ Ref OpDispatchBuilder::CVTFPR_To_GPRImpl(OpcodeArgs, Ref Src, IR::OpSize SrcElem
+   // Source Element size is determined by instruction
+   // GPR size is determined by REX.W
+   // But instruction does not support 16bit register operands
+-  const auto GPRSize = std::max(OpSize::i32Bit, OpSizeFromDst(Op));
++  return CVTFPR_To_GPRImpl(std::max(OpSize::i32Bit, OpSizeFromDst(Op)), Src, SrcElementSize, HostRoundingMode);
++}
+ 
++Ref OpDispatchBuilder::CVTFPR_To_GPRImpl(IR::OpSize GPRSize, Ref Src, IR::OpSize SrcElementSize, bool HostRoundingMode) {
+   if (CTX->HostFeatures.SupportsFRINTTS) {
+     // When we have FRINTTS, this is a two-step process. First, we round to the
+     // right integer (where _Vector_FToISized matches x86 semantics), then just

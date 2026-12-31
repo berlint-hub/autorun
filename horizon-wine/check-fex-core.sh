@@ -109,7 +109,7 @@ cmake --build "$build" --target FEXCore FEXCore_Base JemallocDummy fmt xxhash ce
 # The options a game runs with are Carafe's (the fast x87 stack among them).
 series_flags=""
 if [ -n "$series" ]; then series_flags="-DFEX_TEST_CARAFE"; fi
-tests="fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward fex_x87_compare fex_narrow_compare fex_scalar_floats"
+tests="fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward fex_x87_compare fex_narrow_compare fex_scalar_floats fex_float_to_int_call"
 if [ "$series" = experimental ]; then tests="$tests fex_lazy_suspend"; fi
 for test in $tests; do
     # shellcheck disable=SC2086 # cross_flags are several words
@@ -202,6 +202,20 @@ for mode in 32 64; do
     fi
     echo "scalar floats, $mode-bit: $inserts of 6 operations keep the rest of their register"
 done
+# A float turned into an integer by a function behind a pointer, 64-bit: right on
+# every build. The dump has two such calls, and on the experimental build
+# (fex-experimental 0014) both are the conversion itself; elsewhere the only one
+# is in the function they call.
+$run "$build/fex_float_to_int_call"
+ir=$($run "$build/fex_float_to_int_call" dump 2>/dev/null)
+conversions=$(printf '%s\n' "$ir" | grep -c 'Float_ToGPR_ZS' || true)
+expected=1
+if [ "$series" = experimental ]; then expected=2; fi
+if [ "$conversions" != "$expected" ]; then
+    echo "float to integer calls: $conversions conversions, $expected expected" >&2
+    exit 1
+fi
+echo "float to integer calls: $conversions conversions for 2 calls"
 # Threads suspended in every kind of loop, call and jump (fex-experimental 0008,
 # and 0009 and 0012 for the loops' ends), several times each, and for the first
 # time in one process after another.
