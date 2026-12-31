@@ -756,9 +756,9 @@ index 330d16e..e4f1cf7 100644
  
    void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool StoreHeader);
 +  void AllocateSpillSlots();
-   FEX_CONFIG_OPT(SlimReturnPoints, SLIMRETURNPOINTS);
- 
-   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ #ifdef ARCHITECTURE_arm64ec
+   // Only WOW64's exception handler finds the block from the host PC.
+   static constexpr bool SlimReturnPoints() { return false; }
 @@ -716,6 +748,9 @@ private:
  
  #define DEF_OP(x) void Arm64JITCore::Op_##x(IR::IROp_Header const* IROp, IR::Ref Node)

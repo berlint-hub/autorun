@@ -36,7 +36,14 @@ int main(void)
     option = nx_fex_options + NX_FEX_LAZY_SUSPEND_CHECKS;
     assert( nx_fex_option_carafe( option ) && !strcmp( option->name, "FEX_LAZYSUSPENDCHECKS" ) );
     assert( !strcmp( nx_fex_option_default( option ), "1" ) );
+    /* A 64-bit program is not offered what its FEX leaves off. */
+    option = nx_fex_options + NX_FEX_SLIM_RETURN_POINTS;
+    assert( nx_fex_option_offered( option, 0x014c, 1 ) && !nx_fex_option_offered( option, 0x014c, 0 ) );
+    assert( !nx_fex_option_offered( option, 0x8664, 1 ) && !nx_fex_option_offered( option, 0x8664, 0 ) );
+    option = nx_fex_options + NX_FEX_FLAGS_WITHOUT_FLAGM;
+    assert( nx_fex_option_offered( option, 0x8664, 1 ) && !nx_fex_option_offered( option, 0x8664, 0 ) );
     option = nx_fex_options + NX_FEX_TSO;
+    assert( nx_fex_option_offered( option, 0x8664, 0 ) );
     assert( !strcmp( option->name, "FEX_TSOENABLED" ) );
     assert( !strcmp( nx_fex_option_default( option ), "0" ) );
     assert( nx_fex_option_choice( option, "1" ) == 1 );

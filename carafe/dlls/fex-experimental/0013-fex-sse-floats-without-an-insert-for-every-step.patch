@@ -1,0 +1,371 @@
+Experimental: SSE maths on single floats without putting each result into the
+vector it came from.
+MIT, as the files it changes.
+
+ADDSS, MULSD, CVTSS2SD and the like write the low float of their register and
+keep the rest of it. ARM's scalar instructions clear the rest, so FEX works each
+one out in a temporary and inserts it into the register: one more instruction
+for every step, and the next step waits for it. 64-bit programs do all their
+floating point that way. Nearly always nobody cares for the rest: it is zero, as
+MOVSS from memory leaves it, or it is overwritten before anything reads more
+than the float.
+
+A pass over each block finds both, and an operation of which one is so becomes
+the plain scalar instruction. The float is the same with the same exceptions,
+and so is everything in the registers at the end of a block. Between basic
+blocks nothing is known, so what a register holds across a jump or a call keeps
+its inserts.
+
+In a log of RealRTCW the loop that works out the texture coordinates of shiny
+surfaces, its busiest in play, has 6 inserts left of some 28 for each vertex.
+
+Checked by horizon-wine/tests/fex_scalar_floats.cpp, and by some 330,000 random
+pieces of SSE code, 32-bit and 64-bit, that leave the same registers and memory
+with the pass and without it.
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -70,6 +70,7 @@
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
+   Interface/IR/Passes/X87StoreLoadForwarding.cpp
+   Interface/IR/Passes/X87ExactSingle.cpp
++  Interface/IR/Passes/ScalarFloats.cpp
+   Utils/LongJump.cpp
+   Utils/Telemetry.cpp
+   Utils/Threads.cpp
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -76,6 +76,10 @@
+     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
+     InsertPass(CreateX87StoreLoadForwarding());
+     InsertPass(CreateX87ExactSingle());
++    if (!ctx->HostFeatures.SupportsAFP && !ctx->HostFeatures.SupportsSVE256()) {
++      // With AFP the scalar instructions keep the rest themselves.
++      InsertPass(CreateScalarFloats());
++    }
+     InsertPass(CreateDeadFlagCalculationEliminination());
+   }
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
+--- a/FEXCore/Source/Interface/IR/Passes.h
++++ b/FEXCore/Source/Interface/IR/Passes.h
+@@ -16,6 +16,7 @@
+ fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
+ fextl::unique_ptr<Pass> CreateX87StoreLoadForwarding();
+ fextl::unique_ptr<Pass> CreateX87ExactSingle();
++fextl::unique_ptr<Pass> CreateScalarFloats();
+ 
+ namespace Validation {
+   fextl::unique_ptr<Pass> CreateIRValidation();
+diff --git a/FEXCore/Source/Interface/IR/Passes/ScalarFloats.cpp b/FEXCore/Source/Interface/IR/Passes/ScalarFloats.cpp
+new file mode 100644
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/ScalarFloats.cpp
+@@ -0,0 +1,305 @@
++// SPDX-License-Identifier: MIT
++#include "Interface/IR/IR.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++#include "Interface/IR/Passes.h"
++#include "Interface/IR/RegisterAllocationData.h"
++#include "FEXCore/IR/IR.h"
++#include "FEXCore/Utils/Profiler.h"
++#include <FEXCore/fextl/vector.h>
++
++#include <algorithm>
++#include <array>
++
++// Carafe: SSE maths on single floats without putting each result into the
++// vector it came from.
++//
++// ADDSS, MULSD, CVTSS2SD and the like write the low float of their register and
++// keep the rest of it. ARM's scalar instructions clear the rest, so each one is
++// the operation into a temporary and an insert into the register: one more
++// instruction for every step of every sum a 64-bit program works out (they have
++// no other floating point), three cycles each on the Switch's Cortex-A57, and
++// the next step waits for it. Nearly always nobody cares for the rest of the
++// register: it is zero, as MOVSS from memory leaves it, or it is overwritten
++// before anything reads more than the float.
++//
++// Backwards through a block this finds how much of each vector is read, forwards
++// how much of it can be other than zero, and an operation where either stays
++// within the float becomes the plain scalar instruction.
++//
++// The float is worked out by the same instruction from the same operands, so
++// it is the same float with the same exceptions, and what a block leaves in
++// the registers is the same to the last bit. Only a program that looks at its
++// registers from an exception in the middle of a block can find zeros in the
++// part of one that the block was about to overwrite unread.
++
++namespace FEXCore::IR {
++namespace {
++  class ScalarFloats final : public Pass {
++  public:
++    void Run(IREmitter* IREmit) override;
++
++  private:
++    struct Value {
++      Ref New {};         // What stands for this operation now, or nullptr.
++      uint8_t Read {};    // Bytes of it, from the lowest, that anything reads.
++      uint8_t Filled {};  // Bytes of it, from the lowest, that can be other than zero.
++      bool Scalar {};     // To become a scalar operation.
++    };
++    fextl::vector<Value> Values;
++    fextl::vector<Ref> Code;
++  };
++
++  constexpr uint8_t WHOLE = 16;
++  constexpr size_t REGISTERS = 16;
++
++  // The guest's vector register a node reads or writes, or REGISTERS.
++  size_t Register(const Ref Node, const IROp_Header* IROp) {
++    if (IROp->Op == OP_LOADREGISTER) {
++      const auto* Load = IROp->C<IROp_LoadRegister>();
++      return Load->Class == RegClass::FPR ? Load->Reg : REGISTERS;
++    }
++    const PhysicalRegister Reg {Node};
++    return Reg.AsRegClass() == RegClass::FPRFixed ? Reg.Reg : REGISTERS;
++  }
++
++  // Whether the guest's registers are looked at by, or after, an operation.
++  bool LeavesBlock(IROps Op) {
++    switch (Op) {
++    case OP_JUMP:
++    case OP_CONDJUMP:
++    case OP_EXITFUNCTION:
++    case OP_JUMPTABLEENTRY:
++    case OP_JUMPTABLEBRANCH:
++    case OP_BREAK:
++    case OP_CALLBACKRETURN:
++    case OP_SYSCALL:
++    case OP_THUNK:
++    case OP_THREADREMOVECODEENTRY:
++    case OP_MONOBACKPATCHERWRITE:
++    case OP_PRINT: return true;
++    default: return false;
++    }
++  }
++
++  // An operation on one float that keeps the rest of its first vector, that
++  // has a scalar form of its own.
++  bool KeepsRest(const IROp_Header* IROp) {
++    switch (IROp->Op) {
++    case OP_VFADDSCALARINSERT:
++    case OP_VFSUBSCALARINSERT:
++    case OP_VFMULSCALARINSERT:
++    case OP_VFDIVSCALARINSERT:
++    case OP_VFSQRTSCALARINSERT:
++    case OP_VFTOFSCALARINSERT:
++    case OP_VSTOFGPRINSERT:
++      return IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit);
++    default: return false;
++    }
++  }
++
++  // Whether the first vector's float is an operand too.
++  bool ReadsFirst(IROps Op) {
++    return Op == OP_VFADDSCALARINSERT || Op == OP_VFSUBSCALARINSERT || Op == OP_VFMULSCALARINSERT || Op == OP_VFDIVSCALARINSERT;
++  }
++
++  uint8_t Bytes(OpSize Size) {
++    return static_cast<uint8_t>(OpSizeToSize(Size));
++  }
++
++  // Bytes an operation other than those reads of its argument.
++  uint8_t ReadsOf(const IROp_Header* IROp, uint8_t Arg) {
++    switch (IROp->Op) {
++    case OP_STOREMEM:
++    case OP_STOREMEMTSO: return Arg == 0 ? Bytes(IROp->Size) : WHOLE;
++    case OP_FCMP: return Bytes(IROp->C<IROp_FCmp>()->ElementSize);
++    case OP_FLOAT_TOGPR_S: return Bytes(IROp->C<IROp_Float_ToGPR_S>()->SrcElementSize);
++    case OP_FLOAT_TOGPR_ZS: return Bytes(IROp->C<IROp_Float_ToGPR_ZS>()->SrcElementSize);
++    case OP_FLOAT_FTOF: return Bytes(IROp->C<IROp_Float_FToF>()->SrcElementSize);
++    case OP_VMOV: return Bytes(IROp->Size);
++    case OP_VFADD:
++    case OP_VFSUB:
++    case OP_VFMUL:
++    case OP_VFDIV:
++    case OP_VFSQRT: return IROp->Size == IROp->ElementSize ? Bytes(IROp->Size) : WHOLE;
++    case OP_VEXTRACTTOGPR: return (IROp->C<IROp_VExtractToGPR>()->Index + 1) * Bytes(IROp->ElementSize);
++    case OP_VDUPELEMENT: return (IROp->C<IROp_VDupElement>()->Index + 1) * Bytes(IROp->ElementSize);
++    case OP_VINSELEMENT: return Arg == 1 ? (IROp->C<IROp_VInsElement>()->SrcIdx + 1) * Bytes(IROp->ElementSize) : WHOLE;
++    case OP_VFMINSCALARINSERT:
++    case OP_VFMAXSCALARINSERT:
++    case OP_VFCMPSCALARINSERT: return Arg == 1 ? Bytes(IROp->ElementSize) : WHOLE;
++    default: return WHOLE;
++    }
++  }
++
++  void ScalarFloats::Run(IREmitter* IREmit) {
++    FEXCORE_PROFILE_SCOPED("PassManager::ScalarFloats");
++
++    auto CurrentIR = IREmit->ViewIR();
++    Values.clear();
++
++    const auto At = [&](OrderedNodeWrapper Node) -> Value& { return Values[Node.ID().Value]; };
++
++    for (auto [Block, _] : CurrentIR.GetBlocks()) {
++      Code.clear();
++      bool Any = false;
++      for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
++        Code.push_back(CodeNode);
++        Any |= KeepsRest(IROp);
++      }
++      if (!Any) {
++        continue;
++      }
++      if (Values.empty()) {
++        // What this pass adds is never looked up.
++        Values.resize(CurrentIR.GetSSACount());
++      }
++
++      // How much of each vector can be other than zero.
++      std::array<uint8_t, REGISTERS> Registers;
++      Registers.fill(WHOLE);
++      for (Ref Node : Code) {
++        const auto* IROp = CurrentIR.GetOp<IROp_Header>(Node);
++        uint8_t Filled = WHOLE;
++        if (KeepsRest(IROp)) {
++          Filled = std::max(Bytes(IROp->ElementSize), At(IROp->Args[0]).Filled);
++        } else {
++          switch (IROp->Op) {
++          case OP_LOADREGISTER:
++            if (const auto Reg = Register(Node, IROp); Reg < REGISTERS) {
++              Filled = Registers[Reg];
++            }
++            break;
++          case OP_STOREREGISTER:
++            if (const auto Reg = Register(Node, IROp); Reg < REGISTERS) {
++              Registers[Reg] = At(IROp->Args[0]).Filled;
++            }
++            break;
++          case OP_LOADMEM:
++            if (IROp->C<IROp_LoadMem>()->Class == RegClass::FPR) {
++              Filled = std::min(Bytes(IROp->Size), WHOLE);
++            }
++            break;
++          case OP_LOADNAMEDVECTORCONSTANT:
++            if (IROp->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) {
++              Filled = 0;
++            }
++            break;
++          case OP_FLOAT_FTOF: Filled = Bytes(IROp->Size); break;
++          case OP_VMOV: Filled = std::min(Bytes(IROp->Size), At(IROp->Args[0]).Filled); break;
++          case OP_VCASTFROMGPR: Filled = Bytes(IROp->ElementSize); break;
++          case OP_VFMINSCALARINSERT:
++          case OP_VFMAXSCALARINSERT:
++          case OP_VFCMPSCALARINSERT:
++            if (IROp->Size == OpSize::i128Bit) {
++              Filled = std::max(Bytes(IROp->ElementSize), At(IROp->Args[0]).Filled);
++            }
++            break;
++          default: break;
++          }
++        }
++        Values[CurrentIR.GetID(Node).Value].Filled = Filled;
++      }
++
++      // How much of each is read, and with that what becomes of each operation.
++      const auto Reads = [&](OrderedNodeWrapper Node, uint8_t Count) {
++        auto& Read = At(Node).Read;
++        Read = std::max(Read, Count);
++      };
++      Any = false;
++      Registers.fill(WHOLE);
++      for (auto It = Code.rbegin(); It != Code.rend(); ++It) {
++        const auto* IROp = CurrentIR.GetOp<IROp_Header>(*It);
++        if (IROp->Op == OP_LOADREGISTER) {
++          if (const auto Reg = Register(*It, IROp); Reg < REGISTERS) {
++            Registers[Reg] = std::max(Registers[Reg], Values[CurrentIR.GetID(*It).Value].Read);
++          }
++          continue;
++        }
++        if (IROp->Op == OP_STOREREGISTER) {
++          if (const auto Reg = Register(*It, IROp); Reg < REGISTERS) {
++            Reads(IROp->Args[0], Registers[Reg]);
++            Registers[Reg] = 0;
++          }
++          continue;
++        }
++        if (LeavesBlock(IROp->Op)) {
++          Registers.fill(WHOLE);
++        }
++        if (!KeepsRest(IROp)) {
++          const uint8_t Args = GetRAArgs(IROp->Op);
++          for (uint8_t i = 0; i < Args; ++i) {
++            if (!IROp->Args[i].IsInvalid()) {
++              Reads(IROp->Args[i], ReadsOf(IROp, i));
++            }
++          }
++          continue;
++        }
++
++        auto& This = Values[CurrentIR.GetID(*It).Value];
++        const uint8_t Size = Bytes(IROp->ElementSize);
++        if (ReadsFirst(IROp->Op)) {
++          Reads(IROp->Args[0], Size);
++          Reads(IROp->Args[1], Size);
++        } else if (IROp->Op == OP_VFSQRTSCALARINSERT) {
++          Reads(IROp->Args[1], Size);
++        } else if (IROp->Op == OP_VFTOFSCALARINSERT) {
++          Reads(IROp->Args[1], Bytes(IROp->C<IROp_VFToFScalarInsert>()->SrcElementSize));
++        }
++
++        This.Scalar = This.Read <= Size || At(IROp->Args[0]).Filled <= Size;
++        if (!This.Scalar) {
++          Reads(IROp->Args[0], This.Read);
++        }
++        Any |= This.Scalar;
++      }
++      if (!Any) {
++        continue;
++      }
++
++      for (Ref Node : Code) {
++        const auto* IROp = CurrentIR.GetOp<IROp_Header>(Node);
++        const uint8_t Args = GetRAArgs(IROp->Op);
++        for (uint8_t i = 0; i < Args; ++i) {
++          if (!IROp->Args[i].IsInvalid()) {
++            if (Ref New = At(IROp->Args[i]).New) {
++              IREmit->ReplaceNodeArgument(Node, i, New);
++            }
++          }
++        }
++
++        auto& This = Values[CurrentIR.GetID(Node).Value];
++        if (!This.Scalar) {
++          continue;
++        }
++
++        IREmit->SetWriteCursorBefore(Node);
++        const auto Size = IROp->ElementSize;
++        Ref First = CurrentIR.GetNode(IROp->Args[0]);
++        Ref Second = CurrentIR.GetNode(IROp->Args[1]);
++        Ref New {};
++        switch (IROp->Op) {
++        case OP_VFADDSCALARINSERT: New = IREmit->_VFAdd(Size, Size, First, Second); break;
++        case OP_VFSUBSCALARINSERT: New = IREmit->_VFSub(Size, Size, First, Second); break;
++        case OP_VFMULSCALARINSERT: New = IREmit->_VFMul(Size, Size, First, Second); break;
++        case OP_VFDIVSCALARINSERT: New = IREmit->_VFDiv(Size, Size, First, Second); break;
++        case OP_VFSQRTSCALARINSERT: New = IREmit->_VFSqrt(Size, Size, Second); break;
++        case OP_VFTOFSCALARINSERT: New = IREmit->_Float_FToF(Size, IROp->C<IROp_VFToFScalarInsert>()->SrcElementSize, Second); break;
++        default: New = IREmit->_Float_FromGPR_S(Size, IROp->C<IROp_VSToFGPRInsert>()->SrcElementSize, Second); break;
++        }
++        This.New = New;
++      }
++      // Later ones first: they may still name earlier ones.
++      for (auto It = Code.rbegin(); It != Code.rend(); ++It) {
++        if (Values[CurrentIR.GetID(*It).Value].New) {
++          IREmit->Remove(*It);
++        }
++      }
++    }
++  }
++} // namespace
++
++fextl::unique_ptr<Pass> CreateScalarFloats() {
++  return fextl::make_unique<ScalarFloats>();
++}
++} // namespace FEXCore::IR

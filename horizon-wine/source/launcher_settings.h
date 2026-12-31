@@ -238,7 +238,7 @@ struct launcher_settings
     int profile;      /* the sampling profiler */
     int fast_sync;
     int fex;
-    /* Which FEX a 32-bit program runs on: 0 the DLL repository's, 1 the one
+    /* Which FEX the program runs on: 0 the DLL repository's, 1 the one
      * with Carafe's patches, 2 the experimental one on top of those
      * (carafe/dlls/fex-experimental), of fex_version or the newest installed. */
     int fex_carafe;

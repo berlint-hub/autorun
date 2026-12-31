@@ -5,13 +5,23 @@
 
 #include "fex_build.h"
 
-#define SYSTEM_DLL "drive_c/windows/system32/libwow64fex.dll"
 #define KEEP_DIR   "drive_c/fex-carafe"
-/* Not libwow64fex.dll: a file of that name here would read as a release
- * installed without a version. */
-#define STOCK_COPY KEEP_DIR "/stock-libwow64fex.dll"
-/* Which Carafe DLL system32 holds, and its size: there only while one does. */
-#define MARK       KEEP_DIR "/in-system32.txt"
+
+static const struct
+{
+    const char *system;
+    /* Not the DLL's own name: a file of that name here would read as a release
+     * installed without a version. */
+    const char *stock;
+    /* Which Carafe DLL system32 holds, and its size: there only while one does. */
+    const char *mark;
+} modules[] =
+{
+    [FEX_MODULE_WOW64] = { "drive_c/windows/system32/libwow64fex.dll", KEEP_DIR "/stock-libwow64fex.dll",
+                           KEEP_DIR "/in-system32.txt" },
+    [FEX_MODULE_ARM64EC] = { "drive_c/windows/system32/libarm64ecfex.dll", KEEP_DIR "/stock-libarm64ecfex.dll",
+                             KEEP_DIR "/in-system32-x64.txt" },
+};
 
 static int join( char *out, size_t size, const char *root, const char *name )
 {
@@ -126,17 +136,18 @@ static int system_is_marked( const char *system, const char *marked, long long b
     return bytes >= 0 && size == bytes;
 }
 
-enum fex_build_result wine_nx_fex_build_select( const char *runtime_dir, const char *carafe, int *changed )
+enum fex_build_result wine_nx_fex_build_select( const char *runtime_dir, enum fex_module module,
+                                                const char *carafe, int *changed )
 {
     char system[1024], keep[1024], stock[1024], mark[1024], marked[1024];
     long long bytes;
     int have_mark, is_marked;
 
     if (changed) *changed = 0;
-    if (!runtime_dir || !join( system, sizeof(system), runtime_dir, SYSTEM_DLL ) ||
+    if (!runtime_dir || !join( system, sizeof(system), runtime_dir, modules[module].system ) ||
         !join( keep, sizeof(keep), runtime_dir, KEEP_DIR ) ||
-        !join( stock, sizeof(stock), runtime_dir, STOCK_COPY ) ||
-        !join( mark, sizeof(mark), runtime_dir, MARK )) return FEX_BUILD_IO;
+        !join( stock, sizeof(stock), runtime_dir, modules[module].stock ) ||
+        !join( mark, sizeof(mark), runtime_dir, modules[module].mark )) return FEX_BUILD_IO;
     have_mark = read_mark( mark, marked, sizeof(marked), &bytes );
 
     if (carafe)

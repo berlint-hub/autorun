@@ -7857,31 +7857,35 @@ int main( int argc, char **argv )
                                  WINE_SYSTEM_DIR "/libarm64ecfex.dll" :
                                  WINE_SYSTEM_DIR "/libwow64fex.dll";
 
-        /* wow64.dll loads its CPU module by name from system32, so the build
-         * this program is set to has to be the file there before it starts.
-         * Carafe's build is for 32-bit programs; a 64-bit one gets the stock
-         * file back, which is what a 32-bit program it starts will load. */
+        /* wow64.dll, or ntdll in a 64-bit program, loads its CPU module by name
+         * from system32, so the build this program is set to has to be the file
+         * there before it starts. The module of the other kind of program goes
+         * back to the stock one: that is what one started from here will load. */
         {
+            const int x64 = target_machine == IMAGE_FILE_MACHINE_AMD64;
+            const enum fex_module module = x64 ? FEX_MODULE_ARM64EC : FEX_MODULE_WOW64;
+            const char *name = x64 ? "/libarm64ecfex.dll" : "/libwow64fex.dll";
             struct dxvk_version fex = {0};
             char carafe[896] = "";
             int changed = 0;
 
-            if (runtime_fex_carafe && target_machine == IMAGE_FILE_MACHINE_I386)
+            if (runtime_fex_carafe && (x64 || target_machine == IMAGE_FILE_MACHINE_I386))
             {
                 dxvk_resolve_version( DXVK_FEX_BACKEND( runtime_fex_carafe ), RUNTIME_DIR, target_machine,
                                       runtime_fex_version, &fex );
                 if (!fex.installed ||
                     !dxvk_release_path( DXVK_FEX_BACKEND( runtime_fex_carafe ), RUNTIME_DIR, target_machine, fex.version,
-                                        carafe, sizeof(carafe) - sizeof("/libwow64fex.dll") ))
+                                        carafe, sizeof(carafe) - sizeof("/libarm64ecfex.dll") ))
                 {
                     log_line( "[FEX] %s build %s is not installed; using the stock FEX",
                               DXVK_FEX_BUILD_NAME( runtime_fex_carafe ),
                               runtime_fex_version[0] ? runtime_fex_version : "(newest)" );
                     carafe[0] = 0;
                 }
-                else strcat( carafe, "/libwow64fex.dll" );
+                else strcat( carafe, name );
             }
-            switch (wine_nx_fex_build_select( RUNTIME_DIR, carafe[0] ? carafe : NULL, &changed ))
+            wine_nx_fex_build_select( RUNTIME_DIR, x64 ? FEX_MODULE_WOW64 : FEX_MODULE_ARM64EC, NULL, NULL );
+            switch (wine_nx_fex_build_select( RUNTIME_DIR, module, carafe[0] ? carafe : NULL, &changed ))
             {
             case FEX_BUILD_CARAFE:
                 runtime_fex_carafe_active = 1;

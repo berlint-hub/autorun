@@ -177,7 +177,7 @@ static int install_release( struct launcher_graphics *g, int vkd3d, enum dxvk_so
 {
     struct install_progress progress = { .ui = g->ui, .release = release,
         .name = backend_name( vkd3d, source ),
-        .installing = !vkd3d && (source == DXVK_BACKEND_FEX_CARAFE || source == DXVK_BACKEND_FEX_EXPERIMENTAL) ? "Installing the file..." :
+        .installing = !vkd3d && (source == DXVK_BACKEND_FEX_CARAFE || source == DXVK_BACKEND_FEX_EXPERIMENTAL) ? "Installing the files..." :
                       "Installing x86 and x64 files...",
         .host = source == DXVK_SOURCE_GPLASYNC && !vkd3d ? "Downloading from GitLab..." : "Downloading from GitHub..." };
     enum dxvk_result result;
@@ -229,6 +229,7 @@ static int update_menu( void *opaque, int *selection )
         int index;
 
         if (!c->vkd3d && (!launcher_dxvk_version_selectable( c->releases[i].version ) ||
+                          !dxvk_release_for_machine( m->source, m->machine, c->releases[i].version ) ||
                           (m->combined && !launcher_dxvk_vkd3d_compatible( m->source,
                                                                             c->releases[i].version )))) continue;
         if (latest < 0 && !c->releases[i].prerelease) { latest = i; latest_row = m->count; }
@@ -261,7 +262,8 @@ static int update_menu( void *opaque, int *selection )
         m->count = 1;
         m->rows[0].disabled = 1;
         snprintf( m->rows[0].label, sizeof(m->rows[0].label), "%s",
-                  c->thread ? "Loading releases..." : dxvk_result_message( c->result ) );
+                  c->thread ? "Loading releases..." :
+                  dxvk_result_message( c->result == DXVK_OK ? DXVK_NOT_FOUND : c->result ) );
     }
     *selection = current >= 0 ? current : latest_row;
     return m->count;
@@ -328,7 +330,7 @@ int launcher_graphics_select( struct launcher_graphics *g, const struct ui_list 
 }
 
 int launcher_graphics_select_fex( struct launcher_graphics *g, const struct ui_list *anchor,
-                                  int *carafe, char version[32] )
+                                  unsigned short machine, int *carafe, char version[32] )
 {
     struct ui_row builds[3] = {0};
     int chosen, current = *carafe == 2 ? 2 : *carafe != 0;
@@ -346,19 +348,21 @@ int launcher_graphics_select_fex( struct launcher_graphics *g, const struct ui_l
         return 1;
     }
     /* A version belongs to the build it was chosen for. */
-    if (!select_release( g, anchor, 0x014c, 0, 0, DXVK_FEX_BACKEND( chosen ), chosen == current ? version : "", version ))
+    if (!select_release( g, anchor, machine, 0, 0, DXVK_FEX_BACKEND( chosen ), chosen == current ? version : "", version ))
         return 0;
     *carafe = chosen;
     return 1;
 }
 
-static const struct dxvk_release *find_release( struct graphics_catalog *c, const char *version, int combined )
+static const struct dxvk_release *find_release( struct graphics_catalog *c, unsigned short machine, const char *version,
+                                                int combined )
 {
     int i;
 
     for (i = 0; i < c->count; i++)
     {
         if (!c->vkd3d && (!launcher_dxvk_version_selectable( c->releases[i].version ) ||
+                          !dxvk_release_for_machine( c->source, machine, c->releases[i].version ) ||
                           (combined && !launcher_dxvk_vkd3d_compatible( c->source,
                                                                           c->releases[i].version )))) continue;
         if (version[0] ? !strcmp( version, c->releases[i].version ) : !c->releases[i].prerelease)
@@ -385,7 +389,7 @@ static int ensure_backend( struct launcher_graphics *g, unsigned short machine, 
     if (!selected.installed)
     {
         if (!(c = open_catalog( g, vkd3d, source ))) return 0;
-        release = find_release( c, version, combined && !vkd3d );
+        release = find_release( c, machine, version, combined && !vkd3d );
         if (c->thread && (!release || !version[0]))
         {
             char title[96];
@@ -401,7 +405,7 @@ static int ensure_backend( struct launcher_graphics *g, unsigned short machine, 
             }
             ui_progress_end( g->ui );
             if (!g->ui->running) { SDL_AtomicSet( &c->cancel, 1 ); return 0; }
-            release = find_release( c, version, combined && !vkd3d );
+            release = find_release( c, machine, version, combined && !vkd3d );
         }
         if (!release)
         {
@@ -442,8 +446,8 @@ int launcher_graphics_ensure( struct launcher_graphics *g, unsigned short machin
  * chosen in the game's settings is kept. */
 #define FEX_CHECK_MS 4000
 
-static const struct dxvk_release *newer_fex_release( struct launcher_graphics *g, enum dxvk_source source,
-                                                     const char *installed )
+static const struct dxvk_release *newer_fex_release( struct launcher_graphics *g, unsigned short machine,
+                                                     enum dxvk_source source, const char *installed )
 {
     const struct dxvk_release *newest = NULL;
     struct graphics_catalog *c;
@@ -474,13 +478,14 @@ static const struct dxvk_release *newer_fex_release( struct launcher_graphics *g
     {
         const struct dxvk_release *release = c->releases + i;
 
-        if (release->prerelease || !launcher_dxvk_version_selectable( release->version )) continue;
+        if (release->prerelease || !launcher_dxvk_version_selectable( release->version ) ||
+            !dxvk_release_for_machine( source, machine, release->version )) continue;
         if (dxvk_release_newer( source, release->version, newest ? newest->version : installed )) newest = release;
     }
     return newest;
 }
 
-int launcher_graphics_ensure_fex( struct launcher_graphics *g, int build, char version[32] )
+int launcher_graphics_ensure_fex( struct launcher_graphics *g, unsigned short machine, int build, char version[32] )
 {
     enum dxvk_source source = DXVK_FEX_BACKEND( build );
     char fex[32];
@@ -492,12 +497,12 @@ int launcher_graphics_ensure_fex( struct launcher_graphics *g, int build, char v
         struct dxvk_version selected;
         const struct dxvk_release *release;
 
-        resolve_version( g, 0x014c, 0, source, "", &selected );
+        resolve_version( g, machine, 0, source, "", &selected );
         if (selected.installed && g->ui->running &&
-            (release = newer_fex_release( g, source, selected.version )) &&
+            (release = newer_fex_release( g, machine, source, selected.version )) &&
             !install_release( g, 0, source, release ) && !g->ui->running) return 0;
     }
-    if (!ensure_backend( g, 0x014c, 0, 0, source, fex )) return 0;
+    if (!ensure_backend( g, machine, 0, 0, source, fex )) return 0;
     strcpy( version, fex );
     return 1;
 }

@@ -849,7 +849,7 @@ def build_menu(horizon_wine: Path) -> str:
         lines, "fex-build", "program", "fex-build", "restart", 0, "show:cpu=0", "-",
         "FEX build",
         "Autorun is the FEX that comes with the Windows DLLs. Carafe is the same FEX with Carafe's patches, "
-        "for 32-bit programs. If it is not on the card, the launcher downloads it the next time it starts the "
+        "for both 32-bit and 64-bit programs. If it is not on the card, the launcher downloads it the next time it starts the "
         "program, and the program runs on Autorun's until then. FEX options then lists what only it reads. "
         "Experimental is Carafe's with changes still being tried: it may be faster, or not work.",
         [("-", "Autorun"), ("carafe", "Carafe"), ("experimental", "Experimental")],

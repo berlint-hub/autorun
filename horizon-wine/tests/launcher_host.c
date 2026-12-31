@@ -201,6 +201,12 @@ int dxvk_release_installed( enum dxvk_source source, const char *runtime_dir, un
     return version[0] && selected.installed;
 }
 
+int dxvk_release_for_machine( enum dxvk_source source, unsigned short machine, const char *version )
+{
+    (void)source; (void)machine; (void)version;
+    return 1;
+}
+
 int dxvk_root_version( enum dxvk_source source, const char *runtime_dir, unsigned short machine, char *version, size_t size )
 {
     (void)source; (void)runtime_dir; (void)machine;

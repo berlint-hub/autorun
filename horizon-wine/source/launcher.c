@@ -2259,12 +2259,12 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
     /* A program set to Carafe's FEX build with none on the card gets the
      * newest release, as one set to a DXVK that is not installed does. The
      * runtime puts it in system32 when the program starts (fex_build.h). */
-    if (p->machine == 0x014c && p->settings.fex && p->settings.fex_carafe)
+    if ((p->machine == 0x014c || p->machine == 0x8664) && p->settings.fex && p->settings.fex_carafe)
     {
         char fex[32];
 
         strcpy( fex, p->settings.fex_version );
-        if (!launcher_graphics_ensure_fex( l->graphics, p->settings.fex_carafe, fex )) return 0;
+        if (!launcher_graphics_ensure_fex( l->graphics, p->machine, p->settings.fex_carafe, fex )) return 0;
     }
 #endif
     p->missing = 0;
@@ -2444,18 +2444,18 @@ static void box64_options_menu( struct launcher *l, struct program *p )
 
 /* carafe: the program runs on the FEX build with Carafe's patches, the only
  * one that is given the options marked as its own. */
-static int fex_configured_count( const struct launcher_kv *kv, int advanced, int carafe )
+static int fex_configured_count( const struct launcher_kv *kv, int advanced, unsigned short machine, int carafe )
 {
     char value[64];
     int count = 0, i;
 
     for (i = 0; i < NX_FEX_OPTION_COUNT; i++)
-        if (nx_fex_options[i].advanced == advanced && (carafe || !nx_fex_option_carafe( nx_fex_options + i )) &&
+        if (nx_fex_options[i].advanced == advanced && nx_fex_option_offered( nx_fex_options + i, machine, carafe ) &&
             launcher_kv_get( kv, nx_fex_options[i].name, value, sizeof(value) )) count++;
     return count;
 }
 
-static void fex_options_status( const char *path, int carafe, char *value, size_t size )
+static void fex_options_status( const char *path, unsigned short machine, int carafe, char *value, size_t size )
 {
     struct launcher_kv kv;
     int count;
@@ -2465,7 +2465,7 @@ static void fex_options_status( const char *path, int carafe, char *value, size_
         snprintf( value, size, "File too large" );
         return;
     }
-    count = fex_configured_count( &kv, 0, carafe ) + fex_configured_count( &kv, 1, carafe );
+    count = fex_configured_count( &kv, 0, machine, carafe ) + fex_configured_count( &kv, 1, machine, carafe );
     if (count) snprintf( value, size, "%d flag%s set", count, count == 1 ? "" : "s" );
     else snprintf( value, size, "Default" );
 }
@@ -2488,13 +2488,14 @@ static int fex_option_value( const struct launcher_kv *kv, const struct nx_fex_o
 }
 
 static int fex_option_rows( struct ui_row *rows, int *ids, int count,
-                            const struct launcher_kv *kv, int advanced, int carafe )
+                            const struct launcher_kv *kv, int advanced, unsigned short machine, int carafe )
 {
     int i;
 
     for (i = 0; i < NX_FEX_OPTION_COUNT; i++)
     {
-        if (nx_fex_options[i].advanced != advanced || (!carafe && nx_fex_option_carafe( nx_fex_options + i ))) continue;
+        if (nx_fex_options[i].advanced != advanced ||
+            !nx_fex_option_offered( nx_fex_options + i, machine, carafe )) continue;
         ids[count] = i;
         snprintf( rows[count].label, sizeof(rows[count].label), "%s", nx_fex_options[i].name );
         fex_option_value( kv, nx_fex_options + i, rows[count].value, sizeof(rows[count].value) );
@@ -2514,7 +2515,7 @@ static void fex_options_menu( struct launcher *l, struct program *p )
     struct launcher_kv kv;
     char path[768];
     int count, expanded = 0, i;
-    const int carafe = p->machine == 0x014c && p->settings.fex_carafe;
+    const int carafe = p->settings.fex_carafe;
 
     if (!launcher_program_settings_path( l->options->runtime_dir, p->path, path, sizeof(path) ) ||
         !launcher_kv_load( &kv, path ))
@@ -2530,8 +2531,8 @@ static void fex_options_menu( struct launcher *l, struct program *p )
         int current, next, set;
 
         memset( rows, 0, sizeof(rows) );
-        count = fex_option_rows( rows, ids, 0, &kv, 0, carafe );
-        set = fex_configured_count( &kv, 1, carafe );
+        count = fex_option_rows( rows, ids, 0, &kv, 0, p->machine, carafe );
+        set = fex_configured_count( &kv, 1, p->machine, carafe );
         ids[count] = -1;
         snprintf( rows[count].label, sizeof(rows[count].label), "Advanced flags" );
         snprintf( rows[count].value, sizeof(rows[count].value), expanded ? "Hide (%d set)" : "Show (%d set)", set );
@@ -2539,7 +2540,7 @@ static void fex_options_menu( struct launcher *l, struct program *p )
         rows[count].kind = UI_ROW_DROPDOWN;
         rows[count].on = expanded;
         count++;
-        if (expanded) count = fex_option_rows( rows, ids, count, &kv, 1, carafe );
+        if (expanded) count = fex_option_rows( rows, ids, count, &kv, 1, p->machine, carafe );
         action = ui_list_run( &l->ui, &list, "FEX options", p->title, rows, count, 1 );
         if (action == UI_ACTION_BACK || action == UI_ACTION_QUIT) return;
         i = ids[list.selection];
@@ -2742,8 +2743,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             row->choices = 2;
             snprintf( row->value, sizeof(row->value), "%s", p->settings.fex ? "FEX" : "Box64" );
         }
-        /* Only the FEX of 32-bit programs has a Carafe build (carafe/dlls). */
-        if (x86 && p->settings.fex)
+        if ((x86 || x64) && p->settings.fex)
         {
             struct dxvk_version fex = {0};
 
@@ -3370,7 +3370,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             ADD_ROW( ROW_FEX, SECTION_EMULATION, "FEX options",
                      "Per-game performance and compatibility flags for the FEX translator." );
             if (launcher_program_settings_path( l->options->runtime_dir, p->path, path, sizeof(path) ))
-                fex_options_status( path, x86 && p->settings.fex_carafe, row->value, sizeof(row->value) );
+                fex_options_status( path, p->machine, p->settings.fex_carafe, row->value, sizeof(row->value) );
             else snprintf( row->value, sizeof(row->value), "Unavailable" );
         }
 
@@ -3681,7 +3681,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                 save_program_settings( l, p );
             }
             else if (action == UI_ACTION_CHOOSE &&
-                     launcher_graphics_select_fex( l->graphics, &list, &p->settings.fex_carafe,
+                     launcher_graphics_select_fex( l->graphics, &list, p->machine, &p->settings.fex_carafe,
                                                    p->settings.fex_version ))
                 save_program_settings( l, p );
             break;
@@ -5984,17 +5984,18 @@ int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target
      * Windows DLLs check that starts next would take it for a file to replace:
      * the DLL repository's goes back first, and the next such program puts its
      * own there again. */
-    switch (wine_nx_fex_build_select( options->runtime_dir, NULL, NULL ))
-    {
-    case FEX_BUILD_NO_STOCK:
-        launcher_log( "[LAUNCHER] system32 holds Carafe's FEX build and no copy of the stock one is kept; "
-                      "Settings > System > Windows DLLs brings it back" );
-        break;
-    case FEX_BUILD_IO:
-        launcher_log( "[LAUNCHER] the stock FEX could not be put back in system32" );
-        break;
-    default: break;
-    }
+    for (int module = 0; module < FEX_MODULE_COUNT; module++)
+        switch (wine_nx_fex_build_select( options->runtime_dir, module, NULL, NULL ))
+        {
+        case FEX_BUILD_NO_STOCK:
+            launcher_log( "[LAUNCHER] system32 holds Carafe's FEX build and no copy of the stock one is kept; "
+                          "Settings > System > Windows DLLs brings it back" );
+            break;
+        case FEX_BUILD_IO:
+            launcher_log( "[LAUNCHER] the stock FEX could not be put back in system32" );
+            break;
+        default: break;
+        }
     l->dlls = launcher_dlls_create( &l->ui, options->runtime_dir );
     /* The first start after Autorun updated itself: the DLLs the new runtime
      * goes with come too, as the check finds them, without asking. */

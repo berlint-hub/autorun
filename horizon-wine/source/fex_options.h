@@ -177,6 +177,29 @@ static inline int nx_fex_option_carafe( const struct nx_fex_option *option )
     return option->id >= NX_FEX_CARAFE_FIRST;
 }
 
+/* These the FEX of 64-bit programs reads and leaves off: a call there may go to
+ * code that is not x86, and its exceptions are found another way. */
+static inline int nx_fex_option_32bit( const struct nx_fex_option *option )
+{
+    switch (option->id)
+    {
+    case NX_FEX_INDIRECT_CALL_CACHE:
+    case NX_FEX_BRIDGE_RETURN:
+    case NX_FEX_JUMP_TABLES:
+    case NX_FEX_SLIM_RETURN_POINTS:
+    case NX_FEX_LAZY_SUSPEND_CHECKS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Whether a program has the option: of a machine, on Carafe's FEX or not. */
+static inline int nx_fex_option_offered( const struct nx_fex_option *option, unsigned short machine, int carafe )
+{
+    return (carafe || !nx_fex_option_carafe( option )) && (machine == 0x014c || !nx_fex_option_32bit( option ));
+}
+
 static inline const char *nx_fex_option_default( const struct nx_fex_option *option )
 {
     return option->values[option->default_choice];

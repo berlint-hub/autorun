@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Pack the Carafe builds of FEX and DXVK the way a card downloads them.
 
-    package.py fex  <libwow64fex.dll> <FEX checkout> <output folder>
-    package.py fex-experimental <libwow64fex.dll> <FEX checkout> <output folder>
+    package.py fex  <FEX build folder> <FEX checkout> <output folder>
+    package.py fex-experimental <FEX build folder> <FEX checkout> <output folder>
     package.py dxvk <DXVK build folder> <DXVK checkout> <output folder>
     package.py sarek <Sarek build folder> <Sarek checkout> <output folder>
 
 Each makes <name>-carafe-<version>.tar.gz, laid out like a DXVK release:
-<name>-carafe-<version>/x32/*.dll for 32-bit programs and, for DXVK, x64/*.dll
-for 64-bit ones. The version is the one in versions.txt, and the launcher
+<name>-carafe-<version>/x32/*.dll for 32-bit programs and x64/*.dll for 64-bit
+ones (FEX's x64 since 2612-3 and, for the experimental one, 2612-8). The version is the one in versions.txt, and the launcher
 (horizon-wine/source/dxvk_releases.c) looks for a release tagged
 <name>-carafe-<version> that holds an asset of that name. The experimental FEX
 (build-fex.sh ... experimental) is fex-experimental-<version> throughout.
@@ -34,7 +34,12 @@ DXVK_REVISION = 'b1a1c99ab52b687cf950d62c88bc2fa316b41663'
 DXVK_DLLS = ('d3d8.dll', 'd3d9.dll', 'd3d10core.dll', 'd3d11.dll', 'dxgi.dll')
 SAREK_REPOSITORY = 'berlint-hub/dxvk-sarek'
 SAREK_DLLS = {'x32': ('ddraw.dll',) + DXVK_DLLS, 'x64': DXVK_DLLS}
-MACHINES = {'x32': (0x014c, 0x10b), 'x64': (0x8664, 0x20b), 'arm64': (0xaa64, 0x20b)}
+MACHINES = {'x32': (0x014c, 0x10b), 'x64': (0x8664, 0x20b), 'arm64': (0xaa64, 0x20b),
+            'arm64ec': (0x8664, 0x20b)}
+# FEX's modules: where build-fex.sh leaves each, its place in the archive, its
+# kind and the DLLs the runtime gives it to import from.
+FEX_DLLS = (('Bin/libwow64fex.dll', 'x32', 'arm64', {'ntdll.dll', 'wow64.dll'}),
+            ('x64/Bin/libarm64ecfex.dll', 'x64', 'arm64ec', {'ntdll.dll'}))
 
 
 def versions():
@@ -125,27 +130,58 @@ def virtual_counter_accesses(data):
     return found
 
 
-def pack_fex(dll, source, output, experimental=False):
-    version = versions()['fex-experimental' if experimental else 'fex']
-    name = 'fex-experimental' if experimental else 'fex-carafe'
-    stripped = output / 'libwow64fex.dll'
-    output.mkdir(parents=True, exist_ok=True)
+def has_arm64ec_metadata(data):
+    """Whether the load config points to the metadata that makes an x64 image an ARM64EC one."""
+    offset = struct.unpack_from('<I', data, 0x3c)[0]
+    sections = offset + 24 + struct.unpack_from('<H', data, offset + 20)[0]
+    config = struct.unpack_from('<I', data, offset + 24 + 192)[0]
+    for section in range(struct.unpack_from('<H', data, offset + 6)[0]):
+        size, rva, raw_size, raw = struct.unpack_from('<IIII', data, sections + section * 40 + 8)
+        if rva <= config and config - rva + 208 <= raw_size:
+            return struct.unpack_from('<Q', data, raw + config - rva + 200)[0] != 0
+    return False
+
+
+def fex_exports(kind):
+    """What the runtime's side asks of FEX's module: wow64.dll, or ntdll of an ARM64EC process."""
+    if kind == 'arm64ec':
+        return set(re.findall(r'^@ (?:stdcall|extern) (\w+)',
+                              (ROOT / 'dlls/winebox64ec/winebox64ec.spec').read_text(), re.M))
+    return set(re.findall(r'GET_PTR\( (BTCpu\w+|__wine_get_unix_opcode) \)',
+                          (ROOT / 'dlls/wow64/syscall.c').read_text()))
+
+
+def fex_module(dll, kind, imports, output):
+    """The module without its debug information, once it is one the runtime can load."""
+    name = dll.name
+    stripped = output / name
     subprocess.run([tool('llvm-strip'), '--strip-debug', '-o', str(stripped), str(dll)], check=True)
-    data = check_image(stripped, 'arm64')
+    data = check_image(stripped, kind)
+    if kind == 'arm64ec' and not has_arm64ec_metadata(data):
+        sys.exit(f'{name} lacks ARM64EC metadata')
     trapped = virtual_counter_accesses(data)
     if trapped:
-        sys.exit('libwow64fex.dll reads registers Horizon does not let a program read: ' +
+        sys.exit(f'{name} reads registers Horizon does not let a program read: ' +
                  ', '.join(f'{register} at RVA {rva:#x}' for rva, register in trapped[:4]))
     info = subprocess.check_output([tool('llvm-readobj'), '--coff-imports', '--coff-exports', str(stripped)],
                                    text=True)
-    imports = set(re.findall(r'Import \{\n  Name: (.+)', info))
-    if imports != {'ntdll.dll', 'wow64.dll'}:
-        sys.exit(f'libwow64fex.dll imports {sorted(imports)}; the runtime gives it ntdll.dll and wow64.dll')
-    required = set(re.findall(r'GET_PTR\( (BTCpu\w+|__wine_get_unix_opcode) \)',
-                              (ROOT / 'dlls/wow64/syscall.c').read_text()))
+    found = set(re.findall(r'Import \{\n  Name: (.+)', info))
+    if found != imports:
+        sys.exit(f'{name} imports {sorted(found)}; the runtime gives it {sorted(imports)}')
+    required = fex_exports(kind)
     exports = set(re.findall(r'^  Name: (.+)$', info, re.M))
     if not required or not required <= exports:
-        sys.exit(f'libwow64fex.dll lacks what wow64.dll asks of it: {sorted(required - exports)}')
+        sys.exit(f'{name} lacks what the runtime asks of it: {sorted(required - exports)}')
+    stripped.unlink()
+    return data
+
+
+def pack_fex(build, source, output, experimental=False):
+    version = versions()['fex-experimental' if experimental else 'fex']
+    name = 'fex-experimental' if experimental else 'fex-carafe'
+    output.mkdir(parents=True, exist_ok=True)
+    modules = {f'{folder}/{Path(dll).name}': fex_module(Path(build) / dll, kind, imports, output)
+               for dll, folder, kind, imports in FEX_DLLS}
     fex = ROOT / 'horizon-wine/fex'
     manifest = {
         'name': name, 'version': version, 'fex': 'FEX-2612.1', 'revision': FEX_REVISION,
@@ -154,14 +190,13 @@ def pack_fex(dll, source, output, experimental=False):
         'abi_sha256': {name: digest((fex / name).read_bytes())
                        for name in ('unixlib.h', 'jit_registry.h', 'code_storage.h', 'cache_policy.h')},
         'carafe_patches': patches('fex'),
-        'files': {'x32/libwow64fex.dll': digest(data)},
+        'files': {path: digest(data) for path, data in modules.items()},
     }
     if experimental:
         manifest['experimental_patches'] = patches('fex-experimental')
-    files = {'x32/libwow64fex.dll': data,
+    files = {**modules,
              f'{name}-manifest.json': (json.dumps(manifest, indent=2) + '\n').encode(),
              'licenses/FEX-MIT.txt': (Path(source) / 'LICENSE').read_bytes()}
-    stripped.unlink()
     return write_archive(output, f'{name}-{version}', files)
 
 
