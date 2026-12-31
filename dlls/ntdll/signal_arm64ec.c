@@ -2097,6 +2097,42 @@ void __attribute((naked)) RtlRaiseException( EXCEPTION_RECORD *rec )
 }
 
 
+/* Wine-NX: whether an unwind from here meets the frame, found out without
+ * calling a handler. Code on the stack may be gone: idTech 3 unloads its game
+ * module under the module's own call before it jumps back to its main loop.
+ * What is unwound through such a frame is garbage, and following it reads
+ * outside the stack; the exception that raises has the same stack to go
+ * through, so it never ends. */
+static BOOL frame_can_be_reached( ULONG_PTR end_frame, ULONG_PTR target_ip )
+{
+    DISPATCHER_CONTEXT_NONVOLREG_ARM64 nonvol_regs;
+    DISPATCHER_CONTEXT_ARM64EC dispatch;
+    ARM64EC_NT_CONTEXT context;
+    BOOL is_target_ec = RtlIsEcCode( target_ip );
+    unsigned int same_stack = 0;
+
+    RtlCaptureContext( &context.AMD64_Context );
+    dispatch.TargetIp             = target_ip;
+    dispatch.ContextRecord        = &context.AMD64_Context;
+    dispatch.HistoryTable         = NULL;
+    dispatch.NonVolatileRegisters = nonvol_regs.Buffer;
+
+    for (;;)
+    {
+        ULONG64 sp = context.Sp;
+
+        dispatch.ImageBase = 0;
+        if (!is_valid_arm64ec_frame( sp )) return FALSE;
+        if (virtual_unwind( UNW_FLAG_NHANDLER, &dispatch, &context )) return FALSE;
+        if (!dispatch.ImageBase) return FALSE;  /* in no module and no dynamic table */
+        if (!is_valid_arm64ec_frame( dispatch.EstablisherFrame )) return FALSE;
+        if (dispatch.EstablisherFrame == end_frame &&
+            (is_target_ec || !RtlIsEcCode( dispatch.ControlPc ))) return TRUE;
+        /* the stack goes up, but for a leaf and the way to the emulator's */
+        if (context.Sp <= sp && ++same_stack > 64) return FALSE;
+    }
+}
+
 /*******************************************************************
  *		longjmp (NTDLL.@)
  */
@@ -2112,12 +2148,13 @@ void __cdecl NTDLL_longjmp( _JUMP_BUFFER *buf, int retval )
     rec.ExceptionAddress = NULL;
     rec.NumberParameters = 1;
     rec.ExceptionInformation[0] = (DWORD_PTR)buf;
-    /* No frame to unwind to (MinGW's setjmp passes none): straight to the
-     * buffer, as on x86-64. An unwind would go past the stack's last frame. */
-    if (!buf->Frame)
+    /* No frame to unwind to, or none that an unwind would meet: straight to
+     * the buffer, as x86-64 does without a frame. */
+    if (!buf->Frame || !frame_can_be_reached( buf->Frame, buf->Rip ))
     {
         CONTEXT context;
 
+        if (buf->Frame) WARN( "frame %p can't be unwound to\n", (void *)buf->Frame );
         RtlCaptureContext( &context );
         if (RtlIsEcCode( buf->Rip )) context.Rcx = retval;  /* x0 */
         else context.Rax = retval;
