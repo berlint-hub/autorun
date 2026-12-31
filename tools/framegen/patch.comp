@@ -24,6 +24,10 @@ motion best; fit found; float least = 1e9;          /* the best so far, how it f
 #define KNOWN 3
 const float STEEP = 0.9;
 vec2 other; bool wall; float chance, unit; vec3 side;       /* the slopes there, for a motion of one pixel for each from the middle */
+#elif defined FIRST
+/* counts.glsl, whose names are others here */
+layout(std430, binding = 10) readonly buffer counts { uint counted[92]; vec2 whole; };
+#define KNOWN 3
 #else
 #define KNOWN 2
 #endif
@@ -38,6 +42,8 @@ motion candidate(int i)
         return m;
     }
     if (i == 2) return motion(other, expected_grow);
+#elif defined FIRST
+    if (i == 2) return motion(way * whole, vec4(0.0));
 #endif
     return motion(i == 0 ? expected : known, expected_grow);
 }

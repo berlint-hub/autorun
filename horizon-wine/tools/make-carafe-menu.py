@@ -546,9 +546,10 @@ def build_menu(horizon_wine: Path) -> str:
         lines, "motion-blur", "program", "motion-blur", "now", 0, "-", "-",
         "Motion blur",
         "Blurs what moves along its motion, as a camera does, with Frame generation or without. What stays where it is "
-        "on the screen stays sharp: text, your car or weapon. Takes effect immediately; a Vulkan or Direct3D game that "
-        "started with both off has it from its next start.",
-        [("-", "Off"), ("light", "Light"), ("medium", "Medium")],
+        "on the screen stays sharp: text, your car or weapon. Light is as over half of a refresh of the screen, Medium over "
+        "all of it, Strong over two. Takes effect immediately; a Vulkan or Direct3D game that started with both off has "
+        "it from its next start.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
         unset="off",
     )
     emit_setting(

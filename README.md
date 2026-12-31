@@ -410,16 +410,16 @@ until you turn it on:
   and makes one between each two. It is the most even picture, for a game that
   can always do 30.
 
-**Motion blur** (Off, Light or Medium; off until you turn it on) blurs what moves
-along its motion, as a camera does, in the game's own frames and the made ones
-alike, and so hides uneven steps. Light is as if each picture were taken over
-half of a refresh of the screen, Medium over all of it. What stays where it is on
-the screen stays sharp: text, the speedometer, the car you follow or your weapon.
-It works with Frame generation on or off, but not with LSFG-VK. Without it no frames
-are made, but the GPU still has to look for the motion, some milliseconds a frame,
-and the game is held to the screen's rate.
-The settings menu changes it at once; a Vulkan or Direct3D game must have started
-with one of the two on.
+**Motion blur** (Off, Light, Medium or Strong; off until you turn it on) blurs
+what moves along its motion, as a camera does, in the game's own frames and the
+made ones alike, and so hides uneven steps. Light is as if each picture were
+taken over half of a refresh of the screen, Medium over all of it, Strong over
+two. What stays where it is on the screen stays sharp: text, the speedometer,
+the car you follow or your weapon. It works with Frame generation on or off, but
+not with LSFG-VK. Without it no frames are made, but the GPU still has to look
+for the motion, some milliseconds a frame, and the game is held to the screen's
+rate. The settings menu changes it at once; a Vulkan or Direct3D game must have
+started with one of the two on.
 
 **Use the game's depth buffer** (off until you turn it on) lets both of them know
 how far away everything in the picture is, which the game knows as it draws. The

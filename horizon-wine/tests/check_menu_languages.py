@@ -154,6 +154,7 @@ with tempfile.TemporaryDirectory() as temp:
     # So is motion blur.
     assert setting_modes[('program', 'motion-blur')] == 'now'
     assert values[('motion-blur', '-')][0][EN] == 'Off' and values[('motion-blur', 'medium')][0][EN] == 'Medium'
+    assert [value for (sid, value) in values if sid == 'motion-blur'] == ['-', 'light', 'medium', 'strong']
     # And ambient occlusion, whose view follows it, as the depth buffer's rows do that are not frame generation's own.
     assert setting_modes[('program', 'ambient-occlusion')] == setting_modes[('program', 'ambient-occlusion-view')] == 'now'
     assert [value for (sid, value) in values if sid == 'ambient-occlusion'] == ['-', 'low', 'medium']

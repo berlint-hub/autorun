@@ -589,7 +589,10 @@ static void test_settings( const char *dir )
     load_text( &kv, "motion-blur=light\n" );
     launcher_settings_read( &kv, &back );
     assert( back.motion_blur == 1 );
-    settings.motion_blur = 3;
+    load_text( &kv, "motion-blur=strong\n" );
+    launcher_settings_read( &kv, &back );
+    assert( back.motion_blur == 3 );
+    settings.motion_blur = 4;
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.motion_blur = 0;
     /* Ambient occlusion: likewise, and what of it is shown stays while it is off. */

@@ -16,7 +16,7 @@ void main()
     {
         /* Each read is the mean of two pixels: two and a half apart will do, at three stripes begin to show. Squares are near enough to light: a lamp
          * leaves a bright streak, not a grey one. */
-        float n = min(ceil(0.4 * far), 5.0), ws = n / far; vec2 way = v / far, by = v / n * px; vec3 sum = ws * c * c;
+        float n = min(ceil(0.4 * far), 8.0), ws = n / far; vec2 way = v / far, by = v / n * px; vec3 sum = ws * c * c;
         if (its.b > 0.99)
         {
             /* all of it counts: reach.comp has looked */

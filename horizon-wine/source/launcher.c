@@ -3251,7 +3251,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             ADD_ROW( ROW_MOTION_BLUR, SECTION_POST_PROCESSING, "Motion blur",
                      "Blurs what moves along its motion, as a camera does, with Frame generation on or off, over the "
                      "game's own frames and those made between them alike: hides uneven steps. Light is as if each picture were taken over half of a "
-                     "refresh of the screen, Medium over all of it. What stays where it is on the screen stays sharp: "
+                     "refresh of the screen, Medium over all of it, Strong over two. What stays where it is on the screen stays sharp: "
                      "text, the speedometer, your car or weapon. Without Frame generation the GPU also has to look for "
                      "the motion, some milliseconds a frame. Not with LSFG-VK. Carafe's menu changes it as the game "
                      "runs: OpenGL at once, Vulkan and Direct3D if the game was started with one of the two on." );
