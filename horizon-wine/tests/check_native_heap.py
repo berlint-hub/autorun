@@ -254,6 +254,42 @@ static void keep_out_tests(void)
     check_available();
 }
 
+/* Newlib's heap refuses: the small allocation comes from the aligned heap. */
+static void overflow_tests(void)
+{
+    unsigned int before = wine_nx_native_heap_overflowed();
+    unsigned char *p, *q;
+
+    assert(heap.blocks && !heap.used);
+    fail_allocations = 1;
+    p = __wrap__malloc_r(_REENT, 100);
+    assert(p && owns_pointer(p) && __wrap__malloc_usable_size_r(_REENT, p) == 128);
+    memset(p, 1, 128);
+    fail_allocations = 1;
+    q = __wrap__calloc_r(_REENT, 3, 100000);
+    assert(q && owns_pointer(q) && __wrap__malloc_usable_size_r(_REENT, q) >= 300000);
+    for (unsigned int i = 0; i < 300000; i++) assert(!q[i]);
+    __wrap__free_r(_REENT, q);
+    fail_allocations = 1;
+    q = __wrap__memalign_r(_REENT, 1024, 200);
+    assert(q && owns_pointer(q) && !((uintptr_t)q % 1024));
+    __wrap__free_r(_REENT, q);
+    /* Grown within its slot, then back into newlib's heap. */
+    assert(__wrap__realloc_r(_REENT, p, 128) == p);
+    p = __wrap__realloc_r(_REENT, p, 5000);
+    assert(p && !owns_pointer(p) && p[0] == 1 && p[127] == 1);
+    /* And out of it. */
+    fail_allocations = 1;
+    p = __wrap__realloc_r(_REENT, p, 9000);
+    assert(p && owns_pointer(p) && p[0] == 1 && p[127] == 1);
+    __wrap__free_r(_REENT, p);
+    assert(wine_nx_native_heap_overflowed() == before + 4);
+    /* More than there is is refused all the same. */
+    fail_allocations = 1;
+    assert(!__wrap__malloc_r(_REENT, 2 * sizeof(area)) && _REENT->_errno == ENOMEM);
+    assert(!heap.used && !overflow.slabs && !small_used && heap.bottom == heap.count);
+}
+
 int main(void)
 {
     pthread_t workers[9];
@@ -286,6 +322,7 @@ int main(void)
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
     shader_alloc_cache_tests();
 #endif
+    overflow_tests();
     keep_out_tests();
     pthread_mutex_destroy(&mutex);
     puts("native heap: concurrent allocation, resize, free, break, scan-free budget, kept-out page and room-keeping tests passed");

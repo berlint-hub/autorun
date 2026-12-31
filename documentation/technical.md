@@ -387,6 +387,9 @@ diagnostic run keeps its own file. The program's standard handles are
 version, worth
 checking before reading anything else. `[PROGRESS]` lines report every 10
 seconds: frames, OpenGL and system call rates, memory and translation counters.
+`heap_overflow`, when it is there, counts the small allocations that came out of
+the holes of the runtime's heap for large blocks, because the one for small
+blocks had no room left to grow: memory is short, and before this they failed.
 Its reading figures tell a slow load apart from a busy one: `reads`/`read_mb`
 are what the program asked for, `sd_reads`/`sd_mb` what the card was asked for
 after the read cache, and `cache_mb` what that cache holds. `sd_reads` and
