@@ -43,7 +43,8 @@ static struct gl_bloom bloom;
 static struct gl_fog fog;
 static int shines;                  /* so are distance fog (gl_fog.h) and bloom (gl_bloom.h) */
 static int mode, show, overs;       /* what is asked for; worlds that were over */
-static float over_seen[16];         /* and what the last one was seen through */
+static float over_seen[16];
+static float over_range[2];         /* and what the last one was seen through */
 static int over_view[4];
 
 static void *get( const char *name )
@@ -82,6 +83,7 @@ static void world_over( void )
     followed.done = 1;
     memcpy( over_seen, followed.seen, sizeof(over_seen) );
     memcpy( over_view, followed.view, sizeof(over_view) );
+    memcpy( over_range, followed.range, sizeof(over_range) );
     if (mode) shade( 1 );
 }
 
@@ -105,6 +107,8 @@ static void frame( void )
 
 static const float ahead[16] = { 1, 0, 0, 0,  0, 1.7777778f, 0, 0,  0, 0, -1.002f, -1,  0, 0, -8.008f, 0 };
 static const float weapon[16] = { 1.2f, 0, 0, 0,  0, 2.1f, 0, 0,  0, 0, -1.002f, -1,  0, 0, -2.002f, 0 };
+/* glFrustum( -4, 4, -2.25, 2.25, 4, 4096 ) */
+static const float frustum[16] = { 1, 0, 0, 0,  0, 1.7777778f, 0, 0,  0, 0, -4100.0f / 4092.0f, -1,  0, 0, -32768.0f / 4092.0f, 0 };
 static const float flat[16] = { 2.0f / W, 0, 0, 0,  0, 2.0f / H, 0, 0,  0, 0, -1, 0,  -1, -1, 0, 1 };
 
 static void expect_over( const char *what, int times, const float *through )
@@ -245,6 +249,36 @@ static void sequences( void )
     followed.cleared = 1;
     assert( gl_scene_last( &followed ) );
     followed.done = 1;
+    frame();
+
+    /* The world has a part of the depths, and what lies over it another, said
+     * with the viewport and before the matrix, as Warcraft III does, or after
+     * it. In between the player's hands have theirs. */
+    for (int before = 0; before < 2; before++)
+    {
+        gl_scene_LoadMatrixf( flat );
+        frame();
+        viewport( 0, 0, W, H );
+        gl_scene_DepthRange( 0.4, 0.9 );
+        gl_scene_LoadMatrixf( ahead );
+        gl_scene_DepthRange( 0.4, 0.5 );
+        gl_scene_DepthRange( 0.4, 0.9 );
+        if (before)
+        {
+            viewport( 0, 0, W, H );
+            gl_scene_DepthRange( 0.0, 1.0 );
+        }
+        gl_scene_LoadMatrixf( flat );
+        gl_scene_DepthRange( 0.0, 1.0 );
+        expect_over( "layers of depth", 1, ahead );
+        /* A face in the status bar is a view more. */
+        viewport( 0, 0, 96, 96 );
+        gl_scene_LoadMatrixf( weapon );
+        gl_scene_LoadMatrixf( flat );
+        expect_over( "a face after them", 1, ahead );
+        assert( followed.more == 1 );
+        assert( over_range[0] == 0.4f && over_range[1] == 0.9f );
+    }
     frame();
 
     /* What goes into a display list is not drawn, and glPushAttrib may bring
@@ -625,6 +659,40 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
             }
             frame();
         }
+    }
+    /* A world with a part of the depths, whose end is said by the next one's
+     * viewport and part before its matrix, keeps the shadows it has with all. */
+    for (int before = 0; before < 2 && depth != 16; before++)
+    {
+        mode = 0;
+        draw_world( 0, 0, W, H );
+        read_back( plain );
+        frame();
+        mode = GL_AO_MEDIUM;
+        gl_scene_LoadMatrixf( flat );
+        glDepthRange( 0.4, 0.9 );
+        glClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT );
+        viewport( 0, 0, W, H );
+        gl_scene_DepthRange( 0.4, 0.9 );
+        gl_scene_MatrixMode( GL_PROJECTION );
+        gl_scene_LoadMatrixf( frustum );
+        gl_scene_MatrixMode( GL_MODELVIEW );
+        gl_scene_LoadIdentity();
+        room();
+        if (before)
+        {
+            viewport( 0, 0, W, H );
+            gl_scene_DepthRange( 0.0, 1.0 );
+        }
+        gl_scene_MatrixMode( GL_PROJECTION );
+        gl_scene_LoadMatrixf( flat );
+        gl_scene_DepthRange( 0.0, 1.0 );
+        assert( overs == 1 );
+        read_back( shaded );
+        snprintf( what, sizeof(what), "with a part of the depths, %d bits, %d samples%s", depth, samples,
+                  before ? ", the next one's said early" : "" );
+        check_room( what, whole, 0 );
+        frame();
     }
     /* Shadows alone, and how far away things are. */
     mode = GL_AO_MEDIUM;

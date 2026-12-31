@@ -1134,6 +1134,9 @@ struct nx_ao
     struct gl_bloom bloom;
     BOOL late;          /* the last frame was at its end when it got them */
     BOOL said[3], said_cost, bloom_said[3], bloom_said_cost, fog_said[3], fog_said_cost;    /* for each place in a frame, */
+    unsigned int lenses;    /* told of so far, */
+    float slope, range[2];  /* the last of them, */
+    int more;               /* and how many views with a perspective followed it */
 };
 
 /* which is one of these. */
@@ -1185,6 +1188,7 @@ static BOOL nx_ao_lens( const struct gl_scene *scene, float wide, struct gl_ao_l
 static BOOL nx_ao_shade( struct nx_ao *state, int mode, int show, const struct gl_scene *scene, const GLint view[4], float wide,
                          BOOL last )
 {
+    const float range[2] = { scene ? scene->range[0] : 0.0f, scene ? scene->range[1] : 1.0f };
     struct gl_ao_lens lens;
     char error[256];
     const char *place;
@@ -1205,10 +1209,20 @@ static BOOL nx_ao_shade( struct nx_ao *state, int mode, int show, const struct g
                     &lens, error, sizeof(error) ))
     {
         place = nx_ao_place( scene, last, &which );
-        if (!state->said[which])
-            nx_log( "[NXGL] ambient occlusion (%s) over the game's world, %dx%d at %d,%d, %s: %.0f by %.0f degrees, depth format %x",
-                    gl_ao_mode_name( mode ), view[2], view[3], view[0], view[1], place, 2.0 * atan( lens.slope[0] ) * 57.29578,
-                    2.0 * atan( lens.slope[1] ) * 57.29578, gl_depth_formats[state->ao.format].internal );
+        /* Another lens, as of a menu's scene and then the game's, a few times. */
+        if (!state->said[which] || (state->lenses < 12 && (fabsf( lens.slope[1] - state->slope ) > 0.05f * state->slope ||
+                                                           range[0] != state->range[0] || range[1] != state->range[1] ||
+                                                           (scene && scene->before != state->more))))
+        {
+            nx_log( "[NXGL] ambient occlusion (%s) over the game's world, %dx%d at %d,%d, %s: %.0f by %.0f degrees, depths %.4f to "
+                    "%.4f of format %x, %d views after it", gl_ao_mode_name( mode ), view[2], view[3], view[0], view[1], place,
+                    2.0 * atan( lens.slope[0] ) * 57.29578, 2.0 * atan( lens.slope[1] ) * 57.29578, range[0], range[1],
+                    gl_depth_formats[state->ao.format].internal, scene ? scene->before : 0 );
+            state->lenses++;
+            state->more = scene ? scene->before : 0;
+            state->slope = lens.slope[1];
+            memcpy( state->range, range, sizeof(state->range) );
+        }
         state->said[which] = TRUE;
         if (!state->said_cost && state->ao.cost.told == GL_AO_TOLD)
         {
