@@ -310,6 +310,11 @@ it to that one repository, and delete it on GitHub if the card gets lost.
 Each time makes a folder of its own, `logs/<game>/<date>_<time>`, in UTC;
 `about.txt` in it is written last, so where it stands everything arrived.
 
+**Settings**, **System**, **Logs on the card** lists the files of
+`sdmc:/switch/wine/logs`, newest first, with their sizes: **A** deletes the one
+in focus, and **Delete all**, at the end, all of them, each after asking.
+`autorun_runtime.log` is not listed: the launcher is writing it.
+
 ### Carafe's builds of DXVK and FEX
 
 Two downloads come from this repository's own releases instead of the projects

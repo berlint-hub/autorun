@@ -4,6 +4,7 @@
  * game's settings go into a folder of their own in a private repository
  * (log_upload.c). The user sees what goes and where before anything does.
  */
+#include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -329,4 +330,134 @@ void launcher_logs_send( struct ui *ui, const struct launcher_logs *logs )
     trace( "[LOGS] result %d, %d files sent", job->result, SDL_AtomicGet( &job->sent ) );
     logs_say( ui, job );
     free( job );
+}
+
+/***********************************************************************
+ * The folder itself
+ */
+
+#define LOGS_FOLDER_TITLE "Logs on the card"
+#define LOGS_FOLDER_MAX 200
+
+struct logs_entry { char name[256]; unsigned long long size; time_t written; };
+
+static int logs_newer( const void *a, const void *b )
+{
+    const struct logs_entry *x = a, *y = b;
+
+    if (x->written != y->written) return x->written < y->written ? 1 : -1;
+    return strcasecmp( x->name, y->name );
+}
+
+/* The files of logs/, newest first, but the one this very launcher is writing. */
+static int logs_read_folder( const char *folder, struct logs_entry *entries )
+{
+    char path[800];
+    struct dirent *entry;
+    struct stat st;
+    int count = 0;
+    DIR *dir;
+
+    if (!(dir = opendir( folder ))) return 0;
+    while (count < LOGS_FOLDER_MAX && (entry = readdir( dir )))
+    {
+        if (entry->d_name[0] == '.' || !strcasecmp( entry->d_name, "autorun_runtime.log" )) continue;
+        if (snprintf( path, sizeof(path), "%s/%s", folder, entry->d_name ) >= (int)sizeof(path) ||
+            strlen( entry->d_name ) >= sizeof(entries->name) || stat( path, &st ) || !S_ISREG( st.st_mode )) continue;
+        strcpy( entries[count].name, entry->d_name );
+        entries[count].size = st.st_size;
+        entries[count++].written = st.st_mtime;
+    }
+    closedir( dir );
+    qsort( entries, count, sizeof(*entries), logs_newer );
+    return count;
+}
+
+static int logs_delete( const char *folder, const char *name )
+{
+    char path[800];
+    int ok;
+
+    if (snprintf( path, sizeof(path), "%s/%s", folder, name ) >= (int)sizeof(path)) return 0;
+    ok = !remove( path );
+    trace( "[LOGS] %s %s", ok ? "deleted" : "could not delete", name );
+    return ok;
+}
+
+/* How long ago, which needs no time zone. */
+static void logs_age( time_t written, char *out, size_t size )
+{
+    const long long s = (long long)time( NULL ) - (long long)written;
+
+    if (!written || s < -60) out[0] = 0;
+    else if (s < 60) snprintf( out, size, ", just now" );
+    else if (s < 3600) snprintf( out, size, ", %d min ago", (int)(s / 60) );
+    else if (s < 86400) snprintf( out, size, ", %d h ago", (int)(s / 3600) );
+    else snprintf( out, size, ", %d day%s ago", (int)(s / 86400), s / 86400 == 1 ? "" : "s" );
+}
+
+void launcher_logs_browse( struct ui *ui, const char *root )
+{
+    char folder[520], text[700], size[32], age[40];
+    struct logs_entry *entries = malloc( LOGS_FOLDER_MAX * sizeof(*entries) );
+    struct ui_row *rows = malloc( (LOGS_FOLDER_MAX + 1) * sizeof(*rows) );
+    struct ui_list list = {0};
+
+    snprintf( folder, sizeof(folder), "%s/logs", root );
+    list.choose_label = "Delete";
+    while (entries && rows)
+    {
+        const int count = logs_read_folder( folder, entries );
+        unsigned long long bytes = 0;
+        enum ui_action action;
+        int failed = 0;
+
+        if (!count)
+        {
+            ui_message( ui, LOGS_FOLDER_TITLE, "There are no logs." );
+            break;
+        }
+        memset( rows, 0, (count + 1) * sizeof(*rows) );
+        for (int i = 0; i < count; i++)
+        {
+            snprintf( rows[i].label, sizeof(rows[i].label), "%.95s", entries[i].name );
+            logs_size( entries[i].size, size, sizeof(size) );
+            logs_age( entries[i].written, age, sizeof(age) );
+            snprintf( rows[i].value, sizeof(rows[i].value), "%s%s", size, age );
+            bytes += entries[i].size;
+        }
+        logs_size( bytes, size, sizeof(size) );
+        snprintf( rows[count].label, sizeof(rows[count].label), "Delete all" );
+        snprintf( rows[count].value, sizeof(rows[count].value), "%s", size );
+        rows[count].destructive = 1;
+        snprintf( text, sizeof(text), "%d file%s, %s", count, count == 1 ? "" : "s", size );
+        if (list.selection > count) list.selection = count;
+        action = ui_list_run( ui, &list, LOGS_FOLDER_TITLE, text, rows, count + 1, 0 );
+        if (action == UI_ACTION_BACK || action == UI_ACTION_QUIT) break;
+        if (action != UI_ACTION_CHOOSE) continue;
+        if (list.selection == count)
+        {
+            snprintf( text, sizeof(text), "All %d files, %s, are deleted from the card for good.", count, size );
+            if (!ui_confirm( ui, "Delete all logs?", text, "Delete all" )) continue;
+            for (int i = 0; i < count; i++) failed += !logs_delete( folder, entries[i].name );
+        }
+        else
+        {
+            const struct logs_entry *entry = &entries[list.selection];
+
+            snprintf( text, sizeof(text), "%s, %s, is deleted from the card for good.", entry->name,
+                      rows[list.selection].value );
+            if (!ui_confirm( ui, "Delete this log?", text, "Delete" )) continue;
+            failed = !logs_delete( folder, entry->name );
+        }
+        if (!failed) ui_toast( ui, "Deleted", 1500 );
+        else
+        {
+            snprintf( text, sizeof(text), "%d file%s could not be deleted. One that is still being written is free "
+                      "after Autorun starts again.", failed, failed == 1 ? "" : "s" );
+            ui_message( ui, LOGS_FOLDER_TITLE, text );
+        }
+    }
+    free( entries );
+    free( rows );
 }

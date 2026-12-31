@@ -18,4 +18,7 @@ struct launcher_logs
 /* Lists what would go, sends it once the user agrees, and says how it went. */
 void launcher_logs_send( struct ui *ui, const struct launcher_logs *logs );
 
+/* The files of the logs folder, to look through and delete. */
+void launcher_logs_browse( struct ui *ui, const char *root );
+
 #endif

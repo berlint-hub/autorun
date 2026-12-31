@@ -4311,7 +4311,7 @@ enum settings_row
     SET_HIDDEN, SET_HIDE_MISSING, SET_DXVK_ON_ADD, SET_VERBOSE, SET_PROFILE, SET_WINDOWS, SET_PICTURE, SET_MODE_EMULATION,
     SET_AUTO_AUDIO_PROFILE, SET_HEADPHONE_CROSSFEED, SET_HANDHELD_SPEAKER,
     SET_INPUT, SET_INPUT_END = SET_INPUT + INPUT_ROW_COUNT - 1, SET_STEAMGRIDDB, SET_DOWNLOAD_COVERS,
-    SET_AI_KEY, SET_AI_MODEL, SET_AI_LANGUAGE, SET_LOG_REPO, SET_LOG_TOKEN, SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
+    SET_AI_KEY, SET_AI_MODEL, SET_AI_LANGUAGE, SET_LOG_FILES, SET_LOG_REPO, SET_LOG_TOKEN, SET_DLLS, SET_UPDATE, SET_SETUP, SET_REOPEN, SET_MAKE_MAIN,
 #ifdef WINE_NX_SWAP_POC
     SET_SWAP_SIZE,
 #endif
@@ -4521,6 +4521,7 @@ static void settings_menu( struct launcher *l )
             [SET_AI_KEY] = SET_SECTION_SYSTEM,
             [SET_AI_MODEL] = SET_SECTION_SYSTEM,
             [SET_AI_LANGUAGE] = SET_SECTION_SYSTEM,
+            [SET_LOG_FILES] = SET_SECTION_SYSTEM,
             [SET_LOG_REPO] = SET_SECTION_SYSTEM,
             [SET_LOG_TOKEN] = SET_SECTION_SYSTEM,
             [SET_REOPEN] = SET_SECTION_SYSTEM,
@@ -4649,6 +4650,10 @@ static void settings_menu( struct launcher *l )
                                   "either key.";
         rows[SET_AI_MODEL].adjustable = 0;
         rows[SET_AI_LANGUAGE].adjustable = 0;
+        snprintf( rows[SET_LOG_FILES].label, sizeof(rows[0].label), "Logs on the card" );
+        rows[SET_LOG_FILES].help = "The files in the logs folder, newest first, with their sizes: delete one, or all.";
+        rows[SET_LOG_FILES].kind = UI_ROW_ACTION;
+        rows[SET_LOG_FILES].adjustable = 0;
         snprintf( rows[SET_LOG_REPO].label, sizeof(rows[0].label), "Log repository" );
         snprintf( rows[SET_LOG_REPO].value, sizeof(rows[0].value), "%s",
                   launcher_kv_get( &l->look, "log-repo", path, sizeof(path) ) && path[0] ? path : "Not set" );
@@ -4796,6 +4801,10 @@ static void settings_menu( struct launcher *l )
             }
             break;
         }
+        case SET_LOG_FILES:
+            if (action == UI_ACTION_CHOOSE) launcher_logs_browse( ui, l->options->runtime_dir );
+            ui_start_screen( ui );
+            break;
         case SET_LOG_REPO:
         {
             char text[300] = "", repo[200] = "";
