@@ -1205,7 +1205,7 @@ python3 horizon-wine/tools/package-autorun.py    # the card: autorun-NNN.zip, wi
 
 The runtime links LSFG-VK and libusbhsfs from the image's portlibs, and
 mesa-switch from `horizon-wine/vendor/mesa-switch/pkg`: `build-mesa-switch.sh`
-builds the commit it pins (berlint-hub/mesa-switch, Mesa 26.3.1 and the Horizon
+builds the commit it pins (berlint-hub/mesa-switch, Mesa 26.3.3 and the Horizon
 fixes after the image's d4a00ea) in the image, with the image's own recipe
 (`/usr/local/share/switch-dev/mesa-build.sh`), and stages the archives and the
 headers that changed. It differs from that recipe in two options. Gallium's Zink
