@@ -1834,7 +1834,7 @@ static void draw_home( struct launcher *l )
 enum program_row
 {
     ROW_START, ROW_FAVORITE, ROW_ARTWORK, ROW_FORWARDER, ROW_LOCATE, ROW_TITLE, ROW_ARGS, ROW_VERBOSE, ROW_PROFILE,
-    ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
+    ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_GL_NO_FINISH, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
     ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_VIGNETTE, ROW_ROUNDED_CORNERS, ROW_ANISOTROPY,
@@ -2981,6 +2981,15 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
         row->on = p->settings.gl_old_extensions;
         snprintf( row->value, sizeof(row->value), "%s", p->settings.gl_old_extensions ? "Enabled" : "Disabled" );
 
+        ADD_ROW( ROW_GL_NO_FINISH, SECTION_GRAPHICS, "Do not wait for the GPU",
+                 "For an OpenGL game that stops in each frame until the graphics card has finished (glFinish), "
+                 "as Warcraft III does: it goes on at once, and the processor and the GPU work side by side. "
+                 "What you press can reach the screen a little later. Turn it off if the game shows errors in "
+                 "the picture. Most games do not wait, and nothing changes for them." );
+        row->kind = UI_ROW_SWITCH;
+        row->on = p->settings.gl_no_finish;
+        snprintf( row->value, sizeof(row->value), "%s", p->settings.gl_no_finish ? "Enabled" : "Disabled" );
+
         ADD_ROW( ROW_VIDEO_MEMORY, SECTION_GRAPHICS, "Video memory",
                  "How much video memory the game is told its graphics card has: what Windows, OpenGL and "
                  "Wine's Direct3D report, which some games pick their texture detail by (Doom 3) or will not "
@@ -3735,6 +3744,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
 
         case ROW_GL_OLD_EXTENSIONS:
             p->settings.gl_old_extensions = action == UI_ACTION_RESET ? 0 : !p->settings.gl_old_extensions;
+            save_program_settings( l, p );
+            break;
+
+        case ROW_GL_NO_FINISH:
+            p->settings.gl_no_finish = action == UI_ACTION_RESET ? 0 : !p->settings.gl_no_finish;
             save_program_settings( l, p );
             break;
 

@@ -875,6 +875,11 @@ int wine_nx_emulate_modeset = 1;
  * game whose buffer the full list overruns. */
 int wine_nx_gl_old_extensions;
 
+/* gl-no-finish=1 in a program's settings: an OpenGL program that waits for the
+ * GPU with glFinish goes on at once (dlls/opengl32/unix_wgl.c). Read at every
+ * call, so Carafe's menu changes it while the program runs. */
+int wine_nx_gl_no_finish;
+
 /* widescreen=1 in a program's settings: an OpenGL program that only knows 4:3
  * is stretched over the screen and sees as much more at the sides
  * (gl_widescreen.h; opengl32's unix_wgl.c, win32u's opengl.c and
@@ -7482,6 +7487,7 @@ int main( int argc, char **argv )
         wine_nx_lazy_file_views = 0;
         wine_nx_large_address_aware = 0;
         wine_nx_gl_old_extensions = 0;
+        wine_nx_gl_no_finish = 0;
         wine_nx_gl_widescreen = 0;
         wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = wine_nx_ambient_occlusion_began = 0;
         wine_nx_bloom = 0;
@@ -7509,6 +7515,7 @@ int main( int argc, char **argv )
             wine_nx_lazy_file_views = settings.lazy_file_views;
             wine_nx_large_address_aware = settings.large_address_aware;
             wine_nx_gl_old_extensions = settings.gl_old_extensions;
+            wine_nx_gl_no_finish = settings.gl_no_finish;
             wine_nx_gl_widescreen = settings.widescreen;
             if (gl_render_resolution_parse( launcher_render_resolution_values[settings.render_resolution],
                                             &wine_nx_render_width, &wine_nx_render_height ) < 0)
@@ -7744,6 +7751,8 @@ int main( int argc, char **argv )
         log_line( "[INIT] views of files read on demand (lazy-file-views): only the parts a program touches come from the card" );
     if (wine_nx_gl_old_extensions)
         log_line( "[INIT] old OpenGL extension list (gl-old-extensions): a program is shown the extensions an old driver had" );
+    if (wine_nx_gl_no_finish)
+        log_line( "[INIT] no waiting for the GPU (gl-no-finish): an OpenGL program's glFinish hands its work over and goes on" );
     if (wine_nx_render_width)
         log_line( "[INIT] render resolution %dx%d (render-resolution): an OpenGL program's picture is drawn at most "
                   "this large, whatever its own menu says, and enlarged when shown",

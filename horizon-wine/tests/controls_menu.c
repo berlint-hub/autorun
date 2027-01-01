@@ -59,7 +59,7 @@ void wine_nx_graphics_configure( int frame_limit, int vsync )
 }
 
 /* What follows a setting while the game runs. */
-int wine_nx_low_latency = 1, wine_nx_auto_refresh;
+int wine_nx_low_latency = 1, wine_nx_auto_refresh, wine_nx_gl_no_finish;
 int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_ambient_occlusion_began, wine_nx_bloom;
 int wine_nx_distance_fog, wine_nx_distance_fog_began;
 unsigned int wine_nx_vk_presents;
@@ -77,7 +77,8 @@ static int g_adjusts[FRAMEGEN_DEPTH_KEYS];
 void wine_nx_framegen_depth_adjust( int what, int value ) { g_adjusts[what] = value; }
 void wine_nx_framegen_configure( int mode ) { g_framegen = mode; }
 void wine_nx_gl_framegen_configure( int mode ) { g_gl_framegen = mode; }
-int wine_nx_framegen_active( void ) { return 1; }
+static int g_framegen_inactive;
+int wine_nx_framegen_active( void ) { return !g_framegen_inactive; }
 void wine_nx_audio_profile_choose( const char *value ) { snprintf( g_audio, sizeof(g_audio), "%s", value ); }
 
 void wine_nx_request_quit( const char *why )
@@ -764,6 +765,49 @@ int main( int argc, char **argv )
             assert( disk_cat != NULL );
             assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "scanlines" ), 2 ) );
             assert( g_scanlines == 2 && g_coarse == 1 && has_line( PROGRAM, "scanlines=medium" ) );
+            assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "gl-no-finish" ), 1 ) );
+            assert( wine_nx_gl_no_finish == 1 && has_line( PROGRAM, "gl-no-finish=1" ) );
+            /* Distance fog in a game that began without what it needs waits for a
+             * new start, and the menu counts it among what does, also once it is
+             * opened again; off, it waits for nothing. */
+            {
+                int fog = carafeCatalogFind( disk_cat, "distance-fog" );
+
+                assert( carafeSettingNeedsStart( &disk_cat->settings[fog] ) && !carafePendingCount( disk_cat ) );
+                assert( carafeSettingSet( disk_cat, fog, 2 ) && carafePendingCount( disk_cat ) == 1 );
+                assert( !wine_nx_distance_fog && !has_line( PROGRAM, "distance-fog=medium" ) );
+                carafeCatalogFree( disk_cat );
+                disk_cat = carafeCatalogLoad();
+                assert( disk_cat != NULL && disk_cat->settings[fog].current == 2 && !disk_cat->settings[fog].start );
+                assert( carafePendingCount( disk_cat ) == 1 );
+                assert( carafeUndoPending( disk_cat ) && !disk_cat->settings[fog].current && !carafePendingCount( disk_cat ) );
+                assert( carafeSettingSet( disk_cat, fog, 1 ) && carafePendingCount( disk_cat ) == 1 );
+                assert( carafeSettingSet( disk_cat, fog, 0 ) && !carafePendingCount( disk_cat ) );
+                assert( carafeSettingSet( disk_cat, fog, 3 ) );
+                carafeSettingsSyncProgram();    /* the next start: now the file has it */
+                assert( has_line( PROGRAM, "distance-fog=strong" ) );
+                wine_nx_distance_fog = 3;
+                wine_nx_distance_fog_began = 1;
+                carafeCatalogFree( disk_cat );
+                disk_cat = carafeCatalogLoad();
+                assert( disk_cat != NULL && !carafePendingCount( disk_cat ) );
+                assert( !carafeSettingNeedsStart( &disk_cat->settings[fog] ) );
+            }
+            /* So do frame generation and motion blur in a Vulkan game whose device
+             * was made without what they need. */
+            {
+                int blur = carafeCatalogFind( disk_cat, "motion-blur" ), made = carafeCatalogFind( disk_cat, "gl-framegen" );
+
+                wine_nx_vk_presents = 1;
+                g_framegen_inactive = 1;
+                g_framegen = g_blur = -1;
+                assert( carafeSettingSet( disk_cat, blur, 1 ) && carafeSettingSet( disk_cat, made, 1 ) );
+                assert( carafePendingCount( disk_cat ) == 2 && g_framegen == -1 && g_blur == -1 );
+                assert( carafeUndoPending( disk_cat ) && !carafePendingCount( disk_cat ) );
+                wine_nx_vk_presents = 0;
+                g_framegen_inactive = 0;
+                assert( !carafeSettingNeedsStart( &disk_cat->settings[blur] ) );
+            }
             for (int i = 1; i < 4; i++)
             {
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "film-grain" ), i ) );
@@ -810,11 +854,13 @@ int main( int argc, char **argv )
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "framegen-depth" ), 0 ) );
                 assert( !carafeWhenHolds( disk_cat, &of->when, CarafeWhenOn ) && !carafeWhenHolds( disk_cat, &view->when, CarafeWhenOn ) );
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "ambient-occlusion" ), 1 ) );
-                assert( !wine_nx_ambient_occlusion && has_line( PROGRAM, "ambient-occlusion=low" ) );
+                assert( !wine_nx_ambient_occlusion && !has_line( PROGRAM, "ambient-occlusion=low" ) );
+                assert( carafePendingCount( disk_cat ) == 1 );
                 assert( carafeWhenHolds( disk_cat, &of->when, CarafeWhenOn ) && carafeWhenHolds( disk_cat, &view->when, CarafeWhenOn ) );
                 wine_nx_ambient_occlusion_began = 1;
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "ambient-occlusion" ), 2 ) );
                 assert( wine_nx_ambient_occlusion == 2 && has_line( PROGRAM, "ambient-occlusion=medium" ) );
+                assert( !carafePendingCount( disk_cat ) );
                 assert( carafeWhenHolds( disk_cat, &of->when, CarafeWhenOn ) );
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "ambient-occlusion-view" ), 2 ) );
                 assert( wine_nx_ambient_occlusion_view == 2 && has_line( PROGRAM, "ambient-occlusion-view=distance" ) );
@@ -831,6 +877,7 @@ int main( int argc, char **argv )
             for (int i = 0; i < FRAMEGEN_DEPTH_KEYS; i++) assert( !g_adjusts[i] );
             assert( !wine_nx_ambient_occlusion && !wine_nx_ambient_occlusion_view );
             assert( wine_nx_low_latency == 1 && wine_nx_auto_refresh == 0 && !strcmp( g_audio, "-" ) );
+            assert( !wine_nx_gl_no_finish && !has_line( PROGRAM, "gl-no-finish=1" ) );
             assert( g_gfx_limit == 0 && g_gfx_vsync == 0 );  /* VSync follows at the next start */
             assert( has_line( PROGRAM, "title=Kept" ) && has_line( PROGRAM, "vsync=0" ) );
             assert( !has_line( PROGRAM, "scanlines=medium" ) && !has_line( PROGRAM, "scanline-spacing=coarse" ) );

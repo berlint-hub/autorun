@@ -1364,6 +1364,18 @@ changes, and fails if the pinned text moves.
   jumps to 0x745f6c69, the letters "il_t"). **Old OpenGL extension list** in
   the game's settings (`gl-old-extensions=1`) shows the program the short list
   such a driver had; `[NXGL] old extension list` in the log says how many.
+- Warcraft III calls `glFinish` in each frame, and in a slow scene its thread
+  stood there for 7 to 28% of its time until the GPU was done. **Do not wait for
+  the GPU** in the game's settings (`gl-no-finish=1`, also in Carafe's menu, read
+  at each call) makes of it a `glFlush` (`wrap_glFinish`), which the GL thread
+  takes without a wait. Only for the context whose frames are shown: a loading
+  thread's `glFinish` is how what it made is there for the first. The frames under
+  way stay limited by the swap and by low latency.
+- Ambient occlusion and distance fog need the game's world followed from its
+  start, and a Vulkan or Direct3D game's frame generation and motion blur a device
+  made for them. Turned on in Carafe's menu where that is missing
+  (`carafeSettingNeedsStart`), the change waits with those that need a restart:
+  the menu counts it, and offers the restart.
 - A native thread's stack is heap memory mapped a second time, and Horizon
   refuses a block still lent to the GPU: Mesa's thread was not made and
   Anachronox stood still with Zink. `thread_stack.c` keeps such a block aside

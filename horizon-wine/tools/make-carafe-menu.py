@@ -709,6 +709,15 @@ def build_menu(horizon_wine: Path) -> str:
         unset="1",
     )
     emit_setting(
+        lines, "gl-no-finish", "program", "gl-no-finish", "now", 0, "-", "-",
+        "Do not wait for the GPU",
+        "For an OpenGL game that stops in each frame until the graphics card has finished, as Warcraft III does: it "
+        "goes on at once, and the processor and the GPU work side by side. What you press can reach the screen a "
+        "little later. Turn it off if the game shows errors in the picture. Takes effect immediately.",
+        [("-", "Disabled"), ("1", "Enabled")],
+        unset="0",
+    )
+    emit_setting(
         lines, "auto-refresh", "program", "auto-refresh", "now", 0, "-", "-",
         "Automatic refresh rate",
         "In handheld mode the screen's refresh rate follows the game's frame rate in steps of 5 Hz, from 45 Hz on "

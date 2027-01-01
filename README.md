@@ -494,6 +494,15 @@ once. An old OpenGL game that was started with it on gets it before its own stat
 and menus, which stay clean; turned on later, and in all other games, white text can
 shine a little too.
 
+### Games that wait for the GPU
+
+Some old OpenGL games stop in each frame until the graphics card has finished, as
+Warcraft III does, and the processor stands still for that long. **Do not wait for the
+GPU** in the game's settings (Graphics; also in the settings menu, at once) lets them go
+on, so that both work side by side. What you press can reach the screen a little later.
+It is off until you turn it on, changes nothing for a game that does not wait, and is to
+be turned off again should the picture show errors.
+
 ### Distance fog
 
 **Distance fog** (Off, Light, Medium or Strong; off until you turn it on) lays haze over
@@ -503,7 +512,8 @@ stays dark. The sky has none, nor do the status bar and menus. It is a look alon
 game draws no less for it. Leave it off for a game with fog of its own.
 
 The settings menu switches it at once in a game that was started with it, Bloom or
-Ambient occlusion on. Vulkan and Direct3D games, and OpenGL games that do not say
+Ambient occlusion on. In another one it waits for a restart, as Ambient occlusion does:
+the menu says so and has a button for it. Vulkan and Direct3D games, and OpenGL games that do not say
 through what they are seen, are left as they are.
 
 ### FPSLocker

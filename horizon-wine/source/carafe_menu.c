@@ -2681,8 +2681,9 @@ static void drawCardSetting(CarafeImage* picture, const CarafeSetting* setting, 
         }
         y += 34;
     }
-    const char* mode = setting->now ? s->now : g_error_mode ? s->after_restart_error : s->after_restart;
-    uint32_t color = setting->now ? CARAFE_COLOR_LIVE : CARAFE_COLOR_RESTART;
+    bool now = setting->now && !carafeSettingNeedsStart(setting);
+    const char* mode = now ? s->now : g_error_mode ? s->after_restart_error : s->after_restart;
+    uint32_t color = now ? CARAFE_COLOR_LIVE : CARAFE_COLOR_RESTART;
     int mode_h = carafeWrappedHeight(mode, &body, width - 28) + 16;
     carafeDrawRound(picture, x - 4, bottom - 26 - mode_h, width + 8, mode_h, 12, color, 30);
     CarafeTextStyle mode_style = { 14, CarafeRegular, 20, color, false };

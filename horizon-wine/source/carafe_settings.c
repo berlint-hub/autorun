@@ -84,6 +84,7 @@ extern int wine_nx_ambient_occlusion_began __attribute__((weak));
 extern int wine_nx_bloom __attribute__((weak));    /* likewise: 0 off to 3 strong */
 extern int wine_nx_distance_fog __attribute__((weak));
 extern int wine_nx_distance_fog_began __attribute__((weak));
+extern int wine_nx_gl_no_finish __attribute__((weak));    /* read at each glFinish */
 extern int wine_nx_framegen_active(void) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
@@ -1168,6 +1169,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
         return "-";
     } else if ((strcasecmp(key, "lsfg") == 0 || strcasecmp(key, "gl-framegen") == 0
                    || strcasecmp(key, "auto-refresh") == 0 || strcasecmp(key, "scanlines") == 0
+                   || strcasecmp(key, "gl-no-finish") == 0
                    || strcasecmp(key, "motion-blur") == 0 || strcasecmp(key, "framegen-depth") == 0
                    || strcasecmp(key, "ambient-occlusion") == 0 || strcasecmp(key, "film-grain") == 0
                    || strcasecmp(key, "vignette") == 0 || strcasecmp(key, "rounded-corners") == 0
@@ -1899,10 +1901,42 @@ static void applyKeysLive(CarafeCatalog* catalog) {
     free(profile);
 }
 
+/* Ambient occlusion and distance fog need the game's world followed from its
+ * start, frame generation and motion blur a Vulkan or Direct3D game's device
+ * made for them. */
+bool carafeSettingNeedsStart(const CarafeSetting* setting) {
+    if (setting->file != CarafeFileProgram) {
+        return false;
+    }
+    if (strcasecmp(setting->key, "ambient-occlusion") == 0) {
+        return &wine_nx_ambient_occlusion_began != NULL && !wine_nx_ambient_occlusion_began;
+    }
+    if (strcasecmp(setting->key, "distance-fog") == 0) {
+        return &wine_nx_distance_fog_began != NULL && !wine_nx_distance_fog_began;
+    }
+    if (strcasecmp(setting->key, "gl-framegen") == 0 || strcasecmp(setting->key, "motion-blur") == 0) {
+        return &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
+            && !(wine_nx_framegen_active != NULL && wine_nx_framegen_active());
+    }
+    return false;
+}
+
+/* Turned on where it needs a new start: such a change waits like that of a
+ * setting no running game follows, and the menu says so. Off needs none. */
+static bool settingLater(const CarafeSetting* setting) {
+    const char* val = setting->current_text;
+    return setting->now && val[0] != '\0' && strcmp(val, "0") != 0 && strcasecmp(val, "off") != 0
+        && carafeSettingNeedsStart(setting);
+}
+
 /* What the runtime can follow while the game runs is told of the setting's
  * value; false for a setting nothing here follows. */
 static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* setting) {
     const char* val = setting->current_text[0] == '\0' ? "-" : setting->current_text;
+    if (settingLater(setting)) {
+        note("[CARAFE] settings menu: %s=%s, for this game from its next start", setting->key, val);
+        return false;
+    }
     if (strcasecmp(setting->key, "frame-limit") == 0) {
         if (wine_nx_graphics_configure != NULL) {
             int vsync = 1;
@@ -1929,6 +1963,12 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             __atomic_store_n(&wine_nx_low_latency, on, __ATOMIC_RELAXED);
         }
         note("[CARAFE] settings menu: low latency %s while the game runs", on ? "on" : "off");
+    } else if (strcasecmp(setting->key, "gl-no-finish") == 0) {
+        int on = strcmp(val, "1") == 0;
+        if (&wine_nx_gl_no_finish != NULL) {
+            __atomic_store_n(&wine_nx_gl_no_finish, on, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: an OpenGL game %s while it runs", on ? "does not wait for the GPU" : "may wait for the GPU");
     } else if (strcasecmp(setting->key, "auto-refresh") == 0) {
         /* The bridge follows it within a tenth of a second; "-" is off. */
         int on = strcmp(val, "1") == 0;
@@ -1988,27 +2028,21 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
         }
         note("[CARAFE] settings menu: bloom %s while the game runs", mode ? val : "off");
     } else if (strcasecmp(setting->key, "distance-fog") == 0) {
-        /* The game's next frame has it, if its world has been followed from its start. */
+        /* The game's next frame has it. */
         int mode = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
             : strcasecmp(val, "strong") == 0 ? 3 : 0;
-        bool later = mode && &wine_nx_distance_fog_began != NULL && !wine_nx_distance_fog_began;
         if (&wine_nx_distance_fog != NULL) {
             __atomic_store_n(&wine_nx_distance_fog, mode, __ATOMIC_RELAXED);
         }
-        note("[CARAFE] settings menu: distance fog %s while the game runs%s", mode ? val : "off",
-             later ? ", for this one from its next start" : "");
+        note("[CARAFE] settings menu: distance fog %s while the game runs", mode ? val : "off");
     } else if (strcasecmp(setting->key, "motion-blur") == 0) {
-        /* The next picture of the screen follows it. Without frame generation too, but
-         * a Vulkan or Direct3D program must have begun with one of the two on. */
+        /* The next picture of the screen follows it, without frame generation too. */
         int strength = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
             : strcasecmp(val, "strong") == 0 ? 3 : 0;
-        bool later = strength && &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
-            && !(wine_nx_framegen_active != NULL && wine_nx_framegen_active());
         if (wine_nx_framegen_blur_configure != NULL) {
             wine_nx_framegen_blur_configure(strength);
         }
-        note("[CARAFE] settings menu: motion blur %s while the game runs%s", strength ? val : "off",
-             later ? ", for this one from its next start" : "");
+        note("[CARAFE] settings menu: motion blur %s while the game runs", strength ? val : "off");
     } else if (strcasecmp(setting->key, "framegen-depth") == 0) {
         /* The game's next frame follows it, if its buffers have been watched from its start. */
         int on = strcmp(val, "1") == 0;
@@ -2027,14 +2061,12 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             }
         }
     } else if (strcasecmp(setting->key, "ambient-occlusion") == 0) {
-        /* The game's next frame has it, unless the game began without what it needs. */
+        /* The game's next frame has it. */
         int mode = strcasecmp(val, "low") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2 : 0;
-        bool later = mode && &wine_nx_ambient_occlusion_began != NULL && !wine_nx_ambient_occlusion_began;
-        if (&wine_nx_ambient_occlusion != NULL && !later) {
+        if (&wine_nx_ambient_occlusion != NULL) {
             __atomic_store_n(&wine_nx_ambient_occlusion, mode, __ATOMIC_RELAXED);
         }
-        note("[CARAFE] settings menu: ambient occlusion %s%s", mode ? val : "off",
-             later ? ", from this game's next start" : " while the game runs");
+        note("[CARAFE] settings menu: ambient occlusion %s while the game runs", mode ? val : "off");
     } else if (strcasecmp(setting->key, "ambient-occlusion-view") == 0) {
         int view = strcasecmp(val, "shade") == 0 ? 1 : strcasecmp(val, "distance") == 0 ? 2 : 0;
         if (&wine_nx_ambient_occlusion_view != NULL) {
@@ -2042,20 +2074,16 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
         }
         note("[CARAFE] settings menu: ambient occlusion shows %s", view ? val : "the picture");
     } else if (strcasecmp(setting->key, "gl-framegen") == 0) {
-        /* The next frame of the screen follows it; "-" is off, "1" locked. A
-         * Vulkan or Direct3D program that began with it off, whose device was
-         * made without what it needs, has it from its next start. */
+        /* The next frame of the screen follows it; "-" is off, "1" locked. */
         int mode = strcmp(val, "1") == 0 ? 1 : strcasecmp(val, "adaptive") == 0 ? 2 : 0;
-        bool later = mode && &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
-            && !(wine_nx_framegen_active != NULL && wine_nx_framegen_active());
         if (wine_nx_gl_framegen_configure != NULL) {
             wine_nx_gl_framegen_configure(mode);
         }
         if (wine_nx_framegen_configure != NULL) {
             wine_nx_framegen_configure(mode);
         }
-        note("[CARAFE] settings menu: frame generation %s while the game runs%s",
-             mode == 2 ? "adaptive" : mode ? "locked" : "off", later ? ", for this one from its next start" : "");
+        note("[CARAFE] settings menu: frame generation %s while the game runs",
+             mode == 2 ? "adaptive" : mode ? "locked" : "off");
     } else {
         return false;
     }
@@ -2094,7 +2122,7 @@ bool carafeSettingSet(CarafeCatalog* catalog, int index, int value) {
 }
 
 bool carafeSettingPending(const CarafeSetting* setting) {
-    return !setting->now && (setting->current != setting->start
+    return (!setting->now || settingLater(setting)) && (setting->current != setting->start
         || (setting->current < 0 && strcmp(setting->current_text, setting->start_text) != 0));
 }
 
