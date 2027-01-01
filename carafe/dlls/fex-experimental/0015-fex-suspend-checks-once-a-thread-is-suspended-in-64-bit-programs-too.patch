@@ -1,0 +1,355 @@
+Experimental: 64-bit programs look for a suspend once a thread is suspended.
+MIT, as the files it changes.
+
+ARM64EC stops a thread in translated code through a doorbell: every block's entry,
+every return and every loop loads it, branches over a trap, and stores the block's
+header before, in a program that never suspends a thread as well. In logs of
+OpenMW and RealRTCW these were 13% and 10% of the instructions their translated
+code ran.
+
+Now the code has neither. Patch 0008 does the same for WOW64, whose check is one
+store; here it is the load, the branch and the trap, patched into all of the code
+when the first thread is suspended, and links between blocks go to the check then.
+ntdll has to tell of a suspend before it asks for it: a call of
+HorizonNotifySuspendThread without a thread, before ProcessInit, says that it
+will. With an ntdll that doesn't, every check is where it was. The code after a
+call stores no header either (SlimReturnPoints): an exception finds the block from
+the place in the code, as in WOW64.
+
+LazySuspendChecks and SlimReturnPoints turn these off. CompactReturns and
+SlimReturnPoints are on by default now, as Autorun has had them.
+
+Checked by horizon-wine/tests/fex_lazy_suspend.cpp, whose 64-bit modes suspend
+threads in 23 kinds of code.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -743,7 +743,7 @@
+       },
+       "CompactReturns": {
+         "Type": "bool",
+-        "Default": "false",
++        "Default": "true",
+         "AffectsCodeGen": "true",
+         "Desc": [
+           "A return keeps only the call-return stack check in line; the lookup for a return that misses the stack goes",
+@@ -752,7 +752,7 @@
+       },
+       "SlimReturnPoints": {
+         "Type": "bool",
+-        "Default": "false",
++        "Default": "true",
+         "AffectsCodeGen": "true",
+         "Desc": [
+           "The code after a call no longer stores its block's header on return; a fault finds the block from the host PC,",
+@@ -764,8 +764,8 @@
+         "Default": "true",
+         "AffectsCodeGen": "true",
+         "Desc": [
+-          "WOW64 on Horizon: code carries no check for a suspend request until a thread is suspended for the first time,",
+-          "when the checks are patched into all of it. Needs SlimReturnPoints."
++          "WOW64 and ARM64EC on Horizon: code carries no check for a suspend request until a thread is suspended for the",
++          "first time, when the checks are patched into all of it. Needs SlimReturnPoints."
+         ]
+       },
+       "StallProcess": {
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -354,6 +354,9 @@ public:
+     // Used if the JIT needs to have its interrupt fault code emitted.
+     bool NeedsPendingInterruptFaultCheck {false};
+ 
++    // Used if the JIT looks for a suspend request at the frame's doorbell, as ARM64EC does.
++    bool NeedsSuspendDoorbellCheck {false};
++
+     // The JIT leaves that code out of the way until ArmSuspendChecks().
+     bool LazySuspendChecks {false};
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -176,12 +176,12 @@ bool ContextImpl::IsHostPCInBlock(FEXCore::Core::InternalThreadState* Thread, ui
+ }
+ 
+ void ContextImpl::SyncBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+-#ifndef ARCHITECTURE_arm64ec
+   // A block with lazy checks never stores its header, however large it is.
+   const uint64_t MAX_SCAN = (Config.LazySuspendChecks ? 16 : 1) * 1024 * 1024;
+-  constexpr uint32_t ADR_X0_MASK = 0x9F00001F;
+-  constexpr uint32_t ADR_X0 = 0x10000000;
+-  constexpr uint32_t STR_X0_HEADER = 0xF9000000 | ((offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader) / 8) << 10) | (28 << 5);
++  constexpr uint32_t ADR_TMP1_MASK = 0x9F00001F;
++  constexpr uint32_t ADR_TMP1 = 0x10000000 | CPU::TMP1.Idx();
++  constexpr uint32_t STR_TMP1_HEADER =
++    0xF9000000 | ((offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader) / 8) << 10) | (CPU::STATE.Idx() << 5) | CPU::TMP1.Idx();
+ 
+   if (!FEXCore::Config::Get_SLIMRETURNPOINTS()) {
+     return;
+@@ -204,7 +204,7 @@ void ContextImpl::SyncBlockHeader(FEXCore::Core::InternalThreadState* Thread, ui
+     }
+ 
+     const auto Words = reinterpret_cast<const uint32_t*>(Address);
+-    if ((Words[0] & ADR_X0_MASK) != ADR_X0 || Words[1] != STR_X0_HEADER) {
++    if ((Words[0] & ADR_TMP1_MASK) != ADR_TMP1 || Words[1] != STR_TMP1_HEADER) {
+       continue;
+     }
+ 
+@@ -216,7 +216,6 @@ void ContextImpl::SyncBlockHeader(FEXCore::Core::InternalThreadState* Thread, ui
+       return;
+     }
+   }
+-#endif
+ }
+ 
+ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+@@ -449,10 +448,17 @@ bool ContextImpl::InitCore() {
+     Config.NeedsPendingInterruptFaultCheck = true;
+   }
+ 
+-#if !defined(ARCHITECTURE_arm64ec) && (defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST))
++#if defined(_WIN32) && (defined(ARCHITECTURE_arm64ec) || !defined(FEX_HORIZON))
++  Config.NeedsSuspendDoorbellCheck = true;
++#elif defined(FEX_HORIZON_CACHE_TEST)
++  Config.NeedsSuspendDoorbellCheck = HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
++#endif
++
++#if defined(FEX_HORIZON) || defined(FEX_HORIZON_CACHE_TEST)
+   // Only the frontend's suspends arm the checks, not gdbserver's, and the
+   // code cache of files expects code right after a block's header.
+-  Config.LazySuspendChecks = Config.NeedsPendingInterruptFaultCheck && FEXCore::Config::Get_LAZYSUSPENDCHECKS() &&
++  Config.LazySuspendChecks = (Config.NeedsPendingInterruptFaultCheck || Config.NeedsSuspendDoorbellCheck) &&
++                             FEXCore::Config::Get_LAZYSUSPENDCHECKS() &&
+                              FEXCore::Config::Get_SLIMRETURNPOINTS() && !CodeCache.IsGeneratingCache &&
+                              !FEXCore::Config::Get_ENABLECODECACHINGWIP();
+ #ifdef FEX_HORIZON
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -541,6 +541,10 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record,
+ static constexpr size_t InterruptPageOffset =
+   offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+ 
++// The checks' sizes: a store to the fault page, and a load of the doorbell, a branch and the trap.
++static constexpr size_t FaultPageCheckSize = 4;
++static constexpr size_t DoorbellCheckSize = 12;
++
+ // With lazy suspend checks a lookup finds a block at its check. A direct link goes to the code right after it, which is
+ // as good as long as nobody asks for a suspend, and back to the check once somebody has.
+ static size_t SuspendCheckSize(FEXCore::Core::InternalThreadState* Thread, uintptr_t HostCode, const LookupCacheWriteLockToken&) {
+@@ -552,20 +556,26 @@ static size_t SuspendCheckSize(FEXCore::Core::InternalThreadState* Thread, uintp
+ 
+   uint32_t CheckInst = 0;
+   ARMEmitter::Emitter CheckEmit(reinterpret_cast<uint8_t*>(&CheckInst), 4);
+-  CheckEmit.str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+-  return *reinterpret_cast<const uint32_t*>(HostCode) == CheckInst ? 4 : 0;
++  if (CTX->Config.NeedsSuspendDoorbellCheck) {
++    CheckEmit.ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
++  } else {
++    CheckEmit.str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
++  }
++  const auto CheckSize = CTX->Config.NeedsSuspendDoorbellCheck ? DoorbellCheckSize : FaultPageCheckSize;
++  return *reinterpret_cast<const uint32_t*>(HostCode) == CheckInst ? CheckSize : 0;
+ #else
+   return 0;
+ #endif
+ }
+ 
++template<size_t CheckSize>
+ static void DirectBlockArmer(FEXCore::Context::ExitFunctionLinkData* Record) {
+   uintptr_t CallerAddress = reinterpret_cast<uintptr_t>(Record) - 0x10 + Record->CallerOffset;
+   auto Site = reinterpret_cast<uint32_t*>(CallerAddress);
+   const uint32_t BranchInst = std::atomic_ref<uint32_t>(*Site).load(std::memory_order::relaxed);
+ 
+   std::atomic_ref<uint32_t>(*ARMEmitter::Emitter::WritableAddress(Site))
+-    .store((BranchInst & 0xFC00'0000) | ((BranchInst - 1) & 0x03FF'FFFF), std::memory_order::relaxed);
++    .store((BranchInst & 0xFC00'0000) | ((BranchInst - CheckSize / 4) & 0x03FF'FFFF), std::memory_order::relaxed);
+   ARMEmitter::Emitter::ClearICache(Site, 4);
+ }
+ 
+@@ -624,14 +634,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   auto lk = Thread->LookupCache->AcquireWriteLock();
+ 
+   const auto CheckSize = SuspendCheckSize(Thread, HostCode, lk);
+-  const auto Armer = CheckSize ? DirectBlockArmer : nullptr;
++  const auto Armer = !CheckSize                       ? nullptr :
++                     CheckSize == DoorbellCheckSize ? DirectBlockArmer<DoorbellCheckSize> :
++                                                      DirectBlockArmer<FaultPageCheckSize>;
+   auto BranchOffset = (HostCode + CheckSize) / 4 - CallerAddress / 4;
+ 
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+   uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
+-  if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
++  if (ARMEmitter::Emitter::IsInt26(BranchOffset) && ARMEmitter::Emitter::IsInt26(BranchOffset - CheckSize / 4)) {
+     // Directly patch the callsite with the appropriate branch instruction.
+     uint32_t BranchInst = 0;
+     ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+@@ -674,7 +686,8 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+ void Arm64JITCore::CallCacheArmer(FEXCore::Context::ExitFunctionLinkData* Link) {
+   auto Cached = reinterpret_cast<IndirectCallCacheRecord*>(Link);
+   auto HostCode = std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Cached->HostCode));
+-  HostCode.store(HostCode.load(std::memory_order::relaxed) - 4, std::memory_order::relaxed);
++  // Only WOW64's calls have a cache.
++  HostCode.store(HostCode.load(std::memory_order::relaxed) - FaultPageCheckSize, std::memory_order::relaxed);
+ #ifdef FEX_HORIZON
+   ARMEmitter::Emitter::ClearICache(&Cached->HostCode, sizeof(Cached->HostCode));
+ #endif
+@@ -707,7 +720,10 @@ uint64_t Arm64JITCore::IndirectCallLink(FEXCore::Core::CpuStateFrame* Frame, Ind
+     return HostCode;
+   }
+ 
+-  const auto CheckSize = SuspendCheckSize(Thread, HostCode, lk);
++  auto CheckSize = SuspendCheckSize(Thread, HostCode, lk);
++  if (CheckSize != FaultPageCheckSize) {
++    CheckSize = 0;
++  }
+   std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Record->HostCode)).store(HostCode + CheckSize, std::memory_order::relaxed);
+   std::atomic_ref<uint64_t>(*ARMEmitter::Emitter::WritableAddress(&Record->GuestRIP)).store(GuestRip, std::memory_order::release);
+ #ifdef FEX_HORIZON
+@@ -892,18 +908,18 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+     }
+   }
+ 
+-#if defined(_WIN32) && !(defined(FEX_HORIZON) && !defined(ARCHITECTURE_arm64ec))
+   // On Horizon, WOW64 is suspended through the fault page above alone: only
+   // ARM64EC points its CPU area's doorbell at the frame's, so for WOW64 it
+   // stays zero, and checking it would cost every block and loop a load.
+-  static constexpr uint16_t SuspendMagic {0xCAFE};
+-
+-  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+-  ARMEmitter::ForwardLabel l_NoSuspend;
+-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
+-  brk(SuspendMagic);
+-  (void)Bind(&l_NoSuspend);
+-#endif
++  if (CTX->Config.NeedsSuspendDoorbellCheck) {
++    static constexpr uint16_t SuspendMagic {0xCAFE};
++
++    ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
++    ARMEmitter::ForwardLabel l_NoSuspend;
++    (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
++    brk(SuspendMagic);
++    (void)Bind(&l_NoSuspend);
++  }
+ }
+ 
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool StoreHeader) {
+@@ -933,8 +949,7 @@ uint32_t Arm64JITCore::LoopResumeOffset(const ARMEmitter::BiDirectionalLabel* He
+ // The state here is that of the loop's head and no longer that of the last instruction: its flags may be gone. A thread
+ // suspended by the check goes on at the head, in the dispatcher, which knows nothing of the spill slots.
+ void Arm64JITCore::EmitLoopCheck(const ARMEmitter::BiDirectionalLabel* Head) {
+-  if (!CTX->Config.NeedsPendingInterruptFaultCheck) {
+-    EmitSuspendInterruptCheck();
++  if (!CTX->Config.NeedsPendingInterruptFaultCheck && !CTX->Config.NeedsSuspendDoorbellCheck) {
+     return;
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -734,12 +734,7 @@ private:
+ 
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool StoreHeader);
+   void AllocateSpillSlots();
+-#ifdef ARCHITECTURE_arm64ec
+-  // Only WOW64's exception handler finds the block from the host PC.
+-  static constexpr bool SlimReturnPoints() { return false; }
+-#else
+   FEX_CONFIG_OPT(SlimReturnPoints, SLIMRETURNPOINTS);
+-#endif
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -514,7 +514,7 @@ struct CpuStateFrame {
+ 
+   InternalThreadState* Thread;
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(FEX_HORIZON_CACHE_TEST)
+   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
+   uint32_t SuspendDoorbell {};
+ #endif
+diff --git a/Source/Windows/ARM64EC/BTInterface.h b/Source/Windows/ARM64EC/BTInterface.h
+--- a/Source/Windows/ARM64EC/BTInterface.h
++++ b/Source/Windows/ARM64EC/BTInterface.h
+@@ -7,6 +7,9 @@
+ 
+ extern "C" {
+ NTSTATUS STDMETHODCALLTYPE ProcessInit();
++#ifdef FEX_HORIZON
++void STDMETHODCALLTYPE HorizonNotifySuspendThread(HANDLE Thread);
++#endif
+ void STDMETHODCALLTYPE ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status);
+ NTSTATUS STDMETHODCALLTYPE ThreadInit();
+ NTSTATUS STDMETHODCALLTYPE ThreadTerm(HANDLE Thread, LONG ExitCode);
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -732,6 +732,20 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
+   Exception::LoadStateFromECContext(Thread, *Context);
+ }
+ 
++#ifdef FEX_HORIZON
++static bool NtdllTellsSuspends;
++
++// Autorun's ntdll calls this before each suspend of a thread, for the code has no checks for one until the first. And
++// once without a thread, before anything else here, so that it's known to do so.
++void HorizonNotifySuspendThread(HANDLE Thread) {
++  if (!Thread) {
++    NtdllTellsSuspends = true;
++  } else if (CTX) {
++    CTX->ArmSuspendChecks();
++  }
++}
++#endif
++
+ NTSTATUS ProcessInit() {
+   if (!InitSyscalls()) {
+     return STATUS_NOT_SUPPORTED;
+@@ -778,6 +792,12 @@ NTSTATUS ProcessInit() {
+ 
+   CTX->SetSignalDelegator(SignalDelegator.get());
+   CTX->SetSyscallHandler(SyscallHandler.get());
++#ifdef FEX_HORIZON
++  if (!NtdllTellsSuspends) {
++    // Nobody would have the checks put into the code.
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_LAZYSUSPENDCHECKS, "0");
++  }
++#endif
+   CTX->InitCore();
+   Exception::HandlerConfig.emplace(*CTX);
+   InvalidationTracker.emplace(*CTX, Threads);
+@@ -902,6 +922,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     return true;
+   }
+ 
++  CTX->SyncBlockHeader(Thread, NativeContext->Pc);
++
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+@@ -1336,6 +1358,7 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+   bool Self = ThreadTID == GetCurrentThreadId();
+   if (!Self) {
+     CONTEXT TmpContext;
++    CTX->ArmSuspendChecks();
+     // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
+     if (auto Status = NtSuspendThread(*ThreadDup, NULL); Status) return Status;
+     // This will wait for the thread to be suspended
+diff --git a/Source/Windows/ARM64EC/libarm64ecfex.def b/Source/Windows/ARM64EC/libarm64ecfex.def
+--- a/Source/Windows/ARM64EC/libarm64ecfex.def
++++ b/Source/Windows/ARM64EC/libarm64ecfex.def
+@@ -10,6 +10,7 @@ EXPORTS
+   ExitToX64 DATA
+   BeginSimulation DATA
+   FlushInstructionCacheHeavy
++  HorizonNotifySuspendThread
+   NotifyMapViewOfSection
+   NotifyMemoryAlloc
+   NotifyMemoryFree

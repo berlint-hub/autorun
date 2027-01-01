@@ -1,0 +1,291 @@
+Experimental: flags end at the calls and returns of 64-bit programs.
+MIT, as the files it changes.
+
+The calling convention of 64-bit Windows hands over no flags, neither to a function
+nor back. A function ends in ADD RSP and RET, and the ADD's flags were computed for
+whoever comes next, parity and the adjust flag among them, with the carry turned
+around on the way out and in.
+
+A call or a return now says that the flags end there, and the pass that drops flags
+nobody reads does the rest: 3.3% of the instructions OpenMW's translated code ran
+in a log, 4.1% of RealRTCW's.
+
+Code written by hand may hand flags over all the same. They are kept where the last
+instruction to write them in the block does nothing else (CMP, TEST, COMISS, BT,
+STC and the like), answers with them (CMPXCHG, BTS, RDRAND) or goes on with a carry
+(ADC, SBB, RCL), and at a RET to an address just put on the stack. AbiLocalFlags
+turns it off, for programs that do it in yet another way. 32-bit programs are as
+they were.
+
+Checked by horizon-wine/tests/fex_calls64.cpp.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -768,6 +768,15 @@
+           "first time, when the checks are patched into all of it. Needs SlimReturnPoints."
+         ]
+       },
++      "AbiLocalFlags": {
++        "Type": "bool",
++        "Default": "true",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "64-bit programs: the flags are dead where a function is called and where it returns, as the calling convention",
++          "has it, and aren't computed for there. Code written by hand may hand flags from one function to another."
++        ]
++      },
+       "StallProcess": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -802,7 +802,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           }
+ 
+           Thread->OpDispatcher->SetForceTSO(ForceTSO);
+-          Thread->OpDispatcher->SetPreviousOp(i ? DecodedInfo - 1 : nullptr);
++          Thread->OpDispatcher->SetPreviousOp(i ? DecodedInfo - 1 : nullptr, i);
+           // Experimental: a block that starts at the C runtime's float to
+           // integer helper is that conversion and a return, and ends there.
+           InlinedHelper = i == 0 && Thread->OpDispatcher->InlineFloatToIntHelper(Block.Entry);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -116,7 +116,7 @@ void OpDispatchBuilder::RETOp(OpcodeArgs) {
+   StoreGPRRegister(X86State::REG_RSP, SP);
+ 
+   // Store the new RIP
+-  ExitFunction(NewRIP, BranchHint::Return);
++  ExitFunction(NewRIP, BranchHint::Return).first->NoFlags = FlagsEndHere(true);
+   BlockSetRIP = true;
+ }
+ 
+@@ -512,18 +512,118 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
+     // Store the RIP
+     const uint64_t NextRIP = Op->PC + Op->InstSize;
+ 
+-    ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, [&]() {
++    auto Exit = ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, [&]() {
+       auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+       if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
+         return CallReturnJumpTarget->second.BlockEntry;
+       }
+       return InvalidNode;
+     }());
++    Exit.first->NoFlags = FlagsEndHere(false);
+   } else {
+     NeedsBlockEnd = true;
+   }
+ }
+ 
++// Experimental: whether nobody reads the flags after the call or return that
++// comes next. The calling convention of 64-bit programs hands over none, and a
++// compiler's code that returns has just left those of its ADD RSP. Code written
++// by hand may: where the last to write them is an instruction that does nothing
++// else, answers with them or takes the carry of the one before, they are meant
++// for somebody, and a return to an address just put on the stack is a jump.
++bool OpDispatchBuilder::FlagsEndHere(bool Return) const {
++  if (!Is64BitMode || !AbiLocalFlags()) {
++    return false;
++  }
++
++  for (uint64_t i = 0; i < PreviousOps; ++i) {
++    const auto Inst = PreviousOp - i;
++    const auto* Code = reinterpret_cast<const uint8_t*>(Inst->PC);
++    const auto* End = Code + Inst->InstSize;
++    while (Code != End && (*Code == 0x66 || *Code == 0x67 || *Code == 0xf0 || *Code == 0xf2 || *Code == 0xf3 || *Code == 0x64 ||
++                           *Code == 0x65 || *Code == 0x2e || *Code == 0x36 || *Code == 0x3e || *Code == 0x26)) {
++      ++Code;
++    }
++    if (Code != End && (*Code & 0xf0) == 0x40) {
++      ++Code;
++    }
++    if (Code == End) {
++      return false;
++    }
++
++    const uint8_t Opcode = *Code++;
++    const uint8_t Next = Code == End ? 0 : *Code;
++    const uint8_t Group = (Next >> 3) & 7;
++    const bool OfStack = (Next & 0xc7) != 0xc4 && (Next & 7) == 4 && Code + 1 != End && (Code[1] & 7) == 4; // [RSP + ...]
++    switch (Opcode) {
++    case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x68: case 0x6a: // PUSH
++      if (Return) {
++        return false;
++      }
++      break;
++    case 0x87: case 0x89: case 0xc7: // XCHG, MOV
++      if (Return && OfStack) {
++        return false;
++      }
++      break;
++    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: // ADC
++    case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: // SBB
++    case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d: // CMP
++    case 0x84: case 0x85: case 0xa8: case 0xa9:                       // TEST
++    case 0xa6: case 0xa7: case 0xae: case 0xaf:                       // CMPS, SCAS
++    case 0x9d: case 0x9e: case 0xf5: case 0xf8: case 0xf9:            // POPF, SAHF, CMC, CLC, STC
++      return false;
++    case 0x80: case 0x81: case 0x83: return Group != 2 && Group != 3 && Group != 7; // ADC, SBB, CMP
++    case 0xc0: case 0xc1: case 0xd0: case 0xd1: case 0xd2: case 0xd3: return Group != 2 && Group != 3; // RCL, RCR
++    case 0xf6: case 0xf7:
++      if (Group == 2) {
++        break; // NOT
++      }
++      return Group > 1; // TEST
++    case 0xfe: case 0xff:
++      if (Return && Group == 6) {
++        return false; // PUSH
++      }
++      if (Group > 1) {
++        break;
++      }
++      return true;
++    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: // ADD
++    case 0x08: case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: // OR
++    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: // AND
++    case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: // SUB
++    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: // XOR
++    case 0x69: case 0x6b:                                             // IMUL
++    case 0x9c: case 0x9f:                                             // PUSHF, LAHF: read already
++      return true;
++    case 0x0f:
++      if (Next == 0x2e || Next == 0x2f ||                                     // UCOMISS, COMISS
++          Next == 0xa3 || Next == 0xab || Next == 0xb3 || Next == 0xbb || Next == 0xba || // BT, BTS, BTR, BTC
++          Next == 0xb0 || Next == 0xb1 || Next == 0xc7) {                     // CMPXCHG, CMPXCHG16B, RDRAND
++        return false;
++      }
++      if (Next == 0x38 && Code + 1 != End && (Code[1] == 0x17 || Code[1] == 0xf6)) {
++        return false; // PTEST, ADCX, ADOX
++      }
++      if ((Next >= 0x40 && Next <= 0x4f) || (Next >= 0x90 && Next <= 0x9f) || // CMOVcc, SETcc: read already
++          Next == 0xa4 || Next == 0xa5 || Next == 0xac || Next == 0xad ||     // SHLD, SHRD
++          Next == 0xaf || Next == 0xb8 ||                                     // IMUL, POPCNT
++          Next == 0xbc || Next == 0xbd || Next == 0xc0 || Next == 0xc1) {     // BSF, BSR, XADD
++        return true;
++      }
++      break;
++    case 0xdb: case 0xdf:
++      if (Next >= 0xe8 && Next <= 0xf7) {
++        return false; // FUCOMI, FCOMI
++      }
++      break;
++    case 0x62: case 0xc4: case 0xc5: return false; // Some of these write flags too.
++    default: break;
++    }
++  }
++  return true;
++}
++
+ // Experimental: whether the pointer beside the code that a call or jump goes
+ // through, as those of imported functions do, leads to native code now. It may
+ // lead anywhere else later, so this only chooses where to look for the target
+@@ -698,8 +798,9 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
+   const uint64_t NextRIP = Op->PC + Op->InstSize;
+   auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+   const bool InThisCode = CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint;
+-  ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC, InThisCode ? CallReturnJumpTarget->second.BlockEntry : InvalidNode, 0, 0,
+-               LeadsToNativeCode(Op));
++  auto Exit = ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC,
++                           InThisCode ? CallReturnJumpTarget->second.BlockEntry : InvalidNode, 0, 0, LeadsToNativeCode(Op));
++  Exit.first->NoFlags = FlagsEndHere(false);
+ }
+ 
+ std::optional<CondClass> OpDispatchBuilder::DecodeNZCVCondition(uint8_t OP) {
+@@ -4421,6 +4522,7 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
+   IsMonoBackpatcherBlock = MonoBackpatcherBlock;
+   GuestBlocks = Blocks;
+   PreviousOp = nullptr;
++  PreviousOps = 0;
+   ReadableRangeBase = ReadableRangeEnd = 0;
+   auto IRHeader = _IRHeader(InvalidNode, RIP, 0, NumInstructions, 0, 0);
+   CreateJumpBlocks(Blocks);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -396,6 +396,7 @@ public:
+   void CALLOp(OpcodeArgs);
+   void CALLAbsoluteOp(OpcodeArgs);
+   bool LeadsToNativeCode(OpcodeArgs);
++  bool FlagsEndHere(bool Return) const;
+   bool CallsFloatToInt(OpcodeArgs) const;
+   void InlineFloatToIntCall(OpcodeArgs, Ref CallReturnBlock);
+   void CondJUMPOp(OpcodeArgs);
+@@ -1230,9 +1231,11 @@ public:
+     Multiblock = _Multiblock;
+   }
+ 
+-  // Experimental: the instruction before the one that comes next, in its block.
+-  void SetPreviousOp(FEXCore::X86Tables::DecodedOp Op) {
++  // Experimental: the instruction before the one that comes next, in its block,
++  // and how many there are.
++  void SetPreviousOp(FEXCore::X86Tables::DecodedOp Op, uint64_t Count) {
+     PreviousOp = Op;
++    PreviousOps = Count;
+   }
+ 
+   void SetJumpTables(const fextl::map<uint64_t, FEXCore::Frontend::Decoder::JumpTable>* _JumpTables) {
+@@ -1437,6 +1440,7 @@ private:
+   FEX_CONFIG_OPT(FastStackMode, X87FASTSTACK);
+   FEX_CONFIG_OPT(SinglePrecisionMode, X87SINGLEPRECISION);
+   FEX_CONFIG_OPT(FlagsWithoutFlagMMode, FLAGSWITHOUTFLAGM);
++  FEX_CONFIG_OPT(AbiLocalFlags, ABILOCALFLAGS);
+ 
+   IR::OpSize X87StackSize() const {
+     return SinglePrecisionMode() ? OpSize::i32Bit : OpSize::i64Bit;
+@@ -1737,14 +1741,15 @@ private:
+     return _GetRelocatedPC(Op, Offset, false);
+   }
+ 
+-  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock) {
++  IRPair<IROp_ExitFunction> ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress,
++                                            Ref CallReturnBlock) {
+     uint64_t PatchOffset = 0;
+     uint64_t PatchSize = 0;
+     if (Op->Src[0].IsLiteralPatchable() && Offset && Offset == (int64_t)Op->Src[0].Literal()) {
+       PatchOffset = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+       PatchSize = Op->Src[0].Data.LiteralPatchable.Width;
+     }
+-    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize);
++    return ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize);
+   }
+ 
+   void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset = 0) {
+@@ -2759,6 +2764,7 @@ private:
+   const fextl::map<uint64_t, FEXCore::Frontend::Decoder::JumpTable>* JumpTables {};
+   const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* GuestBlocks {};
+   FEXCore::X86Tables::DecodedOp PreviousOp {};
++  uint64_t PreviousOps {};
+   uint64_t ReadableRangeBase {};
+   uint64_t ReadableRangeEnd {};
+   bool Is64BitMode {};
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -316,9 +316,10 @@
+         "HasSideEffects": true,
+         "RAOverride": "2"
+       },
+-      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}, i1:$ToNative{false}": {
++      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}, i1:$ToNative{false}, i1:$NoFlags{false}": {
+         "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching",
+-                 "With ToNative the target is likely no x86 code but native code, which no cache knows"
++                 "With ToNative the target is likely no x86 code but native code, which no cache knows",
++                 "With NoFlags the code at the target doesn't read the flags of this one"
+                 ],
+         "Inline": ["Any"],
+         "HasSideEffects": true,
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -1119,6 +1119,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+     FlagsRead = (CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags) & ~X87JumpWrites(Op);
+   } else if (ExitOp->Op == IR::OP_JUMP) {
+     FlagsRead = CFG.Get(ExitOp->Args[0])->Flags;
++  } else if (ExitOp->Op == IR::OP_EXITFUNCTION && ExitOp->C<IR::IROp_ExitFunction>()->NoFlags) {
++    FlagsRead = FLAG_STATE;
+   }
+ 
+   auto EliminateDeadNZCVInsert = [&](Ref CodeNode, IROp_Header* IROp) {

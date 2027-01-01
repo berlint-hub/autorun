@@ -25,7 +25,7 @@ int main(void)
         if (option->advanced) advanced_count++;
         else main_count++;
     }
-    assert( main_count == 7 && advanced_count == 12 && carafe_count == 13 );
+    assert( main_count == 7 && advanced_count == 12 && carafe_count == 14 );
     assert( !nx_fex_option_carafe( nx_fex_options + NX_FEX_L1_DECREASE ) );
     option = nx_fex_options + NX_FEX_DISK_CACHE;
     assert( nx_fex_option_carafe( option ) && !strcmp( option->name, "FEX_DISKCACHE" ) );
@@ -36,10 +36,19 @@ int main(void)
     option = nx_fex_options + NX_FEX_LAZY_SUSPEND_CHECKS;
     assert( nx_fex_option_carafe( option ) && !strcmp( option->name, "FEX_LAZYSUSPENDCHECKS" ) );
     assert( !strcmp( nx_fex_option_default( option ), "1" ) );
-    /* A 64-bit program is not offered what its FEX leaves off. */
-    option = nx_fex_options + NX_FEX_SLIM_RETURN_POINTS;
+    /* A program is not offered what the FEX of its kind leaves off. */
+    option = nx_fex_options + NX_FEX_JUMP_TABLES;
     assert( nx_fex_option_offered( option, 0x014c, 1 ) && !nx_fex_option_offered( option, 0x014c, 0 ) );
     assert( !nx_fex_option_offered( option, 0x8664, 1 ) && !nx_fex_option_offered( option, 0x8664, 0 ) );
+    option = nx_fex_options + NX_FEX_SLIM_RETURN_POINTS;
+    assert( nx_fex_option_offered( option, 0x014c, 1 ) && nx_fex_option_offered( option, 0x8664, 1 ) );
+    option = nx_fex_options + NX_FEX_LAZY_SUSPEND_CHECKS;
+    assert( nx_fex_option_offered( option, 0x014c, 1 ) && nx_fex_option_offered( option, 0x8664, 1 ) );
+    option = nx_fex_options + NX_FEX_ABI_LOCAL_FLAGS;
+    assert( nx_fex_option_carafe( option ) && !strcmp( option->name, "FEX_ABILOCALFLAGS" ) );
+    assert( !strcmp( nx_fex_option_default( option ), "1" ) );
+    assert( !nx_fex_option_offered( option, 0x014c, 1 ) && nx_fex_option_offered( option, 0x8664, 1 ) );
+    assert( !nx_fex_option_offered( option, 0x8664, 0 ) );
     option = nx_fex_options + NX_FEX_FLAGS_WITHOUT_FLAGM;
     assert( nx_fex_option_offered( option, 0x8664, 1 ) && !nx_fex_option_offered( option, 0x8664, 0 ) );
     option = nx_fex_options + NX_FEX_TSO;

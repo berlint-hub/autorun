@@ -84,7 +84,11 @@
 #define NX_PROF_FEX_LUDIV             3016
 #define NX_PROF_FEX_SIN               3032
 #define NX_PROF_FEX_DISPATCHER_SIZE   0x4000
+/* adr of a block's header and its store to the thread's state, by the register
+ * between them: x0 in a 32-bit program's blocks, x10 in a 64-bit one's. */
+#define NX_PROF_FEX_ADR_HEADER        0x10000000u
 #define NX_PROF_FEX_STORE_HEADER      0xf9000380u
+#define NX_PROF_FEX_HEADER_X64        10u
 
 enum nx_prof_fex_part
 {
@@ -1141,6 +1145,22 @@ static int fex_pc_to_x86( const ThreadContext *ctx, uintptr_t *x86, uint64_t *st
     return fex_block_pc_to_x86( *start, pc, x86 );
 }
 
+static int fex_stores_header( uint32_t word )
+{
+    return word == NX_PROF_FEX_STORE_HEADER || word == (NX_PROF_FEX_STORE_HEADER | NX_PROF_FEX_HEADER_X64);
+}
+
+/* How far from itself the instruction says the header is: 0 if it is none. */
+static int64_t fex_header_offset( uint32_t word )
+{
+    int64_t offset;
+
+    if ((word & 0x9f00001fu) != NX_PROF_FEX_ADR_HEADER &&
+        (word & 0x9f00001fu) != (NX_PROF_FEX_ADR_HEADER | NX_PROF_FEX_HEADER_X64)) return 0;
+    offset = (int64_t)((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3));
+    return offset & 0x100000 ? offset - 0x200000 : offset;
+}
+
 static int fex_entry_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *start )
 {
     uint64_t at = pc;
@@ -1150,16 +1170,13 @@ static int fex_entry_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *start )
 
     if (in_runtime( pc ) || !readable_size( pc, sizeof(uint32_t), &info )) return 0;
     word = read_word32( pc );
-    if (word == NX_PROF_FEX_STORE_HEADER)
+    if (fex_stores_header( word ))
     {
         if (pc - 4 < info.addr) return 0;
         at = pc - 4;
         word = read_word32( at );
     }
-    if ((word & 0x9f00001fu) != 0x10000000u) return 0;
-    offset = (int64_t)((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3));
-    if (offset & 0x100000) offset -= 0x200000;
-    if (offset >= 0) return 0;
+    if ((offset = fex_header_offset( word )) >= 0) return 0;
     *start = at + offset;
     return fex_block_pc_to_x86( *start, pc, x86 );
 }
@@ -1168,14 +1185,10 @@ static int fex_entry_to_x86( uint64_t pc, uintptr_t *x86, uint64_t *start )
  * adr of the block's header, and its store. */
 static int fex_header_to_x86( uint64_t at, uint64_t pc, uintptr_t *x86, uint64_t *start )
 {
-    uint32_t word;
     int64_t offset;
 
-    if (read_word32( at + 4 ) != NX_PROF_FEX_STORE_HEADER) return 0;
-    word = read_word32( at );
-    if ((word & 0x9f00001fu) != 0x10000000u) return 0;
-    offset = (int64_t)((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3));
-    if (offset & 0x100000) offset -= 0x200000;
+    if (!fex_stores_header( read_word32( at + 4 ) )) return 0;
+    offset = fex_header_offset( read_word32( at ) );
     if (offset >= 0 || !fex_block_pc_to_x86( at + offset, pc, x86 )) return 0;
     *start = at + offset;
     return 1;

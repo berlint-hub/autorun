@@ -7,7 +7,7 @@
 # carafe/dlls/build-fex.sh puts it, and with WINE_NX_FEX_SERIES=experimental the
 # experimental patches too: the code of the builds a card downloads. Those have
 # threads suspended in all kinds of code as well, which has no suspend checks
-# until then.
+# until then, and 64-bit functions calling each other in every way.
 #
 # On an ARM64 Linux host they run natively. Elsewhere they are built with clang
 # for aarch64-linux-gnu, against the libraries of g++-aarch64-linux-gnu and with
@@ -109,7 +109,8 @@ cmake --build "$build" --target FEXCore FEXCore_Base JemallocDummy fmt xxhash ce
 # The options a game runs with are Carafe's (the fast x87 stack among them).
 series_flags=""
 if [ -n "$series" ]; then series_flags="-DFEX_TEST_CARAFE"; fi
-tests="fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward fex_x87_compare fex_narrow_compare fex_scalar_floats fex_float_to_int_call"
+if [ "$series" = experimental ]; then series_flags="$series_flags -DFEX_TEST_EXPERIMENTAL"; fi
+tests="fex_pop_fault fex_lookup_cache fex_code_buffer fex_writable_code fex_segmented_cache fex_x87_store_forward fex_x87_compare fex_narrow_compare fex_scalar_floats fex_float_to_int_call fex_calls64"
 if [ "$series" = experimental ]; then tests="$tests fex_lazy_suspend"; fi
 for test in $tests; do
     # shellcheck disable=SC2086 # cross_flags are several words
@@ -216,9 +217,23 @@ if [ "$conversions" != "$expected" ]; then
     exit 1
 fi
 echo "float to integer calls: $conversions conversions for 2 calls"
+# Random 64-bit programs of functions that call each other directly, through
+# pointers and by tail jumps, and flags handed over on purpose: right on every
+# build. The dump is a function of four sums and a return: the experimental build
+# (fex-experimental 0017) computes no flags for them.
+$run "$build/fex_calls64"
+$run "$build/fex_calls64" 2 100
+ir=$($run "$build/fex_calls64" dump 2>&1)
+sums=$(printf '%s\n' "$ir" | grep -cE ' (Add|Sub|Xor) ' || true)
+flags=$(printf '%s\n' "$ir" | grep -cE '(WithFlags|StoreAF|StorePF|StoreNZCV|LoadNZCV) ' || true)
+if [ "$series" = experimental ] && [ "$sums $flags" != "4 0" ]; then
+    echo "64-bit calls: $sums sums and $flags operations on flags nobody reads, 4 0 expected" >&2
+    exit 1
+fi
+echo "64-bit calls: $flags operations on flags nobody reads in a function of 4 sums"
 # Threads suspended in every kind of loop, call and jump (fex-experimental 0008,
-# and 0009 and 0012 for the loops' ends), several times each, and for the first
-# time in one process after another.
+# 0009 and 0012 for the loops' ends, and 0015 for 64-bit programs), several times
+# each, and for the first time in one process after another.
 if [ "$series" = experimental ]; then
     $run "$build/fex_lazy_suspend"
     $run "$build/fex_lazy_suspend" 2 1 120

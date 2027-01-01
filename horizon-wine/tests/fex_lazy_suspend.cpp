@@ -1,12 +1,16 @@
-/* Suspending threads in code without suspend checks (fex-experimental 0008).
+/* Suspending threads in code without suspend checks (fex-experimental 0008 for
+ * 32-bit programs, 0015 for 64-bit ones).
  *
  * The WOW64 module has the checks patched into all code before it waits for the
- * first thread to leave the JIT. Every kind of loop, call, return and jump has
- * to come to one then, at an instruction the thread can go on from and with
- * nothing of its state lost. The threads here are suspended the way the module
- * does it, over and over, in code compiled and linked before the first suspend,
- * after it and in between; then each is let go and has to end with the right
- * result.
+ * first thread to leave the JIT, and so has the ARM64EC module before ntdll asks
+ * for a suspend. Every kind of loop, call, return and jump has to come to one
+ * then, at an instruction the thread can go on from and with nothing of its
+ * state lost. The threads here are suspended the way the modules do it, over and
+ * over, in code compiled and linked before the first suspend, after it and in
+ * between; then each is let go and has to end with the right result.
+ *
+ * WOW64's check stores to a page that is made read-only for a suspend, ARM64EC's
+ * looks at the thread's doorbell and traps.
  *
  *   fex_lazy_suspend [seed [suspends of each thread [processes]]]
  *
@@ -50,6 +54,7 @@ FEXCore::SignalDelegator signals;
 /* Guest memory: each thread of a process has its code, its data (at EBP) and
  * its stack in a slot of its own. */
 constexpr uint32_t guest_base = 0x10000000, slot_size = 0x100000, slots = 256;
+bool wide; /* 64-bit programs, as the ARM64EC module runs them */
 constexpr uint32_t code_offset = 0x1000, data_offset = 0x60000, stack_offset = 0xf0000;
 
 class Syscalls final : public FEXCore::HLE::SyscallHandler {
@@ -58,6 +63,12 @@ public:
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
     return {guest_base, uint64_t(slot_size) * slots, true};
   }
+  /* A call through a pointer is taken for one to native code: the dispatcher
+   * finds out that it isn't, and goes on there. */
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestReadableRange(uint64_t) override {
+    return {guest_base, uint64_t(slot_size) * slots, true};
+  }
+  bool IsNativeCode(uint64_t) override { return true; }
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
     return std::nullopt;
   }
@@ -66,6 +77,7 @@ public:
 struct Thread;
 struct Registers {
   uint32_t eax {}, ecx {}, edx {}, ebx {}, esp {}, ebp {}, esi {}, edi {};
+  uint64_t r14 {}, r15 {};
 };
 
 struct Program {
@@ -82,7 +94,10 @@ struct Program {
   /* What has to be true at the end. */
   std::function<bool(const Thread&, const Registers&)> result;
   Registers start {};
+  /* A pointer in the code, at pointer_offset, to this offset of it. */
+  uint32_t pointer {};
 };
+constexpr uint32_t pointer_offset = 0x40;
 
 struct Thread {
   const Program* program {};
@@ -102,7 +117,7 @@ struct Thread {
   Registers registers() const {
     const auto& g = state().gregs;
     return {uint32_t(g[REG_RAX]), uint32_t(g[REG_RCX]), uint32_t(g[REG_RDX]), uint32_t(g[REG_RBX]),
-            uint32_t(g[REG_RSP]), uint32_t(g[REG_RBP]), uint32_t(g[REG_RSI]), uint32_t(g[REG_RDI])};
+            uint32_t(g[REG_RSP]), uint32_t(g[REG_RBP]), uint32_t(g[REG_RSI]), uint32_t(g[REG_RDI]), g[REG_R14], g[REG_R15]};
   }
   uint32_t& word(uint32_t offset) const { return *reinterpret_cast<uint32_t*>(uintptr_t(data + offset)); }
   uint32_t flags() const { return context->ReconstructCompactedEFLAGS(fex, false, nullptr, 0); }
@@ -118,7 +133,10 @@ void wait(sem_t* semaphore) {
   }
 }
 
-/* Context::HandleSuspendInterrupt and CallRetStack of the WOW64 module. */
+void leave_jit(mcontext_t& host);
+
+/* Context::HandleSuspendInterrupt and CallRetStack of the WOW64 module, and the
+ * latter of the ARM64EC one. */
 void fault_handler(int, siginfo_t* info, void* opaque) {
   auto& host = static_cast<ucontext_t*>(opaque)->uc_mcontext;
   const auto address = reinterpret_cast<uintptr_t>(info->si_addr);
@@ -131,7 +149,7 @@ void fault_handler(int, siginfo_t* info, void* opaque) {
     return;
   }
   const auto page = reinterpret_cast<uintptr_t>(&self->fex->InterruptFaultPage);
-  if (address != page || !self->suspending) {
+  if (wide || address != page || !self->suspending) {
     char line[128];
     const int length = snprintf(line, sizeof(line), "%s: fault at %lx, code %llx\n", self->program->name, long(address), (unsigned long long)host.pc);
     if (write(2, line, length) < 0) _exit(23);
@@ -143,6 +161,23 @@ void fault_handler(int, siginfo_t* info, void* opaque) {
     return;
   }
   if (mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE)) _exit(24);
+  leave_jit(host);
+}
+
+/* ResetToConsistentState of the ARM64EC module. */
+void trap_handler(int, siginfo_t*, void* opaque) {
+  auto& host = static_cast<ucontext_t*>(opaque)->uc_mcontext;
+  constexpr uint32_t suspend_trap = 0xd4395fc0; /* brk #0xcafe */
+  if (!self || !wide || !self->suspending || !context->IsAddressInCodeBuffer(self->fex, host.pc) ||
+      *reinterpret_cast<const uint32_t*>(host.pc) != suspend_trap) {
+    _exit(27);
+  }
+  self->fex->CurrentFrame->SuspendDoorbell = 0;
+  leave_jit(host);
+}
+
+/* Saves the thread's state, waits to be resumed and goes on through the dispatcher. */
+void leave_jit(mcontext_t& host) {
   const auto& mapping = signals.GetConfig();
   auto& state = self->state();
   state.rip = context->RestoreRIPFromHostPC(self->fex, host.pc);
@@ -168,11 +203,16 @@ void fault_handler(int, siginfo_t* info, void* opaque) {
   host.regs[1] = 0;
 }
 
-/* BTCpuSuspendLocalThread of the WOW64 module, for a thread in the JIT. */
+/* BTCpuSuspendLocalThread of the WOW64 module, for a thread in the JIT, and
+ * ntdll's and the runtime's NtSuspendThread for an ARM64EC one. */
 bool suspend(Thread& thread) {
   thread.suspending = true;
   context->ArmSuspendChecks();
-  if (mprotect(&thread.fex->InterruptFaultPage, 4096, PROT_READ)) return false;
+  if (wide) {
+    std::atomic_ref<uint32_t>(thread.fex->CurrentFrame->SuspendDoorbell).store(1);
+  } else if (mprotect(&thread.fex->InterruptFaultPage, 4096, PROT_READ)) {
+    return false;
+  }
   /* A core sees the code changed with its next interrupt at the latest. On Horizon
    * each core has one every 10 ms; here a signal is one, for qemu, whose block
    * that jumps to itself does so until then. */
@@ -213,18 +253,32 @@ bool check(const Thread& thread) {
   return false;
 }
 
-std::vector<Program> programs() {
-  const auto always = [](const Thread&, const Registers&, uint32_t) { return true; };
-  const auto flag = [](Thread& t) { t.word(0) = 1; };
-  const auto fine = [](const Thread&, const Registers&) { return true; };
-  const auto level = [](const Thread& t, const Registers& r, uint32_t) { return r.esp == t.stack; };
-  const auto called = [](uint32_t callee, uint32_t back) {
-    return [=](const Thread& t, const Registers& r, uint32_t at) {
-      if (at != callee) return r.esp == t.stack;
-      return r.esp == t.stack - 4 && *reinterpret_cast<uint32_t*>(uintptr_t(r.esp)) == t.code + back;
-    };
+/* What the programs have in common. */
+const auto always = [](const Thread&, const Registers&, uint32_t) { return true; };
+const auto flag = [](Thread& t) { t.word(0) = 1; };
+const auto fine = [](const Thread&, const Registers&) { return true; };
+const auto level = [](const Thread& t, const Registers& r, uint32_t) { return r.esp == t.stack; };
+const auto called = [](uint32_t callee, uint32_t back) {
+  return [=](const Thread& t, const Registers& r, uint32_t at) {
+    if (at < callee) return r.esp == t.stack;
+    return r.esp == t.stack - (wide ? 8 : 4) && *reinterpret_cast<uint32_t*>(uintptr_t(r.esp)) == t.code + back;
   };
-  const auto balanced = [](const Thread& t, const Registers& r) { return r.esp == t.stack; };
+};
+const auto balanced = [](const Thread& t, const Registers& r) { return r.esp == t.stack; };
+const auto counted = [](const Thread&, const Registers& r, uint32_t) { return r.ecx && r.eax == 3 * (0xffffffffu - r.ecx); };
+const auto count_to_end = [](Thread& t) {
+  t.kept = uint32_t(t.state().gregs[REG_RAX]);
+  t.state().gregs[REG_RCX] = 1;
+};
+const auto count_ended = [](const Thread& t, const Registers& r) { return r.eax == t.kept + 3 && !r.ecx && (t.flags() & 0x40); };
+const auto flipped = [](const Thread& t, const Registers& r, uint32_t) { return (t.flags() & 1) == ((0xffffffffu - r.ecx) & 1); };
+const auto flip_to_end = [](Thread& t) {
+  t.kept = t.flags() & 1;
+  t.state().gregs[REG_RCX] = 1;
+};
+const auto flip_ended = [](const Thread& t, const Registers& r) { return !r.ecx && (t.flags() & 1) != t.kept; };
+
+std::vector<Program> programs32() {
   std::vector<Program> list;
 
   list.push_back({"a jump to itself",
@@ -236,13 +290,7 @@ std::vector<Program> programs() {
                    0x49,                /* 3: dec ecx */
                    0x75, 0xfa,          /* 4: jnz 0 */
                    0xf4},
-                  {0}, {}, [](const Thread&, const Registers& r, uint32_t) { return r.ecx && r.eax == 3 * (0xffffffffu - r.ecx); },
-                  [](Thread& t) {
-                    t.kept = uint32_t(t.state().gregs[REG_RAX]);
-                    t.state().gregs[REG_RCX] = 1;
-                  },
-                  [](const Thread& t, const Registers& r) { return r.eax == t.kept + 3 && !r.ecx && (t.flags() & 0x40); },
-                  {.eax = 0, .ecx = 0xffffffff}});
+                  {0}, {}, counted, count_to_end, count_ended, {.eax = 0, .ecx = 0xffffffff}});
   list.push_back({"a wait for memory",
                   {0x40,                        /* 0: inc eax */
                    0x83, 0x7d, 0x00, 0x00,      /* 1: cmp dword [ebp], 0 */
@@ -272,13 +320,7 @@ std::vector<Program> programs() {
                   {0xf5,                        /* 0: cmc */
                    0xe2, 0xfd,                  /* 1: loop 0 */
                    0xf4},
-                  {0}, {}, [](const Thread& t, const Registers& r, uint32_t) { return (t.flags() & 1) == ((0xffffffffu - r.ecx) & 1); },
-                  [](Thread& t) {
-                    t.kept = t.flags() & 1;
-                    t.state().gregs[REG_RCX] = 1;
-                  },
-                  [](const Thread& t, const Registers& r) { return !r.ecx && (t.flags() & 1) != t.kept; },
-                  {.ecx = 0xffffffff}});
+                  {0}, {}, flipped, flip_to_end, flip_ended, {.ecx = 0xffffffff}});
   list.push_back({"a loop of loopne",
                   {0x83, 0x7d, 0x00, 0x05,      /* 0: cmp dword [ebp], 5 */
                    0xe0, 0xfa,                  /* 4: loopne 0 */
@@ -528,6 +570,219 @@ std::vector<Program> programs() {
   return list;
 }
 
+/* The same for 64-bit code, where INC EAX is two bytes, a return address eight
+ * and imported functions are called through a pointer beside the code. */
+std::vector<Program> programs64() {
+  std::vector<Program> list;
+  list.push_back({"a jump to itself",
+                  {0xeb, 0xfe,    /* 0: jmp 0 */
+                   0xf4},         /* 2: hlt */
+                  {0}, {}, level, [](Thread& t) { t.state().rip = t.code + 2; }, fine});
+  list.push_back({"a counted loop",
+                  {0x83, 0xc0, 0x03,    /* 0: add eax, 3 */
+                   0xff, 0xc9,          /* 3: dec ecx */
+                   0x75, 0xf9,          /* 5: jnz 0 */
+                   0xf4},
+                  {0}, {}, counted, count_to_end, count_ended, {.eax = 0, .ecx = 0xffffffff}});
+  list.push_back({"a counted loop in high registers",
+                  {0x4d, 0x8d, 0x7f, 0x03,      /* 0: lea r15, [r15 + 3] */
+                   0x49, 0xff, 0xce,            /* 4: dec r14 */
+                   0x75, 0xf7,                  /* 7: jnz 0 */
+                   0xf4},
+                  {0}, {}, [](const Thread&, const Registers& r, uint32_t) { return r.r14 && r.r15 == 3 * (0xffffffffffull - r.r14); },
+                  [](Thread& t) {
+                    t.kept = uint32_t(t.state().gregs[REG_R15]);
+                    t.state().gregs[REG_R14] = 1;
+                  },
+                  [](const Thread& t, const Registers& r) { return uint32_t(r.r15) == t.kept + 3 && !r.r14; }, {.r14 = 0xffffffffff}});
+  list.push_back({"a wait for memory",
+                  {0xff, 0xc0,                  /* 0: inc eax */
+                   0x83, 0x7d, 0x00, 0x00,      /* 2: cmp dword [rbp], 0 */
+                   0x74, 0xf8,                  /* 6: je 0 */
+                   0xf4},
+                  {0}, {}, always, flag, fine});
+  list.push_back({"a wait for a bit of memory",
+                  {0xff, 0xc0,                  /* 0: inc eax */
+                   0xf6, 0x45, 0x00, 0x01,      /* 2: test byte [rbp], 1 */
+                   0x74, 0xf8,                  /* 6: jz 0 */
+                   0xf4},
+                  {0}, {}, always, flag, fine});
+  list.push_back({"a loop with its exit in the middle",
+                  {0x83, 0x7d, 0x00, 0x00,      /* 0: cmp dword [rbp], 0 */
+                   0x75, 0x04,                  /* 4: jne a */
+                   0xff, 0xc0,                  /* 6: inc eax */
+                   0xeb, 0xf6,                  /* 8: jmp 0 */
+                   0xf4},
+                  {0}, {6}, always, flag, fine});
+  list.push_back({"a flag kept around the loop",
+                  {0xf5,                        /* 0: cmc */
+                   0xe2, 0xfd,                  /* 1: loop 0 */
+                   0xf4},
+                  {0}, {}, flipped, flip_to_end, flip_ended, {.ecx = 0xffffffff}});
+  list.push_back({"a loop in a loop",
+                  {0xba, 0x05, 0x00, 0x00, 0x00,        /* 0: mov edx, 5 */
+                   0xff, 0xc0,                          /* 5: inc eax */
+                   0xff, 0xca,                          /* 7: dec edx */
+                   0x75, 0xfa,                          /* 9: jnz 5 */
+                   0x83, 0x7d, 0x00, 0x00,              /* b: cmp dword [rbp], 0 */
+                   0x74, 0xef,                          /* f: je 0 */
+                   0xf4},
+                  {0, 5}, {0xb}, [](const Thread&, const Registers& r, uint32_t at) { return at == 5 ? r.edx && (r.eax + r.edx) % 5 == 0 : r.eax % 5 == 0; },
+                  flag, [](const Thread&, const Registers& r) { return r.eax % 5 == 0 && !r.edx; }});
+  list.push_back({"two ways back to one place",
+                  {0xff, 0xc0,                  /* 0: inc eax */
+                   0xa8, 0x01,                  /* 2: test al, 1 */
+                   0x75, 0xfa,                  /* 4: jnz 0 */
+                   0x83, 0x7d, 0x00, 0x00,      /* 6: cmp dword [rbp], 0 */
+                   0x74, 0xf4,                  /* a: je 0 */
+                   0xf4},
+                  {0}, {6}, always, flag, [](const Thread&, const Registers& r) { return !(r.eax & 1); }});
+  list.push_back({"a call in a loop",
+                  {0xe8, 0x07, 0x00, 0x00, 0x00,        /* 0: call c */
+                   0x83, 0x7d, 0x00, 0x00,              /* 5: cmp dword [rbp], 0 */
+                   0x74, 0xf5,                          /* 9: je 0 */
+                   0xf4,
+                   0xff, 0xc0,                          /* c: inc eax */
+                   0xc3},                               /* e: ret */
+                  {0, 5, 0xc}, {}, called(0xc, 5), flag, balanced});
+  list.push_back({"calls of calls in a loop",
+                  {0xe8, 0x07, 0x00, 0x00, 0x00,        /* 0: call c */
+                   0x83, 0x7d, 0x00, 0x00,              /* 5: cmp dword [rbp], 0 */
+                   0x74, 0xf5,                          /* 9: je 0 */
+                   0xf4,
+                   0xe8, 0x06, 0x00, 0x00, 0x00,        /* c: call 17 */
+                   0xe8, 0x01, 0x00, 0x00, 0x00,        /* 11: call 17 */
+                   0xc3,                                /* 16: ret */
+                   0xff, 0xc0,                          /* 17: inc eax */
+                   0xc3},                               /* 19: ret */
+                  {0, 5, 0xc, 0x11, 0x16, 0x17}, {},
+                  [](const Thread& t, const Registers& r, uint32_t at) {
+                    const uint32_t depth = at < 0xc ? 0 : at < 0x17 ? 8 : 16;
+                    return r.esp == t.stack - depth;
+                  },
+                  flag, [](const Thread& t, const Registers& r) { return r.esp == t.stack && !(r.eax & 1); }});
+  list.push_back({"a call through a register",
+                  {0xff, 0xd3,                  /* 0: call rbx */
+                   0x83, 0x7d, 0x00, 0x00,      /* 2: cmp dword [rbp], 0 */
+                   0x74, 0xf8,                  /* 6: je 0 */
+                   0xf4,
+                   0xff, 0xc0,                  /* 9: inc eax */
+                   0xc3},                       /* b: ret */
+                  {0, 2, 9}, {}, called(9, 2), flag, balanced, {.ebx = 9}});
+  list.push_back({"a call through a pointer beside the code",
+                  {0xff, 0x15, 0x3a, 0x00, 0x00, 0x00,  /* 0: call [rip + 3a] (40) */
+                   0x83, 0x7d, 0x00, 0x00,              /* 6: cmp dword [rbp], 0 */
+                   0x74, 0xf4,                          /* a: je 0 */
+                   0xf4,
+                   0xff, 0xc0,                          /* d: inc eax */
+                   0xc3},                               /* f: ret */
+                  {0, 6, 0xd}, {}, called(0xd, 6), flag, balanced, {}, 0xd});
+  list.push_back({"a function that jumps to another through a pointer",
+                  {0xe8, 0x07, 0x00, 0x00, 0x00,        /* 0: call c */
+                   0x83, 0x7d, 0x00, 0x00,              /* 5: cmp dword [rbp], 0 */
+                   0x74, 0xf5,                          /* 9: je 0 */
+                   0xf4,
+                   0xff, 0x25, 0x2e, 0x00, 0x00, 0x00,  /* c: jmp [rip + 2e] (40) */
+                   0xff, 0xc0,                          /* 12: inc eax */
+                   0xc3},                               /* 14: ret */
+                  {0, 5, 0xc, 0x12}, {}, called(0xc, 5), flag, balanced, {}, 0x12});
+  /* The flags of what comes before a call or return are left out: what's in them
+   * then doesn't matter, but the rest has to be right. */
+  list.push_back({"a function with a frame of its own",
+                  {0xe8, 0x07, 0x00, 0x00, 0x00,        /* 0: call c */
+                   0x83, 0x7d, 0x00, 0x00,              /* 5: cmp dword [rbp], 0 */
+                   0x74, 0xf5,                          /* 9: je 0 */
+                   0xf4,
+                   0x48, 0x83, 0xec, 0x20,              /* c: sub rsp, 0x20 */
+                   0xe8, 0x05, 0x00, 0x00, 0x00,        /* 10: call 1a */
+                   0x48, 0x83, 0xc4, 0x20,              /* 15: add rsp, 0x20 */
+                   0xc3,                                /* 19: ret */
+                   0x01, 0xc8,                          /* 1a: add eax, ecx */
+                   0xc3},                               /* 1c: ret */
+                  {0, 5, 0xc, 0x15, 0x1a}, {},
+                  [](const Thread& t, const Registers& r, uint32_t at) {
+                    const uint32_t depth = at < 0xc ? 0 : at == 0xc ? 8 : at == 0x15 ? 0x28 : 0x30;
+                    return r.esp == t.stack - depth && r.eax % 5 == 0;
+                  },
+                  flag, [](const Thread& t, const Registers& r) { return r.esp == t.stack && r.eax % 5 == 0; }, {.ecx = 5}});
+  list.push_back({"calls that never return",
+                  {0xe8, 0x01, 0x00, 0x00, 0x00,        /* 0: call 6 */
+                   0xf4,
+                   0x48, 0x83, 0xc4, 0x08,              /* 6: add rsp, 8 */
+                   0xff, 0xc0,                          /* a: inc eax */
+                   0x83, 0x7d, 0x00, 0x00,              /* c: cmp dword [rbp], 0 */
+                   0x75, 0x05,                          /* 10: jne 17 */
+                   0xe8, 0xef, 0xff, 0xff, 0xff,        /* 12: call 6 */
+                   0xf4},
+                  {0, 6}, {0x12}, [](const Thread& t, const Registers& r, uint32_t at) { return r.esp == t.stack - (at == 6 ? 8 : 0); }, flag, balanced});
+  list.push_back({"calls through a register that never return",
+                  {0xff, 0xd3,                          /* 0: call rbx */
+                   0xf4,
+                   0x48, 0x83, 0xc4, 0x08,              /* 3: add rsp, 8 */
+                   0xff, 0xc0,                          /* 7: inc eax */
+                   0x83, 0x7d, 0x00, 0x00,              /* 9: cmp dword [rbp], 0 */
+                   0x75, 0x02,                          /* d: jne 11 */
+                   0xff, 0xd3,                          /* f: call rbx */
+                   0xf4},
+                  {0, 3}, {0xf}, [](const Thread& t, const Registers& r, uint32_t at) { return r.esp == t.stack - (at == 3 ? 8 : 0); }, flag, balanced,
+                  {.ebx = 3}});
+  list.push_back({"a jump through a register",
+                  {0xff, 0xc0,                  /* 0: inc eax */
+                   0x83, 0x7d, 0x00, 0x00,      /* 2: cmp dword [rbp], 0 */
+                   0x75, 0x02,                  /* 6: jne a */
+                   0xff, 0xe3,                  /* 8: jmp rbx */
+                   0xf4},
+                  {0}, {8}, always, flag, balanced, {.ebx = 0}});
+  list.push_back({"a return to elsewhere",
+                  {0xff, 0xc0,                  /* 0: inc eax */
+                   0x83, 0x7d, 0x00, 0x00,      /* 2: cmp dword [rbp], 0 */
+                   0x75, 0x02,                  /* 6: jne a */
+                   0x53,                        /* 8: push rbx */
+                   0xc3,                        /* 9: ret */
+                   0xf4},
+                  {0}, {8}, level, flag, balanced, {.ebx = 0}});
+  list.push_back({"a compare of strings",
+                  {0xb9, 0x00, 0x00, 0x01, 0x00,                /* 0: mov ecx, 0x10000 */
+                   0x48, 0x8d, 0x75, 0x40,                      /* 5: lea rsi, [rbp + 0x40] */
+                   0x48, 0x8d, 0xbd, 0x40, 0x00, 0x02, 0x00,    /* 9: lea rdi, [rbp + 0x20040] */
+                   0xf3, 0xa6,                                  /* 10: repe cmpsb */
+                   0x75, 0x08,                                  /* 12: jne 1c */
+                   0xff, 0xc0,                                  /* 14: inc eax */
+                   0x83, 0x7d, 0x00, 0x00,                      /* 16: cmp dword [rbp], 0 */
+                   0x74, 0xe4,                                  /* 1a: je 0 */
+                   0xf4},
+                  {0, 0x10}, {0x14},
+                  [](const Thread& t, const Registers& r, uint32_t at) {
+                    return at != 0x10 || (r.ecx && r.ecx <= 0x10000 && r.esi == t.data + 0x40 + 0x10000 - r.ecx && r.edi == r.esi + 0x20000);
+                  },
+                  flag, [](const Thread& t, const Registers& r) { return !r.ecx && r.esi == t.data + 0x10040 && (t.flags() & 0xc5) == 0; }});
+  list.push_back({"an SSE sum",
+                  {0xba, 0x01, 0x00, 0x00, 0x00,        /* 0: mov edx, 1 */
+                   0x66, 0x0f, 0x6e, 0xca,              /* 5: movd xmm1, edx */
+                   0x66, 0x0f, 0xef, 0xc0,              /* 9: pxor xmm0, xmm0 */
+                   0x66, 0x0f, 0xfe, 0xc1,              /* d: paddd xmm0, xmm1 */
+                   0xff, 0xc0,                          /* 11: inc eax */
+                   0x83, 0x7d, 0x00, 0x00,              /* 13: cmp dword [rbp], 0 */
+                   0x74, 0xf4,                          /* 17: je d */
+                   0x66, 0x0f, 0x7e, 0x45, 0x08,        /* 19: movd [rbp + 8], xmm0 */
+                   0xf4},
+                  {0, 0xd}, {}, always, flag, [](const Thread& t, const Registers& r) { return r.eax && t.word(8) == r.eax; }});
+  const auto long_block = [&](const char* name, Bytes code) {
+    for (unsigned i = 0; i < 1400; ++i) code.insert(code.end(), {0x53, 0x5b, 0xff, 0xc2}); /* push rbx; pop rbx; inc edx */
+    code.push_back(0xf4);
+    list.push_back({name, code, {0}, {}, always, flag, [](const Thread& t, const Registers& r) { return r.esp == t.stack && r.edx == 1400; }});
+  };
+  long_block("a loop at the start of a long block",
+             {0xff, 0xc0,                   /* 0: inc eax */
+              0xf6, 0x45, 0x00, 0x01,       /* 2: test byte [rbp], 1 */
+              0x74, 0xf8});                 /* 6: jz 0 */
+  long_block("a loop on parity at the start of a long block",
+             {0xff, 0xc0,                   /* 0: inc eax */
+              0xf6, 0x45, 0x00, 0x01,       /* 2: test byte [rbp], 1 */
+              0x7a, 0xf8});                 /* 6: jp 0 */
+  return list;
+}
+
 unsigned next_slot;
 
 std::unique_ptr<Thread> start(const Program& program, uint32_t code = 0) {
@@ -539,7 +794,10 @@ std::unique_ptr<Thread> start(const Program& program, uint32_t code = 0) {
   thread->data = slot + data_offset;
   thread->stack = slot + stack_offset;
   memset(reinterpret_cast<void*>(uintptr_t(thread->data)), 0, stack_offset - data_offset);
-  if (!code) memcpy(reinterpret_cast<void*>(uintptr_t(thread->code)), program.code.data(), program.code.size());
+  if (!code) {
+    memcpy(reinterpret_cast<void*>(uintptr_t(thread->code)), program.code.data(), program.code.size());
+    if (program.pointer) *reinterpret_cast<uint64_t*>(uintptr_t(thread->code + pointer_offset)) = thread->code + program.pointer;
+  }
   sem_init(&thread->stopped, 0, 0);
   sem_init(&thread->go, 0, 0);
   auto* t = thread.get();
@@ -550,7 +808,8 @@ std::unique_ptr<Thread> start(const Program& program, uint32_t code = 0) {
   t->callret = area + 4096;
   t->fex->CallRetStackBase = t->callret;
   auto& state = t->state();
-  t->segments[0].D = 1;
+  if (wide) t->segments[0].L = 1;
+  else t->segments[0].D = 1;
   FEXCore::Core::CPUState::SetGDTLimit(&t->segments[0], 0xfffff);
   state.segment_arrays[0] = state.segment_arrays[1] = t->segments;
   state.callret_sp = reinterpret_cast<uintptr_t>(t->callret) + size / 4;
@@ -564,6 +823,8 @@ std::unique_ptr<Thread> start(const Program& program, uint32_t code = 0) {
   state.gregs[REG_RBP] = t->data;
   state.gregs[REG_RSI] = r.esi;
   state.gregs[REG_RDI] = r.edi;
+  state.gregs[REG_R14] = r.r14;
+  state.gregs[REG_R15] = r.r15;
   context->SetFlagsFromCompactedEFLAGS(t->fex, 0x202);
   t->host = std::thread([t] {
     self = t;
@@ -608,6 +869,7 @@ bool exercise(std::vector<std::unique_ptr<Thread>>& threads, unsigned times, std
 
 struct Mode {
   const char *lazy, *blocks, *cached;
+  bool wide;
 };
 
 struct Process {
@@ -615,9 +877,10 @@ struct Process {
   std::invoke_result_t<decltype(&FEXCore::Context::Context::CreateNewContext), const FEXCore::HostFeatures&> owner;
   explicit Process(const Mode& mode) {
     namespace C = FEXCore::Config;
+    wide = mode.wide;
     C::Initialize();
     C::Load();
-    C::Set(C::CONFIG_IS64BIT_MODE, "0");
+    C::Set(C::CONFIG_IS64BIT_MODE, wide ? "1" : "0");
     C::Set(C::CONFIG_TSOENABLED, "0");
     C::Set(C::CONFIG_SMCCHECKS, "0"); /* or each instruction is a block, which it isn't on the console */
     C::Set(C::CONFIG_X87REDUCEDPRECISION, "1");
@@ -628,12 +891,13 @@ struct Process {
     C::Set(C::CONFIG_COMPACTRETURNS, "1");
     C::Set(C::CONFIG_SLIMRETURNPOINTS, "1");
     C::Set(C::CONFIG_INDIRECTCALLCACHE, mode.cached);
-    C::Set(C::CONFIG_GDBSERVER, "1"); /* has the checks, as the module does */
+    C::Set(C::CONFIG_GDBSERVER, wide ? "0" : "1"); /* has the checks, as the WOW64 module does */
     multiblock = *mode.blocks == '1';
     next_slot = 0;
     FEXCore::HostFeatures features {};
     features.DCacheLineLog2 = 4;
-    fex_test_set_host_type(features, FEXCore::HostFeatures::HostTypeEnum::Wow64);
+    fex_test_set_host_type(features, wide ? FEXCore::HostFeatures::HostTypeEnum::Arm64ec : FEXCore::HostFeatures::HostTypeEnum::Wow64);
+    fex_test_fault_path(features);
     features.CPUMIDRs.assign(4, 0x411fd071);
     owner = FEXCore::Context::Context::CreateNewContext(features);
     context = owner.get();
@@ -658,11 +922,13 @@ int main(int argc, char** argv) {
   action.sa_sigaction = fault_handler;
   action.sa_flags = SA_SIGINFO;
   sigaction(SIGSEGV, &action, nullptr);
+  action.sa_sigaction = trap_handler;
+  sigaction(SIGTRAP, &action, nullptr);
   struct sigaction interrupt {};
   interrupt.sa_handler = [](int) {};
   interrupt.sa_flags = SA_RESTART;
   sigaction(SIGUSR1, &interrupt, nullptr);
-  const auto all = programs();
+  const std::vector<Program> sizes[] = {programs32(), programs64()};
   size_t suspends = 0;
 
   /* The first suspend at any moment of the threads' first steps: before,
@@ -670,7 +936,9 @@ int main(int argc, char** argv) {
   if (argc > 3) {
     const unsigned rounds = strtoul(argv[3], nullptr, 0);
     for (unsigned round = 0; round < rounds; ++round) {
-      Process process {{"1", random() & 1 ? "1" : "0", random() & 1 ? "1" : "0"}};
+      const Mode mode {"1", random() & 1 ? "1" : "0", random() & 1 ? "1" : "0", (random() & 1) != 0};
+      Process process(mode);
+      const auto& all = sizes[mode.wide];
       std::vector<std::unique_ptr<Thread>> threads;
       const auto& program = all[random() % all.size()];
       for (unsigned i = 0; i < 3; ++i) threads.push_back(start(i ? all[random() % all.size()] : program));
@@ -688,7 +956,9 @@ int main(int argc, char** argv) {
    * of code at a time: each thread waits for its turn on a core. */
   constexpr size_t together = 10;
   for (const auto& mode : std::initializer_list<Mode> {
-         {"1", "1", "0"}, {"1", "1", "1"}, {"1", "0", "0"}, {"1", "0", "1"}, {"0", "1", "1"}, {"0", "0", "0"}}) {
+         {"1", "1", "0", false}, {"1", "1", "1", false}, {"1", "0", "0", false}, {"1", "0", "1", false}, {"0", "1", "1", false}, {"0", "0", "0", false},
+         {"1", "1", "0", true}, {"1", "0", "0", true}, {"0", "1", "0", true}, {"0", "0", "0", true}}) {
+    const auto& all = sizes[mode.wide];
     for (size_t first = 0; first < all.size(); first += together) {
       const auto list = std::span(all).subspan(first, std::min(together, all.size() - first));
       Process process(mode);
@@ -718,8 +988,8 @@ int main(int argc, char** argv) {
       if (!exercise(threads, times, random)) return 1;
       context->DestroyThread(other);
     }
-    printf("suspend checks %s, multiblock %s, call cache %s: %zu kinds of code, all right\n", *mode.lazy == '1' ? "patched in" : "in line",
-           mode.blocks, mode.cached, all.size());
+    printf("%d-bit, suspend checks %s, multiblock %s, call cache %s: %zu kinds of code, all right\n", mode.wide ? 64 : 32,
+           *mode.lazy == '1' ? "patched in" : "in line", mode.blocks, mode.cached, all.size());
   }
   printf("%zu suspends, %u resets of the call-return stack\n", suspends, stack_resets.load());
   return 0;
