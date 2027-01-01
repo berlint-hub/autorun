@@ -73,7 +73,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=88301ce34c88ffa7c4e456a2462857d6c0907132
+commit=ba43479f64ab77be35b30f765c6a302f97eab8f6
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
