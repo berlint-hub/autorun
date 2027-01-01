@@ -1,0 +1,286 @@
+Experimental: shorter ways between x86 code and ARM64EC code.
+MIT, as the files it changes.
+
+A 64-bit program calls native code all the time: every function of the C runtime,
+of Direct3D or OpenGL and of Windows is ARM64EC.
+
+- Leaving for native code wrote FPCR to clear bits of AFP, which the Switch's
+  cores don't have: about 37 cycles each time, more than all the rest of the way.
+- Native code that calls an x86 function (a callback, a comparison for qsort, a
+  constructor) had its block looked up by the C++ side with its locks, each time.
+  The dispatcher looks in the L1 table first, as translated code does.
+- A return to x86 code went through the bitmap of native code. The dispatcher
+  compares it with the call-return stack's top, where it nearly always is.
+- A call or jump through a pointer beside the code, as imports have it, looked
+  its target up in the L1 table first, which knows no native code. Where the
+  pointer leads to native code when the call is translated, it goes straight to
+  the dispatcher. If it leads to x86 code later, that looks it up.
+
+Checked by horizon-wine/tests/fex_calls64.cpp and fex_lazy_suspend.cpp, on a host
+build that takes the same way through the dispatcher.
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -173,6 +173,23 @@ void Dispatcher::EmitDispatcher() {
+   ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+   (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &CompileSingleStep);
+ 
++#if defined(ARCHITECTURE_arm64ec) || defined(FEX_HORIZON_CACHE_TEST)
++  if (CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
++    // Native code that calls x86 code comes here each time, and nobody has looked for the block yet: as ExitFunction does.
++    ARMEmitter::ForwardLabel NotInL1;
++    eor(ARMEmitter::Size::i64Bit, TMP1, RipReg, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++    add(TMP1, TMP1, TMP2);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++    sub(TMP1, TMP1, RipReg);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotInL1);
++    br(TMP2);
++    (void)Bind(&NotInL1);
++  }
++#endif
++
+   ARMEmitter::ForwardLabel NoBlock;
+ 
+   if (DisableL2Cache()) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -225,7 +225,7 @@ DEF_OP(ExitFunction) {
+     }
+ 
+     ARMEmitter::ForwardLabel CallCacheHit;
+-    const bool CallCache = Op->Hint == IR::BranchHint::Call && IndirectCallCache();
++    const bool CallCache = Op->Hint == IR::BranchHint::Call && IndirectCallCache() && !Op->ToNative;
+     const bool CompactCallCache = CallCache && CompactReturns();
+     if (CompactCallCache) {
+       PendingCallCaches.emplace_back();
+@@ -269,20 +269,22 @@ DEF_OP(ExitFunction) {
+     }
+ 
+     // L1 Cache
+-
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+-    // L1Mask is pre-shifted.
+-    eor(ARMEmitter::Size::i64Bit, TMP1, RipReg, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-    add(TMP1, TMP1, TMP2);
+-
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+-
+-    // Note: sub+cbnz used over cmp+br to preserve flags.
+-    sub(TMP1, TMP1, RipReg.X());
+-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++    // It never knows native code: the dispatcher leaves for that, and looks here itself if the target is none after all.
++    if (!Op->ToNative) {
++      // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++      // L1Mask is pre-shifted.
++      eor(ARMEmitter::Size::i64Bit, TMP1, RipReg, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
++      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++      add(TMP1, TMP1, TMP2);
++
++      ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++
++      // Note: sub+cbnz used over cmp+br to preserve flags.
++      sub(TMP1, TMP1, RipReg.X());
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++    }
+     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+     str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -524,6 +524,30 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
+   }
+ }
+ 
++// Experimental: whether the pointer beside the code that a call or jump goes
++// through, as those of imported functions do, leads to native code now. It may
++// lead anywhere else later, so this only chooses where to look for the target
++// first.
++bool OpDispatchBuilder::LeadsToNativeCode(OpcodeArgs) {
++  if (!Is64BitMode || !Op->Src[0].IsRIPRelative()) {
++    return false;
++  }
++
++  const uint64_t Pointer = Op->PC + Op->InstSize + static_cast<int32_t>(Op->Src[0].Data.RIPLiteral.Value);
++  if (Pointer < ReadableRangeBase || Pointer + sizeof(uint64_t) > ReadableRangeEnd) {
++    const auto Range = CTX->SyscallHandler->QueryGuestReadableRange(Pointer);
++    ReadableRangeBase = Range.Base;
++    ReadableRangeEnd = Range.Base + Range.Size;
++    if (Pointer < ReadableRangeBase || Pointer + sizeof(uint64_t) > ReadableRangeEnd) {
++      return false;
++    }
++  }
++
++  uint64_t Target {};
++  memcpy(&Target, reinterpret_cast<const void*>(Pointer), sizeof(Target));
++  return CTX->SyscallHandler->IsNativeCode(Target);
++}
++
+ // Experimental: whether a call through a pointer looks like one of a float to
+ // integer helper: the instruction before it leaves a float in XMM0, and what it
+ // returns to reads EAX before it is written and has no use for XMM0.
+@@ -672,13 +696,10 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
+ 
+   // Store the RIP
+   const uint64_t NextRIP = Op->PC + Op->InstSize;
+-  ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC, [&]() {
+-    auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+-    if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
+-      return CallReturnJumpTarget->second.BlockEntry;
+-    }
+-    return InvalidNode;
+-  }());
++  auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
++  const bool InThisCode = CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint;
++  ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC, InThisCode ? CallReturnJumpTarget->second.BlockEntry : InvalidNode, 0, 0,
++               LeadsToNativeCode(Op));
+ }
+ 
+ std::optional<CondClass> OpDispatchBuilder::DecodeNZCVCondition(uint8_t OP) {
+@@ -1114,7 +1135,7 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
+   }
+ 
+   // Store the new RIP
+-  ExitFunction(RIPOffset);
++  ExitFunction(RIPOffset, BranchHint::None, LeadsToNativeCode(Op));
+ }
+ 
+ void OpDispatchBuilder::JumpTableExit(Ref NewRIP, const FEXCore::Frontend::Decoder::JumpTable& Table) {
+@@ -4400,6 +4421,7 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
+   IsMonoBackpatcherBlock = MonoBackpatcherBlock;
+   GuestBlocks = Blocks;
+   PreviousOp = nullptr;
++  ReadableRangeBase = ReadableRangeEnd = 0;
+   auto IRHeader = _IRHeader(InvalidNode, RIP, 0, NumInstructions, 0, 0);
+   CreateJumpBlocks(Blocks);
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -200,14 +200,14 @@ public:
+     auto Cond = Set ? CondClass::TSTNZ : CondClass::TSTZ;
+     return _CondJump(Src, InlineConst, InvalidNode, InvalidNode, Cond, OpSize::iInvalid, false);
+   }
+-  IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint = BranchHint::None) {
++  IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint = BranchHint::None, bool ToNative = false) {
+     FlushRegisterCache();
+-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
++    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode, 0, 0, ToNative);
+   }
+   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
+-                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
++                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0, bool ToNative = false) {
+     FlushRegisterCache();
+-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
++    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, ToNative);
+   }
+   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
+     FlushRegisterCache();
+@@ -395,6 +395,7 @@ public:
+   void LEAVEOp(OpcodeArgs);
+   void CALLOp(OpcodeArgs);
+   void CALLAbsoluteOp(OpcodeArgs);
++  bool LeadsToNativeCode(OpcodeArgs);
+   bool CallsFloatToInt(OpcodeArgs) const;
+   void InlineFloatToIntCall(OpcodeArgs, Ref CallReturnBlock);
+   void CondJUMPOp(OpcodeArgs);
+@@ -2758,6 +2759,8 @@ private:
+   const fextl::map<uint64_t, FEXCore::Frontend::Decoder::JumpTable>* JumpTables {};
+   const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* GuestBlocks {};
+   FEXCore::X86Tables::DecodedOp PreviousOp {};
++  uint64_t ReadableRangeBase {};
++  uint64_t ReadableRangeEnd {};
+   bool Is64BitMode {};
+   uint64_t Entry {};
+ 
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -316,8 +316,9 @@
+         "HasSideEffects": true,
+         "RAOverride": "2"
+       },
+-      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}": {
+-        "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching"
++      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}, i1:$ToNative{false}": {
++        "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching",
++                 "With ToNative the target is likely no x86 code but native code, which no cache knows"
+                 ],
+         "Inline": ["Any"],
+         "HasSideEffects": true,
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -41,6 +41,10 @@ public:
+   virtual ExecutableRangeInfo QueryGuestReadableRange(uint64_t Address) {
+     return {};
+   }
++  // Whether the dispatcher leaves the JIT for that address, as ARM64EC's does for native code.
++  virtual bool IsNativeCode(uint64_t Address) {
++    return false;
++  }
+   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
+ 
+   virtual void PreCompile() {}
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -13,6 +13,9 @@ DispatchJump:
+ .globl RetToEntryThunk
+ RetToEntryThunk:
+   mov x9, lr
++  // Nearly always x86 code that called. The dispatcher first compares the target with the call-return stack's top, which
++  // only ever is x86 code, and looks it up in the bitmap itself if it isn't that.
++  b enter_jit
+ 
+ check_target_ec:
+   // Check if target is in fact x86 code
+@@ -55,10 +58,12 @@ BeginSimulation:
+   // Expects the target code address in x9
+ .global ExitFunctionEC
+ ExitFunctionEC:
++#ifndef FEX_HORIZON // The Switch's cores have no AFP, and a write of FPCR takes longer than all the rest here.
+   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
+   mrs x17, fpcr
+   and x17, x17, #~6 // NEP + AH
+   msr fpcr, x17
++#endif
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -712,6 +712,22 @@ public:
+     return InvalidationTracker->QueryExecutableRange(Address);
+   }
+ 
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestReadableRange(uint64_t Address) override {
++    constexpr ULONG Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++    MEMORY_BASIC_INFORMATION Info;
++    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
++        Info.State != MEM_COMMIT || (Info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(Info.Protect & Readable)) {
++      return {};
++    }
++    const bool Writable = Info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
++    return {reinterpret_cast<uint64_t>(Info.BaseAddress), Info.RegionSize, Writable};
++  }
++
++  bool IsNativeCode(uint64_t Address) override {
++    // The bitmap ends there.
++    return Address < (1ULL << 47) && RtlIsEcCode(Address);
++  }
++
+   void PreCompile() override {
+     ProcessPendingCrossProcessEmulatorWork();
+   }

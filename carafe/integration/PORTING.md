@@ -381,9 +381,11 @@ replaces the file anyway, what is in system32 no longer matches the record and
 is taken for the stock DLL, which it is. A 64-bit program's module,
 `libarm64ecfex.dll`, comes and goes the same way with a copy and a record of its
 own (`stock-libarm64ecfex.dll`, `in-system32-x64.txt`). It has Carafe's patches
-too, but five of them do nothing in it (`0016`, `0017`, `0018`, `0021` and the
-experimental `0008`: a call may lead to ARM64EC code there, and faults are found
-another way), so a 64-bit program is not offered their options.
+too, but three of them do nothing in it (`0016`, `0017` and `0018`: a call may
+lead to ARM64EC code there), so a 64-bit program is not offered their options.
+Two more (`0021` and the experimental `0008`) work in it from the experimental
+`2612-10` on, where `0015` taught the module to find the block of a fault from
+the place in the code and to be told of a suspend by ntdll.
 
 **The experimental FEX.** A third choice of **FEX build**, Experimental
 (`fex-build=experimental`), is Carafe's build with the patches of
@@ -1041,7 +1043,7 @@ fork has it in its own form, which the last column names.
 | 0055 | profiler writes the busiest translated blocks | 91 | 97 % | taken (stage 3) |
 | 0056 | fex options carry x87 fast stack and single precision | 8 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0057 | fex options carry gdb symbols | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
-| 0058 | profiler splits fex time outside blocks | 79 | 97 % | taken (stage 3); its `[PROF]` line takes the thread's label, which names Mesa's threads |
+| 0058 | profiler splits fex time outside blocks | 79 | 92 % | taken (stage 3); its `[PROF]` line takes the thread's label, which names Mesa's threads |
 | 0059 | fex options carry the flag option | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0060 | dxvk options carry the unchanged state path | 3 | 66 % | done in stage 5: the row is in `dxvk_options.c`, for the DXVK Carafe source only |
 | 0061 | horizon aslr region traced once | 5 | 100 % | ported in stage 1 |
@@ -1059,8 +1061,8 @@ fork has it in its own form, which the last column names.
 | 0073 | fex options carry the call cache and the bridge return | 8 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0074 | fex options carry the jump tables | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0075 | fex options carry compact returns | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
-| 0076 | profiler finds the block of a pc after a return point | 18 | 66 % | taken (stage 3) |
-| 0077 | fex options carry slim return points | 4 | 100 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
+| 0076 | profiler finds the block of a pc after a return point | 18 | 61 % | taken (stage 3) |
+| 0077 | fex options carry slim return points | 4 | 75 % | done in stage 5: the rows are in `fex_options.h`, shown and passed only to Carafe's FEX build |
 | 0078 | virtual large views start on 2mb | 10 | 100 % | in the fork |
 | 0079 | fex options turn jump tables on | 1 | 100 % | in the fork |
 | 0080 | fex options turn compact and slim returns on | 2 | 100 % | in the fork |

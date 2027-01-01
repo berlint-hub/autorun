@@ -107,6 +107,11 @@ int main(int argc, char** argv) {
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "5000");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS, "0");
+#ifdef FEX_TEST_EXPERIMENTAL
+  // The loop reads flags from before its call, to see that the conversion in
+  // place leaves them alone. No compiler does that (fex_calls64.cpp has those).
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_ABILOCALFLAGS, "0");
+#endif
   if (dump) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DUMPIR, "stdout");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_PASSMANAGERDUMPIR, "2"); // afteropt, as a number: Set takes no names

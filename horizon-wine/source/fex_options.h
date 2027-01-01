@@ -43,6 +43,7 @@ enum nx_fex_option_id
     NX_FEX_COMPACT_RETURNS,
     NX_FEX_SLIM_RETURN_POINTS,
     NX_FEX_LAZY_SUSPEND_CHECKS,
+    NX_FEX_ABI_LOCAL_FLAGS,
     NX_FEX_OPTION_COUNT
 };
 
@@ -153,10 +154,13 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
       "Returns keep their rarely used lookup outside the hot code, so more of it fits the instruction cache.",
       1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
     { NX_FEX_SLIM_RETURN_POINTS, "FEX_SLIMRETURNPOINTS",
-      "The code after a call skips storing its block's header; faults and the profiler find the block themselves.",
+      "The code after a call skips storing its block's header. In 64-bit programs only with the experimental FEX from 2612-10.",
       1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
     { NX_FEX_LAZY_SUSPEND_CHECKS, "FEX_LAZYSUSPENDCHECKS",
       "Experimental FEX from 2612-5: loops and calls check for a suspend only once a thread is suspended.",
+      1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
+    { NX_FEX_ABI_LOCAL_FLAGS, "FEX_ABILOCALFLAGS",
+      "Experimental FEX from 2612-10: flags nobody reads are not computed before a call or return. Off for protected programs that crash.",
       1, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
 };
 
@@ -178,7 +182,7 @@ static inline int nx_fex_option_carafe( const struct nx_fex_option *option )
 }
 
 /* These the FEX of 64-bit programs reads and leaves off: a call there may go to
- * code that is not x86, and its exceptions are found another way. */
+ * code that is not x86. */
 static inline int nx_fex_option_32bit( const struct nx_fex_option *option )
 {
     switch (option->id)
@@ -186,18 +190,24 @@ static inline int nx_fex_option_32bit( const struct nx_fex_option *option )
     case NX_FEX_INDIRECT_CALL_CACHE:
     case NX_FEX_BRIDGE_RETURN:
     case NX_FEX_JUMP_TABLES:
-    case NX_FEX_SLIM_RETURN_POINTS:
-    case NX_FEX_LAZY_SUSPEND_CHECKS:
         return 1;
     default:
         return 0;
     }
 }
 
+/* And this one the FEX of 32-bit programs leaves off: their calls have never
+ * had one convention that says what becomes of the flags. */
+static inline int nx_fex_option_64bit( const struct nx_fex_option *option )
+{
+    return option->id == NX_FEX_ABI_LOCAL_FLAGS;
+}
+
 /* Whether a program has the option: of a machine, on Carafe's FEX or not. */
 static inline int nx_fex_option_offered( const struct nx_fex_option *option, unsigned short machine, int carafe )
 {
-    return (carafe || !nx_fex_option_carafe( option )) && (machine == 0x014c || !nx_fex_option_32bit( option ));
+    return (carafe || !nx_fex_option_carafe( option )) &&
+           (machine == 0x014c ? !nx_fex_option_64bit( option ) : !nx_fex_option_32bit( option ));
 }
 
 static inline const char *nx_fex_option_default( const struct nx_fex_option *option )

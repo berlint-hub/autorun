@@ -55,6 +55,8 @@ static void     (WINAPI *pProcessTerm)(HANDLE,BOOL,NTSTATUS);
 static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM64_NT_CONTEXT*);
 static NTSTATUS (WINAPI *pThreadInit)(void);
 static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
+/* Autorun's FEX: its code looks for no suspend request until it's told of the first. */
+static void     (WINAPI *pHorizonNotifySuspendThread)(HANDLE);
 static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
 
 static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
@@ -209,6 +211,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
     GET_PTR( BTCpu64NotifyReadFile );
     GET_PTR( BeginSimulation );
     GET_PTR( FlushInstructionCacheHeavy );
+    GET_PTR( HorizonNotifySuspendThread );
     GET_PTR( NotifyMapViewOfSection );
     GET_PTR( NotifyMemoryAlloc );
     GET_PTR( NotifyMemoryFree );
@@ -228,6 +231,8 @@ NTSTATUS arm64ec_process_init( HMODULE module )
     memcpy( KiUserExceptionDispatcher_orig, KiUserExceptionDispatcher_thunk, sizeof(KiUserExceptionDispatcher_orig) );
 
     enter_syscall_callback();
+    /* Without a thread: that it will be told. */
+    if (pHorizonNotifySuspendThread) pHorizonNotifySuspendThread( 0 );
     if (pProcessInit) status = pProcessInit();
     if (!status)
     {
@@ -592,7 +597,7 @@ DEFINE_SYSCALL(NtSetVolumeInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, 
 DEFINE_SYSCALL(NtShutdownSystem, (SHUTDOWN_ACTION action))
 DEFINE_SYSCALL(NtSignalAndWaitForSingleObject, (HANDLE signal, HANDLE wait, BOOLEAN alertable, const LARGE_INTEGER *timeout))
 DEFINE_SYSCALL(NtSuspendProcess, (HANDLE handle))
-DEFINE_SYSCALL(NtSuspendThread, (HANDLE handle, ULONG *count))
+DEFINE_WRAPPED_SYSCALL(NtSuspendThread, (HANDLE handle, ULONG *count))
 DEFINE_SYSCALL(NtSystemDebugControl, (SYSDBG_COMMAND command, void *in_buff, ULONG in_len, void *out_buff, ULONG out_len, ULONG *retlen))
 DEFINE_SYSCALL(NtTerminateJobObject, (HANDLE handle, NTSTATUS status))
 DEFINE_WRAPPED_SYSCALL(NtTerminateProcess, (HANDLE handle, LONG exit_code))
@@ -857,6 +862,16 @@ NTSTATUS SYSCALL_API NtTerminateProcess( HANDLE handle, LONG exit_code )
         return status;
     }
     return syscall_NtTerminateProcess( handle, exit_code );
+}
+
+NTSTATUS SYSCALL_API NtSuspendThread( HANDLE handle, ULONG *count )
+{
+    if (pHorizonNotifySuspendThread && enter_syscall_callback())
+    {
+        pHorizonNotifySuspendThread( handle );
+        leave_syscall_callback();
+    }
+    return syscall_NtSuspendThread( handle, count );
 }
 
 NTSTATUS SYSCALL_API NtTerminateThread( HANDLE handle, LONG exit_code )

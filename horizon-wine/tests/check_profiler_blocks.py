@@ -10,7 +10,7 @@ look through code memory full of blocks laid out as FEX lays them out:
 
 - every PC in a block gives that block and the guest instruction it belongs to,
   whether the block names itself at its beginning or at each of its entries,
-  the first time and again;
+  in a 32-bit program's register or a 64-bit one's, the first time and again;
 - the second time nothing is looked through;
 - code memory cleared and filled with other blocks gives those, whatever was
   remembered;
@@ -95,7 +95,8 @@ static uint32_t read_word32( uint64_t address )
 static int in_runtime( uint64_t address ) { (void)address; return 0; }
 ''' + "".join(definition("static " + name) for name in (
     "int readable_size(", "int readable(", "size_t nx_prof_vl64pair_size(", "size_t nx_prof_vl64pair(",
-    "int fex_block_pc_to_x86(", "int fex_header_to_x86(", "int fex_scan_to_x86(")) + r'''
+    "int fex_block_pc_to_x86(", "int fex_stores_header(", "int64_t fex_header_offset(", "int fex_header_to_x86(",
+    "int fex_scan_to_x86(")) + r'''
 
 /* What a PC should give. */
 static struct { uint64_t block; uint32_t guest; } truth[CODE_SIZE / 4];
@@ -107,11 +108,13 @@ static uint32_t random_below( uint32_t n )
 }
 static void put32( uint64_t at, uint32_t value ) { memcpy( (void *)(uintptr_t)at, &value, sizeof(value) ); }
 static void put64( uint64_t at, uint64_t value ) { memcpy( (void *)(uintptr_t)at, &value, sizeof(value) ); }
+/* The register FEX uses for it: x0 in a 32-bit program, x10 in a 64-bit one. */
+static uint32_t name_register;
 static void name_block( uint64_t at, uint64_t block )
 {
     uint32_t offset = (uint32_t)(block - at) & 0x1fffff;
-    put32( at, 0x10000000u | ((offset & 3) << 29) | ((offset >> 2) << 5) );
-    put32( at + 4, NX_PROF_FEX_STORE_HEADER );
+    put32( at, 0x10000000u | ((offset & 3) << 29) | ((offset >> 2) << 5) | name_register );
+    put32( at + 4, 0xf9000380u | name_register );
 }
 
 /* The whole of the code memory full of blocks; how many. */
@@ -202,6 +205,7 @@ int main(void)
     assert( code );
     for (round = 0; round < 12; round++)
     {
+        name_register = round & 2 ? 10 : 0;
         blocks = fill( round & 1 );
         assert( blocks > 50 );
         look( 5000, &again );

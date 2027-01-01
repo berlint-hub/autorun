@@ -1170,7 +1170,12 @@ suspend every other thread when the program ends, in either module: the
 runtime lets each thread end itself, which a suspended one could not. Its
 translated code checks the doorbell only in the ARM64EC module: nothing points
 WoW64's at a CPU area, so it stays zero, and the load and branch it took at
-every block and loop were about 2% of Doom 3's translated time. FEX's own unix
+every block and loop were about 2% of Doom 3's translated time. The
+experimental FEX (`carafe/dlls/fex-experimental`) has neither kind of check in
+its code until a thread is suspended: in a 64-bit program ntdll's
+`NtSuspendThread` tells it beforehand (`HorizonNotifySuspendThread`,
+`dlls/ntdll/signal_arm64ec.c`), and with an ntdll that doesn't the checks
+stay. FEX's own unix
 calls numbered 7 and on (`GetPID` and `CheckSupportsTPIDRRO_CPU`) are answered
 in the module, since those numbers are the runtime's (`WINE_NX_FEX_QUERY` and
 on). And FEX's RDRAND fallback for Windows seeds itself, when the module is
@@ -1433,8 +1438,8 @@ changes, and fails if the pinned text moves.
   frame no longer wait for the GL thread either, which took up to a quarter of
   Anachronox's slowest frames: the modelview matrix is read from a copy the
   program's thread keeps, and glGetError answers with what is known by then
-  once a program that asks once a frame was told of no error for 60 frames
-  (an error in the rest of the frame is what a later call returns).
+  once a program that asks for it was told of no error for 60 frames, however
+  often a frame it asks (an error since is what a later call returns).
   `MESA_GLTHREAD_ASYNC_GET=false` has both wait, as before.
   What the GL thread does at the end of a frame (overlays, effects, the depth
   buffer's copy, the present) goes through the dispatch table the context has
