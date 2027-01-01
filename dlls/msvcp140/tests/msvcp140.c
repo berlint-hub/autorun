@@ -2482,6 +2482,85 @@ static void test_exception_pointer(void)
     ok(ptr2.ref == (void *)2, "ptr2.ref = %p\n", ptr2.ref);
 }
 
+#ifdef __i386__
+#define NATIVE_THISCALL __attribute__((__thiscall__))
+#else
+#define NATIVE_THISCALL __cdecl
+#endif
+
+/* A stream buffer of a program's own that only knows blocks: no underflow, as in OpenMW's sound */
+static const char block_data[] = "RIFF0123456789";
+static unsigned int block_reads, block_pos;
+
+static __int64 NATIVE_THISCALL block_xsgetn(void *this, char *ptr, __int64 count)
+{
+    unsigned int left = sizeof(block_data) - 1 - block_pos;
+
+    block_reads++;
+    if (count > left) count = left;
+    memcpy(ptr, block_data + block_pos, count);
+    block_pos += count;
+    return count;
+}
+
+static void test_istream_read(void)
+{
+    void* (NATIVE_THISCALL *p_streambuf_ctor)(void*);
+    void* (NATIVE_THISCALL *p_istream_ctor)(void*, void*, int, int);
+    void* (NATIVE_THISCALL *p_read)(void*, char*, __int64);
+    __int64 (NATIVE_THISCALL *p_gcount)(const void*);
+    __int64 (NATIVE_THISCALL *p_sgetn)(void*, char*, __int64);
+    ULONG_PTR streambuf[32] = {0}, istream[64] = {0};
+    const void *vtable[16];
+    char buffer[32];
+
+#ifdef __i386__
+    SET(p_streambuf_ctor, "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAE@XZ");
+    SET(p_istream_ctor, "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+    SET(p_read, "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@PAD_J@Z");
+    SET(p_gcount, "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QBE_JXZ");
+    SET(p_sgetn, "?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPAD_J@Z");
+#elif defined(__arm__)
+    SET(p_streambuf_ctor, "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAA@XZ");
+    SET(p_istream_ctor, "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAA@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+    SET(p_read, "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QAAAAV12@PAD_J@Z");
+    SET(p_gcount, "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QBA_JXZ");
+    SET(p_sgetn, "?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAA_JPAD_J@Z");
+#else
+    SET(p_streambuf_ctor, "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ");
+    SET(p_istream_ctor, "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+    SET(p_read, "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z");
+    SET(p_gcount, "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ");
+    SET(p_sgetn, "?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEAD_J@Z");
+#endif
+
+    p_streambuf_ctor(streambuf);
+    memcpy(vtable, *(void **)streambuf, 15 * sizeof(*vtable));
+    vtable[8] = block_xsgetn;
+    streambuf[0] = (ULONG_PTR)vtable;
+    p_istream_ctor(istream, streambuf, 0, 1);
+
+    block_reads = block_pos = 0;
+    memset(buffer, 0, sizeof(buffer));
+    p_read(istream, buffer, 4);
+    ok(p_gcount(istream) == 4, "read %d bytes\n", (int)p_gcount(istream));
+    ok(!memcmp(buffer, "RIFF", 4), "got %s\n", debugstr_a(buffer));
+    ok(block_reads == 1, "%u calls of xsgetn\n", block_reads);
+
+    /* fewer than asked for, and how many */
+    memset(buffer, 0, sizeof(buffer));
+    p_read(istream, buffer, 20);
+    ok(p_gcount(istream) == 10, "read %d bytes\n", (int)p_gcount(istream));
+    ok(!strcmp(buffer, "0123456789"), "got %s\n", debugstr_a(buffer));
+    ok(block_reads == 2, "%u calls of xsgetn\n", block_reads);
+
+    block_pos = 4;
+    memset(buffer, 0, sizeof(buffer));
+    ok(p_sgetn(streambuf, buffer, 3) == 3, "sgetn failed\n");
+    ok(!strcmp(buffer, "012"), "got %s\n", debugstr_a(buffer));
+    ok(block_reads == 3, "%u calls of xsgetn\n", block_reads);
+}
+
 START_TEST(msvcp140)
 {
     if(!init()) return;
@@ -2514,5 +2593,6 @@ START_TEST(msvcp140)
     test_codecvt_char16();
     test_thread_library_reference();
     test_exception_pointer();
+    test_istream_read();
     FreeLibrary(msvcp);
 }
