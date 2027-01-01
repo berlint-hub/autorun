@@ -66,7 +66,7 @@ int main(void)
     uint64_t due, raw[4], extra[2];
     uint8_t *found, dat[5] = { 30, 1, 2, 7, 40 };
     unsigned int i;
-    float average;
+    float average, sum;
 
     /* The layout, field by field. */
     assert( sizeof(block) == FPSLOCKER_BLOCK_SIZE );
@@ -76,6 +76,8 @@ int main(void)
     assert( offsetof(struct nx_fps_shared_block, FPSlocked) == FPSLOCKER_TARGET );
     assert( offsetof(struct nx_fps_shared_block, ZeroSync) == FPSLOCKER_ZERO_SYNC );
     assert( offsetof(struct nx_fps_shared_block, API) == FPSLOCKER_API );
+    assert( offsetof(struct nx_fps_shared_block, FPSticks) == FPSLOCKER_TICKS );
+    assert( sizeof(block.FPSticks) / 4 == FPSLOCKER_TICKS_COUNT );
     assert( offsetof(struct nx_fps_shared_block, SetBuffers) == FPSLOCKER_SET_BUFFERS );
     assert( offsetof(struct nx_fps_shared_block, displaySync) == FPSLOCKER_DISPLAY_SYNC );
     assert( offsetof(struct nx_fps_shared_block, forceOriginalRefreshRate) == FPSLOCKER_FORCE_ORIGINAL );
@@ -123,14 +125,22 @@ int main(void)
 
     /* The frame rate: active while frames come, held at 255, the API kept when
      * none drew this time. */
-    fpslocker_publish( found, 59, 59.4f, FPSLOCKER_API_EGL, 1234 );
+    fpslocker_publish( found, 59, 59.4f, FPSLOCKER_API_EGL, 1234, 19200000 );
     memcpy( &block, found, sizeof(block) );
     average = block.FPSavg;
     assert( block.FPS == 59 && average == 59.4f && block.pluginActive && block.API == FPSLOCKER_API_EGL );
     assert( block.frameNumber == 1234 );
-    fpslocker_publish( found, 300, 300.0f, 0, 1300 );
+    /* What Status Monitor and Horizon OC Monitor make of the frames' times: the
+     * rate, and 0 rather than "inf" without frames. What is beside is left. */
+    for (i = 0, sum = 0; i < 10; i++) sum += block.FPSticks[i];
+    assert( 19200000.0f / (sum / 10) > 59.39f && 19200000.0f / (sum / 10) < 59.41f );
+    assert( !block.Buffers && !block.SetBuffers );
+    fpslocker_publish( found, 300, 300.0f, 0, 1300, 19200000 );
     assert( found[FPSLOCKER_FPS] == 255 && found[FPSLOCKER_API] == FPSLOCKER_API_EGL );
-    fpslocker_publish( found, 0, 0.0f, FPSLOCKER_API_VULKAN, 1300 );
+    fpslocker_publish( found, 0, 0.0f, FPSLOCKER_API_VULKAN, 1300, 19200000 );
+    memcpy( &block, found, sizeof(block) );
+    for (i = 0, sum = 0; i < 10; i++) sum += block.FPSticks[i];
+    assert( 19200000.0f / (sum / 10) < 0.05f );
     assert( !found[FPSLOCKER_PLUGIN_ACTIVE] && found[FPSLOCKER_API] == FPSLOCKER_API_VULKAN );
 
     /* Display sync's panel rate: the mode's target, 60 with none or with the

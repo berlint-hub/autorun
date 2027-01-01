@@ -60,7 +60,10 @@
 # with everything, 35 to 55 times a frame in OpenMW, with the GPU 15% busy
 # (NOUVEAU_SWITCH_BUFFER_FENCES, NOUVEAU_SWITCH_DEFER_BO_DESTROY and
 # NOUVEAU_SWITCH_KICK_FULL_BO=false go back). And glGetError waits no more in
-# programs that ask all the time and have long been told of no error.
+# programs that ask all the time and have long been told of no error. And nvc0
+# empties the compute scheduler's cache after every launch: a program that
+# restarted its video lost the GPU at the next compute shader, as Anachronox did
+# with ambient occlusion.
 #
 # Two options differ from the image's recipe. Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -78,7 +81,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=b3019698f42e517efea839cd1f4762d34d5b2095
+commit=5de2c6e359db75b6678a133b143ec28e2381611f
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"

@@ -34,6 +34,8 @@
 #define FPSLOCKER_TARGET           10u  /* uint8_t FPSlocked, handheld; FPSLocker's */
 #define FPSLOCKER_ZERO_SYNC        12u  /* uint8_t */
 #define FPSLOCKER_API              14u  /* uint8_t: 1 NVN, 2 EGL, 3 Vulkan */
+#define FPSLOCKER_TICKS           15u  /* uint32_t FPSticks[10], unaligned: the last frames' times in system ticks */
+#define FPSLOCKER_TICKS_COUNT     10u
 #define FPSLOCKER_SET_BUFFERS      56u  /* uint8_t */
 #define FPSLOCKER_DISPLAY_SYNC     59u  /* bit 0 handheld, bit 1 docked; FPSLocker's */
 #define FPSLOCKER_FORCE_ORIGINAL   156u /* bool forceOriginalRefreshRate */
@@ -86,11 +88,22 @@ static inline uint8_t *fpslocker_make_block( uint8_t *base, const uint8_t *dat, 
 }
 
 /* The frame rate written for FPSLocker: whole frames a second, the average,
- * which API drew them, and the frame count; active only while frames come. */
+ * which API drew them, and the frame count; active only while frames come. The
+ * overlays that show the rate (Status Monitor, Horizon OC Monitor) make it from
+ * the last ten frames' times instead, second over their average, and showed
+ * "inf" while those were 0: here all ten are the average's, and the longest
+ * there is, which they show as 0, without frames. */
 static inline void fpslocker_publish( uint8_t *block, unsigned int fps, float average, unsigned int api,
-                                      uint64_t frames )
+                                      uint64_t frames, uint64_t second )
 {
     const uint8_t whole = fps > 255 ? 255 : (uint8_t)fps, active = fps > 0;
+    uint32_t ticks = UINT32_MAX;
+    unsigned int i;
+
+    if (average > 0.0f && (float)second / average < 4e9f) ticks = (uint32_t)((float)second / average + 0.5f);
+    if (!ticks) ticks = 1;
+    for (i = 0; i < FPSLOCKER_TICKS_COUNT; i++)
+        memcpy( block + FPSLOCKER_TICKS + i * sizeof(ticks), &ticks, sizeof(ticks) );
 
     memcpy( block + FPSLOCKER_FPS_AVG, &average, sizeof(average) );
     memcpy( block + FPSLOCKER_FRAME_NUMBER, &frames, sizeof(frames) );
