@@ -76,6 +76,14 @@ int main(void)
     assert( nx_prof_callers( 0x400090, 0x5000, 0x1000, 0x1000 + sizeof(stack), read_stack, callers, 8 ) == 1 );
     assert( nx_prof_callers( 0x400090, 0x1011, 0x1000, 0x1000 + sizeof(stack), read_stack, callers, 8 ) == 1 );
     assert( nx_prof_callers( 0x400090, 0x1078, 0x1000, 0x1000 + sizeof(stack), read_stack, callers, 8 ) == 1 );
+    /* Nor is what a 64-bit program keeps in RBP: fp + 16 must not go round to 0. */
+    stack[6] = (uint64_t)-16;
+    n = nx_prof_callers( 0x400090, 0x1010, 0x1000, 0x1000 + sizeof(stack), read_stack, callers, 8 );
+    assert( n == 3 && callers[2] == 0x4000b0 );
+    stack[6] = 0x1050;
+    assert( !nx_prof_record_in( (uint64_t)-16, 0x1000, 0x1080 ) && !nx_prof_record_in( (uint64_t)-8, 0x1000, 0x1080 ) );
+    assert( nx_prof_record_in( 0x1070, 0x1000, 0x1080 ) && !nx_prof_record_in( 0x1078, 0x1000, 0x1080 ) );
+    assert( !nx_prof_record_in( 0xff8, 0x1000, 0x1080 ) && !nx_prof_record_in( 8, 0, 8 ) );
     assert( nx_prof_pair_key( 0x123, NX_PROF_NO_SITE ) == 0x123ffffffffull );
 
     /* svc #0 and svc #0x18 (WaitSynchronization); nop and hvc are not svcs. */

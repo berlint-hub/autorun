@@ -3910,7 +3910,8 @@ static void carafe_thread_waiter_report( void )
     {
         uintptr_t *next;
 
-        if ((uintptr_t)frame < low || (uintptr_t)frame + 16 > high || ((uintptr_t)frame & 15)) break;
+        /* not frame + 16 > high: a 64-bit program's x29 can be -16 */
+        if ((uintptr_t)frame < low || high < 16 || (uintptr_t)frame > high - 16 || ((uintptr_t)frame & 15)) break;
         len += snprintf( line + len, sizeof(line) - len, " %#lx", (unsigned long)frame[1] );
         next = (uintptr_t *)frame[0];
         if (next <= frame) break;

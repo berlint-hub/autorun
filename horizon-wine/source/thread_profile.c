@@ -1921,7 +1921,7 @@ void wine_nx_prof_server_request( unsigned int code, void *teb )
             {
                 uint64_t next, ret;
 
-                if (fp < info.addr || fp + 16 > info.addr + info.size || (fp & 7)) break;
+                if (!nx_prof_record_in( fp, info.addr, info.addr + info.size )) break;
                 next = read_word( fp );
                 ret = read_word( fp + 8 );
                 if (depth >= 2 && in_runtime( ret )) natives[count++] = ret - runtime_base;
