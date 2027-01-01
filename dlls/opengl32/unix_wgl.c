@@ -986,9 +986,31 @@ static void flush_context( TEB *teb, void (*flush)(void) )
     }
 }
 
+/* gl-no-finish=1 in a program's settings (horizon-wine/source/runtime.c):
+ * glFinish of a program that waits with it for the GPU in the middle of its
+ * frames, or after each, hands its work over as glFlush does and goes on.
+ * Only for the context whose frames are shown: another one's glFinish is how
+ * a loading thread makes sure that what it made is there for the first. */
+#ifdef __SWITCH__
+extern int wine_nx_gl_no_finish __attribute__((weak));
+#endif
+static struct opengl_context *shown_context;   /* only compared, never looked into */
+
+static BOOL skips_finish( TEB *teb )
+{
+#ifdef __SWITCH__
+    return &wine_nx_gl_no_finish && __atomic_load_n( &wine_nx_gl_no_finish, __ATOMIC_RELAXED ) && teb->glContext &&
+           teb->glContext == __atomic_load_n( &shown_context, __ATOMIC_RELAXED );
+#else
+    return FALSE;
+#endif
+}
+
 void wrap_glFinish( TEB *teb, PFN_glFinish p_glFinish )
 {
-    flush_context( teb, p_glFinish );
+    const struct opengl_funcs *funcs = teb->glTable;
+
+    flush_context( teb, skips_finish( teb ) ? funcs->p_glFlush : p_glFinish );
 }
 
 void wrap_glFlush( TEB *teb, PFN_glFlush p_glFlush )
@@ -1057,6 +1079,7 @@ BOOL wrap_wglSwapBuffers( TEB *teb, HDC hdc )
     if (!funcs->p_wglSwapBuffers) return FALSE;
 
     if (teb->glContext) shade_last( teb, teb->glContext );
+    if (teb->glContext) __atomic_store_n( &shown_context, teb->glContext, __ATOMIC_RELAXED );
     resolve_default_fbo( teb, FALSE );
 
     if (!(ret = funcs->p_wglSwapBuffers( hdc )))

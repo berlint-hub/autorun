@@ -199,6 +199,9 @@ bool carafeSettingVisible(const CarafeCatalog* catalog, const CarafeSetting* set
 bool carafeWhenHolds(const CarafeCatalog* catalog, const CarafeWhen* when, CarafeWhenKind kind);
 const char* carafeValueLabel(const CarafeSetting* setting);
 bool carafeSettingSet(CarafeCatalog* catalog, int index, int value);
+/* Whether a setting that a game follows while it runs waits for a new start in
+ * this one, which began without what the setting needs. */
+bool carafeSettingNeedsStart(const CarafeSetting* setting);
 bool carafeSettingPending(const CarafeSetting* setting);
 int carafePendingCount(const CarafeCatalog* catalog);
 int carafePresetCurrent(const CarafeCatalog* catalog, const CarafeSection* section);

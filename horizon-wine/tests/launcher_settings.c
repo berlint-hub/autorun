@@ -781,13 +781,13 @@ static void test_reset(void)
     char value[64];
 
     load_text( &kv, "title=My Game\nhidden=1\ngame-fix-skip=vampire 3\nbutton-layout=xbox\n"
-                    "sync=horizon\ncpu=box64\nfex-build=carafe\nfour-cores=0\nlazy-file-views=1\nlarge-address-aware=1\ngl-old-extensions=1\ngl-thread=1\n"
+                    "sync=horizon\ncpu=box64\nfex-build=carafe\nfour-cores=0\nlazy-file-views=1\nlarge-address-aware=1\ngl-old-extensions=1\ngl-no-finish=1\ngl-thread=1\n"
                     "orchestrator=1\nlock-boost=1\nserver-pool=1\nwindows=framebuffer\npicture=edges\n"
                     "video-memory=512\nmemory=1536\n"
                     "mode-emulation=0\ngraphics-driver=zink\nd3d=wine\ndxvk-hud=fps\nvsync=0\nlow-latency=0\nauto-refresh=1\nlsfg=1\n"
                     "widescreen=1\nlarge-pages=1\nyield-backoff=0\nfpslocker=0\nverbose=1\nprofile=0\nFEX_TSOENABLED=1\n" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.gl_thread == 1 && settings.gl_old_extensions == 1 && settings.widescreen == 1 );
+    assert( settings.gl_thread == 1 && settings.gl_old_extensions == 1 && settings.gl_no_finish == 1 && settings.widescreen == 1 );
     assert( settings.video_memory_mb == 512 && settings.memory_mb == 1536 );
     assert( launcher_settings_reset( &kv ) );
     memset( &settings, 0, sizeof(settings) );  /* padding and unused bytes alike, for memcmp */
@@ -804,6 +804,7 @@ static void test_reset(void)
     assert( !strstr( kv.text, "sync=" ) && !strstr( kv.text, "orchestrator" ) && !strstr( kv.text, "mode-emulation" ) &&
             !strstr( kv.text, "large-pages" ) && !strstr( kv.text, "yield-backoff" ) && !strstr( kv.text, "verbose" ) &&
             !strstr( kv.text, "fpslocker" ) && !strstr( kv.text, "large-address" ) && !strstr( kv.text, "gl-old" ) &&
+            !strstr( kv.text, "gl-no-finish" ) &&
             !strstr( kv.text, "gl-thread" ) && !strstr( kv.text, "video-memory" ) && !strstr( kv.text, "memory=" ) &&
             !strstr( kv.text, "d3d=" ) && !strstr( kv.text, "cpu=" ) && !strstr( kv.text, "lsfg" ) &&
             !strstr( kv.text, "low-latency" ) && !strstr( kv.text, "auto-refresh" ) );

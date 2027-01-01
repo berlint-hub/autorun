@@ -52,7 +52,10 @@
 # holds 64 batches, a frame's calls, not 8: Doom 3's thread waited for a free
 # one, 3% of its time. And NVK waits for what it submitted before it gives up a
 # shader local memory area that became too small: Horizon unmaps it at once, and
-# a program could lose its device when it first used a larger shader.
+# a program could lose its device when it first used a larger shader. And nvc0
+# uploads textures through memory it keeps, 16 MiB of it at most while none is in
+# use: each upload made and gave back memory of its own, a few system calls,
+# which was up to 31% of the time of Warcraft III's thread.
 #
 # Two options differ from the image's recipe. Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -70,7 +73,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=ee7092cca20415830cd76a5907e210a30e039603
+commit=88301ce34c88ffa7c4e456a2462857d6c0907132
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
