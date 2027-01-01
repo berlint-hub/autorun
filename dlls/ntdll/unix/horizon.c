@@ -1522,6 +1522,16 @@ struct horizon_directory_file_entry
     unsigned int name_len;
 };
 
+/* Behind an entry's name, at the next multiple of 4, when the listing itself
+ * says what else the client wants to know (file.c). */
+struct horizon_directory_listed
+{
+    unsigned int known;
+    unsigned int dir;
+    unsigned int size_low;
+    unsigned int size_high;
+};
+
 struct horizon_query_directory_file_request
 {
     struct horizon_server_request_header header;
@@ -3535,6 +3545,7 @@ struct horizon_server_object
      * it again up to dir_enum_index. */
     DIR *dir_stream;
     struct dirent *dir_pending;     /* read, not yet handed out (it did not fit) */
+    struct horizon_directory_listed dir_listed;  /* what the card said with its name */
     int dir_exhausted;
     WCHAR *dir_mask;
     unsigned int dir_mask_len;
@@ -15082,6 +15093,28 @@ static void horizon_report_resource_fork( const char *dir, const char *name )
     wine_nx_runtime_trace( message );
 }
 
+extern int wine_nx_sd_listed( unsigned int *dir, unsigned long long *size ) __attribute__((weak));
+
+/* Files a listing gives with their times, each asked of the card. */
+#define HORIZON_DIR_TIMED_FILES 128
+
+/* Whether a file's size from its folder's listing will do, without its times
+ * (wine_nx_sd_listed_stat). Not where a program may look for the newest file:
+ * in one that asks for some names only, a user's folder, or one of saves. A
+ * folder has no times on the card either way. */
+static int horizon_dir_times_unwanted( const char *dir, const WCHAR *mask, unsigned int mask_len, unsigned int index )
+{
+    const char *p;
+
+    if (index < HORIZON_DIR_TIMED_FILES + 2) return 0;
+    mask_len /= sizeof(WCHAR);
+    if (mask && !(mask_len == 1 && mask[0] == '*') &&
+        !(mask_len == 3 && mask[0] == '*' && mask[1] == '.' && mask[2] == '*')) return 0;
+    for (p = dir; *p; p++)
+        if (!strncasecmp( p, "save", 4 ) || !strncasecmp( p, "/users/", 7 )) return 0;
+    return 1;
+}
+
 static int horizon_server_handle_query_directory_file( struct horizon_server_connection *connection,
                                                        const unsigned char *message,
                                                        const unsigned char *data, unsigned int data_size )
@@ -15090,7 +15123,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
     struct horizon_query_directory_file_reply reply;
     struct horizon_server_object *object;
     struct horizon_directory_file_entry dir_entry;
-    unsigned int entry_size = 0, name_len = 0;
+    unsigned int entry_size = 0, name_len = 0, listed_at;
     unsigned char *out = NULL;
     unsigned int out_size = 0;
     char trace_name[256] = "<none>";
@@ -15162,6 +15195,15 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
                         break;
                     }
                     if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+                    memset( &object->dir_listed, 0, sizeof(object->dir_listed) );
+                    if (wine_nx_sd_listed)
+                    {
+                        unsigned long long size = 0;
+
+                        object->dir_listed.known = wine_nx_sd_listed( &object->dir_listed.dir, &size );
+                        object->dir_listed.size_low = size;
+                        object->dir_listed.size_high = size >> 32;
+                    }
                     if (horizon_dir_entry_is_resource_fork( object->file_name, de->d_name ))
                     {
                         horizon_report_resource_fork( object->file_name, de->d_name );
@@ -15211,6 +15253,15 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         }
         entry_size = (sizeof(dir_entry) + name_len + 3) & ~3;
         reply.total_len = name_len;
+        listed_at = 0;
+        if (object->dir_pending && object->dir_listed.known &&
+            entry_size + sizeof(object->dir_listed) <= request->header.reply_size &&
+            (object->dir_listed.dir || horizon_dir_times_unwanted( object->file_name, object->dir_mask,
+                                                                   object->dir_mask_len, object->dir_enum_index )))
+        {
+            listed_at = entry_size;
+            entry_size += sizeof(object->dir_listed);
+        }
         if (entry_size > request->header.reply_size)
         {
             reply.header.error = HORIZON_STATUS_INFO_LENGTH_MISMATCH;
@@ -15225,6 +15276,7 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         dir_entry.name_len = name_len;
         memcpy( out, &dir_entry, sizeof(dir_entry) );
         horizon_server_write_utf16_name( out + sizeof(dir_entry), name );
+        if (listed_at) memcpy( out + listed_at, &object->dir_listed, sizeof(object->dir_listed) );
         reply.header.reply_size = entry_size;
         out_size = entry_size;
         snprintf( trace_name, sizeof(trace_name), "%s", name );

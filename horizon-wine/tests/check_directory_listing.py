@@ -10,7 +10,9 @@ the end is STATUS_NO_MORE_FILES (STATUS_NO_SUCH_FILE when nothing at all came);
 restart_scan starts over; and a macOS resource fork (._NAME) whose file is
 there is kept out. The card is read without the lock every wait, event and
 window call of the program needs, and a handle closed meanwhile by another
-thread takes the directory with it only once the query is done."""
+thread takes the directory with it only once the query is done. What the card
+said of a name with its name goes behind it: of every folder, and of a file
+only past the first 128, and never where a program may look for the newest."""
 from pathlib import Path
 import re
 import subprocess
@@ -47,12 +49,13 @@ harness = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 typedef unsigned short WCHAR;
 typedef unsigned int DWORD;
 #define horizon_trace(...) ((void)sizeof(printf( __VA_ARGS__ )))
 ''' + statuses + '\n' + struct('horizon_server_request_header') + struct('horizon_server_reply_header') + \
-    struct('horizon_directory_file_entry') + struct('horizon_query_directory_file_request') + \
+    struct('horizon_directory_file_entry') + struct('horizon_directory_listed') + struct('horizon_query_directory_file_request') + \
     struct('horizon_query_directory_file_reply') + r'''
 enum { HORIZON_SERVER_OBJECT_OTHER, HORIZON_SERVER_OBJECT_FILE };
 struct horizon_server_object
@@ -65,6 +68,7 @@ struct horizon_server_object
     int dir_queried;
     DIR *dir_stream;
     struct dirent *dir_pending;
+    struct horizon_directory_listed dir_listed;
     int dir_exhausted;
     WCHAR *dir_mask;
     unsigned int dir_mask_len;
@@ -78,6 +82,15 @@ static struct horizon_server_handle_entry entry = { &object };
 static unsigned int opens, reported_forks;
 static unsigned int last_error, last_total;
 static char last_name[256];
+static struct horizon_directory_listed last_listed;
+static int card_tells;   /* whether readdir was of the card */
+static int wine_nx_sd_listed( unsigned int *dir, unsigned long long *size )
+{
+    if (!card_tells) return 0;
+    *dir = card_tells == 2;
+    *size = 0x123456789ull;
+    return 1;
+}
 
 static int closed, unlisted, ended, freed;
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
@@ -129,12 +142,19 @@ static int horizon_server_write_reply( int fd, const void *reply, unsigned int s
     last_error = r->header.error;
     last_total = r->total_len;
     last_name[0] = 0;
+    memset( &last_listed, 0, sizeof(last_listed) );
     if (data && data_size)
     {
         len = *(const unsigned int *)data / 2;
         for (i = 0; i < len && i < sizeof(last_name) - 1; i++)
             last_name[i] = (char)((const WCHAR *)((const char *)data + sizeof(unsigned int)))[i];
         last_name[i] = 0;
+        i = (sizeof(unsigned int) + len * 2 + 3) & ~3;
+        if (data_size > i)
+        {
+            assert( data_size == i + sizeof(last_listed) );
+            memcpy( &last_listed, (const char *)data + i, sizeof(last_listed) );
+        }
     }
     return 0;
 }
@@ -166,6 +186,8 @@ static void card_request( void )
     function(horizon, 'static int horizon_dir_entry_is_resource_fork') + \
     function(horizon, 'static void horizon_report_resource_fork').replace(
         'if (reported) return;', 'reported_forks++; if (reported) return;') + \
+    re.search(r'^#define HORIZON_DIR_TIMED_FILES .*$', horizon, re.M)[0] + '\n' + \
+    function(horizon, 'static int horizon_dir_times_unwanted') + \
     function(horizon, 'static int horizon_server_handle_query_directory_file') + r'''
 #undef closedir
 #define FILES 300
@@ -178,6 +200,22 @@ static unsigned int query( int restart, unsigned int reply_size, const char *mas
     for (i = 0; i < n; i++) { wide[2 * i] = (unsigned char)mask[i]; wide[2 * i + 1] = 0; }
     horizon_server_handle_query_directory_file( &connection, (const unsigned char *)&request, wide, n * 2 );
     return last_error;
+}
+
+/* How many of a whole listing came with what the card said of them. */
+static unsigned int told( const char *mask )
+{
+    unsigned int count = 0, place, status = query( 1, 560, mask );
+
+    for (place = 0; !status; place++, status = query( 0, 560, NULL ))
+    {
+        if (!last_listed.known) continue;
+        assert( last_name[0] == 'f' && last_listed.size_low == 0x23456789 && last_listed.size_high == 1 );
+        assert( last_listed.dir == (card_tells == 2) && (last_listed.dir || place >= HORIZON_DIR_TIMED_FILES + 2) );
+        count++;
+    }
+    assert( status == 0x80000006u );
+    return count;
 }
 
 int main( int argc, char **argv )
@@ -236,6 +274,20 @@ int main( int argc, char **argv )
     assert( got == 10 && opens == opens_before + 1 );
     assert( object.refs == 1 && !ended );
 
+    /* What the card said of a name, where it will do. */
+    assert( !told( "*" ) );
+    card_tells = 1;
+    assert( told( "*" ) == FILES - HORIZON_DIR_TIMED_FILES && told( "*.*" ) == FILES - HORIZON_DIR_TIMED_FILES );
+    assert( !told( "*.dat" ) );
+    assert( !horizon_dir_times_unwanted( "sdmc:/game/SaveGames/", NULL, 0, 1000 ) );
+    assert( !horizon_dir_times_unwanted( "sdmc:/switch/wine/drive_c/users/steamuser/", NULL, 0, 1000 ) );
+    assert( horizon_dir_times_unwanted( "sdmc:/game/textures/", NULL, 0, 1000 ) );
+    card_tells = 2;
+    assert( told( "*" ) == FILES );
+    /* No room for it: the name alone, as ever. */
+    assert( !query( 1, 560, "*" ) && !query( 0, 560, NULL ) && !query( 0, 32, NULL ) && last_name[0] == 'f' && !last_listed.known );
+    card_tells = 0;
+
     /* What is no directory, or no file at all, is told so; nothing stays locked. */
     object.file_is_dir = 0;
     assert( query( 0, 512, NULL ) == HORIZON_STATUS_OBJECT_TYPE_MISMATCH );
@@ -253,7 +305,7 @@ int main( int argc, char **argv )
     assert( !pthread_mutex_trylock( &horizon_server_files_mutex ) && !pthread_mutex_trylock( &horizon_server_objects_mutex ) );
     if (object.dir_stream) closedir( object.dir_stream );
     free( object.dir_mask );
-    printf( "%u files once each in one pass over one open directory; a held entry, the end, a restart, a mask and a handle closed meanwhile\n",
+    printf( "%u files once each in one pass over one open directory; a held entry, the end, a restart, a mask, a handle closed meanwhile and what the card said with a name\n",
             FILES );
     return 0;
 }
@@ -262,7 +314,7 @@ with tempfile.TemporaryDirectory(prefix='directory-listing-') as temp:
     source, exe, listed = Path(temp) / 'listing.c', Path(temp) / 'listing', Path(temp) / 'dir'
     listed.mkdir()
     source.write_text(harness)
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-address',
                     '-fsanitize=address,undefined', '-pthread', str(source), '-o', str(exe)], check=True)
     out = subprocess.run([str(exe), str(listed)], check=True, capture_output=True, text=True).stdout.strip()
 print('directory listing: ' + out)

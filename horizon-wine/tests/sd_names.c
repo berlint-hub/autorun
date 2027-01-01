@@ -786,6 +786,65 @@ static void test_together(void)
     assert( sd_stats_opened > 100 && sd_stats_opened_used > 50 && sd_dirs_listed && sd_stat_cache.dir_hits );
 }
 
+/* A folder's list tells its files' sizes, and nobody asks the card for them
+ * one by one (wine_nx_sd_listed_stat). */
+static void test_listed(void)
+{
+    long long state[32] = {0};
+    DIR_ITER iter = { 0, state };
+    struct stat st, asked;
+    unsigned int i, dir, folders = 0, files_seen = 0, before;
+    unsigned long long size;
+    char path[300], name[NAME_MAX + 1];
+
+    card_add_dir( "/big" );
+    card_add_dir( "/big/folder" );
+    for (i = 0; i < 300; i++)
+    {
+        snprintf( path, sizeof(path), "/big/file%03u.dds", i );
+        add_file( path, 1000 + i, i );
+    }
+    start( 1 );
+    assert( !wine_nx_sd_listed( &dir, &size ) );
+    /* One whose stat is known, and one being written. */
+    assert( !ask( "sdmc:/big/file007.dds", &asked ) );
+    open_file( 8, "sdmc:/big/file008.dds", O_WRONLY );
+
+    assert( devoptab_list[0]->diropen_r( _REENT, &iter, "sdmc:/big" ) );
+    before = card_all_requests( 1 ) + card_all_requests( 0 );
+    while (!devoptab_list[0]->dirnext_r( _REENT, &iter, name, &st ))
+    {
+        assert( wine_nx_sd_listed( &dir, &size ) && !wine_nx_sd_listed( &dir, &size ) );
+        snprintf( path, sizeof(path), "sdmc:/big/%s", name );
+        if (!strcasecmp( name, "file008.dds" ))
+        {
+            assert( !wine_nx_sd_listed_stat( path, dir, size, &st ) );
+            files_seen++;
+            continue;
+        }
+        assert( wine_nx_sd_listed_stat( path, dir, size, &st ) );
+        if (dir)
+        {
+            assert( S_ISDIR( st.st_mode ) && !st.st_size && !st.st_mtime );
+            folders++;
+            continue;
+        }
+        assert( S_ISREG( st.st_mode ) && (st.st_mode & S_IWUSR) && sscanf( name, "%*[Ffile]%u", &i ) == 1 );
+        assert( st.st_size == (off_t)(1000 + i) );
+        if (i == 7) assert( st.st_mtime == asked.st_mtime );
+        else assert( st.st_mtime == 315619200 );
+        files_seen++;
+    }
+    assert( !wine_nx_sd_listed( &dir, &size ) );
+    i = card_all_requests( 1 ) + card_all_requests( 0 ) - before;
+    devoptab_list[0]->dirclose_r( _REENT, &iter );
+    close_file( 8 );
+    assert( folders == 1 && files_seen == 300 && i <= 303 );
+    /* The card still says it all when asked. */
+    assert( !ask( "sdmc:/big/file010.dds", &st ) && st.st_size == 1010 );
+    printf( "  %u names told from their folder's list, %u requests\n", sd_stats_listed, i );
+}
+
 int main( int argc, char **argv )
 {
     static const struct card_test tests[] =
@@ -794,7 +853,7 @@ int main( int argc, char **argv )
         { "missing", test_missing }, { "huge", test_huge }, { "made", test_made }, { "made-meanwhile", test_made_meanwhile },
         { "changed-meanwhile", test_changed_meanwhile }, { "flusher", test_flusher }, { "refused-once", test_refused_once },
         { "left-open", test_left_open }, { "folder-changed-meanwhile", test_folder_changed_meanwhile },
-        { "together", test_together },
+        { "listed", test_listed }, { "together", test_together },
     };
 
     if (argc > 2) names_rounds = atoi( argv[2] );

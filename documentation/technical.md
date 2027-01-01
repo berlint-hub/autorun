@@ -399,7 +399,14 @@ after the read cache, and `cache_mb` what that cache holds. `sd_reads` and
 a line of its own, `[SDAHEAD]` (what it brought, how much of that the program
 came to, and how long it waited for a request under way), and `sd_mb` counts
 both. `[SDNAMES]` says how many files were opened to answer for them, how many
-of those were read next, and how many names a folder's list answered. The cache
+of those were read next, and how many names a folder's list answered. When a
+program lists a folder itself, its folders and the files past the first 128 are
+told from that listing, sizes included, without opening each: a name takes the
+card the longer the more names are in its folder, 11 ms each in Morrowind's
+`Textures` of 4,856 files, and OpenMW lists all of them at every start. Such a
+file's times say January 2, 1980, unless they are known already; files of a
+listing by mask (`*.sav`), in a user's folder or in one named after saves always
+have their own, for a program that looks for the newest. The cache
 (`source/sd_read_cache.h`) keeps up to eight pieces of each open file, and takes
 between 32 and 192 MB depending on the heap a game leaves free; a write to a
 file throws away what is held for it. A miss reads a whole 128 KB chunk; the

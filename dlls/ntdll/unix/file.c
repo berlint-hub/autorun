@@ -266,6 +266,21 @@ struct dir_data_names
     const char  *unix_name;          /* Unix file name in host encoding */
 };
 
+#ifdef __SWITCH__
+/* What the in-process server puts behind a name whose folder's listing said
+ * enough of it (horizon.c). */
+struct horizon_directory_listed
+{
+    unsigned int known;
+    unsigned int dir;
+    unsigned int size_low;
+    unsigned int size_high;
+};
+
+extern int wine_nx_sd_listed_stat( const char *path, unsigned int dir, unsigned long long size,
+                                   struct stat *st ) __attribute__((weak));
+#endif
+
 struct dir_data
 {
     unsigned int            size;    /* size of the names array */
@@ -275,6 +290,9 @@ struct dir_data
     struct dir_data_names  *names;   /* directory file names */
     struct dir_data_buffer *buffer;  /* head of data buffers list */
     UNICODE_STRING          mask;    /* the mask used when creating the cache entry */
+#ifdef __SWITCH__
+    const struct horizon_directory_listed *listed;  /* what the card said of the one name, or NULL */
+#endif
 };
 
 static const unsigned int dir_data_buffer_initial_size = 4096;
@@ -2602,6 +2620,17 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
     struct stat st;
     ULONG name_len, start, dir_size, attributes, reparse_tag;
 
+#ifdef __SWITCH__
+    if (dir_data->listed && wine_nx_sd_listed_stat &&
+        wine_nx_sd_listed_stat( names->unix_name, dir_data->listed->dir,
+                                dir_data->listed->size_low | (ULONGLONG)dir_data->listed->size_high << 32, &st ))
+    {
+        attributes = get_file_attributes( &st );
+        if (is_hidden_file( names->unix_name )) attributes |= FILE_ATTRIBUTE_HIDDEN;
+        reparse_tag = 0;
+    }
+    else
+#endif
     if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
     {
         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
@@ -3079,7 +3108,9 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
                                               const UNICODE_STRING *mask )
 {
     WCHAR short_name[13];
-    const ULONG entry_size = sizeof(struct directory_file_entry) + (MAX_DIR_ENTRY_LEN + 1) * sizeof(WCHAR);
+    const ULONG entry_size = sizeof(struct directory_file_entry) + (MAX_DIR_ENTRY_LEN + 1) * sizeof(WCHAR) +
+                             sizeof(struct horizon_directory_listed);
+    struct horizon_directory_listed listed;
     union file_directory_info *last_info = NULL;
     struct directory_file_entry *entry;
     struct dir_data_names names;
@@ -3091,7 +3122,7 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
     io->Information = 0;
     while (!last_info)
     {
-        unsigned int name_chars;
+        unsigned int name_chars, listed_at, reply_size;
         WCHAR *long_name;
         char *unix_name;
 
@@ -3102,6 +3133,7 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
             if (mask && mask->Length) wine_server_add_data( req, mask->Buffer, mask->Length );
             wine_server_set_reply( req, entry, entry_size );
             status = wine_server_call( req );
+            reply_size = status ? 0 : wine_server_reply_size( reply );
             if (status == STATUS_OBJECT_TYPE_MISMATCH) status = STATUS_BAD_DEVICE_TYPE;
         }
         SERVER_END_REQ;
@@ -3133,6 +3165,12 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
         names.unix_name = unix_name;
         data.names = &names;
         data.size = data.count = 1;
+        listed_at = (sizeof(*entry) + entry->name_len + 3) & ~3;
+        if (reply_size >= listed_at + sizeof(listed))
+        {
+            memcpy( &listed, (const char *)entry + listed_at, sizeof(listed) );
+            if (listed.known) data.listed = &listed;
+        }
         status = get_dir_data_entry( &data, buffer, io, length, info_class, &last_info );
         free( unix_name );
         free( long_name );
