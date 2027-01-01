@@ -1469,6 +1469,12 @@ streamsize __thiscall basic_streambuf_char__Xsgetn_s(basic_streambuf_char *this,
     return copied;
 }
 
+#if _MSVCP_VER >= 100
+#define call_basic_streambuf_char_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 32, streamsize, (basic_streambuf_char*, char*, streamsize), (this, ptr, count))
+#else
+#define call_basic_streambuf_char_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 24, streamsize, (basic_streambuf_char*, char*, streamsize), (this, ptr, count))
+#endif
+
 /* ?_Sgetn_s@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHPADIH@Z */
 /* ?_Sgetn_s@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEAD_K_J@Z */
 #if _MSVCP_VER >= 100 /* sizeof(streamsize) == 8 */
@@ -1479,7 +1485,14 @@ DEFINE_THISCALL_WRAPPER(basic_streambuf_char__Sgetn_s, 16)
 streamsize __thiscall basic_streambuf_char__Sgetn_s(basic_streambuf_char *this, char *ptr, size_t size, streamsize count)
 {
     TRACE("(%p %p %Iu %s)\n", this, ptr, size, wine_dbgstr_longlong(count));
+#if _MSVCP_VER >= 80 && _MSVCP_VER <= 90
     return call_basic_streambuf_char__Xsgetn_s(this, ptr, size, count);
+#else
+    /* _Xsgetn_s is no virtual function here: a program's own buffer reads blocks in xsgetn */
+    if(count > 0 && size < count)
+        count = size;
+    return call_basic_streambuf_char_xsgetn(this, ptr, count);
+#endif
 }
 
 /* ?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEXXZ */
@@ -1810,7 +1823,7 @@ DEFINE_THISCALL_WRAPPER(basic_streambuf_char_sgetn, 12)
 streamsize __thiscall basic_streambuf_char_sgetn(basic_streambuf_char *this, char *ptr, streamsize count)
 {
     TRACE("(%p %p %s)\n", this, ptr, wine_dbgstr_longlong(count));
-    return call_basic_streambuf_char__Xsgetn_s(this, ptr, -1, count);
+    return call_basic_streambuf_char_xsgetn(this, ptr, count);
 }
 
 /* ?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ */
@@ -1932,11 +1945,6 @@ int __thiscall basic_streambuf_char_snextc(basic_streambuf_char *this)
 DEFINE_THISCALL_WRAPPER(basic_streambuf_char_xsgetn, 16)
 #else
 DEFINE_THISCALL_WRAPPER(basic_streambuf_char_xsgetn, 12)
-#endif
-#if _MSVCP_VER >= 100
-#define call_basic_streambuf_char_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 32, streamsize, (basic_streambuf_char*, char*, streamsize), (this, ptr, count))
-#else
-#define call_basic_streambuf_char_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 24, streamsize, (basic_streambuf_char*, char*, streamsize), (this, ptr, count))
 #endif
 streamsize __thiscall basic_streambuf_char_xsgetn(basic_streambuf_char *this, char *ptr, streamsize count)
 {
@@ -2370,6 +2378,12 @@ streamsize __thiscall basic_streambuf_wchar__Xsgetn_s(basic_streambuf_wchar *thi
     return copied;
 }
 
+#if _MSVCP_VER >= 100
+#define call_basic_streambuf_wchar_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 32, streamsize, (basic_streambuf_wchar*, wchar_t*, streamsize), (this, ptr, count))
+#else
+#define call_basic_streambuf_wchar_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 24, streamsize, (basic_streambuf_wchar*, wchar_t*, streamsize), (this, ptr, count))
+#endif
+
 /* ?_Sgetn_s@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QAEHPA_WIH@Z */
 /* ?_Sgetn_s@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEA_W_K_J@Z */
 /* ?_Sgetn_s@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QAEHPAGIH@Z */
@@ -2382,7 +2396,14 @@ DEFINE_THISCALL_WRAPPER(basic_streambuf_wchar__Sgetn_s, 16)
 streamsize __thiscall basic_streambuf_wchar__Sgetn_s(basic_streambuf_wchar *this, wchar_t *ptr, size_t size, streamsize count)
 {
     TRACE("(%p %p %Iu %s)\n", this, ptr, size, wine_dbgstr_longlong(count));
+#if _MSVCP_VER >= 80 && _MSVCP_VER <= 90
     return call_basic_streambuf_wchar__Xsgetn_s(this, ptr, size, count);
+#else
+    /* _Xsgetn_s is no virtual function here: a program's own buffer reads blocks in xsgetn */
+    if(count > 0 && size < count)
+        count = size;
+    return call_basic_streambuf_wchar_xsgetn(this, ptr, count);
+#endif
 }
 
 /* ?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QAEXXZ */
@@ -2752,11 +2773,6 @@ int __thiscall basic_streambuf_wchar_pubsync(basic_streambuf_wchar *this)
 DEFINE_THISCALL_WRAPPER(basic_streambuf_wchar_xsgetn, 16)
 #else
 DEFINE_THISCALL_WRAPPER(basic_streambuf_wchar_xsgetn, 12)
-#endif
-#if _MSVCP_VER >= 100
-#define call_basic_streambuf_wchar_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 32, streamsize, (basic_streambuf_wchar*, wchar_t*, streamsize), (this, ptr, count))
-#else
-#define call_basic_streambuf_wchar_xsgetn(this, ptr, count) CALL_VTBL_FUNC(this, 24, streamsize, (basic_streambuf_wchar*, wchar_t*, streamsize), (this, ptr, count))
 #endif
 streamsize __thiscall basic_streambuf_wchar_xsgetn(basic_streambuf_wchar *this, wchar_t *ptr, streamsize count)
 {
