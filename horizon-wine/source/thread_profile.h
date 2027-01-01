@@ -161,6 +161,14 @@ static inline int nx_prof_svc_at( uint32_t insn, uint32_t insn_before )
     return svc >= 0 ? svc : nx_prof_svc_number( insn_before );
 }
 
+/* Whether a frame record, two words, lies at fp inside [lo, hi). The chain
+ * runs on into the program's frames, where x29 is a 64-bit program's RBP and
+ * holds anything: -16, which fp + 16 > hi let through, stopped OpenMW. */
+static inline int nx_prof_record_in( uint64_t fp, uint64_t lo, uint64_t hi )
+{
+    return fp >= lo && hi >= 16 && fp <= hi - 16 && !(fp & 7);
+}
+
 /* The return addresses that led to a sample, innermost first: the link
  * register, which names the caller of a function that has not saved it (as
  * libnx's svc stubs and memcpy never do), then the AArch64 frame records from
@@ -172,7 +180,7 @@ static inline unsigned int nx_prof_callers( uint64_t lr, uint64_t fp, uint64_t l
     unsigned int n = 0;
 
     if (max && lr) out[n++] = lr;
-    while (n < max && fp >= lo && hi >= 16 && fp <= hi - 16 && !(fp & 7))
+    while (n < max && nx_prof_record_in( fp, lo, hi ))
     {
         uint64_t next = read( fp ), ret = read( fp + 8 );
 
