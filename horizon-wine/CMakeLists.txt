@@ -1055,6 +1055,15 @@ if(WINE_NX_MESA_SWITCH_DIR)
     target_sources(wine-nx-runtime PRIVATE source/vulkan_probe.c source/graphics_selftest.c)
     # The log says which thread pools Mesa starts and how large (source/carafe_mesa.c).
     target_sources(wine-nx-runtime PRIVATE source/carafe_mesa.c)
+    # And which Mesa it is, as the archive that is linked names itself, beside
+    # the commit build-mesa-switch.sh pins: a [DRIVER] line under [BUILD].
+    include(cmake/mesa-driver.cmake)
+    wine_nx_mesa_driver("${WINE_NX_MESA_SWITCH_DIR}/libvulkan.a" "${CMAKE_CURRENT_LIST_DIR}/build-mesa-switch.sh")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${WINE_NX_MESA_SWITCH_DIR}/libvulkan.a" "${CMAKE_CURRENT_LIST_DIR}/build-mesa-switch.sh")
+    set_property(SOURCE source/carafe_mesa.c APPEND PROPERTY COMPILE_DEFINITIONS
+        WINE_NX_MESA_VERSION="${WINE_NX_MESA_VERSION}" WINE_NX_MESA_COMMIT="${WINE_NX_MESA_COMMIT}"
+        WINE_NX_MESA_PINNED="${WINE_NX_MESA_PINNED}")
     target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=util_queue_init)
     # What Mesa's shader cache still has to write, waited for before its
     # workers end (source/mesa_cache_queue.c, from qret/autorun).

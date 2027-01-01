@@ -19,7 +19,7 @@
 # build.sh links every runtime with it. A package already there for this
 # commit and image is kept: the first build takes a while.
 #
-# What the pinned commit has that the image's does not: Mesa 26.3.1, the
+# What the pinned commit has that the image's does not: Mesa 26.3.3, the
 # GPFIFO submission capacity accounting, NVK's depth-stencil memory bindings,
 # and nouveau_horizon_runtime_shutdown closing the devices' cached buffers,
 # without which the homebrew menu could not take the heap back (0xD401) after
@@ -73,7 +73,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=ba43479f64ab77be35b30f765c6a302f97eab8f6
+commit=9423db83f238f9c1bd81dee03a3e4d100887114f
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"

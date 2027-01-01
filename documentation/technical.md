@@ -384,7 +384,9 @@ Everything the runtime writes is in `switch/wine/logs`. Each run writes
 diagnostic run keeps its own file. The program's standard handles are
 `stdin.txt`, `stdout.txt` and `stderr.txt` there, and verbose runs add
 `horizon-trace.log`. A log's first lines include `[BUILD]`, the runtime
-version, worth
+version, and `[DRIVER]`, the Mesa it is linked with as that archive names itself
+(`cmake/mesa-driver.cmake`): `Autorun's own: OK`, or `WRONG DRIVER` when it is not
+the commit `build-mesa-switch.sh` pins. Both are worth
 checking before reading anything else. `[PROGRESS]` lines report every 10
 seconds: frames, OpenGL and system call rates, memory and translation counters.
 `heap_overflow`, when it is there, counts the small allocations that came out of
@@ -397,7 +399,14 @@ after the read cache, and `cache_mb` what that cache holds. `sd_reads` and
 a line of its own, `[SDAHEAD]` (what it brought, how much of that the program
 came to, and how long it waited for a request under way), and `sd_mb` counts
 both. `[SDNAMES]` says how many files were opened to answer for them, how many
-of those were read next, and how many names a folder's list answered. The cache
+of those were read next, and how many names a folder's list answered. When a
+program lists a folder itself, its folders and the files past the first 128 are
+told from that listing, sizes included, without opening each: a name takes the
+card the longer the more names are in its folder, 11 ms each in Morrowind's
+`Textures` of 4,856 files, and OpenMW lists all of them at every start. Such a
+file's times say January 2, 1980, unless they are known already; files of a
+listing by mask (`*.sav`), in a user's folder or in one named after saves always
+have their own, for a program that looks for the newest. The cache
 (`source/sd_read_cache.h`) keeps up to eight pieces of each open file, and takes
 between 32 and 192 MB depending on the heap a game leaves free; a write to a
 file throws away what is held for it. A miss reads a whole 128 KB chunk; the
@@ -1203,7 +1212,7 @@ python3 horizon-wine/tools/package-autorun.py    # the card: autorun-NNN.zip, wi
 
 The runtime links LSFG-VK and libusbhsfs from the image's portlibs, and
 mesa-switch from `horizon-wine/vendor/mesa-switch/pkg`: `build-mesa-switch.sh`
-builds the commit it pins (berlint-hub/mesa-switch, Mesa 26.3.1 and the Horizon
+builds the commit it pins (berlint-hub/mesa-switch, Mesa 26.3.3 and the Horizon
 fixes after the image's d4a00ea) in the image, with the image's own recipe
 (`/usr/local/share/switch-dev/mesa-build.sh`), and stages the archives and the
 headers that changed. It differs from that recipe in two options. Gallium's Zink

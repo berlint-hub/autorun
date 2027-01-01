@@ -61,6 +61,16 @@ bool __wrap_util_queue_init(void* queue, const char* name, unsigned max_jobs, un
     return made;
 }
 
+/* For [DRIVER]: the Mesa this runtime is linked with (cmake/mesa-driver.cmake)
+ * and whether it is the one it is meant to have. Builds 636 and 638 had the
+ * switch-dev image's old one, and nothing in their logs said so. */
+const char* wine_nx_mesa_driver(void) {
+    if (strcmp(WINE_NX_MESA_COMMIT, WINE_NX_MESA_PINNED) == 0)
+        return "Mesa " WINE_NX_MESA_VERSION " (git-" WINE_NX_MESA_COMMIT "), Autorun's own: OK";
+    return "Mesa " WINE_NX_MESA_VERSION " (git-" WINE_NX_MESA_COMMIT "), NOT Autorun's own (git-" WINE_NX_MESA_PINNED
+           "): WRONG DRIVER, games go without what was made for them";
+}
+
 /* Mesa's debug messages (os_log_message, behind _debug_printf), which on the
  * Switch go to a stderr nothing reads. mesa-switch's Switch winsys says there
  * why a GPU submission failed when it latches the failure ("durable GPU

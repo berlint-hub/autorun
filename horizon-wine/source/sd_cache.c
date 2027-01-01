@@ -876,13 +876,15 @@ static void sd_ahead_report(void)
 
 /* [SDNAMES]: questions about files the card was asked together with an open, or
  * not at all, since the last report. */
+static unsigned int sd_stats_listed;  /* files and folders a listing told of (wine_nx_sd_listed_stat) */
+
 static void sd_names_report(void)
 {
-    static unsigned int opened_told, used_told, listed_told, hits_told;
+    static unsigned int opened_told, used_told, listed_told, hits_told, told_told;
     static unsigned long long ns_told;
-    unsigned int opened, used, listed, hits;
+    unsigned int opened, used, listed, hits, told;
     unsigned long long ns;
-    char line[256];
+    char line[320];
 
     opened = __atomic_load_n( &sd_stats_opened, __ATOMIC_RELAXED );
     used = __atomic_load_n( &sd_stats_opened_used, __ATOMIC_RELAXED );
@@ -891,10 +893,14 @@ static void sd_names_report(void)
     ns = sd_dirs_listed_ns;
     hits = sd_stat_cache.dir_hits;
     pthread_mutex_unlock( &sd_cache_mutex );
-    if (opened == opened_told && used == used_told && listed == listed_told && hits == hits_told) return;
+    told = __atomic_load_n( &sd_stats_listed, __ATOMIC_RELAXED );
+    if (opened == opened_told && used == used_told && listed == listed_told && hits == hits_told &&
+        told == told_told) return;
     snprintf( line, sizeof(line), "[SDNAMES] files opened to answer for them: %u, %u of them read next; folders listed: "
-              "%u in %llu ms, %u names not in them the card was not asked for",
-              opened - opened_told, used - used_told, listed - listed_told, (ns - ns_told) / 1000000, hits - hits_told );
+              "%u in %llu ms, %u names not in them the card was not asked for; told from the program's own listings: %u",
+              opened - opened_told, used - used_told, listed - listed_told, (ns - ns_told) / 1000000, hits - hits_told,
+              told - told_told );
+    told_told = told;
     opened_told = opened;
     used_told = used;
     listed_told = listed;
@@ -2865,6 +2871,77 @@ static DIR_ITER *sd_cache_diropen( struct _reent *r, DIR_ITER *dir, const char *
     return sd_cache_base->diropen_r( r, dir, path );
 }
 
+/* What a folder's listing said of the name this thread read from it last. The
+ * card tells a file's size with its name, and readdir drops it. */
+static __thread struct
+{
+    int known, dir;
+    unsigned long long size;
+} sd_listed;
+
+static int sd_cache_dirnext( struct _reent *r, DIR_ITER *dir, char *name, struct stat *st )
+{
+    int ret;
+
+    /* The device sets no size for a folder. */
+    st->st_size = 0;
+    ret = sd_cache_base->dirnext_r( r, dir, name, st );
+    sd_listed.known = !ret;
+    if (!ret)
+    {
+        sd_listed.dir = S_ISDIR( st->st_mode );
+        sd_listed.size = st->st_size;
+    }
+    return ret;
+}
+
+/* Whether the last readdir of this thread read the card, and what of. Once:
+ * the next one may be of another device. */
+int wine_nx_sd_listed( unsigned int *dir, unsigned long long *size )
+{
+    if (!sd_listed.known || !__atomic_load_n( &sd_names_on, __ATOMIC_RELAXED )) return 0;
+    sd_listed.known = 0;
+    *dir = sd_listed.dir;
+    *size = sd_listed.size;
+    return 1;
+}
+
+/* A stat of a path from what its folder's listing said of it, without the
+ * card: 1 with st as the device's own, but for a file's times, which only the
+ * card knows, a file at a time. Looking a name up takes the card the longer
+ * the more names its folder has: 11 ms each in Morrowind's Textures, of 4,856
+ * files, and OpenMW lists them all at each start. A file whose stat is known
+ * has its own times; any other the first day a FAT card can write down
+ * (January 2, 1980, so that no time zone makes it earlier). 0 when the card is
+ * to be asked: a file open for writing, or whose close is still on its way,
+ * may have grown since. */
+int wine_nx_sd_listed_stat( const char *path, unsigned int dir, unsigned long long size, struct stat *st )
+{
+    const struct sd_parked *park;
+    int error, known;
+
+    if (!sd_stat_cacheable( path )) return 0;
+    pthread_mutex_lock( &sd_cache_mutex );
+    known = !sd_cache_open_to_write_locked( path );
+    for (park = sd_parked; known && park; park = park->next)
+        if (sd_cache_same_path( park->path, path )) known = 0;
+    if (known && (!sd_stat_lookup( &sd_stat_cache, path, st, &error ) || error))
+    {
+        memset( st, 0, sizeof(*st) );
+        st->st_nlink = 1;
+        if (dir) st->st_mode = S_IFDIR | S_IRWXU | S_IRWXG | S_IRWXO;
+        else
+        {
+            st->st_mode = S_IFREG | S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH;
+            st->st_size = size;
+            st->st_atime = st->st_mtime = st->st_ctime = 315619200;
+        }
+    }
+    pthread_mutex_unlock( &sd_cache_mutex );
+    if (known) __atomic_add_fetch( &sd_stats_listed, 1, __ATOMIC_RELAXED );
+    return known;
+}
+
 static int sd_cache_rename( struct _reent *r, const char *old_name, const char *new_name )
 {
     unsigned int openings = __atomic_load_n( &sd_openings, __ATOMIC_RELAXED );
@@ -2983,6 +3060,7 @@ int wine_nx_sd_cache_install(void)
         if (sd_cache_base->lstat_r) sd_cache_device.lstat_r = sd_cache_lstat;
         if (sd_cache_base->fsync_r) sd_cache_device.fsync_r = sd_cache_fsync;
         if (sd_cache_base->diropen_r) sd_cache_device.diropen_r = sd_cache_diropen;
+        if (sd_cache_base->diropen_r && sd_cache_base->dirnext_r) sd_cache_device.dirnext_r = sd_cache_dirnext;
         /* A stat kept is only right while every change on the card is seen. */
         if (sd_cache_base->mkdir_r) sd_cache_device.mkdir_r = sd_cache_mkdir;
         if (sd_cache_base->rmdir_r) sd_cache_device.rmdir_r = sd_cache_rmdir;
