@@ -120,7 +120,9 @@ runtime; the full package now ships the Mesa 26 one.
   program left: SaltyNX clears its memory for each game it starts but not for
   a homebrew title, so one forwarder's target would otherwise be the next
   one's. Then, ten times a second, it writes the frame rate of the last
-  second, the API (EGL or Vulkan) and the frame count, and reads FPSLocker's
+  second, the time of a frame at that rate (Status Monitor and Horizon OC
+  Monitor make the rate they show from it), the API (EGL or Vulkan) and the
+  frame count, and reads FPSLocker's
   target for the console's mode (asked of am each time: libnx's copy is only
   updated by `appletMainLoop`) and the panel's rate. It never writes
   FPSLocker's target or display sync bits. With FPSLocker's display sync on

@@ -295,7 +295,7 @@ static void *bridge_main( void *arg )
             if (gl[slot] != gl[oldest]) api = FPSLOCKER_API_EGL;
             else if (vk[slot] != vk[oldest]) api = FPSLOCKER_API_VULKAN;
             fpslocker_publish( block, counted ? (unsigned int)(rate + 0.5f) : 0, counted ? rate : 0.0f, api,
-                               frames[slot] );
+                               frames[slot], second );
 
             /* SaltyNX's flags for FPSLocker's display sync, once a second. */
             if (!(looks++ % 10))
@@ -439,7 +439,8 @@ void wine_nx_saltynx_stop( void )
     }
     if ((base = shmemGetAddr( &shared )))
     {
-        if ((block = fpslocker_find_block( base ))) fpslocker_publish( block, 0, 0.0f, 0, wine_nx_frames_shown() );
+        if ((block = fpslocker_find_block( base ))) fpslocker_publish( block, 0, 0.0f, 0, wine_nx_frames_shown(),
+                                                                         armGetSystemTickFreq() );
         if (panel_moved && base[FPSLOCKER_PANEL_RATE] != 60)
         {
             Result connect = 0;
