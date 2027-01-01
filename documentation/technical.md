@@ -384,7 +384,9 @@ Everything the runtime writes is in `switch/wine/logs`. Each run writes
 diagnostic run keeps its own file. The program's standard handles are
 `stdin.txt`, `stdout.txt` and `stderr.txt` there, and verbose runs add
 `horizon-trace.log`. A log's first lines include `[BUILD]`, the runtime
-version, worth
+version, and `[DRIVER]`, the Mesa it is linked with as that archive names itself
+(`cmake/mesa-driver.cmake`): `Autorun's own: OK`, or `WRONG DRIVER` when it is not
+the commit `build-mesa-switch.sh` pins. Both are worth
 checking before reading anything else. `[PROGRESS]` lines report every 10
 seconds: frames, OpenGL and system call rates, memory and translation counters.
 `heap_overflow`, when it is there, counts the small allocations that came out of

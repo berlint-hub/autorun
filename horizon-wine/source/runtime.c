@@ -134,6 +134,7 @@ extern void wine_nx_runtime_platform_init(void);
 extern void wine_nx_runtime_network_init(void);
 extern void wine_nx_runtime_network_fast( int fast );
 extern void wine_nx_runtime_environment_init(void);
+extern const char *wine_nx_mesa_driver( void ); /* carafe_mesa.c */
 extern NTSTATUS wine_nx_loader_bootstrap( const UNICODE_STRING *main_nt_name );
 extern NTSTATUS wine_nx_loader_fixup_main_imports(void);
 extern NTSTATUS wine_nx_loader_attach_main(void);
@@ -6993,6 +6994,9 @@ int main( int argc, char **argv )
               WINE_NX_BUILD_ID[0] ? " made from " : "", WINE_NX_BUILD_ID, own_nro,
               runtime_address_space_bits() );
     log_line( "[GRAPHICS] this runtime is linked with mesa-switch" );
+#ifdef WINE_NX_MESA_SWITCH
+    log_line( "[DRIVER] %s", wine_nx_mesa_driver() );
+#endif
     /* An update that stopped half way is undone before the symbol file below
      * is opened: the update may have to put that file back, and Horizon
      * deletes or replaces no file that is open. */
@@ -7732,7 +7736,10 @@ int main( int argc, char **argv )
 
     open_game_log( target );
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
-    log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
+    log_line( "[BUILD] %s%s%s", WINE_NX_RUNTIME_BUILD, WINE_NX_BUILD_ID[0] ? " made from " : "", WINE_NX_BUILD_ID );
+#ifdef WINE_NX_MESA_SWITCH
+    log_line( "[DRIVER] %s", wine_nx_mesa_driver() );
+#endif
     runtime_boost_thread_limit();
     runtime_choose_locale( runtime_language );
     log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );

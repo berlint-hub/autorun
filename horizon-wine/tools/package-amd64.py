@@ -83,6 +83,9 @@ if args.vulkan:
         if not stamp.is_file():
             parser.error(f'{mesa_dir} has no commit stamp; build it with build-mesa-switch.sh')
         mesa_revision = stamp.read_text().split()[0]
+        # And the NRO's own word for it: Mesa writes its commit in every version.
+        if f'(git-{mesa_revision[:10]})'.encode() not in nro.read_bytes():
+            parser.error(f'The NRO is not linked with mesa-switch {mesa_revision}; rebuild it first')
 if args.stage_output:
     stage_root = args.stage_output.resolve()
     stage_root.mkdir(parents=True, exist_ok=False)
