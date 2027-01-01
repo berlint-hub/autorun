@@ -1376,6 +1376,11 @@ changes, and fails if the pinned text moves.
   made for them. Turned on in Carafe's menu where that is missing
   (`carafeSettingNeedsStart`), the change waits with those that need a restart:
   the menu counts it, and offers the restart.
+- OpenMW starts a second copy of itself as a crash monitor and waits 2.5 s for
+  it. That copy needs about as long on the console, so the game began or ended
+  with "Fatal error: Waiting for monitor failed" in `stdout.txt` by chance. Every
+  program's environment has `OPENMW_DISABLE_CRASH_CATCHER=1` (`runtime.c`), which
+  OpenMW knows. It needs a game's data: `data=` and `content=` in its `openmw.cfg`.
 - A native thread's stack is heap memory mapped a second time, and Horizon
   refuses a block still lent to the GPU: Mesa's thread was not made and
   Anachronox stood still with Zink. `thread_stack.c` keeps such a block aside
