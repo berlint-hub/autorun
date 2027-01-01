@@ -3278,6 +3278,10 @@ static const char runtime_environment[] =
     "HOMEDRIVE=C:\0"
     "HOMEPATH=\\users\\steamuser\0"
     "LOCALAPPDATA=C:\\users\\steamuser\\AppData\\Local\0"
+    /* OpenMW starts itself a second time to watch over the first, and gives up
+     * ("Waiting for monitor failed") when that one is not there after 2.5 s,
+     * which is about what it takes here. */
+    "OPENMW_DISABLE_CRASH_CATCHER=1\0"
     "PATH=C:\\windows\\system32;C:\\windows\0"
     "ProgramData=C:\\ProgramData\0"
     "PUBLIC=C:\\users\\Public\0"

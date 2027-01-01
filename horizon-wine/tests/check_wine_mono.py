@@ -25,6 +25,8 @@ block = runtime[runtime.index('static const char runtime_environment[] ='):]
 block = block[:block.index(';\n')]
 assert '"WINEDATADIR=\\\\??\\\\Z:\\\\switch\\\\wine\\\\share\\\\wine\\0"' in block, block
 assert block.index('"windir=') < block.index('"WINEDATADIR=') < block.index('"WINE_D3D_CONFIG=')
+# In the same block: OpenMW without the second copy of itself it waits for.
+assert '"OPENMW_DISABLE_CRASH_CATCHER=1\\0"' in block, block
 paths = (root / 'dlls/ntdll/unix/horizon_runtime_paths.h').read_text()
 assert '#define WINE_NX_RUNTIME_DOS_ROOT "\\\\??\\\\Z:\\\\switch\\\\wine"' in paths
 assert '#define WINE_NX_SHARED_ROOT "sdmc:/switch/wine"' in paths
