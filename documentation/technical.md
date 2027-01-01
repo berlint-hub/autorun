@@ -1215,8 +1215,8 @@ from the parts of the commit that make a shader: a runtime with another compiler
 builds each game's shaders again at its first start, and one that changed
 something else keeps them. `WINE_NX_MESA_SWITCH_DIR` names
 the folder of archives, as a path in the build container;
-`build.sh --image-mesa` links the image's portlibs instead, as `build.sh` does
-when the newer one cannot be built. A build
+`build.sh --image-mesa` links the image's portlibs instead; without it a
+mesa-switch that cannot be built ends the build. A build
 records the image's revisions (`switch-dev.json` in the build folder) in the
 package's `build-manifest.json`, with the commit of the mesa-switch it linked. A
 change to LSFG-VK's port or libusbhsfs's UASP patches is made in switch-dev and

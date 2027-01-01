@@ -97,17 +97,19 @@ if [ ! -f "$bundle/setup_boot_manifest.h" ] || [ "$(cat "$bundle/inputs" 2>/dev/
 fi
 
 # mesa-switch newer than the image's (build-mesa-switch.sh), which every
-# runtime links: its OpenGL (nvc0 or Zink) and Vulkan (NVK). When it cannot be built the image's is linked, and the
-# build says so. A path in the build container, as CMake sees it.
+# runtime links: its OpenGL (nvc0 or Zink) and Vulkan (NVK). When it cannot be built
+# the build ends here: with the image's, which only --image-mesa links, games
+# would go without all that was made for them. A path in the build container, as
+# CMake sees it.
 if [ -z "${WINE_NX_MESA_SWITCH_DIR:-}" ]; then
     WINE_NX_MESA_SWITCH_DIR=/opt/devkitpro/portlibs/switch/lib
     if [ "$image_mesa" = 0 ]; then
         step "Building mesa-switch, once for its pinned commit"
-        if sh "$hw/build-mesa-switch.sh"; then
-            WINE_NX_MESA_SWITCH_DIR=/work/horizon-wine/vendor/mesa-switch/pkg/lib
-        else
-            echo "::warning::mesa-switch could not be built; the runtime links the switch-dev image's"
-        fi
+        sh "$hw/build-mesa-switch.sh" || {
+            echo "::error::mesa-switch could not be built (--image-mesa links the switch-dev image's)" >&2
+            exit 1
+        }
+        WINE_NX_MESA_SWITCH_DIR=/work/horizon-wine/vendor/mesa-switch/pkg/lib
     fi
 fi
 export WINE_NX_MESA_SWITCH_DIR
