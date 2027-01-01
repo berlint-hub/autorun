@@ -55,7 +55,12 @@
 # a program could lose its device when it first used a larger shader. And nvc0
 # uploads textures through memory it keeps, 16 MiB of it at most while none is in
 # use: each upload made and gave back memory of its own, a few system calls,
-# which was up to 31% of the time of Warcraft III's thread.
+# which was up to 31% of the time of Warcraft III's thread. And nvc0 waits for a
+# buffer by the buffer's own fences: writing one waited until the GPU was done
+# with everything, 35 to 55 times a frame in OpenMW, with the GPU 15% busy
+# (NOUVEAU_SWITCH_BUFFER_FENCES, NOUVEAU_SWITCH_DEFER_BO_DESTROY and
+# NOUVEAU_SWITCH_KICK_FULL_BO=false go back). And glGetError waits no more in
+# programs that ask all the time and have long been told of no error.
 #
 # Two options differ from the image's recipe. Gallium's Zink is built next to
 # nvc0 (gallium_drivers below). mesa-switch's EGL then has Zink on NVK in it
@@ -73,7 +78,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 hw="$root/horizon-wine"
 repository=https://github.com/berlint-hub/mesa-switch
-commit=9423db83f238f9c1bd81dee03a3e4d100887114f
+commit=b3019698f42e517efea839cd1f4762d34d5b2095
 src="$hw/vendor/mesa-switch/src"
 pkg="$hw/vendor/mesa-switch/pkg"
 image="${WINE_NX_DEVKIT_IMAGE:-$(cat "$hw/switch-dev.txt")}"
