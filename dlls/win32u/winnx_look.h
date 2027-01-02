@@ -295,14 +295,14 @@ static VkResult nx_look_record( struct vulkan_device *device, struct swapchain *
     {
         const int down = i < LOOK_LEVELS, level = down ? i : 2 * LOOK_LEVELS - 2 - i;
         const VkExtent2D *read = !level && down ? &extent : &sizes[down ? level - 1 : level + 1];
-        const struct bloom_constants small =
+        const struct bloom_constants level_constants =
         {
             .place = { 0.0f, 0.0f, 1.0f / sizes[level].width, 1.0f / sizes[level].height },
             .texel = { 1.0f / read->width, 1.0f / read->height },
             .how = { 1.0f },
         };
 
-        device->p_vkCmdPushConstants( cmd, look->layout, stages, 0, sizeof(small), &small );
+        device->p_vkCmdPushConstants( cmd, look->layout, stages, 0, sizeof(level_constants), &level_constants );
         nx_over_draw( device, cmd, look->fresh, look->framebuffers[level], sizes[level].width, sizes[level].height,
                       look->pipelines[!down ? NX_LOOK_UP : level ? NX_LOOK_DOWN : NX_LOOK_LIGHT][level], look->layout,
                       look->sets[down ? level : level + 2] );
@@ -357,7 +357,7 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     struct vulkan_device *device = queue->device;
     const uint32_t index = present_info->pImageIndices[0];
     const int clarity = nx_look_mode( &wine_nx_clarity ), trails = nx_look_mode( &wine_nx_trails );
-    const BOOL far = swapchain->fsr && nx_far_on();
+    const BOOL by_depth = swapchain->fsr && nx_far_on();
     const int say = (clarity ? 1 << clarity : 0) | (trails ? 16 << trails : 0);
     struct wine_nx_framegen_depth depth;
     float what[4] = { look_clarity( clarity ) };
@@ -368,7 +368,7 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     VkResult res;
 
     if (swapchain->nx_look && (!trails || swapchain->nx_displaced)) swapchain->nx_look->shown = FALSE;
-    if (!swapchain->nx_bloom_usable || swapchain->nx_displaced || (!clarity && !trails && !far)) return;
+    if (!swapchain->nx_bloom_usable || swapchain->nx_displaced || (!clarity && !trails && !by_depth)) return;
     if (!swapchain->nx_look && !(swapchain->nx_look = calloc( 1, sizeof(*swapchain->nx_look) ))) return;
     look = swapchain->nx_look;
     if (look->failed) return;
@@ -390,7 +390,7 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     if (!look->shown) what[1] = 0.0f;
     if (swapchain->nx_far) what[2] = 4.0f * fsr_strength( nx_sharpness() );
     what[3] = nx_aa_plain( swapchain->nx_aa_format ) != swapchain->nx_aa_format;
-    if (far)
+    if (by_depth)
     {
         found = asked ? wine_nx_framegen_depth_again( device->host.device, &depth )
                       : wine_nx_framegen_depth_early( device->host.device, swapchain->nx_aa_extent.width,
@@ -404,7 +404,7 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
         drawn = !nx_look_record( device, swapchain, look, index, what, trails != 0, found ? &depth : NULL ) &&
                 nx_over_submit( queue, &look->over, index, present_info, pool );
     }
-    if (far) wine_nx_framegen_depth_end( drawn && found ? per->fence : VK_NULL_HANDLE );
+    if (by_depth) wine_nx_framegen_depth_end( drawn && found ? per->fence : VK_NULL_HANDLE );
     if (found && !look->said_deep)
     {
         char report[600];

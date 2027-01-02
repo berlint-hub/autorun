@@ -297,7 +297,7 @@ struct nx_osk_gl
     struct gl_postfx postfx;  /* the program's own names for its post-processing */
     struct gl_framegen framegen;  /* and for frame generation, with the frames it keeps */
     struct gl_depth depth;  /* and for what Vulkan's is told of the depth */
-    struct gl_depth far;    /* and for sharpening by it */
+    struct gl_depth world;  /* and for sharpening by it */
     struct gl_look look;    /* and for clarity and trails */
     struct look_trail trail;
     int look_said;          /* of them, a bit for each that was logged */
@@ -845,7 +845,7 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, const struct nx_osk_target *t
     osk->postfx.aa_sharpening = nx_postfx_sharpening;
     osk->postfx.fxaa_preset = nx_postfx_fxaa_preset;
     osk->postfx.far_depth = 0;
-    if (nx_far_wanted() && !target->no_depth && gl_depth_take( &nx_postfx_funcs, &osk->far, width, height, easu ? picture : NULL,
+    if (nx_far_wanted() && !target->no_depth && gl_depth_take( &nx_postfx_funcs, &osk->world, width, height, easu ? picture : NULL,
                                                                &target->own, error, sizeof(error) ))
     {
         const int *said = wine_nx_framegen_depth_adjusts;
@@ -853,13 +853,13 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, const struct nx_osk_target *t
 
         gl_ao_lens_guess( said[WINE_NX_DEPTH_REVERSED] == 2, said[WINE_NX_DEPTH_VALUES],
                           look_far( said[WINE_NX_DEPTH_VALUES], said[WINE_NX_DEPTH_FAR] ), width, height, &lens );
-        osk->postfx.far_depth = osk->far.texture;
+        osk->postfx.far_depth = osk->world.texture;
         osk->postfx.far_depths[0] = lens.scale;
         osk->postfx.far_depths[1] = lens.base;
         osk->postfx.far_depths[2] = lens.values;
         osk->postfx.far_depths[3] = lens.far_plane;
         if (!osk->far_said) nx_log( "[NXGL] sharpening goes by the depth of the game's %s, format %x",
-                                    target->own.framebuffer ? "own framebuffer" : "window", gl_depth_formats[osk->far.format].internal );
+                                    target->own.framebuffer ? "own framebuffer" : "window", gl_depth_formats[osk->world.format].internal );
         osk->far_said = TRUE;
     }
     if (gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture, nx_postfx_aa, easu,

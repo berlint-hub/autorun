@@ -1538,14 +1538,14 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
         int left = x > 0 ? x : 0, bottom = y > 0 ? y : 0;
         int right = x + place_width < width ? x + place_width : width;
         int top = y + place_height < height ? y + place_height : height;
-        const int far = fx->far_depth && gl_postfx_far_prepare( f, fx );
+        const int by_depth = fx->far_depth && gl_postfx_far_prepare( f, fx );
         int texture1 = 0, sampler1 = 0;
 
-        f->UseProgram( far ? fx->rcas_far : fx->rcas );
-        f->Uniform1f( far ? fx->far_sharpness : fx->rcas_sharpness, rcas_strength );
-        f->Uniform2f( far ? fx->far_origin : fx->rcas_origin, left, bottom );
-        f->Uniform2f( far ? fx->far_size : fx->rcas_size, right - left, top - bottom );
-        if (far)
+        f->UseProgram( by_depth ? fx->rcas_far : fx->rcas );
+        f->Uniform1f( by_depth ? fx->far_sharpness : fx->rcas_sharpness, rcas_strength );
+        f->Uniform2f( by_depth ? fx->far_origin : fx->rcas_origin, left, bottom );
+        f->Uniform2f( by_depth ? fx->far_size : fx->rcas_size, right - left, top - bottom );
+        if (by_depth)
         {
             const float spot[4] = { (float)(left - x) / place_width, (float)(bottom - y) / place_height,
                                     (float)(right - left) / place_width, (float)(top - bottom) / place_height };
@@ -1562,8 +1562,8 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
             f->BindTexture( GLPFX_TEXTURE_2D, fx->far_depth );
             f->ActiveTexture( GLPFX_TEXTURE0 );
         }
-        gl_postfx_pass_sized( f, far ? fx->rcas_far : fx->rcas, picture, 0, width, height );
-        if (far)
+        gl_postfx_pass_sized( f, by_depth ? fx->rcas_far : fx->rcas, picture, 0, width, height );
+        if (by_depth)
         {
             f->ActiveTexture( GLPFX_TEXTURE0 + 1 );
             f->BindTexture( GLPFX_TEXTURE_2D, texture1 );
