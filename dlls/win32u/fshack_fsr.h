@@ -20,6 +20,13 @@ struct fsr_constants
     float ring, quarter;
 };
 
+/* How far RCAS goes for the setting's sharpness, 0 to 1. It counts in stops
+ * down from its strongest: 100% is 0 stops, 20% is 1.6. */
+static inline float fsr_strength( float sharpness )
+{
+    return sharpness > 0 ? 0.25f * exp2f( -2.0f * (1.0f - sharpness) ) : 0;
+}
+
 /* For a game's image shown at place (left, top, width and height, in whole
  * pixels) on a screen, which it may reach past; sharpness is the setting's, 0
  * to 1. groups gets how many groups of 8x8 pixels EASU is run for: those the
@@ -45,9 +52,7 @@ static inline void fsr_set_constants( struct fsr_constants *constants, uint32_t 
         constants->from[i] = from * 8;
         groups[i] = to > from ? to - from : 0;
     }
-    /* RCAS counts sharpness in stops down from its strongest: 100% is 0 stops,
-     * 20% is 1.6. */
-    constants->strength = sharpness > 0 ? 0.25f * exp2f( -2.0f * (1.0f - sharpness) ) : 0;
+    constants->strength = fsr_strength( sharpness );
     constants->ring = -2.25f;
     constants->quarter = 0.25f;
 }

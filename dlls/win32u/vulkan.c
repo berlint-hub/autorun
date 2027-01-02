@@ -164,6 +164,20 @@ void wine_nx_upscaling_configure( int mode, float sharpness )
     nx_upscaling_sharpness = sharpness;
 }
 
+/* The sharpness alone, while the program runs (Carafe's menu). */
+void wine_nx_sharpness_configure( float sharpness )
+{
+    __atomic_store( &nx_upscaling_sharpness, &sharpness, __ATOMIC_RELAXED );
+}
+
+static float nx_sharpness(void)
+{
+    float sharpness;
+
+    __atomic_load( &nx_upscaling_sharpness, &sharpness, __ATOMIC_RELAXED );
+    return sharpness;
+}
+
 /* FPSLocker's target and the panel's rate (saltynx.c). */
 extern int wine_nx_fps_lock_target __attribute__((weak));
 extern int wine_nx_fps_lock_panel __attribute__((weak));
@@ -370,6 +384,7 @@ struct fs_hack_image
     /* FSR: the game's image read as UNORM, and what EASU leaves for RCAS */
     VkImageView gamma_view, mid_view;
     VkImage mid_image;
+    float strength;             /* of the sharpening cmd was recorded with */
 };
 
 static const char *debugstr_vkextent2d( const VkExtent2D *ext )
@@ -411,6 +426,9 @@ struct swapchain
     struct nx_ao *nx_ao;
     BOOL nx_bloom_usable;               /* and for bloom (winnx_bloom.h) */
     struct nx_bloom *nx_bloom;
+    struct nx_look *nx_look;            /* clarity, trails and sharpening by depth (winnx_look.h), if bloom can be */
+    BOOL nx_far;                        /* that last one sharpens this frame, and the scaler does not */
+    float nx_strength;                  /* of the scaler's sharpening */
 #endif
     struct vulkan_device *nx_device;    /* the program's on the screen, and OpenGL's */
     BOOL nx_displaced;                  /* it has lost the screen, and only its images are left of it */
@@ -463,6 +481,9 @@ static void nx_ao_free( struct vulkan_device *device, struct nx_ao *ao );
 static VkImageUsageFlags nx_ao_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
 static void nx_bloom_free( struct vulkan_device *device, struct nx_bloom *bloom );
 static VkImageUsageFlags nx_bloom_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
+static BOOL nx_far_on(void);
+static void nx_look_free( struct vulkan_device *device, struct nx_look *look );
+static void nx_look_strength( struct swapchain *swapchain );
 #endif
 static void nx_loupe_free( struct vulkan_device *device, struct nx_loupe_overlay *loupe );
 static void nx_overlay_wait_idle( struct vulkan_device *device, struct swapchain *swapchain );
@@ -681,6 +702,8 @@ static void nx_framegen_device_gone( struct vulkan_device *device )
         left->nx_ao = NULL;
         nx_bloom_free( device, left->nx_bloom );
         left->nx_bloom = NULL;
+        nx_look_free( device, left->nx_look );
+        left->nx_look = NULL;
         nx_aa_free( device, left->nx_aa );
         left->nx_aa = NULL;
         nx_framegen_swapchain_gone( left );
@@ -1540,7 +1563,8 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
         instance->p_insert_object( instance, &queue->obj );
     instance->p_insert_object( instance, &device->obj );
 #ifdef WINE_NX_MESA_SWITCH
-    if ((framegen && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED )) || nx_ao_on()) nx_depth_device_made( device );
+    if ((framegen && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED )) || nx_ao_on() || nx_far_on())
+        nx_depth_device_made( device );
     if (framegen) nx_framegen_device_made( device, framegen_family, framegen_index );
 #endif
 
@@ -3008,6 +3032,9 @@ static void get_fs_hack_scaler( const struct swapchain *swapchain, const VkExten
         const uint32_t image[2] = { extents->width, extents->height }, screen[2] = { host_extents->width, host_extents->height };
 
         fsr_set_constants( &scaler->constants.fsr, scaler->groups, image, place, screen, nx_upscaling_sharpness );
+#ifdef WINE_NX_MESA_SWITCH
+        scaler->constants.fsr.strength = swapchain->nx_strength;
+#endif
         scaler->size = sizeof(scaler->constants.fsr);
         return;
     }
@@ -3696,7 +3723,13 @@ static VkResult nx_framegen_start( struct nx_framegen_device *framegen, struct s
     VkResult res;
 
     C_ASSERT( sizeof(scaler.constants) <= 96 );     /* the scanlines are from there on */
+    nx_look_strength( swapchain );
     get_fs_hack_scaler( swapchain, &swapchain->nx_extent, &scaler );
+    if (fsr)
+    {
+        info.scale_live = &swapchain->nx_strength;
+        info.scale_live_at = offsetof( struct fsr_constants, strength );
+    }
     memcpy( info.scale_push, &scaler.constants, scaler.size );
     info.scale_push_size = scaler.size;
     memcpy( info.scale_groups, scaler.groups, sizeof(info.scale_groups) );
@@ -4085,6 +4118,7 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
 #ifdef WINE_NX_MESA_SWITCH
     nx_ao_free( device, swapchain->nx_ao );
     nx_bloom_free( device, swapchain->nx_bloom );
+    nx_look_free( device, swapchain->nx_look );
 #endif
 #ifdef __SWITCH__
     nx_aa_free( device, swapchain->nx_aa );
@@ -6326,6 +6360,7 @@ static void nx_loupe_present( struct vulkan_queue *queue, VkPresentInfoKHR *pres
 #ifdef WINE_NX_MESA_SWITCH
 #include "winnx_ao.h"
 #include "winnx_bloom.h"
+#include "winnx_look.h"
 #endif
 
 /* All that goes over a finished picture, in its order: nothing after it changes
@@ -6424,6 +6459,9 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
         struct fs_hack_image *hack = &swapchain->fs_hack_images[present_info->pImageIndices[i]];
 
+#ifdef WINE_NX_MESA_SWITCH
+        nx_look_strength( swapchain );
+#endif
         if (!swapchain->fshack_dpi) continue;
         blit_sema = hack->blit_finished;
 #ifdef __SWITCH__
@@ -6431,6 +6469,16 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         blit_hack = hack;
 #endif
 
+#ifdef WINE_NX_MESA_SWITCH
+        if (hack->cmd && swapchain->fsr && hack->strength != swapchain->nx_strength)
+        {
+            /* Another sharpness is chosen, a few times while the program runs: the one recorded may still be at work. */
+            device->p_vkQueueWaitIdle( queue->host.queue );
+            device->p_vkFreeCommandBuffers( device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
+            hack->cmd = NULL;
+        }
+        hack->strength = swapchain->nx_strength;
+#endif
         if (!hack->cmd || hack->cmd_queue_idx != queue->info.queueFamilyIndex)
         {
             if (hack->cmd) device->p_vkFreeCommandBuffers( queue->device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
@@ -6477,10 +6525,14 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     if (present_info->swapchainCount == 1)
     {
 #ifdef WINE_NX_MESA_SWITCH
-        nx_ao_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+        const BOOL asked = nx_ao_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+
         nx_bloom_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
 #endif
         nx_aa_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), &pool );
+#ifdef WINE_NX_MESA_SWITCH
+        nx_look_present( queue, present_info, swapchain_from_handle( client_swapchains[0] ), asked, &pool );
+#endif
     }
 #endif
     if (blit_count)

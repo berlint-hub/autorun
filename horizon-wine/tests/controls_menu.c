@@ -61,6 +61,19 @@ void wine_nx_graphics_configure( int frame_limit, int vsync )
 /* What follows a setting while the game runs. */
 int wine_nx_low_latency = 1, wine_nx_auto_refresh, wine_nx_gl_no_finish;
 int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_ambient_occlusion_began, wine_nx_bloom;
+int wine_nx_clarity, wine_nx_trails, wine_nx_sharpness_by_depth, wine_nx_sharpness_by_depth_began;
+static float g_sharpness = -1.0f, g_gl_sharpness = -1.0f;
+
+void wine_nx_sharpness_configure( float sharpness )
+{
+    g_sharpness = sharpness;
+}
+
+void wine_nx_gl_sharpness_configure( float sharpness )
+{
+    g_gl_sharpness = sharpness;
+}
+
 int wine_nx_distance_fog, wine_nx_distance_fog_began;
 unsigned int wine_nx_vk_presents;
 static int g_scanlines = -1, g_coarse = -1, g_blur = -1, g_depth = -1, g_framegen = -1, g_gl_framegen = -1;
@@ -819,6 +832,31 @@ int main( int argc, char **argv )
                 assert( wine_nx_bloom == i );
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "distance-fog" ), i ) );
                 assert( wine_nx_distance_fog == i );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "clarity" ), i ) );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "trails" ), 4 - i ) );
+                assert( wine_nx_clarity == i && wine_nx_trails == 4 - i );
+            }
+            assert( has_line( PROGRAM, "clarity=strong" ) && has_line( PROGRAM, "trails=light" ) );
+            /* FSR's sharpness, by its rows: 0, 20, 40, 60, 80 and 100%. */
+            {
+                int sharp = carafeCatalogFind( disk_cat, "upscaling-sharpness" ), by = carafeCatalogFind( disk_cat, "sharpness-by-depth" );
+
+                for (int i = 0; i < 6; i++)
+                {
+                    assert( carafeSettingSet( disk_cat, sharp, i ) );
+                    assert( g_sharpness == i * 20 / 100.0f && g_gl_sharpness == g_sharpness );
+                }
+                assert( has_line( PROGRAM, "upscaling-sharpness=100%" ) && !carafePendingCount( disk_cat ) );
+                /* By depth at once, but in a Vulkan game that began without. */
+                assert( carafeSettingSet( disk_cat, by, 1 ) && wine_nx_sharpness_by_depth == 1 );
+                assert( carafeSettingSet( disk_cat, by, 0 ) && !wine_nx_sharpness_by_depth );
+                wine_nx_vk_presents = 1;
+                assert( carafeSettingSet( disk_cat, by, 1 ) && !wine_nx_sharpness_by_depth && carafePendingCount( disk_cat ) == 1 );
+                assert( carafeUndoPending( disk_cat ) && !carafePendingCount( disk_cat ) );
+                wine_nx_sharpness_by_depth_began = 1;
+                assert( carafeSettingSet( disk_cat, by, 1 ) && wine_nx_sharpness_by_depth == 1 );
+                assert( has_line( PROGRAM, "sharpness-by-depth=1" ) );
+                wine_nx_vk_presents = 0;
             }
             assert( has_line( PROGRAM, "bloom=strong" ) && has_line( PROGRAM, "distance-fog=strong" ) );
             assert( has_line( PROGRAM, "film-grain=strong" ) );
@@ -871,6 +909,8 @@ int main( int argc, char **argv )
             assert( carafeResetAll( disk_cat, true ) );
             assert( g_grain == 0 && !has_line( PROGRAM, "film-grain=strong" ) );
             assert( !g_vignette && !g_corners && !has_line( PROGRAM, "vignette=strong" ) );
+            assert( !wine_nx_clarity && !wine_nx_trails && !wine_nx_sharpness_by_depth && !has_line( PROGRAM, "clarity=strong" ) );
+            assert( g_sharpness == 0.4f && g_gl_sharpness == 0.4f && !has_line( PROGRAM, "upscaling-sharpness=100%" ) );
             assert( wine_nx_bloom == 0 && !has_line( PROGRAM, "bloom=strong" ) );
             assert( wine_nx_distance_fog == 0 && !has_line( PROGRAM, "distance-fog=strong" ) );
             assert( g_scanlines == 0 && g_coarse == 0 && g_blur == 0 && g_depth == 0 && g_framegen == 0 && g_gl_framegen == 0 );

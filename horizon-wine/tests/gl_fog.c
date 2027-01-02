@@ -337,6 +337,7 @@ int main( void )
     }
     (void)gl_ao_draw;           /* which are not for here */
     (void)gl_depth_write;
+    (void)gl_depth_take;
     run( display, 24, 0 );
     run( display, 24, 4 );
     run( display, 16, 0 );

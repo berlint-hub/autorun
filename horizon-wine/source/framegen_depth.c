@@ -794,6 +794,19 @@ int wine_nx_framegen_depth_early( VkDevice device, uint32_t width, uint32_t heig
     return early.found;
 }
 
+int wine_nx_framegen_depth_again( VkDevice device, struct wine_nx_framegen_depth *depth )
+{
+    int found;
+
+    pthread_mutex_lock( &read_lock );
+    pthread_mutex_lock( &depth_lock );
+    /* The buffer may have gone meanwhile, and the answer with it. */
+    found = early.asked && early.found && early.device == device;
+    if (found) *depth = early.depth;
+    pthread_mutex_unlock( &depth_lock );
+    return found;
+}
+
 int wine_nx_framegen_depth_begin( VkDevice device, uint32_t width, uint32_t height, int sure,
                                   struct wine_nx_framegen_depth *depth )
 {

@@ -3,6 +3,9 @@
 
 void wine_nx_graphics_configure(int frame_limit, int vsync);
 void wine_nx_upscaling_configure(int mode, float sharpness);
+/* The sharpness alone, while the program runs: Vulkan's and OpenGL's. */
+void wine_nx_sharpness_configure(float sharpness);
+void wine_nx_gl_sharpness_configure(float sharpness);
 /* An OpenGL program's frame at its swap (winnx_opengl.c, gl_postfx.h): the
  * anti-aliasing, and with the Upscaling setting on FSR 1.0, FSR's sharpening
  * of a picture drawn at the surface's size. For CMAA2 its edge threshold

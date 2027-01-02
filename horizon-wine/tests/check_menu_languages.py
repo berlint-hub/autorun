@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory() as temp:
     settings = {(file, key): texts for (file, key, _), texts in by_kind['setting'].items()}
     ids = {(file, key): sid for (file, key, sid) in by_kind['setting']}
     values = by_kind['value']
-    assert len(settings) == 183, len(settings)
+    assert len(settings) == 186, len(settings)
     # Low latency is on with no line in the file, and followed at once.
     assert setting_modes[('program', 'low-latency')] == 'now'
     assert values[('low-latency', '-')][0][EN] == 'Enabled' and values[('low-latency', '0')][0][EN] == 'Disabled'
@@ -177,6 +177,12 @@ with tempfile.TemporaryDirectory() as temp:
     # And distance fog.
     assert setting_modes[('program', 'distance-fog')] == 'now' and values[('distance-fog', '-')][0][EN] == 'Off'
     assert [value for (sid, value) in values if sid == 'distance-fog'] == ['-', 'light', 'medium', 'strong']
+    # Clarity and trails, and FSR's sharpness with what it goes by.
+    for sid in ('clarity', 'trails'):
+        assert setting_modes[('program', sid)] == 'now' and values[(sid, '-')][0][EN] == 'Off'
+        assert [value for (of, value) in values if of == sid] == ['-', 'light', 'medium', 'strong']
+    assert setting_modes[('program', 'upscaling-sharpness')] == setting_modes[('program', 'sharpness-by-depth')] == 'now'
+    assert [value for (sid, value) in values if sid == 'sharpness-by-depth'] == ['-', '1']
     assert setting_modes[('keys', 'menu-opacity')] == 'now'
     # The hotbar is off with no line in the controls' file, on two triggers, and shown while they are held.
     assert all(setting_modes[('keys', key)] == 'now' for key in ('hotbar', 'hotbar-show', 'hotbar-opacity'))
@@ -330,7 +336,7 @@ with tempfile.TemporaryDirectory() as temp:
             grouped.setdefault(page, []).append(fields[1])
     for name in ('post-processing', 'frame-generation'):
         row_is('group', (name,), 0, None)
-    assert grouped['effects'] == ['ambient-occlusion', 'ambient-occlusion-view', 'bloom', 'distance-fog', 'motion-blur',
+    assert grouped['effects'] == ['ambient-occlusion', 'ambient-occlusion-view', 'bloom', 'distance-fog', 'clarity', 'trails', 'motion-blur',
                                   'film-grain', 'scanlines', 'scanline-spacing',
                                   'vignette', 'rounded-corners']
     assert grouped['made-frames'] == ['gl-framegen', 'lsfg', 'lsfg-performance', 'lsfg-flow']
@@ -369,5 +375,5 @@ with tempfile.TemporaryDirectory() as temp:
     assert by_kind['key'][('0x100',)][0][EN] == 'Left click' and text(carafe['mouse'][0], EN) == 'Left mouse button'
     assert by_kind['key'][('0x10c',)][0][EN] == 'Mouse right' and text(carafe['mouse'][12], EN) == 'Cursor right'
 
-print('settings menu: 183 settings, 91 of them and %d value rows in fifteen languages'
+print('settings menu: 186 settings, 91 of them and %d value rows in fifteen languages'
       % sum(1 for texts in values.values() if texts[0][0]))

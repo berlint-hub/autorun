@@ -1837,7 +1837,7 @@ enum program_row
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_GL_NO_FINISH, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
-    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_VIGNETTE, ROW_ROUNDED_CORNERS, ROW_ANISOTROPY,
+    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SHARPNESS_BY_DEPTH, ROW_CLARITY, ROW_TRAILS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_VIGNETTE, ROW_ROUNDED_CORNERS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_AI_CONTROLS, ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
@@ -3038,10 +3038,21 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             {
                 ADD_ROW( ROW_UPSCALING_SHARPNESS, SECTION_DISPLAY, "FSR Sharpness",
                          "How strongly FSR's second pass (RCAS) sharpens the enlarged picture, or an OpenGL "
-                         "game's. 0% leaves it as the first pass drew it." );
+                         "game's. 0% leaves it as the first pass drew it. The menu over a running game changes it at "
+                         "once." );
                 row->kind = UI_ROW_DROPDOWN;
                 snprintf( row->value, sizeof(row->value), "%s", launcher_sharpness_labels[p->settings.upscaling_sharpness] );
                 row->choices = LAUNCHER_SHARPNESS_COUNT;
+
+                ADD_ROW( ROW_SHARPNESS_BY_DEPTH, SECTION_DISPLAY, "Sharpen what is near",
+                         "FSR's sharpening fades with distance: what is near is as sharp as FSR Sharpness says, and far "
+                         "trees, fences and textures flicker less. Goes by the game's depth buffer; where none is found "
+                         "all is sharpened as before. For OpenGL, Vulkan and Direct3D games. It costs next to nothing. The "
+                         "menu over a running game changes it at once, for a Vulkan or Direct3D one if that was started "
+                         "with this or Ambient occlusion on." );
+                row->kind = UI_ROW_SWITCH;
+                row->on = p->settings.sharpness_by_depth;
+                snprintf( row->value, sizeof(row->value), "%s", row->on ? "Enabled" : "Disabled" );
             }
 
             ADD_ROW( ROW_FRAME_LIMIT, SECTION_DISPLAY, "Frame rate limit",
@@ -3163,6 +3174,25 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                      "Ambient occlusion on." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.distance_fog] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
+            ADD_ROW( ROW_CLARITY, SECTION_POST_PROCESSING, "Clarity",
+                     "Stones, faces, wood and metal stand out from what is round them, as with more contrast, while bright "
+                     "and dark places stay as bright and dark as they are. It gives flat and hazy games some depth. Unlike "
+                     "sharpening it does not make edges harder. For OpenGL, Vulkan and Direct3D games; costs little of the "
+                     "GPU's time. The menu over a running game changes it at once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.clarity] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
+            ADD_ROW( ROW_TRAILS, SECTION_POST_PROCESSING, "Trails",
+                     "What moves leaves a fading echo of itself behind, as the motion blur of PlayStation 2 games did: the "
+                     "pictures before shine through the one shown now. Strong is very blurry when you turn fast. What "
+                     "changes in a status bar leaves an echo too. Motion blur is the one of today's games. For OpenGL, "
+                     "Vulkan and Direct3D games; costs little of the GPU's time. The menu over a running game changes it at "
+                     "once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.trails] );
             row->choices = LAUNCHER_SCANLINES_COUNT;
 
             ADD_ROW( ROW_FILM_GRAIN, SECTION_POST_PROCESSING, "Film grain",
@@ -4040,6 +4070,11 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             save_program_settings( l, p );
             break;
 
+        case ROW_SHARPNESS_BY_DEPTH:
+            p->settings.sharpness_by_depth = action == UI_ACTION_RESET ? 0 : !p->settings.sharpness_by_depth;
+            save_program_settings( l, p );
+            break;
+
         case ROW_TEXTURE_OPTIMIZATIONS:
             p->settings.texture_hq = action == UI_ACTION_RESET ? 0 : !p->settings.texture_hq;
             save_program_settings( l, p );
@@ -4164,6 +4199,8 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             break;
 
         case ROW_BLOOM:
+        case ROW_CLARITY:
+        case ROW_TRAILS:
         case ROW_DISTANCE_FOG:
         case ROW_FILM_GRAIN:
         case ROW_SCANLINES:
@@ -4176,6 +4213,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                                       : id == ROW_ROUNDED_CORNERS ? launcher_corners_labels : launcher_scanlines_labels;
             int *setting = spacing ? &p->settings.scanlines_coarse : id == ROW_FILM_GRAIN ? &p->settings.film_grain
                          : id == ROW_BLOOM ? &p->settings.bloom : id == ROW_DISTANCE_FOG ? &p->settings.distance_fog
+                         : id == ROW_CLARITY ? &p->settings.clarity : id == ROW_TRAILS ? &p->settings.trails
                          : id == ROW_VIGNETTE ? &p->settings.vignette
                          : id == ROW_ROUNDED_CORNERS ? &p->settings.rounded_corners : &p->settings.scanlines;
 

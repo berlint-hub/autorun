@@ -52,16 +52,6 @@
  *   how     where the picture starts in its framebuffer; the power for a
  *           framebuffer that is written as light; what to show */
 
-/* A buffer's value as a nearness, 0 for what is infinitely far away. */
-#define GL_AO_NEARNESS \
-    "float nearness(float d)\n" \
-    "{\n" \
-    "    if (depths.z < 0.5) return max(d * depths.x + depths.y, 0.0);\n" \
-    "    if (depths.x > 0.0) d = 1.0 - d;\n" \
-    "    if (d >= 1.0) return 0.0;\n" \
-    "    return depths.z > 1.5 ? 1.0 / (1.0 + d * depths.w) : exp2(-d * log2(depths.w + 1.0));\n" \
-    "}\n"
-
 static const char gl_ao_near[] =
     "#version 130\n"
     "uniform sampler2D depth;\n"

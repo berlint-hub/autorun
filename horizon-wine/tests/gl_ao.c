@@ -818,7 +818,8 @@ int main( void )
     EGLDisplay display;
 
     setvbuf( stdout, NULL, _IOLBF, 0 );
-    (void)gl_depth_write;       /* which is not for here */
+    (void)gl_depth_write;       /* which are not for here */
+    (void)gl_depth_take;
     lenses();
     for (unsigned int i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) assert( hooks[i] );
     display = eglGetPlatformDisplay( EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL );

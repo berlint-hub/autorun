@@ -681,6 +681,23 @@ static void test_settings( const char *dir )
     load_text( &kv, "gl-framegen=0\n" );
     launcher_settings_read( &kv, &settings );
     assert( !settings.film_grain && !settings.vignette && !settings.rounded_corners );
+    /* Clarity and trails. */
+    load_text( &kv, "clarity=Light\ntrails=medium\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.clarity == 1 && settings.trails == 2 );
+    settings.clarity = 3;
+    settings.trails = 0;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "clarity=strong\n" ) && !strstr( kv.text, "trails" ) );
+    settings.trails = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "clarity" ) );
+    /* FSR's sharpening by depth, which is nothing without FSR. */
+    load_text( &kv, "upscaling=fsr\nsharpness-by-depth=1\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.sharpness_by_depth == 1 && !settings.clarity && !settings.trails );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "sharpness-by-depth=1\n" ) );
+    settings.upscaling = 0;
+    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "sharpness-by-depth" ) );
     /* Bloom. */
     load_text( &kv, "bloom=Light\n" );
     launcher_settings_read( &kv, &settings );

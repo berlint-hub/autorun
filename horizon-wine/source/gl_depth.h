@@ -111,6 +111,51 @@ static int gl_depth_prepare( const struct gl_postfx_funcs *f, struct gl_depth *d
     return 1;
 }
 
+/* The depth of from_width x from_height in a framebuffer, one the program's
+ * world is in aside of the window's or not, into d's texture of width x height:
+ * 0 if it cannot be had. What is bound then is the caller's to put back. */
+static int gl_depth_copy( const struct gl_postfx_funcs *f, struct gl_depth *d, unsigned int from, int aside, int from_width,
+                          int from_height, int width, int height, char *error, size_t error_size )
+{
+    int done = 0;
+
+    if (d->own != (aside ? from : 0))
+    {
+        /* Its depth may be of another format, which is looked for again. */
+        if (d->framebuffer && f->IsFramebuffer( d->framebuffer ))
+        {
+            f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, d->framebuffer );
+            f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, gl_depth_formats[d->format].attachment, GLPFX_TEXTURE_2D, 0, 0 );
+        }
+        d->own = aside ? from : 0;
+        d->format = d->found = d->width = 0;
+    }
+    f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, from );
+    while (!done && !d->failed)
+    {
+        if (!d->found) for (int i = 0; i < 8 && f->GetError(); i++) {}
+        if (!gl_depth_prepare( f, d, width, height, error, error_size ))
+        {
+            d->failed = 1;
+            break;
+        }
+        f->BlitFramebuffer( 0, 0, from_width, from_height, 0, 0, d->width, d->height, GLDEPTH_DEPTH_BUFFER_BIT, GLPFX_NEAREST );
+        if (d->found || !f->GetError()) done = d->found = 1;
+        else if (++d->format < GLDEPTH_FORMATS)
+        {
+            /* The last one's attachment may be another. */
+            f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, gl_depth_formats[d->format - 1].attachment, GLPFX_TEXTURE_2D, 0, 0 );
+            d->width = 0;
+        }
+        else
+        {
+            d->failed = 1;
+            if (error_size) snprintf( error, error_size, "the window's depth cannot be copied" );
+        }
+    }
+    return done;
+}
+
 /* Into the finished frame of width x height in the back buffer, the program's
  * context current. shown is the picture in it where that was made larger from
  * another place (gl_postfx_picture), NULL or empty for all of the frame; own
@@ -140,40 +185,7 @@ static int gl_depth_write( const struct gl_postfx_funcs *f, struct gl_depth *d, 
     if (f->BindSampler) f->BindSampler( 0, 0 );
     f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
     f->Disable( GLPFX_SCISSOR_TEST );
-    if (d->own != (aside ? own->framebuffer : 0))
-    {
-        /* Its depth may be of another format, which is looked for again. */
-        if (d->framebuffer && f->IsFramebuffer( d->framebuffer ))
-        {
-            f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, d->framebuffer );
-            f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, gl_depth_formats[d->format].attachment, GLPFX_TEXTURE_2D, 0, 0 );
-        }
-        d->own = aside ? own->framebuffer : 0;
-        d->format = d->found = d->width = 0;
-    }
-    f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, from );
-    while (!done && !d->failed)
-    {
-        if (!d->found) for (int i = 0; i < 8 && f->GetError(); i++) {}
-        if (!gl_depth_prepare( f, d, (width + 3) / 4, (height + 3) / 4, error, error_size ))
-        {
-            d->failed = 1;
-            break;
-        }
-        f->BlitFramebuffer( 0, 0, from_width, from_height, 0, 0, d->width, d->height, GLDEPTH_DEPTH_BUFFER_BIT, GLPFX_NEAREST );
-        if (d->found || !f->GetError()) done = d->found = 1;
-        else if (++d->format < GLDEPTH_FORMATS)
-        {
-            /* The last one's attachment may be another. */
-            f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, gl_depth_formats[d->format - 1].attachment, GLPFX_TEXTURE_2D, 0, 0 );
-            d->width = 0;
-        }
-        else
-        {
-            d->failed = 1;
-            if (error_size) snprintf( error, error_size, "the window's depth cannot be copied" );
-        }
-    }
+    done = gl_depth_copy( f, d, from, aside, from_width, from_height, (width + 3) / 4, (height + 3) / 4, error, error_size );
     if (done)
     {
         f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, 0 );
@@ -200,6 +212,30 @@ static int gl_depth_write( const struct gl_postfx_funcs *f, struct gl_depth *d, 
     }
     f->LogicOp( mode );
     gl_postfx_set( f, GLDEPTH_DITHER, dither );
+    gl_postfx_restore( f, &saved );
+    return done;
+}
+
+/* The depth of the picture that is about to be shown, in half its size, in d's
+ * texture: for sharpening by it (gl_postfx.h). shown and own are as for
+ * gl_depth_write. */
+static int gl_depth_take( const struct gl_postfx_funcs *f, struct gl_depth *d, int width, int height,
+                          const struct gl_postfx_picture *shown, const struct gl_depth_own *own, char *error, size_t error_size )
+{
+    const int aside = own && own->framebuffer, other = shown && shown->width > 0 && shown->height > 0;
+    const int from_width = aside ? own->width : other ? shown->width : width;
+    const int from_height = aside ? own->height : other ? shown->height : height;
+    struct gl_postfx_saved saved;
+    int done;
+
+    if (error_size) error[0] = 0;
+    if (d->failed || !f->DrawBuffer || from_width < 64 || from_height < 64) return 0;
+    gl_postfx_save( f, &saved );
+    if (f->BindSampler) f->BindSampler( 0, 0 );
+    f->BindBuffer( GLPFX_PIXEL_UNPACK_BUFFER, 0 );
+    f->Disable( GLPFX_SCISSOR_TEST );
+    done = gl_depth_copy( f, d, aside ? own->framebuffer : other ? shown->framebuffer : 0, aside, from_width, from_height,
+                          from_width / 2, from_height / 2, error, error_size );
     gl_postfx_restore( f, &saved );
     return done;
 }

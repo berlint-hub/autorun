@@ -35,6 +35,8 @@
 #define WINE_NX_GL_POSTFX_H
 
 #include "fxaa_steps.h"
+#include "ao_lens.h"
+#include "look.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -102,6 +104,7 @@ struct gl_postfx_funcs
     void (*LogicOp)( unsigned int op );     /* these three for gl_depth.h */
     void (*DrawBuffer)( unsigned int buffer );
     void (*Uniform2fv)( int location, int count, const float *value );
+    void (*Uniform4fv)( int location, int count, const float *value );  /* for sharpening by depth */
     const unsigned char *(*GetString)( unsigned int name );
     void (*DispatchCompute)( unsigned int x, unsigned int y, unsigned int z );
     void (*DispatchComputeIndirect)( intptr_t indirect );
@@ -144,6 +147,12 @@ struct gl_postfx
     unsigned int fxaa, easu, rcas;  /* programs */
     int fxaa_rcp, easu_scale, easu_offset, easu_origin, easu_size;  /* their uniforms */
     int rcas_sharpness, rcas_origin, rcas_size;
+    /* Sharpening by depth, for the next frame: a texture with its depth, 0
+     * without one; what its values are and where in it the picture is. */
+    unsigned int far_depth;
+    float far_depths[4];
+    unsigned int rcas_far;
+    int far_failed, far_sharpness, far_origin, far_size, far_depths_loc, far_spot;
     int cmaa2_failed;               /* CMAA2 could not be built here: FXAA instead */
     int cmaa2_width, cmaa2_height;  /* of its picture */
     unsigned int cmaa2_color, cmaa2_srgb, cmaa2_fb;  /* the picture, a view of it read as sRGB, and its framebuffer */
@@ -439,32 +448,61 @@ static const char gl_postfx_easu[] =
  * 2 to the minus the stops below the strongest. The picture is size of the
  * frame from origin, and reads clamp to it: next to the black beside it RCAS
  * would leave its edges as they are. */
-static const char gl_postfx_rcas[] =
+#define GLPFX_RCAS(more, strength) \
+    "#version 130\n" \
+    "uniform sampler2D frame;\n" \
+    "uniform float sharpness;\n" \
+    "uniform vec2 origin, size;\n" \
+    "out vec4 color;\n" \
+    more \
+    "ivec2 first, last;\n" \
+    "vec3 at(ivec2 p) { return texelFetch(frame, clamp(p, first, last), 0).rgb; }\n" \
+    "void main()\n" \
+    "{\n" \
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n" \
+    "    first = ivec2(origin);\n" \
+    "    last = first + ivec2(size) - 1;\n" \
+    "    if (any(lessThan(p, first)) || any(greaterThan(p, last)))\n" \
+    "    {\n" \
+    "        color = vec4(0.0, 0.0, 0.0, 1.0);\n" \
+    "        return;\n" \
+    "    }\n" \
+    "    vec3 b = at(p + ivec2(0, 1)), d = at(p + ivec2(-1, 0)), e = at(p);\n" \
+    "    vec3 f = at(p + ivec2(1, 0)), h = at(p + ivec2(0, -1));\n" \
+    "    vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n" \
+    "    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1.0 / 65536.0));\n" \
+    "    vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 65536.0));\n" \
+    "    vec3 lobe3 = max(-hitMin, hitMax);\n" \
+    "    float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * " strength ";\n" \
+    "    color = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n" \
+    "}\n"
+static const char gl_postfx_rcas[] = GLPFX_RCAS( "", "sharpness" );
+
+/* The same where the frame's depth is known: less of it the further away a
+ * place is (look.h). spot is where in the depth buffer the picture is, as
+ * parts of it, and depths how its values are to be read (ao_lens.h). */
+#define GLPFX_FAR \
+    "uniform sampler2D depth;\n" \
+    "uniform vec4 depths;\n" \
+    "uniform vec4 spot;\n"
+static const char gl_postfx_rcas_far[] = GLPFX_RCAS(
+    GLPFX_FAR
+    "flat in float seen;\n"
+    GL_AO_NEARNESS
+    LOOK_SHARP
+    "float here() { return sharp(nearness(textureLod(depth, spot.xy + (gl_FragCoord.xy - origin) / size * spot.zw, 0.0).r)); }\n",
+    "(sharpness * mix(1.0, here(), seen))" );
+static const char gl_postfx_far_vertex[] =
     "#version 130\n"
-    "uniform sampler2D frame;\n"
-    "uniform float sharpness;\n"
-    "uniform vec2 origin, size;\n"
-    "out vec4 color;\n"
-    "ivec2 first, last;\n"
-    "vec3 at(ivec2 p) { return texelFetch(frame, clamp(p, first, last), 0).rgb; }\n"
+    GLPFX_FAR
+    "flat out float seen;\n"
+    GL_AO_NEARNESS
+    LOOK_KNOWN
     "void main()\n"
     "{\n"
-    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
-    "    first = ivec2(origin);\n"
-    "    last = first + ivec2(size) - 1;\n"
-    "    if (any(lessThan(p, first)) || any(greaterThan(p, last)))\n"
-    "    {\n"
-    "        color = vec4(0.0, 0.0, 0.0, 1.0);\n"
-    "        return;\n"
-    "    }\n"
-    "    vec3 b = at(p + ivec2(0, 1)), d = at(p + ivec2(-1, 0)), e = at(p);\n"
-    "    vec3 f = at(p + ivec2(1, 0)), h = at(p + ivec2(0, -1));\n"
-    "    vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
-    "    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1.0 / 65536.0));\n"
-    "    vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 65536.0));\n"
-    "    vec3 lobe3 = max(-hitMin, hitMax);\n"
-    "    float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * sharpness;\n"
-    "    color = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
+    "    vec2 uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+    "    seen = known();\n"
+    "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
 /* CMAA2, after CMAA2.hlsl: four compute passes over the picture's copy, in
@@ -825,7 +863,7 @@ static int gl_postfx_load( struct gl_postfx_funcs *f, void *(*get)( const char *
     GLPFX_GET(Uniform1fv); GLPFX_GET(Uniform2f); GLPFX_GET(GenVertexArrays); GLPFX_GET(BindVertexArray); GLPFX_GET(IsVertexArray);
     GLPFX_GET(GenFramebuffers); GLPFX_GET(BindFramebuffer); GLPFX_GET(FramebufferTexture2D);
     GLPFX_GET(IsFramebuffer); GLPFX_GET(BlitFramebuffer); GLPFX_GET(BindSampler); GLPFX_GET(ClipControl);
-    GLPFX_GET(LogicOp); GLPFX_GET(DrawBuffer); GLPFX_GET(Uniform2fv);
+    GLPFX_GET(LogicOp); GLPFX_GET(DrawBuffer); GLPFX_GET(Uniform2fv); GLPFX_GET(Uniform4fv);
     GLPFX_GET(GetString); GLPFX_GET(DispatchCompute); GLPFX_GET(DispatchComputeIndirect); GLPFX_GET(MemoryBarrier);
     GLPFX_GET(BindImageTexture); GLPFX_GET(BindBufferBase); GLPFX_GET(BindBufferRange); GLPFX_GET(GenBuffers);
     GLPFX_GET(BufferData); GLPFX_GET(IsBuffer); GLPFX_GET(DeleteTextures); GLPFX_GET(TexStorage2D);
@@ -873,10 +911,10 @@ static unsigned int gl_postfx_shader( const struct gl_postfx_funcs *f, unsigned 
 
 /* A program of a vertex and a fragment shader (fragment set), or of a compute
  * shader (compute set): CMAA2's common part and one of its passes. */
-static unsigned int gl_postfx_link( const struct gl_postfx_funcs *f, const char *fragment, const char *compute,
-                                    char *error, size_t error_size )
+static unsigned int gl_postfx_link( const struct gl_postfx_funcs *f, const char *vertex, const char *fragment,
+                                    const char *compute, char *error, size_t error_size )
 {
-    const char *const vertex_source[1] = { gl_postfx_vertex }, *const fragment_source[1] = { fragment };
+    const char *const vertex_source[1] = { vertex }, *const fragment_source[1] = { fragment };
     const char *const compute_source[2] = { gl_postfx_cmaa2_common, compute };
     unsigned int vs = compute ? 0 : gl_postfx_shader( f, GLPFX_VERTEX_SHADER, 1, vertex_source, error, error_size );
     unsigned int fs = compute ? gl_postfx_shader( f, GLPFX_COMPUTE_SHADER, 2, compute_source, error, error_size )
@@ -905,7 +943,7 @@ static unsigned int gl_postfx_link( const struct gl_postfx_funcs *f, const char 
 static unsigned int gl_postfx_program( const struct gl_postfx_funcs *f, const char *fragment, char *error,
                                        size_t error_size )
 {
-    return gl_postfx_link( f, fragment, NULL, error, error_size );
+    return gl_postfx_link( f, gl_postfx_vertex, fragment, NULL, error, error_size );
 }
 
 /* Whether the context takes calls now. Between glBegin and glEnd Mesa, as
@@ -953,6 +991,29 @@ static int gl_postfx_prepare( const struct gl_postfx_funcs *f, struct gl_postfx 
     f->Uniform1i( f->GetUniformLocation( fx->rcas, "frame" ), 0 );
     f->GenVertexArrays( 1, &fx->array );
     f->BindVertexArray( fx->array );  /* a name is an array once bound */
+    return 1;
+}
+
+/* RCAS that goes by depth: without it all is sharpened alike. */
+static int gl_postfx_far_prepare( const struct gl_postfx_funcs *f, struct gl_postfx *fx )
+{
+    char error[200];
+
+    if (fx->far_failed || !f->Uniform4fv) return 0;
+    if (fx->rcas_far && f->IsProgram( fx->rcas_far )) return 1;
+    if (!(fx->rcas_far = gl_postfx_link( f, gl_postfx_far_vertex, gl_postfx_rcas_far, NULL, error, sizeof(error) )))
+    {
+        fx->far_failed = 1;
+        return 0;
+    }
+    fx->far_sharpness = f->GetUniformLocation( fx->rcas_far, "sharpness" );
+    fx->far_origin = f->GetUniformLocation( fx->rcas_far, "origin" );
+    fx->far_size = f->GetUniformLocation( fx->rcas_far, "size" );
+    fx->far_depths_loc = f->GetUniformLocation( fx->rcas_far, "depths" );
+    fx->far_spot = f->GetUniformLocation( fx->rcas_far, "spot" );
+    f->UseProgram( fx->rcas_far );
+    f->Uniform1i( f->GetUniformLocation( fx->rcas_far, "frame" ), 0 );
+    f->Uniform1i( f->GetUniformLocation( fx->rcas_far, "depth" ), 1 );
     return 1;
 }
 
@@ -1008,7 +1069,7 @@ static int gl_postfx_cmaa2_prepare( const struct gl_postfx_funcs *f, struct gl_p
     else
         for (i = 0; i < GLPFX_CMAA2_PROGRAMS && !why[0]; i++)
             if (!fx->cmaa2[i] || !f->IsProgram( fx->cmaa2[i] ))
-                fx->cmaa2[i] = gl_postfx_link( f, NULL, passes[i], why, sizeof(why) );
+                fx->cmaa2[i] = gl_postfx_link( f, gl_postfx_vertex, NULL, passes[i], why, sizeof(why) );
     if (why[0])
     {
         snprintf( error, error_size, "CMAA2 off for this context, FXAA instead: %s", why );
@@ -1477,13 +1538,40 @@ static int gl_postfx_apply_scaled( const struct gl_postfx_funcs *f, struct gl_po
         int left = x > 0 ? x : 0, bottom = y > 0 ? y : 0;
         int right = x + place_width < width ? x + place_width : width;
         int top = y + place_height < height ? y + place_height : height;
+        const int far = fx->far_depth && gl_postfx_far_prepare( f, fx );
+        int texture1 = 0, sampler1 = 0;
 
-        f->UseProgram( fx->rcas );
-        f->Uniform1f( fx->rcas_sharpness, rcas_strength );
-        f->Uniform2f( fx->rcas_origin, left, bottom );
-        f->Uniform2f( fx->rcas_size, right - left, top - bottom );
-        gl_postfx_pass_sized( f, fx->rcas, picture, 0, width, height );
+        f->UseProgram( far ? fx->rcas_far : fx->rcas );
+        f->Uniform1f( far ? fx->far_sharpness : fx->rcas_sharpness, rcas_strength );
+        f->Uniform2f( far ? fx->far_origin : fx->rcas_origin, left, bottom );
+        f->Uniform2f( far ? fx->far_size : fx->rcas_size, right - left, top - bottom );
+        if (far)
+        {
+            const float spot[4] = { (float)(left - x) / place_width, (float)(bottom - y) / place_height,
+                                    (float)(right - left) / place_width, (float)(top - bottom) / place_height };
+
+            f->Uniform4fv( fx->far_depths_loc, 1, fx->far_depths );
+            f->Uniform4fv( fx->far_spot, 1, spot );
+            f->ActiveTexture( GLPFX_TEXTURE0 + 1 );
+            f->GetIntegerv( GLPFX_TEXTURE_BINDING_2D, &texture1 );
+            if (f->BindSampler)
+            {
+                f->GetIntegerv( GLPFX_SAMPLER_BINDING, &sampler1 );
+                f->BindSampler( 1, 0 );
+            }
+            f->BindTexture( GLPFX_TEXTURE_2D, fx->far_depth );
+            f->ActiveTexture( GLPFX_TEXTURE0 );
+        }
+        gl_postfx_pass_sized( f, far ? fx->rcas_far : fx->rcas, picture, 0, width, height );
+        if (far)
+        {
+            f->ActiveTexture( GLPFX_TEXTURE0 + 1 );
+            f->BindTexture( GLPFX_TEXTURE_2D, texture1 );
+            if (f->BindSampler) f->BindSampler( 1, sampler1 );
+            f->ActiveTexture( GLPFX_TEXTURE0 );
+        }
     }
+    fx->far_depth = 0;
     gl_postfx_restore( f, &saved );
     return 1;
 }
