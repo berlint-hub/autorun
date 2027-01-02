@@ -82,6 +82,12 @@ extern int wine_nx_ambient_occlusion __attribute__((weak));
 extern int wine_nx_ambient_occlusion_view __attribute__((weak));
 extern int wine_nx_ambient_occlusion_began __attribute__((weak));
 extern int wine_nx_bloom __attribute__((weak));    /* likewise: 0 off to 3 strong */
+extern int wine_nx_clarity __attribute__((weak));
+extern int wine_nx_trails __attribute__((weak));
+extern int wine_nx_sharpness_by_depth __attribute__((weak));
+extern int wine_nx_sharpness_by_depth_began __attribute__((weak));
+extern void wine_nx_sharpness_configure(float sharpness) __attribute__((weak));
+extern void wine_nx_gl_sharpness_configure(float sharpness) __attribute__((weak));
 extern int wine_nx_distance_fog __attribute__((weak));
 extern int wine_nx_distance_fog_began __attribute__((weak));
 extern int wine_nx_gl_no_finish __attribute__((weak));    /* read at each glFinish */
@@ -1173,7 +1179,8 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
                    || strcasecmp(key, "motion-blur") == 0 || strcasecmp(key, "framegen-depth") == 0
                    || strcasecmp(key, "ambient-occlusion") == 0 || strcasecmp(key, "film-grain") == 0
                    || strcasecmp(key, "vignette") == 0 || strcasecmp(key, "rounded-corners") == 0
-                   || strcasecmp(key, "bloom") == 0 || strcasecmp(key, "distance-fog") == 0
+                   || strcasecmp(key, "bloom") == 0 || strcasecmp(key, "clarity") == 0
+                   || strcasecmp(key, "trails") == 0 || strcasecmp(key, "sharpness-by-depth") == 0 || strcasecmp(key, "distance-fog") == 0
                    || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
         && (strcmp(text, "0") == 0 || strcasecmp(text, "off") == 0)) {
@@ -1902,8 +1909,8 @@ static void applyKeysLive(CarafeCatalog* catalog) {
 }
 
 /* Ambient occlusion and distance fog need the game's world followed from its
- * start, frame generation and motion blur a Vulkan or Direct3D game's device
- * made for them. */
+ * start, frame generation, motion blur and sharpening by depth a Vulkan or
+ * Direct3D game's device made for them. */
 bool carafeSettingNeedsStart(const CarafeSetting* setting) {
     if (setting->file != CarafeFileProgram) {
         return false;
@@ -1913,6 +1920,10 @@ bool carafeSettingNeedsStart(const CarafeSetting* setting) {
     }
     if (strcasecmp(setting->key, "distance-fog") == 0) {
         return &wine_nx_distance_fog_began != NULL && !wine_nx_distance_fog_began;
+    }
+    if (strcasecmp(setting->key, "sharpness-by-depth") == 0) {
+        return &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
+            && &wine_nx_sharpness_by_depth_began != NULL && !wine_nx_sharpness_by_depth_began;
     }
     if (strcasecmp(setting->key, "gl-framegen") == 0 || strcasecmp(setting->key, "motion-blur") == 0) {
         return &wine_nx_vk_presents != NULL && __atomic_load_n(&wine_nx_vk_presents, __ATOMIC_RELAXED)
@@ -2027,6 +2038,31 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             __atomic_store_n(&wine_nx_bloom, mode, __ATOMIC_RELAXED);
         }
         note("[CARAFE] settings menu: bloom %s while the game runs", mode ? val : "off");
+    } else if (strcasecmp(setting->key, "clarity") == 0 || strcasecmp(setting->key, "trails") == 0) {
+        int* to = strcasecmp(setting->key, "clarity") == 0 ? &wine_nx_clarity : &wine_nx_trails;
+        int mode = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
+            : strcasecmp(val, "strong") == 0 ? 3 : 0;
+        if (to != NULL) {
+            __atomic_store_n(to, mode, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: %s %s while the game runs", setting->key, mode ? val : "off");
+    } else if (strcasecmp(setting->key, "upscaling-sharpness") == 0) {
+        /* Of FSR in a game that has it, by its next frame; "-" is the 40% of a file without it. */
+        int percent = strcmp(val, "-") == 0 ? 40 : atoi(val);
+        percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+        if (wine_nx_sharpness_configure != NULL) {
+            wine_nx_sharpness_configure(percent / 100.0f);
+        }
+        if (wine_nx_gl_sharpness_configure != NULL) {
+            wine_nx_gl_sharpness_configure(percent / 100.0f);
+        }
+        note("[CARAFE] settings menu: FSR's sharpness %d%% while the game runs", percent);
+    } else if (strcasecmp(setting->key, "sharpness-by-depth") == 0) {
+        int on = strcmp(val, "1") == 0;
+        if (&wine_nx_sharpness_by_depth != NULL) {
+            __atomic_store_n(&wine_nx_sharpness_by_depth, on, __ATOMIC_RELAXED);
+        }
+        note("[CARAFE] settings menu: FSR's sharpening %s while the game runs", on ? "fades with distance" : "is for all alike");
     } else if (strcasecmp(setting->key, "distance-fog") == 0) {
         /* The game's next frame has it. */
         int mode = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2

@@ -627,8 +627,31 @@ occlusion, whose copy of the depth it takes, and before bloom and the game's 2D.
 `[NXGL] distance fog` says where it goes and what it costs. `tests/gl_fog.c` holds that
 what is near, the sky and black stay as they are and that there is more of it further off.
 
+The Clarity and Trails settings (`clarity=` and `trails=light`, `medium` or `strong`, also
+in Carafe's menu) share one pass over the game's picture and one copy of it
+(`horizon-wine/source/gl_look.h`; `dlls/win32u/winnx_look.h` for Vulkan and Direct3D).
+Clarity is contrast in the small: how bright the surroundings of a pixel are is known from
+a picture of brightness alone, a quarter of its size and smaller, and the pixel is taken
+further from that, less so the further it is from it already, which would draw rims.
+Trails keep a part of the picture shown before in the one shown now, as games of the
+PlayStation 2 drew a frame over the last one half through. How much is by the time between
+two frames (`look_trail_keeps`), so that a trail is as long at 30 frames a second as at 60;
+each step takes at least one of 255 away, so that nothing stays for good, and after a pause
+of a quarter of a second there is none. `tests/gl_look.c` holds both,
+`tests/vulkan_framegen.c` (`look`, `trails`) Vulkan's to OpenGL's.
+
+FSR's sharpness is followed while the game runs: a uniform for OpenGL, for Vulkan the
+presentation's command buffers are recorded anew, and frame generation reads the value for
+each picture (`scale_live`; `sharpness` in the same test). With Sharpen what is near
+(`sharpness-by-depth=1`) it is as strong as set up to 128 near planes from the eye and nothing from
+4096 on. OpenGL's RCAS reads a copy of the window's depth for that. Vulkan's and Direct3D's
+is done over the game's own picture, in the pass above, from the first frame on in which a depth buffer was
+found, and the scaler's is off from then on. A depth buffer that says all is far away was cleared
+before the frame was shown: everything is sharpened alike then.
+
 What is done to a picture comes in this order: the game's own frame, its ambient
-occlusion, its distance fog, its bloom, its anti-aliasing, FSR's upscaling and sharpening, a gamma ramp (OpenGL),
+occlusion, its distance fog, its bloom, its anti-aliasing, clarity and trails (before the
+anti-aliasing for OpenGL), FSR's upscaling and sharpening, a gamma ramp (OpenGL),
 frame generation, film grain, scanlines, the vignette and the rounded corners, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the
@@ -1388,8 +1411,8 @@ changes, and fails if the pinned text moves.
   thread's `glFinish` is how what it made is there for the first. The frames under
   way stay limited by the swap and by low latency.
 - Ambient occlusion and distance fog need the game's world followed from its
-  start, and a Vulkan or Direct3D game's frame generation and motion blur a device
-  made for them. Turned on in Carafe's menu where that is missing
+  start, and a Vulkan or Direct3D game's frame generation, motion blur and sharpening
+  by depth a device made for them. Turned on in Carafe's menu where that is missing
   (`carafeSettingNeedsStart`), the change waits with those that need a restart:
   the menu counts it, and offers the restart.
 - OpenMW starts a second copy of itself as a crash monitor and waits 2.5 s for

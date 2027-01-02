@@ -38,6 +38,7 @@
 #include "../../horizon-wine/source/gl_depth.h"
 #include "../../horizon-wine/source/gl_bloom.h"
 #include "../../horizon-wine/source/gl_fog.h"
+#include "../../horizon-wine/source/gl_look.h"
 #include "../../horizon-wine/source/framegen_depth_keys.h"
 #include "../../horizon-wine/source/picture_place.h"
 #include "../../horizon-wine/source/scanlines.h"
@@ -296,6 +297,11 @@ struct nx_osk_gl
     struct gl_postfx postfx;  /* the program's own names for its post-processing */
     struct gl_framegen framegen;  /* and for frame generation, with the frames it keeps */
     struct gl_depth depth;  /* and for what Vulkan's is told of the depth */
+    struct gl_depth world;  /* and for sharpening by it */
+    struct gl_look look;    /* and for clarity and trails */
+    struct look_trail trail;
+    int look_said;          /* of them, a bit for each that was logged */
+    BOOL look_said_cost, far_said;
 };
 static struct nx_osk_gl nx_osk_gl[8];
 static unsigned int nx_osk_gl_next;
@@ -684,6 +690,7 @@ struct nx_osk_target
     struct gl_depth_own own;  /* where the program's world and its depth are, if not in the window */
     BOOL no_depth;  /* they are nowhere that is known */
     pthread_t thread;  /* the program's */
+    unsigned long long now;  /* when it showed the frame, in 100 ns */
 };
 
 /* win32u's opengl.c: the render resolution forced on the program (gl_render_scale.h). */
@@ -726,6 +733,28 @@ void wine_nx_gl_postfx_configure( int anti_aliasing, int upscaling, float sharpn
     nx_postfx_color_edges = color_edges != 0;
     nx_postfx_sharpening = sharpening != 0;
     nx_postfx_fxaa_preset = fxaa_preset > 0 ? fxaa_preset : 12;
+}
+
+/* The sharpening alone, while the program runs (Carafe's menu). */
+void wine_nx_gl_sharpness_configure( float sharpness )
+{
+    if (nx_postfx_upscale) nx_postfx_rcas = gl_postfx_rcas_strength( sharpness );
+}
+
+/* Clarity and trails over the program's picture (gl_look.h), and that what is
+ * far away in it is sharpened less, from its settings (runtime.c). */
+extern int wine_nx_clarity __attribute__((weak)), wine_nx_trails __attribute__((weak));     /* look_mode */
+extern int wine_nx_sharpness_by_depth __attribute__((weak));
+extern int wine_nx_framegen_depth_adjusts[] __attribute__((weak));  /* framegen_depth.c: what was said of the depth by hand */
+
+static BOOL nx_look_wanted( void )
+{
+    return __atomic_load_n( &wine_nx_clarity, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_trails, __ATOMIC_RELAXED );
+}
+
+static BOOL nx_far_wanted( void )
+{
+    return nx_postfx_rcas > 0 && __atomic_load_n( &wine_nx_sharpness_by_depth, __ATOMIC_RELAXED );
 }
 
 static BOOL nx_postfx_wanted( void )
@@ -815,6 +844,24 @@ static void nx_postfx_draw( struct nx_osk_gl *osk, const struct nx_osk_target *t
     osk->postfx.aa_color_edges = nx_postfx_color_edges;
     osk->postfx.aa_sharpening = nx_postfx_sharpening;
     osk->postfx.fxaa_preset = nx_postfx_fxaa_preset;
+    osk->postfx.far_depth = 0;
+    if (nx_far_wanted() && !target->no_depth && gl_depth_take( &nx_postfx_funcs, &osk->world, width, height, easu ? picture : NULL,
+                                                               &target->own, error, sizeof(error) ))
+    {
+        const int *said = wine_nx_framegen_depth_adjusts;
+        struct gl_ao_lens lens;
+
+        gl_ao_lens_guess( said[WINE_NX_DEPTH_REVERSED] == 2, said[WINE_NX_DEPTH_VALUES],
+                          look_far( said[WINE_NX_DEPTH_VALUES], said[WINE_NX_DEPTH_FAR] ), width, height, &lens );
+        osk->postfx.far_depth = osk->world.texture;
+        osk->postfx.far_depths[0] = lens.scale;
+        osk->postfx.far_depths[1] = lens.base;
+        osk->postfx.far_depths[2] = lens.values;
+        osk->postfx.far_depths[3] = lens.far_plane;
+        if (!osk->far_said) nx_log( "[NXGL] sharpening goes by the depth of the game's %s, format %x",
+                                    target->own.framebuffer ? "own framebuffer" : "window", gl_depth_formats[osk->world.format].internal );
+        osk->far_said = TRUE;
+    }
     if (gl_postfx_apply_scaled( &nx_postfx_funcs, &osk->postfx, width, height, picture, nx_postfx_aa, easu,
                                 nx_postfx_rcas, error, sizeof(error) ))
     {
@@ -1125,7 +1172,6 @@ extern int wine_nx_distance_fog __attribute__((weak));              /* runtime.c
 extern int wine_nx_ambient_occlusion __attribute__((weak));         /* runtime.c: gl_ao_mode, */
 extern int wine_nx_ambient_occlusion_view __attribute__((weak));    /* and gl_ao_show */
 extern int wine_nx_framegen_depth_view_left( void ) __attribute__((weak));  /* and that it is to be shown here */
-extern int wine_nx_framegen_depth_adjusts[] __attribute__((weak));  /* framegen_depth.c: what was said of the depth by hand */
 
 struct nx_ao
 {
@@ -1164,7 +1210,7 @@ static BOOL nx_ao_ready( void )
         {
             const int all = gl_ao_load( &nx_ao_funcs, nx_postfx_get ) && gl_postfx_load( &nx_ao_postfx_funcs, nx_postfx_get );
 
-            if (!all) nx_log( "[NXGL] ambient occlusion, distance fog and bloom off: the OpenGL driver lacks what they need" );
+            if (!all) nx_log( "[NXGL] ambient occlusion, distance fog, bloom, clarity and trails off: the OpenGL driver lacks what they need" );
             __atomic_store_n( &loaded, all ? 1 : -1, __ATOMIC_RELEASE );
         }
         pthread_mutex_unlock( &lock );
@@ -1315,6 +1361,35 @@ void wine_nx_gl_ao_draw( struct opengl_context *context, const struct gl_scene *
     if (bloom > GL_BLOOM_OFF) nx_bloom_shine( state, bloom, scene, view, last );
 }
 
+/* Clarity and trails (gl_look.h) over the program's picture, where that is. */
+static void nx_look_draw( struct nx_osk_gl *osk, const struct nx_osk_target *target )
+{
+    const int clarity = __atomic_load_n( &wine_nx_clarity, __ATOMIC_RELAXED ), trails = __atomic_load_n( &wine_nx_trails, __ATOMIC_RELAXED );
+    const struct gl_postfx_picture *picture = &target->picture;
+    const BOOL easu = (nx_postfx_upscale || target->render_scaled) && picture->width > 0 && picture->height > 0;
+    const int width = easu ? picture->width : target->width, height = easu ? picture->height : target->height;
+    const float keeps = look_trail_keeps( &osk->trail, target->now, trails );
+    const int say = (clarity > LOOK_OFF ? 1 << clarity : 0) | (trails > LOOK_OFF ? 16 << trails : 0);
+    char error[256];
+
+    if (!nx_ao_ready()) return;
+    if (!gl_look_draw( &nx_ao_postfx_funcs, &nx_ao_funcs, &osk->look, clarity, trails > LOOK_OFF, keeps, easu ? picture->framebuffer : 0,
+                       width, height, error, sizeof(error) ))
+    {
+        if (error[0]) nx_log( "[NXGL] clarity and trails off: %s", error );
+        return;
+    }
+    if ((osk->look_said & say) != say)
+        nx_log( "[NXGL] clarity (%s) and trails (%s) over the game's picture, %dx%d", look_mode_name( clarity ), look_mode_name( trails ),
+                width, height );
+    osk->look_said |= say;
+    if (!osk->look_said_cost && osk->look.cost.told == GL_AO_TOLD)
+    {
+        nx_log( "[NXGL] clarity and trails take the GPU %.2f ms a frame", osk->look.cost.cost / GL_AO_TOLD );
+        osk->look_said_cost = TRUE;
+    }
+}
+
 static void nx_osk_draw( struct opengl_drawable *base )
 {
     /* One swap may still be drawing while the next is set up: two targets, in turn. */
@@ -1326,7 +1401,8 @@ static void nx_osk_draw( struct opengl_drawable *base )
     BOOL cursor_on = !overlay_visible && wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                      wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     BOOL fps_on = &wine_nx_fps_counter && wine_nx_fps_counter;
-    BOOL scan_on = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED );
+    BOOL scan_on = __atomic_load_n( &wine_nx_scanlines, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_film_grain, __ATOMIC_RELAXED ) ||
+                   __atomic_load_n( &wine_nx_vignette, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_round_corners, __ATOMIC_RELAXED );
     int framegen = nx_framegen_wanted();
     BOOL depth_on = framegen == NX_FRAME_PACED && nx_depth_wanted(), zink = !nx_swap_interval_kept();
     BOOL bar_on = !overlay_visible && wine_nx_hotbar_visible();
@@ -1345,7 +1421,8 @@ static void nx_osk_draw( struct opengl_drawable *base )
     if (!bar_on && __atomic_exchange_n( &nx_bar_shown, FALSE, __ATOMIC_ACQ_REL ))
         __atomic_store_n( &nx_osk_shown, TRUE, __ATOMIC_RELEASE );
     target.thread = pthread_self();
-    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted() &&
+    target.now = horizon_interrupt_time();
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted() && !nx_look_wanted() &&
         !base->render_size.cx && !framegen && !target.gamma && (!depth_on || zink))
     {
         if (depth_on) nx_depth_part( &target );
@@ -1367,7 +1444,7 @@ static void nx_osk_draw( struct opengl_drawable *base )
         target.render_scaled = TRUE;
     }
     if (depth_on && zink) nx_depth_part( &target );
-    else if (depth_on)
+    if ((depth_on && !zink) || nx_far_wanted())
     {
         const struct opengl_context *context = NtCurrentTeb()->glContext;
 
@@ -1498,13 +1575,14 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
     /* The picture to enlarge is the one the program's thread saw at its swap. */
     BOOL postfx_on = nx_postfx_aa != GL_POSTFX_AA_OFF || nx_postfx_rcas > 0 ||
                      (nx_postfx_upscale && target->picture.width) || target->render_scaled;
+    BOOL look_on = nx_look_wanted();
     int framegen = paced ? NX_FRAME_PLAIN : target->framegen;
     static int edges_logged;
     BOOL depth_on = paced && nx_depth_wanted() && nx_swap_interval_kept();
     BOOL made = FALSE;
     unsigned int i;
 
-    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on &&
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on && !look_on &&
         !target->gamma && !framegen && !depth_on)
         return;
     if (overlay_visible && !wine_nx_osk_frame( width, height, &frame ))
@@ -1513,7 +1591,7 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         cursor_on = wine_nx_cursor_state && wine_nx_cursor_bitmap &&
                     wine_nx_cursor_state( &cursor_x, &cursor_y, &cursor_visible ) && cursor_visible;
     }
-    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on &&
+    if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on && !look_on &&
         !target->gamma && !framegen && !depth_on)
         return;
     /* Shown between glBegin and glEnd: nothing of ours can be drawn, and every
@@ -1568,6 +1646,8 @@ static void nx_osk_draw_gl( const struct nx_osk_target *target )
         osk->context = context;
     }
     /* The game's picture first; the overlays go over it untouched. */
+    if (look_on) nx_look_draw( osk, target );
+    else osk->look.shown = 0;
     if (postfx_on) nx_postfx_draw( osk, target );
     if (target->gamma) nx_gamma_draw( osk, target );
     if (depth_on) nx_depth_draw( osk, target );

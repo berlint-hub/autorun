@@ -79,6 +79,9 @@ void wine_nx_framegen_depth_end( VkFence read );
  * occlusion over it (winnx_ao.h), ended likewise: frame generation's begin
  * then has that answer for this frame, or there is none. */
 int wine_nx_framegen_depth_early( VkDevice device, uint32_t width, uint32_t height, struct wine_nx_framegen_depth *depth );
+/* Early's answer once more, for another that goes by it in the same frame;
+ * ended likewise. */
+int wine_nx_framegen_depth_again( VkDevice device, struct wine_nx_framegen_depth *depth );
 /* No fence of that swapchain's is there any more. */
 void wine_nx_framegen_depth_forget( VkDevice device );
 /* For the log: the buffer in use, or why there is none, and all there are. */

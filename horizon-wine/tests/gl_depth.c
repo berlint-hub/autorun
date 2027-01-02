@@ -249,6 +249,7 @@ int main( void )
                                      : EGL_NO_DISPLAY;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
+    (void)gl_depth_take;        /* which tests/gl_look.c has */
     if (display == EGL_NO_DISPLAY || !eglInitialize( display, NULL, NULL ) || !eglBindAPI( EGL_OPENGL_API ))
     {
         printf( "gl_depth: no OpenGL driver on this host, nothing run\n" );

@@ -336,8 +336,11 @@ struct launcher_settings
     int rounded_corners;
     int bloom;          /* what is bright shines onto what is round it (gl_bloom.h): 0 off, likewise */
     int distance_fog;   /* over what is far away in an OpenGL program's world (gl_fog.h): 0 off, likewise */
+    int clarity;        /* what differs from its surroundings does more (gl_look.h): 0 off, likewise */
+    int trails;         /* what moves leaves an echo behind, likewise */
     int upscaling;
     int upscaling_sharpness;
+    int sharpness_by_depth;     /* FSR's sharpening fades with distance */
     int anti_aliasing;  /* drawn over an OpenGL program's frame at its swap (gl_postfx.h) */
     /* The stairsteps CMAA2 smooths, its own presets from Intel's CMAA2 2.3
      * (gl_postfx.h): higher catches fainter edges and is slower. 0 when the
@@ -836,6 +839,14 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         if (!strcasecmp( value, "1" )) settings->upscaling = 1;
         else if (!strcasecmp( value, "2" )) settings->upscaling = 2;
     }
+    settings->clarity = settings->trails = 0;
+    if (launcher_kv_get( kv, "clarity", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
+            if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->clarity = i;
+    if (launcher_kv_get( kv, "trails", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
+            if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->trails = i;
+    settings->sharpness_by_depth = launcher_kv_get( kv, "sharpness-by-depth", value, sizeof(value) ) && !strcmp( value, "1" );
     settings->upscaling_sharpness = 2;
     if (launcher_kv_get( kv, "upscaling-sharpness", value, sizeof(value) ) ||
         launcher_kv_get( kv, "sharpness", value, sizeof(value) ))
@@ -915,6 +926,9 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->touch_magnifier_delay > TOUCH_LOUPE_DELAY_MAX_MS ||
         settings->touch_magnifier_zoom < TOUCH_LOUPE_ZOOM_MIN || settings->touch_magnifier_zoom > TOUCH_LOUPE_ZOOM_MAX ||
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
+        settings->clarity < 0 || settings->clarity >= LAUNCHER_SCANLINES_COUNT ||
+        settings->trails < 0 || settings->trails >= LAUNCHER_SCANLINES_COUNT ||
+        settings->sharpness_by_depth < 0 || settings->sharpness_by_depth > 1 ||
         settings->upscaling_sharpness < 0 || settings->upscaling_sharpness >= LAUNCHER_SHARPNESS_COUNT ||
         settings->anti_aliasing < 0 || settings->anti_aliasing >= LAUNCHER_ANTI_ALIASING_COUNT ||
         settings->anti_aliasing_threshold < 0 || settings->anti_aliasing_threshold >= LAUNCHER_AA_THRESHOLD_COUNT ||
@@ -1013,6 +1027,9 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
                             launcher_upscaling_values[settings->upscaling] : NULL ) &&
            launcher_kv_set( kv, "upscaling-sharpness", settings->upscaling == 1 && settings->upscaling_sharpness != 2 ?
                             launcher_sharpness_labels[settings->upscaling_sharpness] : NULL ) &&
+           launcher_kv_set( kv, "sharpness-by-depth", settings->upscaling == 1 && settings->sharpness_by_depth ? "1" : NULL ) &&
+           launcher_kv_set( kv, "clarity", launcher_scanlines_values[settings->clarity] ) &&
+           launcher_kv_set( kv, "trails", launcher_scanlines_values[settings->trails] ) &&
            launcher_kv_set( kv, "anti-aliasing", settings->anti_aliasing ?
                             launcher_anti_aliasing_values[settings->anti_aliasing] : NULL ) &&
            launcher_kv_set( kv, "anti-aliasing-threshold", settings->anti_aliasing_threshold ?

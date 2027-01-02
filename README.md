@@ -198,7 +198,8 @@ The touchscreen works everywhere too.
   detection and extra sharpening), soft shadows in corners that old games do not draw
   (**Ambient occlusion**), a glow round lamps, neon signs and fire (**Bloom**, in
   three strengths), haze over what is far away in old OpenGL games (**Distance fog**),
-  FSR's sharpening, a render resolution forced on a
+  details that stand out more (**Clarity**), echoes of what moves as on the PlayStation 2
+  (**Trails**), FSR's sharpening, for what is near alone if you like, a render resolution forced on a
   game whatever its own menu says (640 x 360 up to 1024 x 576, enlarged again,
   best by FSR 1.0: fewer pixels to draw), for an OpenGL game and, through its
   swapchain, a Direct3D one on DXVK or VKD3D,
@@ -493,6 +494,22 @@ It works in OpenGL, Vulkan and Direct3D games, and the settings menu switches it
 once. An old OpenGL game that was started with it on gets it before its own status bar
 and menus, which stay clean; turned on later, and in all other games, white text can
 shine a little too.
+
+### Clarity
+
+**Clarity** (Off, Light, Medium or Strong; off until you turn it on) lets stones, faces,
+wood and metal stand out from what is round them, while bright and dark places stay as
+they are. It gives flat and hazy games some depth, and unlike sharpening it does not make
+edges harder. It works in OpenGL, Vulkan and Direct3D games, and the settings menu
+switches it at once.
+
+### FSR's sharpness
+
+With Upscaling on FSR 1.0 the settings menu changes **FSR sharpness** at once.
+**Sharpen what is near** (off until you turn it on) lets it fade with distance, so that
+far trees, fences and textures flicker less. It goes by the game's depth buffer; where
+none is found all is sharpened as before. A Vulkan or Direct3D game must have been
+started with it or Ambient occlusion on.
 
 ### Games that wait for the GPU
 

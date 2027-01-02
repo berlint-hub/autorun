@@ -270,6 +270,7 @@ int main( int argc, char **argv )
     setvbuf( stdout, NULL, _IOLBF, 0 );
     (void)gl_ao_draw;       /* which are not for here */
     (void)gl_depth_write;
+    (void)gl_depth_take;
     display = eglGetPlatformDisplay( EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL );
     if (!display || !eglInitialize( display, NULL, NULL ) || !eglBindAPI( EGL_OPENGL_API ))
     {

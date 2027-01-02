@@ -543,6 +543,24 @@ def build_menu(horizon_wine: Path) -> str:
         unset="off",
     )
     emit_setting(
+        lines, "clarity", "program", "clarity", "now", 0, "-", "-",
+        "Clarity",
+        "Stones, faces, wood and metal stand out from what is round them, while bright and dark places stay as they are. It "
+        "gives flat and hazy games some depth, and does not make edges harder as sharpening does. Costs little of the GPU's "
+        "time. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "trails", "program", "trails", "now", 0, "-", "-",
+        "Trails",
+        "What moves leaves a fading echo of itself behind, as the motion blur of PlayStation 2 games did. Strong is very "
+        "blurry when you turn fast, and what changes in a status bar leaves an echo too. Motion blur is the one of today's "
+        "games. Costs little of the GPU's time. Takes effect immediately.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
         lines, "motion-blur", "program", "motion-blur", "now", 0, "-", "-",
         "Motion blur",
         "Blurs what moves along its motion, as a camera does, with Frame generation or without. What stays where it is "
@@ -735,11 +753,21 @@ def build_menu(horizon_wine: Path) -> str:
         unset="off",
     )
     emit_setting(
-        lines, "upscaling-sharpness", "program", "upscaling-sharpness", "restart", 2, "on:upscaling=1", "-",
+        lines, "upscaling-sharpness", "program", "upscaling-sharpness", "now", 2, "on:upscaling=1", "-",
         "FSR sharpness",
-        "Controls RCAS sharpening strength when FSR 1.0 upscaling is selected.",
+        "Controls RCAS sharpening strength when FSR 1.0 upscaling is selected. Takes effect immediately.",
         [("0%", "0%"), ("20%", "20%"), ("-", "40% (Default)"), ("60%", "60%"), ("80%", "80%"), ("100%", "100%")],
         unset="40%",
+    )
+    emit_setting(
+        lines, "sharpness-by-depth", "program", "sharpness-by-depth", "now", 2, "on:upscaling=1", "-",
+        "Sharpen what is near",
+        "FSR's sharpening fades with distance: what is near is as sharp as FSR sharpness says, and far trees, fences and "
+        "textures flicker less. Goes by the game's depth buffer; where none is found all is sharpened as before. Costs next "
+        "to nothing. Takes effect immediately; a Vulkan or Direct3D game that started without it and Ambient occlusion has "
+        "it from its next start.",
+        [("-", "Off"), ("1", "On")],
+        unset="off",
     )
     emit_setting(
         lines, "picture", "program", "picture", "restart", 0, "-", "-",

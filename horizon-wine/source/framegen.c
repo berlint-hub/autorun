@@ -2397,6 +2397,13 @@ static void scale_picture( struct wine_nx_framegen *fg, struct job *job, VkImage
     vk->CmdBindDescriptorSets( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale_layout, 0, 1, &job->scale, 0, NULL );
     vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, fg->info.scale_push_size,
                           fg->info.scale_push );
+    if (fg->info.scale_live)
+    {
+        float live;
+
+        __atomic_load( fg->info.scale_live, &live, __ATOMIC_RELAXED );
+        vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, fg->info.scale_live_at, sizeof(live), &live );
+    }
     if (fg->info.scale_lines)
         vk->CmdPushConstants( job->cmd, fg->scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, fg->info.scale_lines, sizeof(*lines), lines );
     vk->CmdBindPipeline( job->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg->scale[0] );

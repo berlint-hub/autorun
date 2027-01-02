@@ -234,6 +234,7 @@ int wine_nx_fps_counter;
 
 /* "Ambient occlusion" and what to show of it. */
 int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_bloom;
+int wine_nx_clarity, wine_nx_trails, wine_nx_sharpness_by_depth;
 
 /* "Picture of another mode" and "Render resolution". */
 int wine_nx_picture_mode, wine_nx_render_width, wine_nx_render_height;
@@ -2466,6 +2467,8 @@ int postfx_reference( unsigned char *pixels, int width, int height, int blue_fir
 int ao_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int mode, int show,
                   int turned, int values, float far_plane );
 int bloom_reference( unsigned char *pixels, int width, int height, int blue_first, int mode );
+int look_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int clarity, int turned,
+                    float sharpness );
 
 /* What the screen shows of picture, still, with the settings as they are. */
 static void smooth_shown( unsigned int width, unsigned int height, VkFormat format, const unsigned char *picture, int recreate,
@@ -4259,6 +4262,202 @@ static void test_nvc0_end( void )
             "the window has the surface back after %u frame", gl.lost );
 }
 
+/* Clarity, and sharpening that fades with distance, over the program's picture:
+ * what is shown is what would be of a picture OpenGL's had gone over before. */
+static void test_look( void )
+{
+    static const struct
+    {
+        unsigned int width, height, larger;     /* the depth buffer, than the picture, 0 without one */
+        VkFormat format;
+        int clarity, trails, turned, flipped, by_depth, occlusion, framegen, aa, upscaling;
+        double mean;
+        const char *what;
+    } cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 0, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.1, "light" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 0, VK_FORMAT_B8G8R8A8_UNORM, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0.1, "strong, with trails of what stands still" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 0, VK_FORMAT_B8G8R8A8_SRGB, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, "medium, sRGB" },
+        { WIDTH, HEIGHT, 0, VK_FORMAT_R8G8B8A8_UNORM, 2, 0, 0, 0, 0, 0, 1, 1, 1, 0.1, "medium, red first, FXAA before, then FSR and frame generation" },
+        { WIDTH, HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0.2, "sharp by depth, then FSR" },
+        { WIDTH, HEIGHT, 2, VK_FORMAT_B8G8R8A8_SRGB, 2, 1, 1, 0, 1, 0, 0, 0, 1, 0.8, "sharp by a larger buffer, 0 far away, medium, sRGB" },
+        { WIDTH, HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 0, 0, 1, 1, 1, 0, 1, 0, 1, 0.2, "sharp by depth upside down, then FSR and frame generation" },
+    };
+    const unsigned int bytes = 4 * SCREEN_WIDTH * SCREEN_HEIGHT;
+    unsigned char *picture = malloc( bytes ), *clear = malloc( bytes ), *shown = malloc( bytes ), *want = malloc( bytes );
+    float *depth = malloc( bytes ), *larger = malloc( 4 * bytes );
+    unsigned int c, i, x, y, most, steady, changed, reference = 1;
+    double mean;
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        const unsigned int width = cases[c].width, height = cases[c].height, pixels = width * height, by = cases[c].larger;
+        const int blue = nx_aa_plain( cases[c].format ) == VK_FORMAT_B8G8R8A8_UNORM;
+        const VkExtent2D extent = { width, height };
+
+        scene_draw( &extent, 0.0, picture );
+        for (i = 0; i < 4 * pixels; i++) picture[i] = picture[i] * 3 / 4 + 20;
+        depth_draw( width, height, cases[c].turned, cases[c].flipped, depth );
+        for (y = 0; y < height * by; y++)
+            for (x = 0; x < width * by; x++) larger[y * width * by + x] = depth[y / by * width + x / by];
+        drawn_depth = by ? larger : NULL;
+        drawn_depth_extent = (VkExtent2D){ width * by, height * by };
+        nx_upscaling_mode = cases[c].upscaling;
+        nx_upscaling_sharpness = cases[c].by_depth ? 0.9f : 0.0f;
+        wine_nx_framegen_configure( cases[c].framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        wine_nx_framegen_depth_configure( cases[c].framegen && by );
+        wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_FLIP, cases[c].flipped ? 2 : 0 );
+        wine_nx_vk_aa_configure( cases[c].aa, 0.07f, 0, 0, 12 );
+        wine_nx_clarity = cases[c].clarity;
+        wine_nx_trails = cases[c].trails;
+        wine_nx_sharpness_by_depth = cases[c].by_depth;
+        smooth_shown( width, height, cases[c].format, picture, c & 1, shown, &steady );
+        expect( steady <= 1, "%s: %u of 255 between its frames", cases[c].what, steady );
+        expect( logged( cases[c].clarity ? "clarity (" : "sharpening goes by depth" ), "%s: and it is said", cases[c].what );
+        wine_nx_clarity = wine_nx_trails = wine_nx_sharpness_by_depth = 0;
+        nx_upscaling_sharpness = 0.0f;
+        drawn_depth = NULL;
+
+        memcpy( clear, picture, 4 * pixels );
+        if (cases[c].flipped) depth_draw( width, height, cases[c].turned, 0, depth );
+        if (reference && ((cases[c].aa && !postfx_reference( clear, width, height, blue, cases[c].aa, 0.07f, 0, 0, 12 )) ||
+                          !look_reference( clear, by ? depth : NULL, width, height, blue, cases[c].clarity, cases[c].turned, 0.9f )))
+        {
+            printf( "        no OpenGL here to compare with\n" );
+            reference = 0;
+        }
+        if (!reference) continue;
+        for (i = changed = 0; i < pixels; i++) changed += abs( clear[4 * i + 1] - picture[4 * i + 1] ) > 2;
+        expect( changed > pixels / 50, "%s: OpenGL's changes %u of %u pixels", cases[c].what, changed, pixels );
+        wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
+        smooth_shown( width, height, cases[c].format, clear, 0, want, &steady );
+        mean = apart( shown, want, &most );
+        for (i = changed = 0; i < bytes; i++) changed += abs( shown[i] - want[i] ) > (cases[c].mean > 0.3 ? 8 : 3);
+        expect( changed <= SCREEN_WIDTH * SCREEN_HEIGHT / 500 && mean < cases[c].mean,
+                "%s: %u of 255 off OpenGL's at most, %.4f on average, %u values more than a few", cases[c].what, most, mean, changed );
+    }
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    wine_nx_framegen_depth_configure( 0 );
+    wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_FLIP, 0 );
+    wine_nx_vk_aa_configure( 0, 0, 0, 0, 0 );
+    nx_upscaling_mode = 0;
+    nx_upscaling_sharpness = 0.4f;
+    free( picture );
+    free( clear );
+    free( shown );
+    free( want );
+    free( depth );
+    free( larger );
+}
+
+/* Trails: a picture gives way to another step by step and is then gone, with
+ * them on in a program that began without, and off again. */
+static void test_trails( void )
+{
+    const unsigned int bytes = 4 * WIDTH * HEIGHT, middle = 4 * (SCREEN_HEIGHT / 2 * SCREEN_WIDTH + SCREEN_WIDTH / 2);
+    unsigned char *dark = malloc( bytes ), *light = malloc( bytes );
+    unsigned int i, last = 255, between = 0;
+    struct program p;
+
+    memset( dark, 40, bytes );
+    memset( light, 200, bytes );
+    drawn_picture = light;
+    program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+    program_swapchain( &p, 0 );
+    for (i = 0; i < 6; i++) program_frame( &p, 0.0 );
+    expect( !swapchain_of( &p )->nx_look, "nothing is made without them" );
+    wine_nx_trails = LOOK_STRONG;
+    for (i = 0; i < 6; i++) program_frame( &p, 0.0 );
+    record_shots( 1 );
+    drawn_picture = dark;
+    for (i = 0; i < 40; i++)    /* at a pace the screen can show */
+    {
+        program_frame( &p, 0.0 );
+        sleep_ms( 10.0 );
+    }
+    record_shots( 0 );
+    for (i = 0; i < screen.shot_count; i++)
+    {
+        const unsigned int now = screen.shots[i].pixels[middle];
+
+        expect( now <= last, "shot %u: %u after %u", i, now, last );
+        between += now > 41 && now < 199 && now != last;
+        last = now;
+    }
+    expect( between >= 3, "%u steps between the two", between );
+    /* As many as there can be in half a second, each of which takes next to nothing away. */
+    record_shots( 1 );
+    while (shots() < 30) program_frame( &p, 0.0 );
+    record_shots( 0 );
+    expect( screen.shots[screen.shot_count - 1].pixels[middle] == 40, "nothing stays of what is gone: %u",
+            screen.shots[screen.shot_count - 1].pixels[middle] );
+    wine_nx_trails = 0;
+    drawn_picture = light;
+    for (i = 0; i < 6; i++) program_frame( &p, 0.0 );
+    record_shots( 1 );
+    for (i = 0; i < 4 || shots() < 3; i++) program_frame( &p, 0.0 );
+    record_shots( 0 );
+    expect( screen.shots[screen.shot_count - 1].pixels[middle] == 200, "nor without them: %u",
+            screen.shots[screen.shot_count - 1].pixels[middle] );
+    expect( !swapchain_of( &p )->nx_look->failed && !p.recreated, "all with one swapchain" );
+    program_close( &p, 0 );
+    drawn_picture = NULL;
+    free( dark );
+    free( light );
+}
+
+/* FSR's sharpness, another one while the program runs: as if it had begun with it. */
+static void test_sharpness( void )
+{
+    const unsigned int bytes = 4 * SCREEN_WIDTH * SCREEN_HEIGHT;
+    unsigned char *picture = malloc( bytes ), *soft = malloc( bytes ), *sharp = malloc( bytes );
+    const VkExtent2D extent = { WIDTH, HEIGHT };
+    unsigned int i, most, steady;
+    struct program p;
+    int framegen;
+
+    scene_draw( &extent, 0.0, picture );
+    nx_upscaling_mode = 1;
+    for (framegen = 0; framegen < 2; framegen++)
+    {
+        const char *what = framegen ? "with frame generation" : "without frame generation";
+
+        wine_nx_framegen_configure( framegen ? WINE_NX_FRAMEGEN_LOCKED : WINE_NX_FRAMEGEN_OFF );
+        nx_upscaling_sharpness = 0.0f;
+        smooth_shown( WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, picture, 0, soft, &steady );
+        nx_upscaling_sharpness = 1.0f;
+        smooth_shown( WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, picture, 0, sharp, &steady );
+        apart( soft, sharp, &most );
+        expect( most > 10, "%s: %u of 255 between soft and sharp", what, most );
+        nx_upscaling_sharpness = 0.0f;
+        drawn_picture = picture;
+        program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
+        program_swapchain( &p, 0 );
+        for (i = 0; i < 8; i++) program_frame( &p, 0.0 );
+        for (i = 0; i < 3; i++)
+        {
+            int k;
+
+            wine_nx_sharpness_configure( i & 1 ? 0.0f : 1.0f );
+            for (k = 0; k < 8; k++) program_frame( &p, 0.0 );
+            record_shots( 1 );
+            for (k = 0; k < 4 || shots() < 3; k++) program_frame( &p, 0.0 );
+            record_shots( 0 );
+            apart( screen.shots[screen.shot_count - 1].pixels, i & 1 ? soft : sharp, &most );
+            expect( most <= 1, "%s, step %u: %u of 255 off one that began so", what, i, most );
+        }
+        expect( !p.recreated, "%s: with one swapchain", what );
+        program_close( &p, 0 );
+        drawn_picture = NULL;
+    }
+    wine_nx_framegen_configure( WINE_NX_FRAMEGEN_OFF );
+    nx_upscaling_mode = 0;
+    nx_upscaling_sharpness = 0.4f;
+    free( picture );
+    free( soft );
+    free( sharp );
+}
+
 /* ------------------------------------------------------------------------- */
 
 int main( int argc, char **argv )
@@ -4267,7 +4466,7 @@ int main( int argc, char **argv )
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
         { "over", test_over }, { "scanlines", test_scanlines }, { "grain", test_grain }, { "edges", test_edges }, { "smooth", test_smooth },
-        { "occlusion", test_occlusion }, { "bloom", test_bloom },
+        { "occlusion", test_occlusion }, { "bloom", test_bloom }, { "look", test_look }, { "trails", test_trails }, { "sharpness", test_sharpness },
         { "counter", test_counter }, { "displaced", test_displaced }, { "taken", test_taken }, { "unmade", test_unmade },
         { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },

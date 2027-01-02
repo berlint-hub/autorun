@@ -640,7 +640,8 @@ static void nx_over_waits( struct nx_over *over, uint32_t index, VkPresentInfoKH
     present_info->pWaitSemaphores = &over->per[index].done;
 }
 
-static void nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info, struct swapchain *swapchain,
+/* TRUE if it asked for the frame's depth buffer, which is to be done once. */
+static BOOL nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present_info, struct swapchain *swapchain,
                            struct mempool *pool )
 {
     struct vulkan_device *device = queue->device;
@@ -655,12 +656,12 @@ static void nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present
     BOOL drawn = FALSE;
     int found;
 
-    if (!swapchain->nx_ao_usable || swapchain->nx_displaced || mode == GL_AO_OFF) return;
-    if (!swapchain->nx_ao && !(swapchain->nx_ao = calloc( 1, sizeof(*swapchain->nx_ao) ))) return;
+    if (!swapchain->nx_ao_usable || swapchain->nx_displaced || mode == GL_AO_OFF) return FALSE;
+    if (!swapchain->nx_ao && !(swapchain->nx_ao = calloc( 1, sizeof(*swapchain->nx_ao) ))) return FALSE;
     ao = swapchain->nx_ao;
-    if (ao->failed) return;
-    if ((!ao->ready || ao->over.queue != queue->host.queue) && !nx_ao_prepare( queue, swapchain, ao )) return;
-    if (index >= ao->over.count || !nx_over_again( device, &ao->over, index )) return;
+    if (ao->failed) return FALSE;
+    if ((!ao->ready || ao->over.queue != queue->host.queue) && !nx_ao_prepare( queue, swapchain, ao )) return FALSE;
+    if (index >= ao->over.count || !nx_over_again( device, &ao->over, index )) return FALSE;
     per = &ao->over.per[index];
     found = wine_nx_framegen_depth_early( device->host.device, swapchain->nx_aa_extent.width, swapchain->nx_aa_extent.height, &depth );
     if (found)
@@ -682,4 +683,5 @@ static void nx_ao_present( struct vulkan_queue *queue, VkPresentInfoKHR *present
         ao->said++;
     }
     if (drawn) nx_over_waits( &ao->over, index, present_info );
+    return TRUE;
 }

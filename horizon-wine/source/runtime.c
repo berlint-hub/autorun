@@ -904,6 +904,15 @@ int wine_nx_bloom;
  * is followed only in a program that began with it, ambient occlusion or bloom. */
 int wine_nx_distance_fog, wine_nx_distance_fog_began;
 
+/* clarity= and trails=light, medium or strong in a program's settings, 1 to 3
+ * (gl_look.h; win32u's winnx_opengl.c and winnx_look.h): what differs from its
+ * surroundings does more, and what moves leaves an echo behind. And
+ * sharpness-by-depth=1: FSR's sharpening is for what is near. Read at every
+ * frame, while a Vulkan program's depth is followed only if that began with it
+ * or ambient occlusion. */
+int wine_nx_clarity, wine_nx_trails;
+int wine_nx_sharpness_by_depth, wine_nx_sharpness_by_depth_began;
+
 /* render-resolution in a program's settings: the size an OpenGL program draws
  * its window's picture at, whatever its own menu says, enlarged when shown
  * (gl_render_scale.h; win32u's opengl.c and winnx_opengl.c, opengl32's
@@ -7499,6 +7508,8 @@ int main( int argc, char **argv )
         wine_nx_gl_widescreen = 0;
         wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = wine_nx_ambient_occlusion_began = 0;
         wine_nx_bloom = 0;
+        wine_nx_clarity = wine_nx_trails = 0;
+        wine_nx_sharpness_by_depth = wine_nx_sharpness_by_depth_began = 0;
         wine_nx_distance_fog = wine_nx_distance_fog_began = 0;
         wine_nx_render_width = wine_nx_render_height = 0;
         runtime_gl_batch_off = 0;
@@ -7616,6 +7627,10 @@ int main( int argc, char **argv )
             wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_began = settings.ambient_occlusion;
             wine_nx_ambient_occlusion_view = settings.ambient_occlusion_view;
             wine_nx_bloom = settings.bloom;
+            wine_nx_clarity = settings.clarity;
+            wine_nx_trails = settings.trails;
+            wine_nx_sharpness_by_depth = settings.upscaling == 1 && settings.sharpness_by_depth;
+            wine_nx_sharpness_by_depth_began = wine_nx_sharpness_by_depth || settings.ambient_occlusion;
             wine_nx_distance_fog = settings.distance_fog;
             wine_nx_distance_fog_began = settings.distance_fog || settings.bloom || settings.ambient_occlusion;
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
@@ -7853,6 +7868,14 @@ int main( int argc, char **argv )
                   "; how far away things are is shown (ambient-occlusion-view)" );
     if (wine_nx_bloom)
         log_line( "[INIT] bloom %s (bloom): what is bright shines onto what is round it", launcher_scanlines_values[wine_nx_bloom] );
+    if (wine_nx_clarity)
+        log_line( "[INIT] clarity %s (clarity): what differs from its surroundings does more",
+                  launcher_scanlines_values[wine_nx_clarity] );
+    if (wine_nx_trails)
+        log_line( "[INIT] trails %s (trails): what moves leaves an echo of itself behind",
+                  launcher_scanlines_values[wine_nx_trails] );
+    if (wine_nx_sharpness_by_depth)
+        log_line( "[INIT] FSR's sharpening fades with distance (sharpness-by-depth), where the game's depth buffer is found" );
     if (wine_nx_distance_fog)
         log_line( "[INIT] distance fog %s (distance-fog): over what is far away, in an OpenGL game whose own matrices say what that is",
                   launcher_scanlines_values[wine_nx_distance_fog] );

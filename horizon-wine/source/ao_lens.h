@@ -77,4 +77,15 @@ static inline float gl_ao_steps( int bits )
     return bits <= 16 ? 25.0f : 5000.0f;
 }
 
+/* A buffer's value as a nearness, 0 for what is infinitely far away:
+ * depths is a lens, its scale, base, values and far_plane. */
+#define GL_AO_NEARNESS \
+    "float nearness(float d)\n" \
+    "{\n" \
+    "    if (depths.z < 0.5) return max(d * depths.x + depths.y, 0.0);\n" \
+    "    if (depths.x > 0.0) d = 1.0 - d;\n" \
+    "    if (d >= 1.0) return 0.0;\n" \
+    "    return depths.z > 1.5 ? 1.0 / (1.0 + d * depths.w) : exp2(-d * log2(depths.w + 1.0));\n" \
+    "}\n"
+
 #endif

@@ -94,8 +94,8 @@ draw = draw[:draw.index('\n}\n')]
 # Not over a frame Vulkan's frame generation is to show: that draws it over
 # each picture of its own (winnx_gl_present.h, tests/vulkan_framegen.c).
 assert 'BOOL fps_on = !paced && &wine_nx_fps_counter && wine_nx_fps_counter;' in draw
-assert draw.count('if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on &&\n        !target->gamma && !framegen && !depth_on)\n        return;') == 2
-assert re.search(r'if \(!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted\(\) &&\s*'
+assert draw.count('if (!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !edges_on && !grain && !postfx_on && !look_on &&\n        !target->gamma && !framegen && !depth_on)\n        return;') == 2
+assert re.search(r'if \(!overlay_visible && !bar_on && !cursor_on && !fps_on && !scan_on && !nx_postfx_wanted\(\) && !nx_look_wanted\(\) &&\s*'
                  r'!base->render_size\.cx &&\s*!framegen && !target\.gamma && \(!depth_on \|\| zink\)\)\s*\{[^}]*return;', winnx)
 assert 'if (!overlay_visible && !cursor_on) return;' not in draw
 # Every swap counted once, with the frames it showed (two with one made by
