@@ -35,7 +35,7 @@ def body(text, start):
 
 
 last = body(read('dlls/opengl32/unix_wgl.c'), 'static void shade_last(')
-assert last.index('teb->glTable != &scene_funcs') < last.index('if (bloom && depth) shade_scene( ctx, FALSE, TRUE );') \
+assert last.index('teb->glTable != &scene_funcs') < last.index('if (over && depth) shade_scene( ctx, FALSE, TRUE );') \
     < last.index('if (gl_scene_last( &ctx->scene ))')
 draw = body(read('dlls/win32u/winnx_opengl.c'), 'void wine_nx_gl_ao_draw(')
 assert 'shaded && show != GL_AO_PICTURE ? GL_BLOOM_OFF' in draw

@@ -34,7 +34,9 @@
  *   what    clarity's strength; how much is kept of the picture before; how
  *           strong to sharpen; whether the target is written as light
  *   depths, spot    a lens and where the picture is in the depth buffer, as
- *           parts of it: all 0 without one */
+ *           parts of it: all 0 without one
+ *   lit     Vulkan's alone, for bump mapping: the way of a pixel to the light,
+ *           and how strong; OpenGL's is done before (gl_bump.h) */
 
 /* How bright four by four pixels are. */
 static const char gl_look_light[] =
@@ -76,10 +78,12 @@ static const char gl_look_apply[] =
     "uniform vec4 what;\n"
     "uniform vec4 depths;\n"
     "uniform vec4 spot;\n"
+    "uniform vec4 lit;\n"
     "flat in float seen;\n"
     "out vec4 result;\n"
     GL_AO_NEARNESS
     LOOK_SHARP
+    LOOK_BUMPS
     "ivec2 last;\n"
     "vec3 read(ivec2 p) { return texelFetch(picture, clamp(p, ivec2(0), last), 0).rgb; }\n"
     "void main()\n"
@@ -98,6 +102,12 @@ static const char gl_look_apply[] =
     "        vec3 room = min(min(low, e) / max(4.0 * high, vec3(1.0 / 65536.0)), (1.0 - max(high, e)) / max(4.0 - 4.0 * low, vec3(1.0 / 65536.0)));\n"
     "        float push = clamp(min(room.r, min(room.g, room.b)), 0.0, 0.1875) * strength;\n"
     "        c = clamp((e - push * (b + d + f + h)) / (1.0 - 4.0 * push), 0.0, 1.0);\n"
+    "    }\n"
+    "    if (lit.z > 0.0)\n"
+    "    {\n"
+    "        float more = lit.z * bumps(at, lit.xy);\n"
+    "        if (seen > 0.0) more *= mix(1.0, ground(spot.xy + at * spot.zw, 3.0 * lit.xy * spot.zw), seen);\n"
+    "        c = min(c * (1.0 + more), 1.0);\n"
     "    }\n"
     "    if (what.x > 0.0)\n"
     "    {\n"

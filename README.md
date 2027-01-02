@@ -198,6 +198,7 @@ The touchscreen works everywhere too.
   detection and extra sharpening), soft shadows in corners that old games do not draw
   (**Ambient occlusion**), a glow round lamps, neon signs and fire (**Bloom**, in
   three strengths), haze over what is far away in old OpenGL games (**Distance fog**),
+  relief for what textures only paint (**Bump mapping**),
   details that stand out more (**Clarity**), echoes of what moves as on the PlayStation 2
   (**Trails**), FSR's sharpening, for what is near alone if you like, a render resolution forced on a
   game whatever its own menu says (640 x 360 up to 1024 x 576, enlarged again,
@@ -495,6 +496,20 @@ once. An old OpenGL game that was started with it on gets it before its own stat
 and menus, which stay clean; turned on later, and in all other games, white text can
 shine a little too.
 
+### Bump mapping
+
+**Bump mapping** (Off, Light, Medium or Strong; off until you turn it on) gives stone
+walls, roads, wood and metal the relief that old games only paint on their textures.
+What is bright is taken to stand out from what is dark, and light falls on it from the
+upper left. Where the game's depth buffer is found, the edges of things and what is far
+away are left out. Leave it off for a game with bump maps of its own (Doom 3, Prey).
+
+It works in OpenGL, Vulkan and Direct3D games, and the settings menu switches it at
+once. An old OpenGL game that was started with it on gets it before its own status bar
+and menus, which stay clean; in all other games texts get a fine shadow too. A Vulkan or
+Direct3D game's depth buffer is only followed if it was started with Bump mapping,
+Ambient occlusion or Sharpen what is near on.
+
 ### Clarity
 
 **Clarity** (Off, Light, Medium or Strong; off until you turn it on) lets stones, faces,
@@ -509,7 +524,7 @@ With Upscaling on FSR 1.0 the settings menu changes **FSR sharpness** at once.
 **Sharpen what is near** (off until you turn it on) lets it fade with distance, so that
 far trees, fences and textures flicker less. It goes by the game's depth buffer; where
 none is found all is sharpened as before. A Vulkan or Direct3D game must have been
-started with it or Ambient occlusion on.
+started with it, Bump mapping or Ambient occlusion on.
 
 ### Games that wait for the GPU
 
@@ -528,8 +543,8 @@ large and coarse textures there show less. Its colour comes from the scene: a da
 stays dark. The sky has none, nor do the status bar and menus. It is a look alone, the
 game draws no less for it. Leave it off for a game with fog of its own.
 
-The settings menu switches it at once in a game that was started with it, Bloom or
-Ambient occlusion on. In another one it waits for a restart, as Ambient occlusion does:
+The settings menu switches it at once in a game that was started with it, Bump mapping,
+Bloom or Ambient occlusion on. In another one it waits for a restart, as Ambient occlusion does:
 the menu says so and has a button for it. Vulkan and Direct3D games, and OpenGL games that do not say
 through what they are seen, are left as they are.
 

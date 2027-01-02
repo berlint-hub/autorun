@@ -682,12 +682,17 @@ static void test_settings( const char *dir )
     launcher_settings_read( &kv, &settings );
     assert( !settings.film_grain && !settings.vignette && !settings.rounded_corners );
     /* Clarity and trails. */
-    load_text( &kv, "clarity=Light\ntrails=medium\n" );
+    load_text( &kv, "clarity=Light\ntrails=medium\nbump-mapping=Medium\n" );
     launcher_settings_read( &kv, &settings );
-    assert( settings.clarity == 1 && settings.trails == 2 );
+    assert( settings.clarity == 1 && settings.trails == 2 && settings.bump_mapping == 2 );
+    settings.bump_mapping = 3;
     settings.clarity = 3;
     settings.trails = 0;
-    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "clarity=strong\n" ) && !strstr( kv.text, "trails" ) );
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "clarity=strong\n" ) && !strstr( kv.text, "trails" ) &&
+            strstr( kv.text, "bump-mapping=strong\n" ) );
+    settings.bump_mapping = 4;
+    assert( !launcher_settings_write( &kv, &settings ) );
+    settings.bump_mapping = 0;
     settings.trails = 4;
     assert( !launcher_settings_write( &kv, &settings ) );
     assert( launcher_settings_reset( &kv ) && !strstr( kv.text, "clarity" ) );

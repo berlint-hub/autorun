@@ -1837,7 +1837,7 @@ enum program_row
     ROW_WINDOWS, ROW_PICTURE, ROW_MODE_EMULATION, ROW_WIDESCREEN, ROW_GL_OLD_EXTENSIONS, ROW_GL_NO_FINISH, ROW_VIDEO_MEMORY, ROW_MEMORY, ROW_GRAPHICS_DRIVER, ROW_D3D9, ROW_VKD3D_VERSION, ROW_DXVK_VERSION, ROW_DXVK_OPTIONS, ROW_DXVK_HUD, ROW_FRAME_LIMIT, ROW_VSYNC,
     ROW_LOW_LATENCY, ROW_AUTO_REFRESH, ROW_LSFG, ROW_LSFG_DLL, ROW_LSFG_PERFORMANCE, ROW_LSFG_FLOW, ROW_GL_FRAMEGEN, ROW_MOTION_BLUR,
     ROW_FRAMEGEN_DEPTH,
-    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SHARPNESS_BY_DEPTH, ROW_CLARITY, ROW_TRAILS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_VIGNETTE, ROW_ROUNDED_CORNERS, ROW_ANISOTROPY,
+    ROW_AMBIENT_OCCLUSION, ROW_BLOOM, ROW_DISTANCE_FOG, ROW_ANTI_ALIASING, ROW_AA_THRESHOLD, ROW_AA_SHARPENING, ROW_AA_EDGES, ROW_FXAA_QUALITY, ROW_RENDER_RESOLUTION, ROW_UPSCALING, ROW_UPSCALING_SHARPNESS, ROW_SHARPNESS_BY_DEPTH, ROW_BUMP_MAPPING, ROW_CLARITY, ROW_TRAILS, ROW_FILM_GRAIN, ROW_SCANLINES, ROW_SCANLINE_SPACING, ROW_VIGNETTE, ROW_ROUNDED_CORNERS, ROW_ANISOTROPY,
     ROW_TEXTURE_OPTIMIZATIONS, ROW_CLAMP_LOD_BIAS,
     ROW_AUDIO_PROFILE, ROW_OPENAL, ROW_DIRECTSOUND,
     ROW_AI_CONTROLS, ROW_INPUT, ROW_INPUT_END = ROW_INPUT + INPUT_ROW_COUNT - 1, ROW_BOX64, ROW_FEX, ROW_SYNC, ROW_SERVER_POOL, ROW_CPU, ROW_FEX_BUILD, ROW_FOUR_CORES, ROW_LARGE_ADDRESS, ROW_ORCHESTRATOR, ROW_LOCK_BOOST, ROW_LAZY_FILE_VIEWS, ROW_LANGUAGE, ROW_TOUCH_MAGNIFIER, ROW_TOUCH_MAGNIFIER_DELAY, ROW_TOUCH_MAGNIFIER_ZOOM,
@@ -3170,10 +3170,21 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                      "It takes its colour from the scene: a dark hall stays dark. For old OpenGL games (Quake's and "
                      "its kin), before their status bar and menus; other games are left as they are. The sky has none. "
                      "It is a look alone, the game draws no less for it. Leave it off for a game with fog of its own. "
-                     "The menu over a running game changes it at once, if the game was started with this, Bloom or "
-                     "Ambient occlusion on." );
+                     "The menu over a running game changes it at once, if the game was started with this, Bump "
+                     "mapping, Bloom or Ambient occlusion on." );
             row->kind = UI_ROW_DROPDOWN;
             snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.distance_fog] );
+            row->choices = LAUNCHER_SCANLINES_COUNT;
+
+            ADD_ROW( ROW_BUMP_MAPPING, SECTION_POST_PROCESSING, "Bump mapping",
+                     "Stone walls, roads, wood and metal get the relief their textures only paint: what is bright is taken "
+                     "to stand out from what is dark, and light falls on it from the upper left. For OpenGL, Vulkan and "
+                     "Direct3D games. An old OpenGL game started with it on gets it before its own status bar and menus; "
+                     "in others texts get a fine shadow too. Edges of things and what is far away are left out where the "
+                     "game's depth buffer is found. Costs little of the GPU's time. Leave it off for a game with bump maps "
+                     "of its own. The menu over a running game changes it at once." );
+            row->kind = UI_ROW_DROPDOWN;
+            snprintf( row->value, sizeof(row->value), "%s", launcher_scanlines_labels[p->settings.bump_mapping] );
             row->choices = LAUNCHER_SCANLINES_COUNT;
 
             ADD_ROW( ROW_CLARITY, SECTION_POST_PROCESSING, "Clarity",
@@ -4199,6 +4210,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
             break;
 
         case ROW_BLOOM:
+        case ROW_BUMP_MAPPING:
         case ROW_CLARITY:
         case ROW_TRAILS:
         case ROW_DISTANCE_FOG:
@@ -4213,6 +4225,7 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                                       : id == ROW_ROUNDED_CORNERS ? launcher_corners_labels : launcher_scanlines_labels;
             int *setting = spacing ? &p->settings.scanlines_coarse : id == ROW_FILM_GRAIN ? &p->settings.film_grain
                          : id == ROW_BLOOM ? &p->settings.bloom : id == ROW_DISTANCE_FOG ? &p->settings.distance_fog
+                         : id == ROW_BUMP_MAPPING ? &p->settings.bump_mapping
                          : id == ROW_CLARITY ? &p->settings.clarity : id == ROW_TRAILS ? &p->settings.trails
                          : id == ROW_VIGNETTE ? &p->settings.vignette
                          : id == ROW_ROUNDED_CORNERS ? &p->settings.rounded_corners : &p->settings.scanlines;

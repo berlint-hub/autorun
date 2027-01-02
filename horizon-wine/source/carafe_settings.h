@@ -241,7 +241,11 @@ unsigned int carafeFailuresAdd(void);
 unsigned int carafeFailures(void);
 void carafeFailuresClear(void);
 bool carafeChangesExist(void);
+/* By the runtime's own thread, ten times a second: writes what the menu changed
+ * (carafe_store.h). Once it makes no more steps, carafeSettingsEnd. */
 void carafeSettingsTick(void);
+void carafeSettingsFlush(void);
+void carafeSettingsEnd(void);
 bool carafeGameArgv(char* out, size_t size);
 bool carafeOptionsSummary(char* out, size_t size);
 bool carafeMeasuring(void);

@@ -426,7 +426,7 @@ struct swapchain
     struct nx_ao *nx_ao;
     BOOL nx_bloom_usable;               /* and for bloom (winnx_bloom.h) */
     struct nx_bloom *nx_bloom;
-    struct nx_look *nx_look;            /* clarity, trails and sharpening by depth (winnx_look.h), if bloom can be */
+    struct nx_look *nx_look;            /* clarity, trails, bump mapping and sharpening by depth (winnx_look.h), if bloom can be */
     BOOL nx_far;                        /* that last one sharpens this frame, and the scaler does not */
     float nx_strength;                  /* of the scaler's sharpening */
 #endif
@@ -482,6 +482,7 @@ static VkImageUsageFlags nx_ao_usage( const VkSwapchainCreateInfoKHR *info, VkIm
 static void nx_bloom_free( struct vulkan_device *device, struct nx_bloom *bloom );
 static VkImageUsageFlags nx_bloom_usage( const VkSwapchainCreateInfoKHR *info, VkImageUsageFlags supported );
 static BOOL nx_far_on(void);
+static BOOL nx_bump_on(void);
 static void nx_look_free( struct vulkan_device *device, struct nx_look *look );
 static void nx_look_strength( struct swapchain *swapchain );
 #endif
@@ -1563,7 +1564,7 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
         instance->p_insert_object( instance, &queue->obj );
     instance->p_insert_object( instance, &device->obj );
 #ifdef WINE_NX_MESA_SWITCH
-    if ((framegen && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED )) || nx_ao_on() || nx_far_on())
+    if ((framegen && __atomic_load_n( &wine_nx_framegen_depth, __ATOMIC_RELAXED )) || nx_ao_on() || nx_far_on() || nx_bump_on())
         nx_depth_device_made( device );
     if (framegen) nx_framegen_device_made( device, framegen_family, framegen_index );
 #endif

@@ -336,6 +336,7 @@ struct launcher_settings
     int rounded_corners;
     int bloom;          /* what is bright shines onto what is round it (gl_bloom.h): 0 off, likewise */
     int distance_fog;   /* over what is far away in an OpenGL program's world (gl_fog.h): 0 off, likewise */
+    int bump_mapping;   /* what textures paint has a relief (look.h): 0 off, likewise */
     int clarity;        /* what differs from its surroundings does more (gl_look.h): 0 off, likewise */
     int trails;         /* what moves leaves an echo behind, likewise */
     int upscaling;
@@ -839,7 +840,10 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
         if (!strcasecmp( value, "1" )) settings->upscaling = 1;
         else if (!strcasecmp( value, "2" )) settings->upscaling = 2;
     }
-    settings->clarity = settings->trails = 0;
+    settings->clarity = settings->trails = settings->bump_mapping = 0;
+    if (launcher_kv_get( kv, "bump-mapping", value, sizeof(value) ))
+        for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
+            if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->bump_mapping = i;
     if (launcher_kv_get( kv, "clarity", value, sizeof(value) ))
         for (int i = 1; i < LAUNCHER_SCANLINES_COUNT; i++)
             if (!strcasecmp( value, launcher_scanlines_values[i] )) settings->clarity = i;
@@ -926,6 +930,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
         settings->touch_magnifier_delay > TOUCH_LOUPE_DELAY_MAX_MS ||
         settings->touch_magnifier_zoom < TOUCH_LOUPE_ZOOM_MIN || settings->touch_magnifier_zoom > TOUCH_LOUPE_ZOOM_MAX ||
         settings->upscaling < 0 || settings->upscaling >= LAUNCHER_UPSCALING_COUNT ||
+        settings->bump_mapping < 0 || settings->bump_mapping >= LAUNCHER_SCANLINES_COUNT ||
         settings->clarity < 0 || settings->clarity >= LAUNCHER_SCANLINES_COUNT ||
         settings->trails < 0 || settings->trails >= LAUNCHER_SCANLINES_COUNT ||
         settings->sharpness_by_depth < 0 || settings->sharpness_by_depth > 1 ||
@@ -1028,6 +1033,7 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "upscaling-sharpness", settings->upscaling == 1 && settings->upscaling_sharpness != 2 ?
                             launcher_sharpness_labels[settings->upscaling_sharpness] : NULL ) &&
            launcher_kv_set( kv, "sharpness-by-depth", settings->upscaling == 1 && settings->sharpness_by_depth ? "1" : NULL ) &&
+           launcher_kv_set( kv, "bump-mapping", launcher_scanlines_values[settings->bump_mapping] ) &&
            launcher_kv_set( kv, "clarity", launcher_scanlines_values[settings->clarity] ) &&
            launcher_kv_set( kv, "trails", launcher_scanlines_values[settings->trails] ) &&
            launcher_kv_set( kv, "anti-aliasing", settings->anti_aliasing ?
