@@ -552,15 +552,17 @@ scanlines do, over them: in the same blended triangle (`tools/scanlines.frag`,
 screen's image, without a pass or a copy of their own. The magnifier, the menu,
 the cursor and the frame rate are drawn after them and are not darkened.
 
-The Ambient occlusion setting (`ambient-occlusion=low` or `medium`, also in
+The Ambient occlusion setting (`ambient-occlusion=low`, `medium`, `high` or `ultra`, also in
 Carafe's menu) darkens places that little light from around can reach, out of
 nothing but the game's depth buffer. It is GTAO (Jimenez and others, "Practical
 Realtime Strategies for Accurate Indirect Occlusion", 2016), at half the
-picture's size in each direction: along one line through a pixel (Low) or two
-(Medium) the highest angle at which something stands is looked for on both
+picture's size in each direction (Low, Medium), three quarters (High) or all of it
+(Ultra): along one line through a pixel (Low) or two (the others) the highest angle at which something stands is looked for on both
 sides, a mean over four by four pixels that lie on the same surface takes the
 pattern out, and the picture is multiplied by it at its full size
-(`horizon-wine/source/gl_ao.h`). Only what rises above the surface itself counts,
+(`horizon-wine/source/gl_ao.h`). At three quarters a pixel lies between two of the
+picture's: its depth is what the surface of the nearest goes on to be there, so that
+flat things stay flat. Only what rises above the surface itself counts,
 so a road or a floor seen at a slant keeps its light. It fades out with distance,
 as fog would show it there, is less on what is bright, and leaves out what is
 nearer than two or three near planes, the player's own hands.

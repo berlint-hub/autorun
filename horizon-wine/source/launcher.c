@@ -3146,8 +3146,9 @@ static int program_menu_run( struct launcher *l, struct program *p, char *target
                      "themselves (GTAO, from the game's depth buffer, which it finds itself: Use the game's depth "
                      "buffer, in Frame generation, is not for it). For OpenGL, Vulkan and Direct3D games. An old "
                      "OpenGL game gets it before its own status bar and menus; over other games' finished picture it "
-                     "can show through smoke and other transparent things. Low costs the GPU less, Medium has finer "
-                     "shadows; leave it off where the GPU is busy already. A game that clears its depth before it "
+                     "can show through smoke and other transparent things. Low costs the GPU the least, Medium has "
+                     "finer shadows, High works them out in three quarters of the picture's size and not half, Ultra in "
+                     "all of it, for some two and four times Medium's cost; leave it off where the GPU is busy already. A game that clears its depth before it "
                      "shows the frame, or a Direct3D one with multisampling (MSAA), goes on without; the log says "
                      "which. Carafe's menu changes it as the game runs, if the game was started with it on." );
             row->kind = UI_ROW_DROPDOWN;

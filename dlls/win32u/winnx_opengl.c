@@ -1182,6 +1182,7 @@ struct nx_ao
     struct gl_bloom bloom;
     struct gl_bump bump;
     BOOL late;          /* the last frame was at its end when it got them */
+    int mode;       /* of ambient occlusion's, that said and said_cost are for */
     BOOL said[3], said_cost, bloom_said[3], bloom_said_cost, fog_said[3], fog_said_cost, bump_said[3], bump_said_cost;  /* for each place in a frame, */
     unsigned int lenses;    /* told of so far, */
     float slope, range[2];  /* the last of them, */
@@ -1257,6 +1258,12 @@ static BOOL nx_ao_shade( struct nx_ao *state, int mode, int show, const struct g
     if (gl_ao_draw( &nx_ao_postfx_funcs, &nx_ao_funcs, &state->ao, mode, show, scene != NULL, view[0], view[1], view[2], view[3],
                     &lens, error, sizeof(error) ))
     {
+        if (state->mode != mode)    /* switched in the menu: said and its cost asked again */
+        {
+            memset( state->said, 0, sizeof(state->said) );
+            state->said_cost = FALSE;
+            state->mode = mode;
+        }
         place = nx_ao_place( scene, last, &which );
         /* Another lens, as of a menu's scene and then the game's, a few times. */
         if (!state->said[which] || (state->lenses < 12 && (fabsf( lens.slope[1] - state->slope ) > 0.05f * state->slope ||

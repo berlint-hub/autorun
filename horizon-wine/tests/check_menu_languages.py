@@ -160,7 +160,7 @@ with tempfile.TemporaryDirectory() as temp:
     assert [value for (sid, value) in values if sid == 'motion-blur'] == ['-', 'light', 'medium', 'strong']
     # And ambient occlusion, whose view follows it, as the depth buffer's rows do that are not frame generation's own.
     assert setting_modes[('program', 'ambient-occlusion')] == setting_modes[('program', 'ambient-occlusion-view')] == 'now'
-    assert [value for (sid, value) in values if sid == 'ambient-occlusion'] == ['-', 'low', 'medium']
+    assert [value for (sid, value) in values if sid == 'ambient-occlusion'] == ['-', 'low', 'medium', 'high', 'ultra']
     assert [value for (sid, value) in values if sid == 'ambient-occlusion-view'] == ['-', 'shade', 'distance']
     # Scanlines are off with no line in the file, and both of theirs followed at once.
     assert setting_modes[('program', 'scanlines')] == setting_modes[('program', 'scanline-spacing')] == 'now'

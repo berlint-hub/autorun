@@ -463,12 +463,14 @@ Direct3D game's frames.
 
 ### Ambient occlusion
 
-**Ambient occlusion** (Off, Low or Medium; off until you turn it on) puts soft
+**Ambient occlusion** (Off, Low, Medium, High or Ultra; off until you turn it on) puts soft
 shadows in corners, under things and where they meet, which older games do not draw
 themselves. It works from the game's depth buffer (GTAO), in OpenGL (Zink and nvc0),
-Vulkan and Direct3D games. Medium has finer shadows and costs the GPU a little more
-than Low; the log says how much. Leave it off for a game that keeps the GPU busy
-already.
+Vulkan and Direct3D games. Medium has finer shadows than Low. High works them out in
+three quarters of the picture's width and height instead of half, Ultra in all of it:
+sharper at edges and on small things, and steadier as the view moves, for some two and four times what Medium costs the
+GPU (2.3 ms a frame in one game); the log says how much it is. Leave it off for a game
+that keeps the GPU busy already.
 
 An old OpenGL game gets it before its own status bar and menus, which stay clean.
 Over the finished picture of the others it can show through smoke, glass and what lies

@@ -609,7 +609,12 @@ static void test_settings( const char *dir )
     settings.ambient_occlusion_view = 1;
     assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "ambient-occlusion=" ) &&
             strstr( kv.text, "ambient-occlusion-view=shade\n" ) );
+    load_text( &kv, "ambient-occlusion=ultra\n" );
+    launcher_settings_read( &kv, &settings );
+    assert( settings.ambient_occlusion == 4 );
     settings.ambient_occlusion = 3;
+    assert( launcher_settings_write( &kv, &settings ) && strstr( kv.text, "ambient-occlusion=high\n" ) );
+    settings.ambient_occlusion = 5;
     assert( !launcher_settings_write( &kv, &settings ) );
     settings.ambient_occlusion = 0;
     settings.ambient_occlusion_view = 3;

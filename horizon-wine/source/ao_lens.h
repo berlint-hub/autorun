@@ -10,12 +10,31 @@
 #include <math.h>
 #include <string.h>
 
-enum gl_ao_mode { GL_AO_OFF, GL_AO_LOW, GL_AO_MEDIUM, GL_AO_COUNT };
+enum gl_ao_mode { GL_AO_OFF, GL_AO_LOW, GL_AO_MEDIUM, GL_AO_HIGH, GL_AO_ULTRA, GL_AO_COUNT };
 enum gl_ao_show { GL_AO_PICTURE, GL_AO_ALONE, GL_AO_DISTANCE };     /* what is drawn: the picture darkened, or to look at it */
 
 static inline const char *gl_ao_mode_name( int mode )
 {
-    return mode == GL_AO_LOW ? "low" : mode == GL_AO_MEDIUM ? "medium" : "off";
+    return mode == GL_AO_LOW ? "low" : mode == GL_AO_MEDIUM ? "medium" : mode == GL_AO_HIGH ? "high" : mode == GL_AO_ULTRA ? "ultra" : "off";
+}
+
+/* It is worked out in a smaller picture: how many quarters of the program's
+ * width and height that has. */
+static inline int gl_ao_quarters( int mode )
+{
+    return mode == GL_AO_ULTRA ? 4 : mode == GL_AO_HIGH ? 3 : 2;
+}
+
+/* How a pixel of the smaller picture lies in the program's: how many pixels one
+ * is further than the one before it; which one the first is of; and 1 where it
+ * is between two, and what is there goes by what is beside it. In half the
+ * size it is the second of the two. */
+static inline void gl_ao_grid( int quarters, float grid[4] )
+{
+    grid[0] = 4.0f / quarters;
+    grid[1] = quarters == 2 ? 1.0f : 0.5f * grid[0] - 0.5f;
+    grid[2] = quarters == 3;
+    grid[3] = 0.0f;
 }
 
 /* How what a depth buffer holds becomes a nearness d * scale + base, 1 at the
@@ -71,10 +90,11 @@ static inline void gl_ao_lens_guess( int turned, int values, float far_plane, fl
 }
 
 /* Beyond so many near planes, seen through a lens that has all of the buffer's
- * values, their steps are too coarse. */
-static inline float gl_ao_steps( int bits )
+ * values, their steps are too coarse: with 16 bits the more so the closer to
+ * each other are the pixels that say which way a surface looks. */
+static inline float gl_ao_steps( int bits, int quarters )
 {
-    return bits <= 16 ? 25.0f : 5000.0f;
+    return bits <= 16 ? 50.0f / quarters : 5000.0f;
 }
 
 /* A buffer's value as a nearness, 0 for what is infinitely far away:
