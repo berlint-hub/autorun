@@ -20,6 +20,7 @@
 
 #include "gl_bloom.h"
 #include "gl_fog.h"
+#include "gl_bump.h"
 
 static struct gl_scene followed;
 static void world_over( void );
@@ -41,7 +42,8 @@ static struct gl_ao_funcs g;
 static struct gl_ao ao;
 static struct gl_bloom bloom;
 static struct gl_fog fog;
-static int shines;                  /* so are distance fog (gl_fog.h) and bloom (gl_bloom.h) */
+static struct gl_bump bump;
+static int shines;                  /* so are bump mapping (gl_bump.h), distance fog (gl_fog.h) and bloom (gl_bloom.h) */
 static int mode, show, overs;       /* what is asked for; worlds that were over */
 static float over_seen[16];
 static float over_range[2];         /* and what the last one was seen through */
@@ -54,6 +56,7 @@ static void *get( const char *name )
 
 static void shade( int quick )
 {
+    int taken = shines == GL_BLOOM_STRONG;
     struct gl_ao_lens lens;
     char error[400];
 
@@ -65,6 +68,12 @@ static void shade( int quick )
         printf( "gl_ao: %s\n", error );
         abort();
     }
+    if (shines && !gl_bump_draw( &f, &g, &bump, &ao, &taken, LOOK_STRONG, quick, 0, 0, W, H, &lens, error, sizeof(error) ))
+    {
+        printf( "gl_ao: bump mapping: %s\n", error );
+        abort();
+    }
+    if (shines) assert( taken && !bump.flat );
     if (shines && !gl_fog_draw( &f, &g, &fog, &ao, shines == GL_BLOOM_STRONG, GL_FOG_STRONG, quick, 0, 0, W, H, &lens, error, sizeof(error) ))
     {
         printf( "gl_ao: distance fog: %s\n", error );
@@ -599,6 +608,7 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
     memset( &ao, 0, sizeof(ao) );
     memset( &bloom, 0, sizeof(bloom) );
     memset( &fog, 0, sizeof(fog) );
+    memset( &bump, 0, sizeof(bump) );
     many = 0;
     if (samples)
     {

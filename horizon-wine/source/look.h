@@ -1,14 +1,15 @@
 /* Copyright 2027 Wine-NX contributors. LGPL-2.1-or-later. */
 /*
- * Clarity, trails and sharpening that fades with distance: how they look, for
- * OpenGL's (gl_look.h, gl_postfx.h) and Vulkan's (winnx_look.h) alike.
+ * Clarity, trails, sharpening that fades with distance and bump mapping: how
+ * they look, for OpenGL's (gl_look.h, gl_postfx.h, gl_bump.h) and Vulkan's
+ * (winnx_look.h) alike.
  */
 #ifndef WINE_NX_LOOK_H
 #define WINE_NX_LOOK_H
 
 #include <math.h>
 
-/* Of clarity and of trails. */
+/* Of clarity, of trails and of bump mapping. */
 enum look_mode { LOOK_OFF, LOOK_LIGHT, LOOK_MEDIUM, LOOK_STRONG, LOOK_COUNT };
 
 #define LOOK_LEVELS 4       /* small pictures: a quarter of the size, an eighth and so on (gl_bloom_size) */
@@ -89,5 +90,51 @@ static inline float look_far( int values, float far_plane )
     "    }\n" \
     "    return clamp(near * 0.25, 0.0, 1.0);\n" \
     "}\n"
+
+/* How much brighter a place is whose surface faces the light, as parts of what
+ * bumps() says, which is 0.18 at most. */
+static inline float look_bump( int mode )
+{
+    static const float all[LOOK_COUNT] = { 0.0f, 0.9f, 1.7f, 2.6f };
+
+    return mode > LOOK_OFF && mode < LOOK_COUNT ? all[mode] : 0.0f;
+}
+
+/* Bump mapping: what is bright in the picture is taken to stand out from what
+ * is dark, as the stones of a wall do from the joints between them, and a light
+ * from the upper left falls on that. bumps() says how much more or less of it a
+ * place gets for its slope, by what lies about one and about three pixels
+ * towards the light and away from it; lit is the way of one pixel to it. A
+ * slope counts as a part of how bright it is there, so that a dark wall has as
+ * much relief as one in the sun. What is steeper than a stone's is the edge of
+ * a thing or a letter and gets less, not more.
+ *
+ * ground() goes by the depth buffer: nothing at the edges between things, whose
+ * nearness does not go on evenly as that of a wall or floor does, and ever less
+ * of it from 90 near planes on, where a texture is too fine to have a relief,
+ * to none at 1024 (a sky of id Tech 2, a box at 575, has next to none). */
+#define LOOK_BUMPS \
+    "float shade(vec2 at) { return dot(textureLod(picture, at, 0.0).rgb, vec3(0.299, 0.587, 0.114)); }\n" \
+    "float bumps(vec2 at, vec2 lit)\n" \
+    "{\n" \
+    "    float a = shade(at + 1.2 * lit), b = shade(at - 1.2 * lit), c = shade(at + 3.0 * lit), d = shade(at - 3.0 * lit);\n" \
+    "    float slope = 0.6 * (b - a + d - c) / (0.25 * (a + b + c + d) + 0.08);\n" \
+    "    return slope / (1.0 + 8.0 * slope * slope);\n" \
+    "}\n" \
+    "float ground(vec2 at, vec2 aside)\n" \
+    "{\n" \
+    "    float d = textureLod(depth, at, 0.0).r, n = nearness(d);\n" \
+    "    if (n <= 0.00001) return 0.0;\n" \
+    "    float two = nearness(textureLod(depth, at + aside, 0.0).r) + nearness(textureLod(depth, at - aside, 0.0).r);\n" \
+    "    return (1.0 - smoothstep(0.02, 0.08, abs(two - 2.0 * n) / n)) * (1.0 - smoothstep(6.5, 10.0, -log2(n)));\n" \
+    "}\n"
+
+/* The way of one pixel to the light: y goes up in an OpenGL picture and down in
+ * Vulkan's. */
+static inline void look_lit( float width, float height, int up, float lit[2] )
+{
+    lit[0] = -0.6f / width;
+    lit[1] = (up ? 0.8f : -0.8f) / height;
+}
 
 #endif

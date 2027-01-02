@@ -92,6 +92,8 @@
  * runtimes built without them. */
 extern void wine_nx_pipeline_record_flush( void ) __attribute__((weak));
 extern unsigned int wine_nx_mesa_cache_drain( unsigned int limit_ms, unsigned int *waited_ms ) __attribute__((weak));
+/* source/carafe_settings.c: what the menu changed and has not written yet. */
+extern void carafeSettingsFlush( void ) __attribute__((weak));
 extern int horizon_registry_flush( void ) __attribute__((weak));
 extern int horizon_write_back_views( unsigned int wait_ms ) __attribute__((weak));
 extern void wine_nx_sd_cache_flush( void ) __attribute__((weak));
@@ -347,6 +349,7 @@ static void hf_run_job( int job )
     {
         hf_step( "registry" );
         start = hf_now_ms();
+        if (&carafeSettingsFlush) carafeSettingsFlush();
         if (&horizon_registry_flush) horizon_registry_flush();
         hf.registry_ms = hf_since( start );
     }

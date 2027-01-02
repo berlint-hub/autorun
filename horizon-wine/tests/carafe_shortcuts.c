@@ -178,6 +178,34 @@ int main( int argc, char **argv )
         assert( !wine_nx_input_profile.hotbar_slots[1].keys.count );
     }
 
+    /* With the runtime's thread at work the files follow a moment later; the
+     * menu goes by the change at once, the running game with the file. */
+    {
+        int clarity = carafeCatalogFindKey( catalog, CarafeFileProgram, "clarity" );
+        char path[PATH_SIZE], *program;
+
+        carafeSettingsTick();
+        set = shortcut( B_MINUS | B_X, false, 0x74 );
+        assert( carafeShortcutSet( catalog, 0, &set ) && catalog->shortcuts[0].keys.code[0] == 0x74 );
+        assert( (text = keys_file()) != NULL && strstr( text, "X+MINUS:0x74" ) );
+        free( text );
+        assert( !wine_nx_input_profile.shortcuts[0].buttons );
+        carafeSettingsTick();
+        assert( wine_nx_input_profile.shortcuts[0].buttons == (B_MINUS | B_X) && !storeKeeps() );
+
+        assert( clarity >= 0 && carafeSettingSet( catalog, clarity, 2 ) && storeKeeps() );
+        for (int i = 0; i < STORE_QUIET; i++) carafeSettingsTick();
+        assert( !storeKeeps() );
+        assert( carafeSettingSet( catalog, clarity, 1 ) && storeKeeps() );
+        carafeSettingsEnd();
+        assert( !storeKeeps() );
+        assert( filePath( CarafeFileProgram, path, sizeof(path) ) );
+        assert( (program = storeCardRead( path, 1 << 16 )) != NULL );
+        assert( strstr( program, catalog->settings[clarity].values[1].text ) &&
+                !strstr( program, catalog->settings[clarity].values[2].text ) );
+        free( program );
+    }
+
     carafeCatalogFree( catalog );
     puts( "Carafe menu shortcuts and hotbar: choices, labels, set, emptied and refused, in the file and the running game passed" );
     return 0;

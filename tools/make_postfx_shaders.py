@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile FXAA, CMAA2, ambient occlusion, bloom, clarity and trails to SPIR-V
+"""Compile FXAA, CMAA2, ambient occlusion, bloom, clarity, trails and bump mapping to SPIR-V
 for Vulkan and Direct3D programs.
 
 horizon-wine/source/gl_postfx.h holds the first two as the GLSL an OpenGL
@@ -138,11 +138,11 @@ shaders += (('bloom_vert', 'vert', changed(glsl('gl_bloom_vertex', bloom_source)
 
 
 
-# Clarity, trails and sharpening by depth: bloom's blurring besides.
+# Clarity, trails, sharpening by depth and bump mapping: bloom's blurring besides.
 look_source = (root / 'horizon-wine/source/gl_look.h').read_text()
-look_block = 'layout(push_constant) uniform settings { vec4 place; vec4 what; vec4 depths; vec4 spot; };\n'
+look_block = 'layout(push_constant) uniform settings { vec4 place; vec4 what; vec4 depths; vec4 spot; vec4 lit; };\n'
 look_source = look_source.replace('    GL_AO_NEARNESS\n', macro)
-for part in ('LOOK_SHARP', 'LOOK_KNOWN'):
+for part in ('LOOK_SHARP', 'LOOK_KNOWN', 'LOOK_BUMPS'):
     text = re.search(r'#define ' + part + r' \\\n((?:.*\\\n)*.*\n)', (root / 'horizon-wine/source/look.h').read_text()).group(1)
     look_source = look_source.replace(f'    {part}\n', text.replace('\\\n', '\n'))
 

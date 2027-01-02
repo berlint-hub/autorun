@@ -378,6 +378,11 @@ programs. Application-local graphics DLLs have priority. Existing
 `d3d9=dxvk` settings remain readable. The launcher's look is kept in
 `launcher.txt` and its library in `launcher-library-v2.ini`.
 
+What the in-game settings menu changes is written to these files by the runtime's own
+thread a moment later (`horizon-wine/source/carafe_store.h`), at the latest when the
+program ends or HOME closes it: the menu is worked by the thread that shows the game's
+picture, which stood still for some 50 ms at every change while the card wrote.
+
 ## Logs
 
 Everything the runtime writes is in `switch/wine/logs`. Each run writes
@@ -627,6 +632,23 @@ occlusion, whose copy of the depth it takes, and before bloom and the game's 2D.
 `[NXGL] distance fog` says where it goes and what it costs. `tests/gl_fog.c` holds that
 what is near, the sky and black stay as they are and that there is more of it further off.
 
+The Bump mapping setting (`bump-mapping=light`, `medium` or `strong`, also in Carafe's
+menu) takes how bright the picture is for how high the surface is, and lights that from the
+upper left (`LOOK_BUMPS` in `horizon-wine/source/look.h`): the difference of what lies one
+and three pixels towards the light and away from it, as a part of how bright it is there, so
+that the dark has as much relief as the sun. It grows with the slope up to 0.35 and less and
+less is left of it after that, at most 46 percent more or less light: letters and the edges of
+things are not embossed. By the depth buffer there is none at an edge, where nearness does not
+go on evenly as on a wall or floor, and ever less from 90 near planes on.
+
+An OpenGL game's goes where its ambient occlusion does and after it, before its distance fog,
+its bloom and its 2D (`horizon-wine/source/gl_bump.h`; `[NXGL] bump mapping` says where, whether
+by depth, and what it costs), at the end of the frame without the depth when it is turned on in
+a game that began with none of them. Vulkan's and Direct3D's is in the pass of clarity
+(`dlls/win32u/winnx_look.h`), and a device's depth buffers are followed if the game was started
+with it. `tests/gl_bump.c` holds which side is lit, that even places stay as they are and what
+depth leaves out; `tests/vulkan_framegen.c` (`bump`) holds Vulkan's to OpenGL's.
+
 The Clarity and Trails settings (`clarity=` and `trails=light`, `medium` or `strong`, also
 in Carafe's menu) share one pass over the game's picture and one copy of it
 (`horizon-wine/source/gl_look.h`; `dlls/win32u/winnx_look.h` for Vulkan and Direct3D).
@@ -650,8 +672,8 @@ found, and the scaler's is off from then on. A depth buffer that says all is far
 before the frame was shown: everything is sharpened alike then.
 
 What is done to a picture comes in this order: the game's own frame, its ambient
-occlusion, its distance fog, its bloom, its anti-aliasing, clarity and trails (before the
-anti-aliasing for OpenGL), FSR's upscaling and sharpening, a gamma ramp (OpenGL),
+occlusion, its bump mapping (with clarity for Vulkan and Direct3D), its distance fog, its
+bloom, its anti-aliasing, clarity and trails (before the anti-aliasing for OpenGL), FSR's upscaling and sharpening, a gamma ramp (OpenGL),
 frame generation, film grain, scanlines, the vignette and the rounded corners, then the magnifier, the
 keyboard or menu, the cursor and OpenGL's frame rate. For Vulkan and Direct3D
 frame generation comes before the upscaling, which costs its search less; the

@@ -61,7 +61,7 @@ void wine_nx_graphics_configure( int frame_limit, int vsync )
 /* What follows a setting while the game runs. */
 int wine_nx_low_latency = 1, wine_nx_auto_refresh, wine_nx_gl_no_finish;
 int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_ambient_occlusion_began, wine_nx_bloom;
-int wine_nx_clarity, wine_nx_trails, wine_nx_sharpness_by_depth, wine_nx_sharpness_by_depth_began;
+int wine_nx_bump_mapping, wine_nx_clarity, wine_nx_trails, wine_nx_sharpness_by_depth, wine_nx_sharpness_by_depth_began;
 static float g_sharpness = -1.0f, g_gl_sharpness = -1.0f;
 
 void wine_nx_sharpness_configure( float sharpness )
@@ -733,6 +733,9 @@ int main( int argc, char **argv )
             assert( !carafeTrialRead( trial_buf, sizeof(trial_buf) ) );
         }
 
+        /* Its steps are over, so files are on the card as soon as they are written. */
+        carafeSettingsEnd();
+
         /* Test 8: what the menu does to the program's files, and at once to the running game. */
         {
             static const char PROGRAM[] = "sdmc:/switch/wine/drive_c/Games/test.wine-nx.txt";
@@ -835,8 +838,9 @@ int main( int argc, char **argv )
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "clarity" ), i ) );
                 assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "trails" ), 4 - i ) );
                 assert( wine_nx_clarity == i && wine_nx_trails == 4 - i );
+                assert( carafeSettingSet( disk_cat, carafeCatalogFind( disk_cat, "bump-mapping" ), i ) && wine_nx_bump_mapping == i );
             }
-            assert( has_line( PROGRAM, "clarity=strong" ) && has_line( PROGRAM, "trails=light" ) );
+            assert( has_line( PROGRAM, "clarity=strong" ) && has_line( PROGRAM, "bump-mapping=strong" ) && has_line( PROGRAM, "trails=light" ) );
             /* FSR's sharpness, by its rows: 0, 20, 40, 60, 80 and 100%. */
             {
                 int sharp = carafeCatalogFind( disk_cat, "upscaling-sharpness" ), by = carafeCatalogFind( disk_cat, "sharpness-by-depth" );
@@ -909,7 +913,7 @@ int main( int argc, char **argv )
             assert( carafeResetAll( disk_cat, true ) );
             assert( g_grain == 0 && !has_line( PROGRAM, "film-grain=strong" ) );
             assert( !g_vignette && !g_corners && !has_line( PROGRAM, "vignette=strong" ) );
-            assert( !wine_nx_clarity && !wine_nx_trails && !wine_nx_sharpness_by_depth && !has_line( PROGRAM, "clarity=strong" ) );
+            assert( !wine_nx_bump_mapping && !wine_nx_clarity && !wine_nx_trails && !wine_nx_sharpness_by_depth && !has_line( PROGRAM, "clarity=strong" ) );
             assert( g_sharpness == 0.4f && g_gl_sharpness == 0.4f && !has_line( PROGRAM, "upscaling-sharpness=100%" ) );
             assert( wine_nx_bloom == 0 && !has_line( PROGRAM, "bloom=strong" ) );
             assert( wine_nx_distance_fog == 0 && !has_line( PROGRAM, "distance-fog=strong" ) );

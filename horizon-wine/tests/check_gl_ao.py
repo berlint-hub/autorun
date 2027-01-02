@@ -35,7 +35,7 @@ def body(text, start):
 
 wgl = read('dlls/opengl32/unix_wgl.c')
 table = body(wgl, 'static const struct opengl_funcs *shaded_funcs(')
-assert 'if (!wine_nx_ambient_occlusion && !wine_nx_bloom && !wine_nx_distance_fog) return funcs;' in table and 'return funcs;' in table and 'GL_SCENE_HOOKS( X )' in table
+assert 'if (!wine_nx_ambient_occlusion && !wine_nx_bloom && !wine_nx_distance_fog && !wine_nx_bump_mapping) return funcs;' in table and 'return funcs;' in table and 'GL_SCENE_HOOKS( X )' in table
 assert 'scene_over_wide = funcs == &wide_funcs;' in table
 current = body(wgl, 'BOOL wrap_wglMakeContextCurrentARB(')
 # Over the widescreen's functions, which it calls: they widen what it has seen.

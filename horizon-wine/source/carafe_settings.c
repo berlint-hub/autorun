@@ -83,6 +83,7 @@ extern int wine_nx_ambient_occlusion_view __attribute__((weak));
 extern int wine_nx_ambient_occlusion_began __attribute__((weak));
 extern int wine_nx_bloom __attribute__((weak));    /* likewise: 0 off to 3 strong */
 extern int wine_nx_clarity __attribute__((weak));
+extern int wine_nx_bump_mapping __attribute__((weak));    /* likewise */
 extern int wine_nx_trails __attribute__((weak));
 extern int wine_nx_sharpness_by_depth __attribute__((weak));
 extern int wine_nx_sharpness_by_depth_began __attribute__((weak));
@@ -95,6 +96,7 @@ extern int wine_nx_framegen_active(void) __attribute__((weak));
 extern unsigned int wine_nx_vk_presents __attribute__((weak));
 extern void wine_nx_request_quit(const char* why) __attribute__((weak));
 
+static bool g_controls_due; /* the next step writes what is kept and then has the game follow it */
 static pthread_mutex_t g_tick_lock = PTHREAD_MUTEX_INITIALIZER;
 static Change g_changes[MAX_CHANGES];
 static int g_change_count;
@@ -141,6 +143,8 @@ static void ensureParentDir(const char* path) {
     }
     mkdir(buf, 0777);
 }
+
+#include "carafe_store.h"
 
 static bool programFilePath(const char* name, char* out, size_t size) {
     char dir[PATH_SIZE];
@@ -314,25 +318,17 @@ static bool filePath(CarafeFile file, char* out, size_t size) {
     return written > 0 && (size_t)written < size;
 }
 
+/* These go by what the card is still to get (carafe_store.h). */
 static char* readWhole(const char* path, size_t limit) {
-    FILE* file = fopen(path, "rb");
-    if (file == NULL) {
-        return NULL;
-    }
-    char* text = malloc(limit + 1);
-    if (text == NULL) {
-        fclose(file);
-        return NULL;
-    }
-    size_t got = fread(text, 1, limit, file);
-    bool failed = ferror(file) != 0;
-    fclose(file);
-    if (failed) {
-        free(text);
-        return NULL;
-    }
-    text[got] = '\0';
-    return text;
+    return storeRead(path, limit);
+}
+
+static bool writeWhole(const char* path, const char* text) {
+    return storeWrite(path, text);
+}
+
+static void removeWhole(const char* path) {
+    storeWrite(path, NULL);
 }
 
 /* The text of a settings file about to be written again with a change in it.
@@ -340,32 +336,12 @@ static char* readWhole(const char* path, size_t limit) {
  * memory, the card had an error): written then, it would hold nothing but the
  * change. */
 static bool readForChange(const char* path, char** text) {
-    struct stat st;
     *text = readWhole(path, FILE_LIMIT);
-    if (*text == NULL && stat(path, &st) == 0) {
+    if (*text == NULL && storeExists(path)) {
         note("[CARAFE] settings: %s could not be read, left as it is", path);
         return false;
     }
     return true;
-}
-
-static bool writeWhole(const char* path, const char* text) {
-    ensureParentDir(path);
-    char temp[PATH_SIZE];
-    snprintf(temp, sizeof(temp), "%s.new", path);
-    FILE* file = fopen(temp, "wb");
-    if (file == NULL) {
-        return false;
-    }
-    size_t length = strlen(text);
-    bool ok = fwrite(text, 1, length, file) == length;
-    ok = fclose(file) == 0 && ok;
-    if (!ok) {
-        remove(temp);
-        return false;
-    }
-    remove(path);
-    return rename(temp, path) == 0;
 }
 
 static char* romfsText(CarafeFile file) {
@@ -567,16 +543,16 @@ static bool recordChange(CarafeFile file, const char* key, const char* value) {
     return true;
 }
 
-static char* changesText(void) {
-    size_t room = 32 + (size_t)g_change_count * (KEY_SIZE + CARAFE_VALUE_SIZE + 16);
+static char* changesTextOf(const Change* changes, int count) {
+    size_t room = 32 + (size_t)count * (KEY_SIZE + CARAFE_VALUE_SIZE + 16);
     char* text = malloc(room);
     if (text == NULL) {
         return NULL;
     }
     size_t used = (size_t)snprintf(text, room, "carafe-changes\t1\n");
-    for (int i = 0; i < g_change_count; i++) {
-        used += (size_t)snprintf(text + used, room - used, "%s\t%s\t%s\n", FILE_NAMES[g_changes[i].file],
-            g_changes[i].key, g_changes[i].value);
+    for (int i = 0; i < count; i++) {
+        used += (size_t)snprintf(text + used, room - used, "%s\t%s\t%s\n", FILE_NAMES[changes[i].file],
+            changes[i].key, changes[i].value);
     }
     return text;
 }
@@ -587,10 +563,10 @@ bool carafeSaveChanges(void) {
         return false;
     }
     if (g_change_count == 0) {
-        remove(path);
+        removeWhole(path);
         return true;
     }
-    char* text = changesText();
+    char* text = changesTextOf(g_changes, g_change_count);
     bool ok = text != NULL && writeWhole(path, text);
     free(text);
     return ok;
@@ -617,7 +593,7 @@ bool carafeWriteChangesText(const char* text) {
     }
     __atomic_store_n(&g_changes_loaded, false, __ATOMIC_RELEASE);
     if (text == NULL || text[0] == '\0') {
-        remove(path);
+        removeWhole(path);
         return true;
     }
     return writeWhole(path, text);
@@ -628,8 +604,7 @@ bool carafeChangesExist(void) {
     if (!programFilePath("changes.txt", path, sizeof(path))) {
         return false;
     }
-    struct stat st;
-    return stat(path, &st) == 0;
+    return storeExists(path);
 }
 
 static char* mergedText(CarafeFile file, const char* base) {
@@ -663,7 +638,7 @@ static bool applyOneKeyToDisk(CarafeFile file, const char* key, const char* valu
     }
     bool ok = true;
     if (updated[0] == '\0') {
-        remove(path);
+        removeWhole(path);
     } else {
         ok = writeWhole(path, updated);
     }
@@ -679,7 +654,7 @@ static bool applyOneKeyToDisk(CarafeFile file, const char* key, const char* valu
                     char* trimmed = textSet(prog, key, NULL);
                     if (trimmed != NULL) {
                         if (trimmed[0] == '\0') {
-                            remove(prog_path);
+                            removeWhole(prog_path);
                         } else {
                             writeWhole(prog_path, trimmed);
                         }
@@ -717,7 +692,7 @@ static void applyPendingArrayToDisk(void) {
         free(base);
         if (merged != NULL) {
             if (merged[0] == '\0') {
-                remove(path);
+                removeWhole(path);
             } else {
                 writeWhole(path, merged);
             }
@@ -745,7 +720,7 @@ static void applyPendingArrayToDisk(void) {
                     }
                     if (prog_changed) {
                         if (prog[0] == '\0') {
-                            remove(prog_path);
+                            removeWhole(prog_path);
                         } else {
                             writeWhole(prog_path, prog);
                         }
@@ -838,14 +813,13 @@ void carafeSettingsSyncProgram(void) {
 
     char trial[PATH_SIZE];
     volatilePath("trial.txt", trial, sizeof(trial));
-    struct stat st;
-    g_trial_active = stat(trial, &st) == 0;
+    g_trial_active = storeExists(trial);
     __atomic_store_n(&g_changes_loaded, true, __ATOMIC_RELEASE);
 
     if (g_change_count > 0) {
         applyPendingArrayToDisk();
         g_change_count = 0;
-        remove(changes_path);
+        removeWhole(changes_path);
         note("[CARAFE] settings: pending changes written to program configuration%s",
             g_trial_active ? ", trial run" : "");
     }
@@ -880,8 +854,7 @@ void carafeSettingsPrepareError(void) {
 
     char trial[PATH_SIZE];
     volatilePath("trial.txt", trial, sizeof(trial));
-    struct stat st;
-    g_trial_active = stat(trial, &st) == 0;
+    g_trial_active = storeExists(trial);
 
     /* Capture disk texts without applying or deleting changes.txt so deferred
      * changes stay visible and become part of any trial restart. */
@@ -1180,6 +1153,7 @@ static const char* normalizeAliasValue(const CarafeSetting* setting, const char*
                    || strcasecmp(key, "ambient-occlusion") == 0 || strcasecmp(key, "film-grain") == 0
                    || strcasecmp(key, "vignette") == 0 || strcasecmp(key, "rounded-corners") == 0
                    || strcasecmp(key, "bloom") == 0 || strcasecmp(key, "clarity") == 0
+                   || strcasecmp(key, "bump-mapping") == 0
                    || strcasecmp(key, "trails") == 0 || strcasecmp(key, "sharpness-by-depth") == 0 || strcasecmp(key, "distance-fog") == 0
                    || strcasecmp(key, "lazy-file-views") == 0
                    || strcasecmp(key, "large-pages") == 0 || strcasecmp(key, "dxvk-hud") == 0)
@@ -1850,6 +1824,35 @@ const char* carafeValueLabel(const CarafeSetting* setting) {
     return setting->current_text;
 }
 
+/* The running game's controls as the settings' files on the card have them. */
+static void controlsFollow(void) {
+    char path[PATH_SIZE];
+    char target[PATH_SIZE];
+    if (!gameTarget(target, sizeof(target))) {
+        return;
+    }
+    struct input_profile* profile = calloc(1, sizeof(*profile));
+    struct launcher_kv* kv = calloc(1, sizeof(*kv));
+    bool windows_target = target[0] != '\0' && target[1] == ':';
+    bool loaded = false;
+    if (profile != NULL && kv != NULL) {
+        loaded = windows_target
+            ? input_profile_global(RUNTIME_ROOT, g_swkbd_auto_fallback, profile, kv, path, sizeof(path))
+            : input_profile_program(RUNTIME_ROOT, target, g_swkbd_auto_fallback, profile, kv, path, sizeof(path));
+    }
+    if (loaded) {
+        if (wine_nx_input_profile_set != NULL) {
+            wine_nx_input_profile_set(profile);
+        } else {
+            wine_nx_input_profile = *profile;
+        }
+        __atomic_store_n(&wine_nx_swkbd_auto_enabled, profile->keyboard_auto, __ATOMIC_RELEASE);
+        note("[CARAFE] settings menu: controls changed while the game runs");
+    }
+    free(kv);
+    free(profile);
+}
+
 static void applyKeysLive(CarafeCatalog* catalog) {
     char* pending = mergedText(CarafeFileKeys, g_effective[CarafeFileKeys]);
     char path[PATH_SIZE];
@@ -1882,30 +1885,13 @@ static void applyKeysLive(CarafeCatalog* catalog) {
         loadBindings(catalog, g_effective[CarafeFileKeys]);
     }
 
-    char target[PATH_SIZE];
-    if (!gameTarget(target, sizeof(target))) {
-        return;
+    /* They are read from the card, which has the change when what is kept for
+     * it is written. */
+    if (storeKeeps()) {
+        __atomic_store_n(&g_controls_due, true, __ATOMIC_RELEASE);
+    } else {
+        controlsFollow();
     }
-    struct input_profile* profile = calloc(1, sizeof(*profile));
-    struct launcher_kv* kv = calloc(1, sizeof(*kv));
-    bool windows_target = target[0] != '\0' && target[1] == ':';
-    bool loaded = false;
-    if (profile != NULL && kv != NULL) {
-        loaded = windows_target
-            ? input_profile_global(RUNTIME_ROOT, g_swkbd_auto_fallback, profile, kv, path, sizeof(path))
-            : input_profile_program(RUNTIME_ROOT, target, g_swkbd_auto_fallback, profile, kv, path, sizeof(path));
-    }
-    if (loaded) {
-        if (wine_nx_input_profile_set != NULL) {
-            wine_nx_input_profile_set(profile);
-        } else {
-            wine_nx_input_profile = *profile;
-        }
-        __atomic_store_n(&wine_nx_swkbd_auto_enabled, profile->keyboard_auto, __ATOMIC_RELEASE);
-        note("[CARAFE] settings menu: controls changed while the game runs");
-    }
-    free(kv);
-    free(profile);
 }
 
 /* Ambient occlusion and distance fog need the game's world followed from its
@@ -2038,8 +2024,10 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
             __atomic_store_n(&wine_nx_bloom, mode, __ATOMIC_RELAXED);
         }
         note("[CARAFE] settings menu: bloom %s while the game runs", mode ? val : "off");
-    } else if (strcasecmp(setting->key, "clarity") == 0 || strcasecmp(setting->key, "trails") == 0) {
-        int* to = strcasecmp(setting->key, "clarity") == 0 ? &wine_nx_clarity : &wine_nx_trails;
+    } else if (strcasecmp(setting->key, "clarity") == 0 || strcasecmp(setting->key, "trails") == 0
+               || strcasecmp(setting->key, "bump-mapping") == 0) {
+        int* to = strcasecmp(setting->key, "clarity") == 0 ? &wine_nx_clarity
+            : strcasecmp(setting->key, "trails") == 0 ? &wine_nx_trails : &wine_nx_bump_mapping;
         int mode = strcasecmp(val, "light") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
             : strcasecmp(val, "strong") == 0 ? 3 : 0;
         if (to != NULL) {
@@ -2479,7 +2467,7 @@ static void stripKeysFromFile(const CarafeCatalog* catalog, const char* path) {
         }
     }
     if (disk[0] == '\0') {
-        remove(path);
+        removeWhole(path);
     } else {
         writeWhole(path, disk);
     }
@@ -2492,7 +2480,7 @@ bool carafeResetAll(CarafeCatalog* catalog, bool live) {
     bool ok = carafeSaveChanges();
     char trial[PATH_SIZE];
     volatilePath("trial.txt", trial, sizeof(trial));
-    remove(trial);
+    removeWhole(trial);
     CarafeCatalog* owned = NULL;
     if (catalog == NULL) {
         owned = carafeCatalogLoad();
@@ -2601,18 +2589,16 @@ void carafeTrialWrite(bool trial) {
                 prev_count++;
             }
         }
-        FILE* file = fopen(path, "wb");
-        if (file != NULL) {
-            fprintf(file, "carafe-changes\t1\n");
-            for (int i = 0; i < prev_count; i++) {
-                fprintf(file, "%s\t%s\t%s\n", FILE_NAMES[prevs[i].file], prevs[i].key, prevs[i].value);
-            }
-            fclose(file);
+        char* text = changesTextOf(prevs, prev_count);
+        if (text != NULL) {
+            writeWhole(path, text);
         }
+        free(text);
         free(prevs);
     } else {
-        remove(path);
+        removeWhole(path);
     }
+    carafeSettingsFlush();
     carafeOverlayCommit("before restarting with new settings");
 }
 
@@ -2622,6 +2608,7 @@ void carafeRequestRestart(bool trial) {
         applyPendingArrayToDisk();
         g_change_count = 0;
         carafeSaveChanges();
+        carafeSettingsFlush();
     }
     g_restart = true;
     if (wine_nx_request_quit != NULL) {
@@ -2648,7 +2635,7 @@ bool carafeTrialRead(char* out, size_t size) {
 void carafeTrialClear(void) {
     char path[PATH_SIZE];
     volatilePath("trial.txt", path, sizeof(path));
-    remove(path);
+    removeWhole(path);
     __atomic_store_n(&g_trial_done, true, __ATOMIC_RELEASE);
     carafeRegistryTrialClear();
 }
@@ -2666,21 +2653,41 @@ unsigned int carafeFailuresAdd(void) {
     unsigned int count = carafeFailures() + 1;
     char path[PATH_SIZE];
     volatilePath("failures.txt", path, sizeof(path));
-    FILE* file = fopen(path, "wb");
-    if (file != NULL) {
-        fprintf(file, "%u\n", count);
-        fclose(file);
-    }
+    char text[16];
+    snprintf(text, sizeof(text), "%u\n", count);
+    writeWhole(path, text);
     return count;
 }
 
 void carafeFailuresClear(void) {
     char path[PATH_SIZE];
     volatilePath("failures.txt", path, sizeof(path));
-    remove(path);
+    removeWhole(path);
+}
+
+void carafeSettingsFlush(void) {
+    int lost = storeFlush(true);
+    if (lost > 0) {
+        note("[CARAFE] settings: the card did not take %d file(s)", lost);
+    }
+}
+
+void carafeSettingsEnd(void) {
+    storeBehind(false);
+    carafeSettingsFlush();
 }
 
 void carafeSettingsTick(void) {
+    storeBehind(true);
+    if (__atomic_exchange_n(&g_controls_due, false, __ATOMIC_ACQ_REL)) {
+        carafeSettingsFlush();
+        controlsFollow();
+    } else if (storeKeeps()) {
+        int lost = storeFlush(false);
+        if (lost > 0) {
+            note("[CARAFE] settings: the card did not take %d file(s)", lost);
+        }
+    }
     if (!__atomic_load_n(&g_changes_loaded, __ATOMIC_ACQUIRE)
         || __atomic_load_n(&g_trial_tick_cleared, __ATOMIC_ACQUIRE)) {
         return;

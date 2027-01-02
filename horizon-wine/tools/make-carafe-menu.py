@@ -537,8 +537,17 @@ def build_menu(horizon_wine: Path) -> str:
         "Distance fog",
         "Haze over what is far away in an old OpenGL game (Quake's and its kin), in the colours of the scene: a dark "
         "hall stays dark, and the sky has none. A look alone, it does not make the game faster. Leave it off for a game "
-        "with fog of its own. Takes effect immediately in a game that was started with it, Bloom or Ambient occlusion "
-        "on, else from its next start.",
+        "with fog of its own. Takes effect immediately in a game that was started with it, Bump mapping, Bloom or Ambient "
+        "occlusion on, else from its next start.",
+        [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+        unset="off",
+    )
+    emit_setting(
+        lines, "bump-mapping", "program", "bump-mapping", "now", 0, "-", "-",
+        "Bump mapping",
+        "Stone walls, roads, wood and metal get the relief their textures only paint, lit from the upper left. An old "
+        "OpenGL game started with it on gets it before its own status bar and menus; in others texts get a fine shadow "
+        "too. Costs little of the GPU's time. Leave it off for a game with bump maps of its own. Takes effect immediately.",
         [("-", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
         unset="off",
     )

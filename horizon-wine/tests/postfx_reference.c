@@ -1,10 +1,12 @@
 /* A picture smoothed by OpenGL's FXAA or CMAA2 (source/gl_postfx.h), or with
- * its ambient occlusion (source/gl_ao.h) or bloom (source/gl_bloom.h), over Mesa's llvmpipe, for
+ * its ambient occlusion (source/gl_ao.h), bloom (source/gl_bloom.h), clarity
+ * (source/gl_look.h) or bump mapping (source/gl_bump.h), over Mesa's llvmpipe, for
  * vulkan_framegen.c to hold Vulkan's to. The lines go in and come out from the
  * top: the shaders are the same, and so is which way is down. */
 #include "../source/gl_postfx.h"
 #include "../source/gl_bloom.h"
 #include "../source/gl_look.h"
+#include "../source/gl_bump.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -178,5 +180,51 @@ int look_reference( unsigned char *pixels, const float *depth, int width, int he
     if (!done) fprintf( stderr, "OpenGL's own: %s\n", error );
     ((void (*)( int, int, int, int, unsigned int, unsigned int, void * ))c.get( "glReadPixels" ))( 0, 0, width, height, order,
                                                                                                    0x1401, pixels );
+    return context_close( &c ) && done;
+}
+
+/* Bump mapping, of a picture whose first row is its top one; by depth, a value
+ * for each pixel, NULL for none. */
+int bump_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int mode, int turned )
+{
+    const unsigned int order = blue_first ? 0x80E1 : 0x1908;
+    unsigned char *rows = malloc( 4 * width * height );
+    float *depths = malloc( 4 * width * height );
+    struct gl_bump bump = {0};
+    struct gl_ao ao = {0};
+    struct gl_ao_funcs own;
+    struct gl_ao_lens lens;
+    struct context c;
+    char error[512];
+    int done, y, taken = depth != NULL;
+
+    for (y = 0; y < height; y++)
+    {
+        memcpy( rows + 4 * width * y, pixels + 4 * width * (height - 1 - y), 4 * width );
+        if (depth) memcpy( depths + width * y, depth + width * (height - 1 - y), 4 * width );
+    }
+    if (!context_open( &c, width, height ) || !gl_ao_load( &own, c.get )) return 0;
+    ((void (*)( int, int, int, int ))c.get( "glViewport" ))( 0, 0, width, height );
+    ((void (*)( float, float ))c.get( "glRasterPos2f" ))( -1.0f, -1.0f );
+    ((void (*)( int, int, unsigned int, unsigned int, const void * ))c.get( "glDrawPixels" ))( width, height, order, 0x1401, rows );
+    if (depth)
+    {
+        c.funcs.GenTextures( 1, &ao.depth );
+        c.funcs.BindTexture( 0x0DE1, ao.depth );
+        c.funcs.TexImage2D( 0x0DE1, 0, 0x8CAC /* DEPTH_COMPONENT32F */, width, height, 0, 0x1902, 0x1406, depths );
+        c.funcs.TexParameteri( 0x0DE1, 0x2801, 0x2600 );        /* its nearest value */
+        c.funcs.TexParameteri( 0x0DE1, 0x2800, 0x2600 );
+        c.funcs.TexParameteri( 0x0DE1, 0x2802, 0x812F );        /* and nothing beside it, as gl_ao_take has it */
+        c.funcs.TexParameteri( 0x0DE1, 0x2803, 0x812F );
+        c.funcs.BindTexture( 0x0DE1, 0 );
+        gl_ao_lens_guess( turned, 0, look_far( 0, 0.0f ), width, height, &lens );
+    }
+    done = gl_bump_draw( &c.funcs, &own, &bump, &ao, &taken, mode, 0, 0, 0, width, height, depth ? &lens : NULL, error, sizeof(error) );
+    if (!done) fprintf( stderr, "OpenGL's own: %s\n", error );
+    ((void (*)( int, int, int, int, unsigned int, unsigned int, void * ))c.get( "glReadPixels" ))( 0, 0, width, height, order,
+                                                                                                   0x1401, rows );
+    for (y = 0; y < height; y++) memcpy( pixels + 4 * width * y, rows + 4 * width * (height - 1 - y), 4 * width );
+    free( rows );
+    free( depths );
     return context_close( &c ) && done;
 }

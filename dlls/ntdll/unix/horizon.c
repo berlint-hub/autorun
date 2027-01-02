@@ -4214,6 +4214,7 @@ struct horizon_mapping
     void *anchor_source;              /* SECTION_ANCHOR: the pages it was mapped from */
     size_t section_offset;
     unsigned char section_state;
+    unsigned char released;           /* given back at the program's end */
 #ifdef WINE_NX_SWAP_POC
     unsigned char swap_unmapped, swap_managed, swap_excluded;
 #endif
@@ -24478,11 +24479,44 @@ unsigned int horizon_release_thread_stacks(void)
     return horizon_zombie_reap( &horizon_server_zombies ) + horizon_join_last_exited_thread();
 }
 
+/* The GPU's driver marks pages it has uncached, and the kernel takes no marked
+ * page of a code mapping back. Whether there is nothing left on these. */
+static int code_pages_made_plain( char *addr, size_t size )
+{
+    char *end = addr + size;
+
+    while (addr < end)
+    {
+        MemoryInfo info = {0};
+        u32 page = 0;
+        char *next;
+
+        if (R_FAILED( svcQueryMemory( &info, &page, (u64)addr ) )) return 0;
+        next = (char *)(info.addr + info.size);
+        if (next <= addr) return 0;
+        if (next > end) next = end;
+        if (info.attr & (MemAttr_IsBorrowed | MemAttr_IsIpcMapped | MemAttr_IsDeviceMapped)) return 0;
+        if ((info.attr & MemAttr_IsUncached) &&
+            R_FAILED( svcSetMemoryAttribute( addr, next - addr, MemAttr_IsUncached, 0 ) )) return 0;
+        addr = next;
+    }
+    return 1;
+}
+
+static int release_code_mapping( struct horizon_mapping *mapping, void *source )
+{
+    if (source) return unmap_code_memory_range( mapping->addr, source, mapping->size );
+    return horizon_memfile_alias( mapping->section, mapping->addr, mapping->section_offset, mapping->size, 0 );
+}
+
 /* Gives every code mapping back before the loader takes the process over. One
  * left behind keeps its source pages lent and its own pages marked as code, and
  * the loader reuses that memory for the next program: it then runs into pages
  * that are not what it mapped there. Called once the program's threads are gone,
- * so nothing is walking these mappings any more. */
+ * so nothing is walking these mappings any more.
+ *
+ * Pages the GPU has as well are refused until its driver's session is closed,
+ * which comes after this: called again then, it goes for what was refused. */
 void horizon_release_code_mappings( unsigned int *released, unsigned int *failed )
 {
     struct rb_entry *entry;
@@ -24495,10 +24529,15 @@ void horizon_release_code_mappings( unsigned int *released, unsigned int *failed
     {
         struct horizon_mapping *mapping = RB_ENTRY_VALUE( entry, struct horizon_mapping, entry );
 
-        if (mapping->section_state != SECTION_ALIASED || !mapping->section) continue;
-        if (horizon_memfile_alias( mapping->section, mapping->addr, mapping->section_offset, mapping->size, 0 ))
+        if (mapping->released || mapping->section_state != SECTION_ALIASED || !mapping->section) continue;
+        if (release_code_mapping( mapping, NULL ) &&
+            (!code_pages_made_plain( mapping->addr, mapping->size ) || release_code_mapping( mapping, NULL )))
             (*failed)++;
-        else (*released)++;
+        else
+        {
+            mapping->released = 1;
+            (*released)++;
+        }
     }
     for (entry = rb_head( mappings.root ); entry; entry = rb_next( entry ))
     {
@@ -24508,12 +24547,19 @@ void horizon_release_code_mappings( unsigned int *released, unsigned int *failed
 #ifdef WINE_NX_SWAP_POC
         if (mapping->swap_unmapped == 1) continue;
 #endif
+        if (mapping->released) continue;
         if (mapping->backing && mapping->backing->heap_addr)
             source = (char *)mapping->backing->heap_addr + mapping->source_offset;
         else if (mapping->anchor_source) source = mapping->anchor_source;  /* a section's anchor */
         else continue;
-        if (unmap_code_memory_range( mapping->addr, source, mapping->size )) (*failed)++;
-        else (*released)++;
+        if (release_code_mapping( mapping, source ) &&
+            (!code_pages_made_plain( mapping->addr, mapping->size ) || release_code_mapping( mapping, source )))
+            (*failed)++;
+        else
+        {
+            mapping->released = 1;
+            (*released)++;
+        }
     }
     if (heap_blocks_make_plain()) (*failed)++;
     pthread_mutex_unlock( &mapping_mutex );

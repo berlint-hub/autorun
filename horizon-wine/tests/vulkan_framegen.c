@@ -234,7 +234,7 @@ int wine_nx_fps_counter;
 
 /* "Ambient occlusion" and what to show of it. */
 int wine_nx_ambient_occlusion, wine_nx_ambient_occlusion_view, wine_nx_bloom;
-int wine_nx_clarity, wine_nx_trails, wine_nx_sharpness_by_depth;
+int wine_nx_bump_mapping, wine_nx_clarity, wine_nx_trails, wine_nx_sharpness_by_depth;
 
 /* "Picture of another mode" and "Render resolution". */
 int wine_nx_picture_mode, wine_nx_render_width, wine_nx_render_height;
@@ -2469,6 +2469,7 @@ int ao_reference( unsigned char *pixels, const float *depth, int width, int heig
 int bloom_reference( unsigned char *pixels, int width, int height, int blue_first, int mode );
 int look_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int clarity, int turned,
                     float sharpness );
+int bump_reference( unsigned char *pixels, const float *depth, int width, int height, int blue_first, int mode, int turned );
 
 /* What the screen shows of picture, still, with the settings as they are. */
 static void smooth_shown( unsigned int width, unsigned int height, VkFormat format, const unsigned char *picture, int recreate,
@@ -4350,6 +4351,69 @@ static void test_look( void )
     free( larger );
 }
 
+/* Bump mapping: as OpenGL's, by the program's depth where there is one, and the
+ * light from the same side. */
+static void test_bump( void )
+{
+    static const struct { unsigned int width, height; VkFormat format; int mode, by, turned, flipped, upscaling; double mean; const char *what; }
+    cases[] =
+    {
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0, 0, 0.2, "light" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_R8G8B8A8_UNORM, 3, 0, 0, 0, 0, 0.2, "strong, red first" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, VK_FORMAT_B8G8R8A8_SRGB, 2, 1, 0, 0, 0, 0.5, "medium, by depth, sRGB" },
+        { WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM, 3, 1, 1, 1, 1, 0.3, "strong, by depth upside down, 0 far away, then FSR" },
+    };
+    const unsigned int bytes = 4 * SCREEN_WIDTH * SCREEN_HEIGHT;
+    unsigned char *picture = malloc( bytes ), *clear = malloc( bytes ), *shown = malloc( bytes ), *want = malloc( bytes );
+    float *depth = malloc( bytes );
+    unsigned int c, i, most, steady, changed;
+    double mean;
+
+    for (c = 0; c < ARRAY_SIZE(cases); c++)
+    {
+        const unsigned int width = cases[c].width, height = cases[c].height, pixels = width * height;
+        const int blue = nx_aa_plain( cases[c].format ) == VK_FORMAT_B8G8R8A8_UNORM;
+        const VkExtent2D extent = { width, height };
+
+        scene_draw( &extent, 0.0, picture );
+        for (i = 0; i < 4 * pixels; i++) picture[i] = picture[i] * 3 / 4 + 20;
+        depth_draw( width, height, cases[c].turned, cases[c].flipped, depth );
+        drawn_depth = cases[c].by ? depth : NULL;
+        drawn_depth_extent = extent;
+        nx_upscaling_mode = cases[c].upscaling;
+        nx_upscaling_sharpness = 0.0f;
+        wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_FLIP, cases[c].flipped ? 2 : 0 );
+        wine_nx_bump_mapping = cases[c].mode;
+        smooth_shown( width, height, cases[c].format, picture, c & 1, shown, &steady );
+        expect( steady <= 1, "%s: %u of 255 between its frames", cases[c].what, steady );
+        expect( logged( "and bump mapping (" ) && (!cases[c].by || logged( "bump mapping goes by depth" )), "%s: and it is said", cases[c].what );
+        wine_nx_bump_mapping = 0;
+        drawn_depth = NULL;
+        memcpy( clear, picture, 4 * pixels );
+        if (cases[c].flipped) depth_draw( width, height, cases[c].turned, 0, depth );
+        if (!bump_reference( clear, cases[c].by ? depth : NULL, width, height, blue, cases[c].mode, cases[c].turned ))
+        {
+            printf( "        no OpenGL here to compare with\n" );
+            break;
+        }
+        for (i = changed = 0; i < pixels; i++) changed += abs( clear[4 * i + 1] - picture[4 * i + 1] ) > 2;
+        expect( changed > pixels / 50, "%s: OpenGL's changes %u of %u pixels", cases[c].what, changed, pixels );
+        smooth_shown( width, height, cases[c].format, clear, 0, want, &steady );
+        mean = apart( shown, want, &most );
+        for (i = changed = 0; i < bytes; i++) changed += abs( shown[i] - want[i] ) > (cases[c].mean > 0.4 ? 8 : 3);
+        expect( changed <= SCREEN_WIDTH * SCREEN_HEIGHT / 500 && mean < cases[c].mean,
+                "%s: %u of 255 off OpenGL's at most, %.4f on average, %u values more than a few", cases[c].what, most, mean, changed );
+    }
+    wine_nx_framegen_depth_adjust( WINE_NX_DEPTH_FLIP, 0 );
+    nx_upscaling_mode = 0;
+    nx_upscaling_sharpness = 0.4f;
+    free( picture );
+    free( clear );
+    free( shown );
+    free( want );
+    free( depth );
+}
+
 /* Trails: a picture gives way to another step by step and is then gone, with
  * them on in a program that began without, and off again. */
 static void test_trails( void )
@@ -4466,7 +4530,7 @@ int main( int argc, char **argv )
     {
         { "without", test_without }, { "frames", test_frames }, { "picture", test_picture }, { "place", test_place },
         { "over", test_over }, { "scanlines", test_scanlines }, { "grain", test_grain }, { "edges", test_edges }, { "smooth", test_smooth },
-        { "occlusion", test_occlusion }, { "bloom", test_bloom }, { "look", test_look }, { "trails", test_trails }, { "sharpness", test_sharpness },
+        { "occlusion", test_occlusion }, { "bloom", test_bloom }, { "look", test_look }, { "bump", test_bump }, { "trails", test_trails }, { "sharpness", test_sharpness },
         { "counter", test_counter }, { "displaced", test_displaced }, { "taken", test_taken }, { "unmade", test_unmade },
         { "device", test_device }, { "refused", test_refused },
         { "blind", test_blind }, { "zink", test_zink }, { "zink-refused", test_zink_refused }, { "nvc0", test_nvc0 },

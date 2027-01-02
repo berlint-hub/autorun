@@ -97,7 +97,8 @@ static const struct opengl_funcs *widescreen_funcs( const struct opengl_funcs *f
 }
 
 /* Ambient occlusion (gl_ao.h, ambient-occlusion= in the program's settings),
- * distance fog (gl_fog.h, distance-fog=) and bloom (gl_bloom.h, bloom=) go
+ * bump mapping (gl_bump.h, bump-mapping=), distance fog (gl_fog.h,
+ * distance-fog=) and bloom (gl_bloom.h, bloom=) go
  * over a program's world before its 2D is drawn over that. Its contexts get
  * another function table, with the functions of gl_scene.h, that say when that
  * is, over what they would have otherwise. */
@@ -105,6 +106,7 @@ static const struct opengl_funcs *widescreen_funcs( const struct opengl_funcs *f
 extern int wine_nx_ambient_occlusion __attribute__((weak));     /* runtime.c */
 extern int wine_nx_bloom __attribute__((weak));
 extern int wine_nx_distance_fog __attribute__((weak));
+extern int wine_nx_bump_mapping __attribute__((weak));
 extern void wine_nx_gl_ao_draw( struct opengl_context *ctx, const struct gl_scene *scene, const GLint view[4], float wide,
                                 BOOL last ) __attribute__((weak));     /* win32u's winnx_opengl.c */
 #endif
@@ -131,7 +133,7 @@ static const struct opengl_funcs *shaded_funcs( const struct opengl_funcs *funcs
     static const struct opengl_funcs *from;
 
     if (!&wine_nx_ambient_occlusion || !wine_nx_gl_ao_draw || !funcs->p_glLoadMatrixf) return funcs;
-    if (!wine_nx_ambient_occlusion && !wine_nx_bloom && !wine_nx_distance_fog) return funcs;
+    if (!wine_nx_ambient_occlusion && !wine_nx_bloom && !wine_nx_distance_fog && !wine_nx_bump_mapping) return funcs;
     pthread_mutex_lock( &lock );
     if (!from)
     {
@@ -153,7 +155,7 @@ static const struct opengl_funcs *shaded_funcs( const struct opengl_funcs *funcs
 static void shade_scene( struct opengl_context *ctx, BOOL known, BOOL last )
 {
 #ifdef __SWITCH__
-    /* What nobody knows is a glow's alone where there is no depth: all of the window. */
+    /* What nobody knows is a glow's or a relief's alone where there is no depth: all of the window. */
     const GLint *view = known ? ctx->scene.view : wine_nx_ambient_occlusion && ctx->scene.cleared ? ctx->viewport : NULL;
     GLint rect[4], width, height;
 
@@ -185,19 +187,20 @@ static void scene_is_over(void)
 
 /* The frame is about to be shown. A program that never drew its 2D without a
  * perspective is shaded as it is, one that has its matrices in shaders of its
- * own through a lens nobody told: if it drew into the window with depth. A glow
- * needs none of that, only that the program draws something with depth, be it
+ * own through a lens nobody told: if it drew into the window with depth. A glow or
+ * a relief needs none of that, only that the program draws something with depth, be it
  * into a framebuffer of its own; and turned on while a program runs that began
  * without, whose matrices were not followed, it goes over all it drew. */
 static void shade_last( TEB *teb, struct opengl_context *ctx )
 {
 #ifdef __SWITCH__
-    const BOOL bloom = &wine_nx_bloom && wine_nx_gl_ao_draw && __atomic_load_n( &wine_nx_bloom, __ATOMIC_RELAXED );
-    const BOOL depth = ctx->scene.cleared || (bloom && ctx->scene.aside);
+    const BOOL over = &wine_nx_bloom && wine_nx_gl_ao_draw &&
+                      (__atomic_load_n( &wine_nx_bloom, __ATOMIC_RELAXED ) || __atomic_load_n( &wine_nx_bump_mapping, __ATOMIC_RELAXED ));
+    const BOOL depth = ctx->scene.cleared || (over && ctx->scene.aside);
 
     if (teb->glTable != &scene_funcs)
     {
-        if (bloom && depth) shade_scene( ctx, FALSE, TRUE );
+        if (over && depth) shade_scene( ctx, FALSE, TRUE );
         return;
     }
     if (gl_scene_last( &ctx->scene )) shade_scene( ctx, TRUE, TRUE );

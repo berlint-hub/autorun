@@ -1,6 +1,6 @@
 /*
- * Clarity, trails and sharpening that fades with distance for Vulkan programs,
- * DXVK's and VKD3D's among them: over the program's own picture as it is
+ * Clarity, trails, bump mapping and sharpening that fades with distance for
+ * Vulkan programs, DXVK's and VKD3D's among them: over the program's own picture as it is
  * presented, after its anti-aliasing (winnx_aa.h) and before it is scaled, in
  * one pass.
  *
@@ -8,7 +8,8 @@
  * gl_look.h, made SPIR-V by tools/make_postfx_shaders.py). Sharpening is FSR's
  * and the scaler's last step (tools/fshack_rcas.comp) otherwise; once a depth
  * buffer was found to go by it is done here, where a pixel of the picture is
- * one of the program's.
+ * one of the program's. Bump mapping goes by one too where it is found, and has
+ * the same relief without.
  *
  * Included by vulkan.c after winnx_ao.h and winnx_bloom.h, whose helpers it
  * uses. An OpenGL program's frames do not come here, as for those.
@@ -20,6 +21,7 @@
 extern int wine_nx_clarity __attribute__((weak));           /* look_mode, */
 extern int wine_nx_trails __attribute__((weak));            /* likewise */
 extern int wine_nx_sharpness_by_depth __attribute__((weak));
+extern int wine_nx_bump_mapping __attribute__((weak));      /* look_mode */
 
 static int nx_look_mode( const int *setting )
 {
@@ -33,9 +35,14 @@ static BOOL nx_far_on(void)
     return nx_upscaling_mode == 1 && &wine_nx_sharpness_by_depth && __atomic_load_n( &wine_nx_sharpness_by_depth, __ATOMIC_RELAXED );
 }
 
+static BOOL nx_bump_on(void)
+{
+    return nx_look_mode( &wine_nx_bump_mapping ) != LOOK_OFF;
+}
+
 struct look_constants
 {
-    float place[4], what[4], depths[4], spot[4];
+    float place[4], what[4], depths[4], spot[4], lit[4];
 };
 
 enum { NX_LOOK_LIGHT, NX_LOOK_DOWN, NX_LOOK_UP, NX_LOOK_PASSES };
@@ -220,7 +227,7 @@ static VkResult nx_look_make( struct vulkan_queue *queue, struct swapchain *swap
     VkResult res;
     int i;
 
-    if ((res = nx_over_make( queue, swapchain, "clarity, trails and sharpening by depth", &look->over )) ||
+    if ((res = nx_over_make( queue, swapchain, "clarity, trails, bump mapping and sharpening by depth", &look->over )) ||
         (res = nx_over_pass( device, NX_OVER_FRESH, VK_FORMAT_R8_UNORM, &look->fresh )) ||
         (res = nx_aa_texture( device, plain, extent->width, extent->height, copied, 0, &look->picture )) ||
         (res = nx_aa_texture( device, plain, extent->width, extent->height, copied, 0, &look->before )))
@@ -270,9 +277,10 @@ static void nx_look_copy( struct vulkan_device *device, const struct nx_over_ima
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL );
 }
 
-/* As gl_look_draw: what is its uniform, depth NULL without one. */
+/* As gl_look_draw: what is its uniform, bump how strong the relief is, depth
+ * NULL without one. */
 static VkResult nx_look_record( struct vulkan_device *device, struct swapchain *swapchain, struct nx_look *look, uint32_t index,
-                                const float what[4], BOOL trails, const struct wine_nx_framegen_depth *depth )
+                                const float what[4], float bump, BOOL trails, const struct wine_nx_framegen_depth *depth )
 {
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkExtent2D extent = swapchain->nx_aa_extent;
@@ -311,6 +319,8 @@ static VkResult nx_look_record( struct vulkan_device *device, struct swapchain *
     constants.place[2] = 1.0f / extent.width;
     constants.place[3] = 1.0f / extent.height;
     memcpy( constants.what, what, sizeof(constants.what) );
+    look_lit( extent.width, extent.height, 0, constants.lit );
+    constants.lit[2] = bump;
     if (depth)
     {
         const float far_plane = depth->values ? depth->far_plane
@@ -357,8 +367,9 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     struct vulkan_device *device = queue->device;
     const uint32_t index = present_info->pImageIndices[0];
     const int clarity = nx_look_mode( &wine_nx_clarity ), trails = nx_look_mode( &wine_nx_trails );
+    const int bump = nx_look_mode( &wine_nx_bump_mapping );
     const BOOL by_depth = swapchain->fsr && nx_far_on();
-    const int say = (clarity ? 1 << clarity : 0) | (trails ? 16 << trails : 0);
+    const int say = (clarity ? 1 << clarity : 0) | (trails ? 16 << trails : 0) | (bump ? 256 << bump : 0);
     struct wine_nx_framegen_depth depth;
     float what[4] = { look_clarity( clarity ) };
     struct nx_over_image *per;
@@ -368,7 +379,7 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     VkResult res;
 
     if (swapchain->nx_look && (!trails || swapchain->nx_displaced)) swapchain->nx_look->shown = FALSE;
-    if (!swapchain->nx_bloom_usable || swapchain->nx_displaced || (!clarity && !trails && !by_depth)) return;
+    if (!swapchain->nx_bloom_usable || swapchain->nx_displaced || (!clarity && !trails && !bump && !by_depth)) return;
     if (!swapchain->nx_look && !(swapchain->nx_look = calloc( 1, sizeof(*swapchain->nx_look) ))) return;
     look = swapchain->nx_look;
     if (look->failed) return;
@@ -377,7 +388,7 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
         nx_look_release( device, look );
         if ((res = nx_look_make( queue, swapchain, look )))
         {
-            nx_vk_trace( "[NXVK] clarity, trails and sharpening by depth off: %d", res );
+            nx_vk_trace( "[NXVK] clarity, trails, bump mapping and sharpening by depth off: %d", res );
             nx_look_release( device, look );
             look->failed = TRUE;
             return;
@@ -390,7 +401,7 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
     if (!look->shown) what[1] = 0.0f;
     if (swapchain->nx_far) what[2] = 4.0f * fsr_strength( nx_sharpness() );
     what[3] = nx_aa_plain( swapchain->nx_aa_format ) != swapchain->nx_aa_format;
-    if (by_depth)
+    if (by_depth || bump)
     {
         found = asked ? wine_nx_framegen_depth_again( device->host.device, &depth )
                       : wine_nx_framegen_depth_early( device->host.device, swapchain->nx_aa_extent.width,
@@ -398,27 +409,28 @@ static void nx_look_present( struct vulkan_queue *queue, VkPresentInfoKHR *prese
         /* From the next frame on the scaler leaves it to this. */
         if (found) look->deep = TRUE;
     }
-    if (what[0] > 0.0f || trails || what[2] > 0.0f)
+    if (what[0] > 0.0f || trails || bump || what[2] > 0.0f)
     {
         nx_look_write_set( device, look, per->set, look->levels[0].view, found ? depth.view : VK_NULL_HANDLE );
-        drawn = !nx_look_record( device, swapchain, look, index, what, trails != 0, found ? &depth : NULL ) &&
+        drawn = !nx_look_record( device, swapchain, look, index, what, look_bump( bump ), trails != 0, found ? &depth : NULL ) &&
                 nx_over_submit( queue, &look->over, index, present_info, pool );
     }
-    if (by_depth) wine_nx_framegen_depth_end( drawn && found ? per->fence : VK_NULL_HANDLE );
+    if (by_depth || bump) wine_nx_framegen_depth_end( drawn && found ? per->fence : VK_NULL_HANDLE );
     if (found && !look->said_deep)
     {
         char report[600];
 
         wine_nx_framegen_depth_report( report, sizeof(report) );
-        nx_vk_trace( "[NXVK] sharpening goes by depth, before the upscaling; depth buffer %s", report );
+        nx_vk_trace( "[NXVK] %s by depth, before the upscaling; depth buffer %s", !bump ? "sharpening goes" : !by_depth ?
+                     "bump mapping goes" : "sharpening and bump mapping go", report );
         look->said_deep = TRUE;
     }
     if (!drawn) return;
     look->laid = TRUE;
     look->shown = trails != 0;
     if ((look->said & say) != say)
-        nx_vk_trace( "[NXVK] clarity (%s) and trails (%s) over the program's picture, %ux%u, format %d", look_mode_name( clarity ),
-                     look_mode_name( trails ), swapchain->nx_aa_extent.width, swapchain->nx_aa_extent.height, swapchain->nx_aa_format );
+        nx_vk_trace( "[NXVK] clarity (%s), trails (%s) and bump mapping (%s) over the program's picture, %ux%u, format %d",
+                     look_mode_name( clarity ), look_mode_name( trails ), look_mode_name( bump ), swapchain->nx_aa_extent.width, swapchain->nx_aa_extent.height, swapchain->nx_aa_format );
     look->said |= say;
     nx_over_waits( &look->over, index, present_info );
 }

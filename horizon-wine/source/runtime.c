@@ -404,6 +404,7 @@ static volatile int wine_nx_overlay_poll_armed;
 
 extern void carafeLoadingTick( void ) __attribute__((weak));
 extern void carafeSettingsTick( void ) __attribute__((weak));
+extern void carafeSettingsEnd( void ) __attribute__((weak));
 extern _Bool carafeMenuVisible( void ) __attribute__((weak));
 extern void carafeErrorMissingDll( const char *name ) __attribute__((weak));
 extern _Bool carafeErrorRelaunch( const char *own_nro, unsigned int exit_code ) __attribute__((weak));
@@ -497,6 +498,8 @@ static void stop_log_flusher( void )
         return;
     }
     pthread_join( log_flusher_thread, NULL );
+    /* What the settings menu changed and that thread had not written yet. */
+    if (carafeSettingsEnd) carafeSettingsEnd();
 }
 
 /* Logging must not be able to stop the program. The flusher holds this lock
@@ -901,15 +904,22 @@ int wine_nx_bloom;
 /* distance-fog=light, medium or strong in a program's settings, 1 to 3: air
  * before what is far away in an OpenGL program's world (gl_fog.h; opengl32's
  * unix_wgl.c, win32u's winnx_opengl.c). Read at every frame, while the world
- * is followed only in a program that began with it, ambient occlusion or bloom. */
+ * is followed only in a program that began with it, bump mapping, ambient
+ * occlusion or bloom. */
 int wine_nx_distance_fog, wine_nx_distance_fog_began;
+
+/* bump-mapping=light, medium or strong in a program's settings, 1 to 3: what
+ * textures paint has a relief (look.h, gl_bump.h; opengl32's unix_wgl.c, win32u's
+ * winnx_opengl.c and winnx_look.h). Read at every frame; one that began with it
+ * has it before its own 2D and by its depth buffer. */
+int wine_nx_bump_mapping;
 
 /* clarity= and trails=light, medium or strong in a program's settings, 1 to 3
  * (gl_look.h; win32u's winnx_opengl.c and winnx_look.h): what differs from its
  * surroundings does more, and what moves leaves an echo behind. And
  * sharpness-by-depth=1: FSR's sharpening is for what is near. Read at every
- * frame, while a Vulkan program's depth is followed only if that began with it
- * or ambient occlusion. */
+ * frame, while a Vulkan program's depth is followed only if that began with it,
+ * ambient occlusion or bump mapping. */
 int wine_nx_clarity, wine_nx_trails;
 int wine_nx_sharpness_by_depth, wine_nx_sharpness_by_depth_began;
 
@@ -1748,6 +1758,7 @@ extern int wine_nx_watch_window_pictures( void ) __attribute__((weak));
 extern void carafeHidPoll( void ) __attribute__((weak));
 extern void wine_nx_menu_poll( u64 held ) __attribute__((weak));
 extern void carafeSettingsTick( void ) __attribute__((weak));
+extern void carafeSettingsEnd( void ) __attribute__((weak));
 extern void wine_nx_xinput_vibration_step( u64 held, int active, HidNpadIdType id ) __attribute__((weak));
 
 
@@ -6423,6 +6434,7 @@ static void write_out_mesa_cache( void )
 static int return_to_launcher( void )
 {
     int i, still_lent = 0;
+    unsigned int refused_mappings = 0;
 
     /* A close from HOME from here on leaves Mesa's queue to this way out. */
     wine_nx_home_flush_quitting();
@@ -6602,6 +6614,7 @@ static int return_to_launcher( void )
         {
             horizon_release_code_mappings( &released, &failed );
             log_line( "[QUIT] %u code mappings given back, %u refused", released, failed );
+            refused_mappings = failed;
         }
     }
     {
@@ -6616,6 +6629,19 @@ static int return_to_launcher( void )
     /* Name whatever is left: at this point there should be nothing but the
      * pages the loader itself lent out before this program started. */
     release_lent_memory();
+    if (refused_mappings)
+    {
+        /* Pages of the program's that the GPU still had as well (a 32-bit
+         * game's textures in its own address space): the kernel gives those
+         * back only now that the driver's session is closed. */
+        extern void horizon_release_code_mappings( unsigned int *released, unsigned int *failed )
+            __attribute__((weak));
+        unsigned int released = 0, failed = 0;
+
+        horizon_release_code_mappings( &released, &failed );
+        log_line( "[QUIT] %u more code mappings given back once the GPU was done with them, %u refused",
+                  released, failed );
+    }
     clear_heap_attributes();
 #ifdef WINE_NX_SWAP_POC
     if (game_swap_open)
@@ -7508,6 +7534,7 @@ int main( int argc, char **argv )
         wine_nx_gl_widescreen = 0;
         wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_view = wine_nx_ambient_occlusion_began = 0;
         wine_nx_bloom = 0;
+        wine_nx_bump_mapping = 0;
         wine_nx_clarity = wine_nx_trails = 0;
         wine_nx_sharpness_by_depth = wine_nx_sharpness_by_depth_began = 0;
         wine_nx_distance_fog = wine_nx_distance_fog_began = 0;
@@ -7627,12 +7654,13 @@ int main( int argc, char **argv )
             wine_nx_ambient_occlusion = wine_nx_ambient_occlusion_began = settings.ambient_occlusion;
             wine_nx_ambient_occlusion_view = settings.ambient_occlusion_view;
             wine_nx_bloom = settings.bloom;
+            wine_nx_bump_mapping = settings.bump_mapping;
             wine_nx_clarity = settings.clarity;
             wine_nx_trails = settings.trails;
             wine_nx_sharpness_by_depth = settings.upscaling == 1 && settings.sharpness_by_depth;
-            wine_nx_sharpness_by_depth_began = wine_nx_sharpness_by_depth || settings.ambient_occlusion;
+            wine_nx_sharpness_by_depth_began = wine_nx_sharpness_by_depth || settings.ambient_occlusion || settings.bump_mapping;
             wine_nx_distance_fog = settings.distance_fog;
-            wine_nx_distance_fog_began = settings.distance_fog || settings.bloom || settings.ambient_occlusion;
+            wine_nx_distance_fog_began = settings.distance_fog || settings.bloom || settings.bump_mapping || settings.ambient_occlusion;
             wine_nx_scanlines_configure( settings.scanlines, settings.scanlines_coarse );
             wine_nx_film_grain_configure( settings.film_grain );
             wine_nx_vignette_configure( settings.vignette );
@@ -7868,6 +7896,8 @@ int main( int argc, char **argv )
                   "; how far away things are is shown (ambient-occlusion-view)" );
     if (wine_nx_bloom)
         log_line( "[INIT] bloom %s (bloom): what is bright shines onto what is round it", launcher_scanlines_values[wine_nx_bloom] );
+    if (wine_nx_bump_mapping)
+        log_line( "[INIT] bump mapping %s (bump-mapping): what textures paint has a relief", launcher_scanlines_values[wine_nx_bump_mapping] );
     if (wine_nx_clarity)
         log_line( "[INIT] clarity %s (clarity): what differs from its surroundings does more",
                   launcher_scanlines_values[wine_nx_clarity] );

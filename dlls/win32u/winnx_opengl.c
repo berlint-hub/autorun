@@ -39,6 +39,7 @@
 #include "../../horizon-wine/source/gl_bloom.h"
 #include "../../horizon-wine/source/gl_fog.h"
 #include "../../horizon-wine/source/gl_look.h"
+#include "../../horizon-wine/source/gl_bump.h"
 #include "../../horizon-wine/source/framegen_depth_keys.h"
 #include "../../horizon-wine/source/picture_place.h"
 #include "../../horizon-wine/source/scanlines.h"
@@ -1164,11 +1165,12 @@ static void nx_depth_part( const struct nx_osk_target *target )
     wine_nx_framegen_depth_part( from, size );
 }
 
-/* Ambient occlusion (gl_ao.h), distance fog (gl_fog.h) and then bloom
- * (gl_bloom.h) over the program's world, before its status bar and menus are drawn over that: opengl32 says
+/* Ambient occlusion (gl_ao.h), bump mapping (gl_bump.h), distance fog
+ * (gl_fog.h) and then bloom (gl_bloom.h) over the program's world, before its status bar and menus are drawn over that: opengl32 says
  * when that is (unix_wgl.c), on the program's thread, with the context current. */
 extern int wine_nx_bloom __attribute__((weak));                     /* runtime.c: gl_bloom_mode */
 extern int wine_nx_distance_fog __attribute__((weak));              /* runtime.c: gl_fog_mode */
+extern int wine_nx_bump_mapping __attribute__((weak));              /* runtime.c: look_mode */
 extern int wine_nx_ambient_occlusion __attribute__((weak));         /* runtime.c: gl_ao_mode, */
 extern int wine_nx_ambient_occlusion_view __attribute__((weak));    /* and gl_ao_show */
 extern int wine_nx_framegen_depth_view_left( void ) __attribute__((weak));  /* and that it is to be shown here */
@@ -1178,8 +1180,9 @@ struct nx_ao
     struct gl_ao ao;    /* the names they have in the context, gone with that */
     struct gl_fog fog;
     struct gl_bloom bloom;
+    struct gl_bump bump;
     BOOL late;          /* the last frame was at its end when it got them */
-    BOOL said[3], said_cost, bloom_said[3], bloom_said_cost, fog_said[3], fog_said_cost;    /* for each place in a frame, */
+    BOOL said[3], said_cost, bloom_said[3], bloom_said_cost, fog_said[3], fog_said_cost, bump_said[3], bump_said_cost;  /* for each place in a frame, */
     unsigned int lenses;    /* told of so far, */
     float slope, range[2];  /* the last of them, */
     int more;               /* and how many views with a perspective followed it */
@@ -1210,7 +1213,7 @@ static BOOL nx_ao_ready( void )
         {
             const int all = gl_ao_load( &nx_ao_funcs, nx_postfx_get ) && gl_postfx_load( &nx_ao_postfx_funcs, nx_postfx_get );
 
-            if (!all) nx_log( "[NXGL] ambient occlusion, distance fog, bloom, clarity and trails off: the OpenGL driver lacks what they need" );
+            if (!all) nx_log( "[NXGL] ambient occlusion, bump mapping, distance fog, bloom, clarity and trails off: the OpenGL driver lacks what they need" );
             __atomic_store_n( &loaded, all ? 1 : -1, __ATOMIC_RELEASE );
         }
         pthread_mutex_unlock( &lock );
@@ -1282,6 +1285,34 @@ static BOOL nx_ao_shade( struct nx_ao *state, int mode, int show, const struct g
     return FALSE;
 }
 
+/* TRUE when the frame's depth is in state->ao after it. */
+static BOOL nx_bump_raise( struct nx_ao *state, BOOL taken, int mode, const struct gl_scene *scene, const GLint view[4], float wide,
+                           BOOL last )
+{
+    struct gl_ao_lens lens;
+    const BOOL known = scene && nx_ao_lens( scene, wide, &lens );
+    const char *place;
+    char error[256];
+    int which;
+
+    if (gl_bump_draw( &nx_ao_postfx_funcs, &nx_ao_funcs, &state->bump, &state->ao, &taken, mode, scene != NULL, view[0], view[1],
+                      view[2], view[3], known ? &lens : NULL, error, sizeof(error) ))
+    {
+        place = nx_ao_place( scene, last, &which );
+        if (!state->bump_said[which])
+            nx_log( "[NXGL] bump mapping (%s) over the game's world, %dx%d at %d,%d, %s, %s", look_mode_name( mode ), view[2], view[3],
+                    view[0], view[1], place, known && taken ? "by its depth" : "without its depth" );
+        state->bump_said[which] = TRUE;
+        if (!state->bump_said_cost && state->bump.cost.told == GL_AO_TOLD)
+        {
+            nx_log( "[NXGL] bump mapping takes the GPU %.2f ms a frame", state->bump.cost.cost / GL_AO_TOLD );
+            state->bump_said_cost = TRUE;
+        }
+    }
+    else if (error[0]) nx_log( "[NXGL] bump mapping off: %s", error );
+    return taken;
+}
+
 static void nx_fog_lay( struct nx_ao *state, BOOL taken, int mode, const struct gl_scene *scene, const GLint view[4], float wide,
                         BOOL last )
 {
@@ -1348,15 +1379,17 @@ void wine_nx_gl_ao_draw( struct opengl_context *context, const struct gl_scene *
     const int bloom = shaded && show != GL_AO_PICTURE ? GL_BLOOM_OFF : __atomic_load_n( &wine_nx_bloom, __ATOMIC_RELAXED );
     /* Over a finished picture it would lie on texts too. */
     const int fog = !scene || (shaded && show != GL_AO_PICTURE) ? GL_FOG_OFF : __atomic_load_n( &wine_nx_distance_fog, __ATOMIC_RELAXED );
+    const int bump = shaded && show != GL_AO_PICTURE ? LOOK_OFF : __atomic_load_n( &wine_nx_bump_mapping, __ATOMIC_RELAXED );
     struct nx_ao *state = context->shade;
     BOOL late, taken;
 
-    if ((!shaded && bloom <= GL_BLOOM_OFF && fog <= GL_FOG_OFF) || !nx_ao_ready()) return;
+    if ((!shaded && bloom <= GL_BLOOM_OFF && fog <= GL_FOG_OFF && bump <= LOOK_OFF) || !nx_ao_ready()) return;
     if (!state && !(state = context->shade = calloc( 1, sizeof(*state) ))) return;
     late = state->late;
     state->late = last;
     if (last && (!late || !scene) && !gl_postfx_takes_calls( (void (*)( unsigned int, int * ))funcs->p_glGetIntegerv )) return;
     taken = shaded && nx_ao_shade( state, mode, show, scene, view, wide, last );
+    if (bump > LOOK_OFF) taken = nx_bump_raise( state, taken, bump, scene, view, wide, last );
     if (fog > GL_FOG_OFF) nx_fog_lay( state, taken, fog, scene, view, wide, last );
     if (bloom > GL_BLOOM_OFF) nx_bloom_shine( state, bloom, scene, view, last );
 }
