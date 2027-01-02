@@ -508,14 +508,15 @@ def build_menu(horizon_wine: Path) -> str:
         lines, "ambient-occlusion", "program", "ambient-occlusion", "now", 0, "-", "-",
         "Ambient occlusion",
         "Soft shadows in corners and where things meet, which older games do not draw themselves. Medium has finer ones "
-        "and costs the GPU a little more. Finds the depth buffer itself, with nothing else turned on; most OpenGL games "
+        "than Low, High and Ultra are worked out in three quarters and all of the picture's size and not half of it, and "
+        "cost the GPU some two and four times as much. Finds the depth buffer itself, with nothing else turned on; most OpenGL games "
         "need no setting of the Depth buffer page, and they change nothing there. Takes effect immediately in a game "
         "that was started with it on, else from its next start.",
-        [("-", "Off"), ("low", "Low"), ("medium", "Medium")],
+        [("-", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")],
         unset="off",
     )
     emit_setting(
-        lines, "ambient-occlusion-view", "program", "ambient-occlusion-view", "now", 0, "on:ambient-occlusion=1,2", "-",
+        lines, "ambient-occlusion-view", "program", "ambient-occlusion-view", "now", 0, "on:ambient-occlusion=1,2,3,4", "-",
         "Ambient occlusion: show it",
         "For setting it up, instead of the picture. Shadows alone: white where there are none. Distance: near is black "
         "and far is white; if that is not the picture's in a Vulkan or Direct3D game, the Depth buffer page of Frame generation is "
@@ -666,7 +667,7 @@ def build_menu(horizon_wine: Path) -> str:
     )
     # What is said of it by hand, as in ReShade (framegen_depth_keys.h).
     # Ambient occlusion goes by the same buffer.
-    DEPTH_USED = "on:framegen-depth=1|ambient-occlusion=1,2"
+    DEPTH_USED = "on:framegen-depth=1|ambient-occlusion=1,2,3,4"
     emit_setting(
         lines, "framegen-depth-view", "program", "framegen-depth-view", "now", 0, DEPTH_USED, "-",
         "Depth buffer: show it",

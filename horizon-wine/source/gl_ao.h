@@ -1,7 +1,7 @@
 /* Copyright 2026 Wine-NX contributors. LGPL-2.1-or-later. */
 /*
- * Ambient occlusion over a program's picture (ambient-occlusion=low or medium
- * in its settings): places that little light from around can reach, as
+ * Ambient occlusion over a program's picture (ambient-occlusion=low, medium,
+ * high or ultra in its settings): places that little light from around can reach, as
  * corners, folds and what stands on a floor, are darkened, by nothing but the
  * depth buffer the picture was drawn with.
  *
@@ -14,10 +14,10 @@
  * XeGTAO's (Filip Strugar, Intel, MIT).
  *
  * Four passes, all fragment shaders:
- *   near       the depth of every second pixel each way as a nearness, near
- *              plane / distance. That is linear over a flat surface on the
+ *   near       the depth of every second pixel each way (low, medium), of three
+ *              in four (high) or all (ultra) as a nearness, near plane / distance. That is linear over a flat surface on the
  *              screen: what a surface goes on to be is known exactly.
- *   occlusion  one line for a pixel (low) or two (medium), turned another way
+ *   occlusion  one line for a pixel (low) or two (the others), turned another way
  *              for each of four by four pixels.
  *   smooth     the mean of the four by four round it that lie on its surface,
  *              which takes that pattern out; less of it on what is bright.
@@ -45,24 +45,40 @@
  *   place   where the picture's first pixel is in the depth buffer, and how
  *           far a pixel goes on there, both in its texels
  *   depths  a lens: scale, base, values, far_plane
- *   view    how far a pixel of the half picture goes to the side, as parts of
+ *   view    how far a pixel of the smaller picture goes to the side, as parts of
  *           the distance, and where the first one is
- *   size    of the half picture; the most a place is looked round, in its
+ *   size    of the smaller picture; the most a place is looked round, in its
  *           pixels; the reach
  *   how     where the picture starts in its framebuffer; the power for a
- *           framebuffer that is written as light; what to show */
+ *           framebuffer that is written as light; what to show
+ *   grid    how the smaller picture lies in the whole one: gl_ao_grid */
 
 static const char gl_ao_near[] =
     "#version 130\n"
     "uniform sampler2D depth;\n"
     "uniform vec4 place;\n"
     "uniform vec4 depths;\n"
+    "uniform vec4 grid;\n"
     "out vec4 result;\n"
     GL_AO_NEARNESS
+    "float at(vec2 pixel)\n"
+    "{\n"
+    "    ivec2 p = ivec2(floor(place.xy + (pixel + 0.5) * place.zw));\n"
+    "    return nearness(texelFetch(depth, clamp(p, ivec2(0), textureSize(depth, 0) - 1), 0).r);\n"
+    "}\n"
     "void main()\n"
     "{\n"
-    "    ivec2 at = ivec2(floor(place.xy + (floor(gl_FragCoord.xy) * 2.0 + 1.5) * place.zw));\n"
-    "    result = vec4(nearness(texelFetch(depth, clamp(at, ivec2(0), textureSize(depth, 0) - 1), 0).r));\n"
+    "    vec2 wanted = floor(gl_FragCoord.xy) * grid.x + grid.y, pixel = floor(wanted + 0.5);\n"
+    "    float n = at(pixel);\n"
+    /* Between two pixels it is what the surface of the nearest goes on to be
+     * there, and never a mean of two that lie before each other. */
+    "    if (grid.z > 0.5 && n > 0.0)\n"
+    "    {\n"
+    "        vec2 up = vec2(at(pixel + vec2(1.0, 0.0)), at(pixel + vec2(0.0, 1.0))) - n;\n"
+    "        vec2 down = n - vec2(at(pixel - vec2(1.0, 0.0)), at(pixel - vec2(0.0, 1.0)));\n"
+    "        n = max(n + dot(mix(down, up, vec2(lessThan(abs(up), abs(down)))), wanted - pixel), 0.0);\n"
+    "    }\n"
+    "    result = vec4(n);\n"
     "}\n";
 
 /* One of these comes before the next. */
@@ -75,6 +91,7 @@ static const char gl_ao_occlusion[] =
     "uniform sampler2D near;\n"
     "uniform vec4 view;\n"
     "uniform vec4 size;\n"
+    "uniform vec4 grid;\n"
     "out vec4 result;\n"
     "const float PI = 3.14159265;\n"
     /* Lagarde's, right to a hundredth or so, which nobody sees in a shade. */
@@ -91,7 +108,7 @@ static const char gl_ao_occlusion[] =
      * player's own hands are drawn before all else, nearer than anything can
      * be, and with depths of their own. */
     "    float radius = size.z / (1.0 + away * 0.0125);\n"
-    "    float worth = smoothstep(1.5, 5.0, radius) * smoothstep(2.0, 3.0, away) * (1.0 - smoothstep(0.5 * size.w, size.w, away));\n"
+    "    float worth = smoothstep(3.0, 10.0, radius * grid.x) * smoothstep(2.0, 3.0, away) * (1.0 - smoothstep(0.5 * size.w, size.w, away));\n"
     "    if (worth <= 0.0) { result = vec4(1.0); return; }\n"
     /* Nearness goes evenly over a flat surface, so how it goes says which way
      * the surface looks. At an edge the side that changes less is the same one. */
@@ -192,6 +209,7 @@ static const char gl_ao_apply[] =
     "uniform vec4 depths;\n"
     "uniform vec4 size;\n"
     "uniform vec4 how;\n"
+    "uniform vec4 grid;\n"
     "out vec4 result;\n"
     GL_AO_NEARNESS
     "void main()\n"
@@ -201,7 +219,7 @@ static const char gl_ao_apply[] =
     "    float n = nearness(texelFetch(depth, clamp(at, ivec2(0), textureSize(depth, 0) - 1), 0).r);\n"
     "    if (how.w > 1.5) { result = vec4(vec3(clamp(-log2(max(n, 1e-6)) / 10.0, 0.0, 1.0)), 1.0); return; }\n"
     "    if (n <= 0.0) { result = vec4(1.0); return; }\n"
-    "    vec2 half_at = (pixel - 1.0) * 0.5, base = floor(half_at), part = half_at - base;\n"
+    "    vec2 small_at = (pixel - grid.y) / grid.x, base = floor(small_at), part = small_at - base;\n"
     "    vec4 ns = textureGather(near, (base + 1.0) / size.xy), os = textureGather(open, (base + 1.0) / size.xy);\n"
     "    vec4 w = vec4((1.0 - part.x) * part.y, part.x * part.y, part.x * (1.0 - part.y), (1.0 - part.x) * (1.0 - part.y)) + 0.05;\n"
     "    w *= max(1.0 - abs(ns - n) * (25.0 / n), 0.001);\n"
@@ -271,7 +289,7 @@ static int gl_ao_load( struct gl_ao_funcs *f, void *(*get)( const char *name ) )
 }
 
 enum { GLAO_NEAR, GLAO_OCCLUSION, GLAO_SMOOTH, GLAO_APPLY, GLAO_PASSES };
-enum { GLAO_PLACE, GLAO_DEPTHS, GLAO_VIEW, GLAO_SIZE, GLAO_HOW, GLAO_UNIFORMS };
+enum { GLAO_PLACE, GLAO_DEPTHS, GLAO_VIEW, GLAO_SIZE, GLAO_HOW, GLAO_GRID, GLAO_UNIFORMS };
 
 /* The program's own names for it, in one context. */
 #define GL_AO_TOLD 8    /* frames whose cost is asked for */
@@ -293,6 +311,7 @@ struct gl_ao
     int quick;                  /* and whether for a compatibility context */
     int width, height;          /* of the picture they are for, */
     unsigned int from;          /* and the framebuffer it is in */
+    int quarters, sized;        /* of its size that it is worked out in (0 for half), and that the textures have */
     unsigned int depth, near, open, smooth, picture, whole;     /* textures, */
     unsigned int depth_fb, near_fb, open_fb, smooth_fb, picture_fb, whole_fb;
     int samples;                /* of the framebuffer's: only at its own size can it be copied then */
@@ -343,7 +362,7 @@ static unsigned int gl_ao_program( const struct gl_postfx_funcs *f, int which, i
 
 static int gl_ao_programs( const struct gl_postfx_funcs *f, struct gl_ao *ao, int mode, int quick, char *error, size_t size )
 {
-    static const char *const uniforms[GLAO_UNIFORMS] = { "place", "depths", "view", "size", "how" };
+    static const char *const uniforms[GLAO_UNIFORMS] = { "place", "depths", "view", "size", "how", "grid" };
     static const char *const textures[4] = { "near", "open", "picture", "depth" };
     int i, k;
 
@@ -362,6 +381,11 @@ static int gl_ao_programs( const struct gl_postfx_funcs *f, struct gl_ao *ao, in
 
             if (location >= 0) f->Uniform1i( location, GLAO_UNIT + (k == 3 && i == GLAO_NEAR ? 0 : k > 2 ? 2 : k) );
         }
+    }
+    if (ao->made != mode)       /* whose cost is another */
+    {
+        ao->cost.frames = ao->cost.asked = ao->cost.told = 0;
+        ao->cost.cost = 0.0;
     }
     ao->made = mode;
     ao->quick = quick;
@@ -392,12 +416,12 @@ static void gl_ao_target( const struct gl_postfx_funcs *f, unsigned int *texture
     f->FramebufferTexture2D( GLPFX_DRAW_FRAMEBUFFER, attachment, GLPFX_TEXTURE_2D, *texture, 0 );
 }
 
-/* The picture at x, y in a framebuffer in half its size. One of several samples
+/* The picture at x, y in a framebuffer in so many quarters of its size. One of several samples
  * a pixel can only be copied at its own size: into whole first. */
-static void gl_ao_half( const struct gl_postfx_funcs *f, unsigned int framebuffer, unsigned int whole, unsigned int half, int x, int y,
-                        int width, int height )
+static void gl_ao_smaller( const struct gl_postfx_funcs *f, unsigned int framebuffer, unsigned int whole, unsigned int smaller,
+                           int quarters, int x, int y, int width, int height )
 {
-    const int across = width / 2, down = height / 2;
+    const int across = width * quarters / 4, down = height * quarters / 4;
 
     f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
     if (whole)
@@ -407,8 +431,9 @@ static void gl_ao_half( const struct gl_postfx_funcs *f, unsigned int framebuffe
         f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, whole );
         x = y = 0;
     }
-    f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, half );
-    f->BlitFramebuffer( x, y, x + 2 * across, y + 2 * down, 0, 0, across, down, GLPFX_COLOR_BUFFER_BIT, GLPFX_LINEAR );
+    f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, smaller );
+    f->BlitFramebuffer( x, y, x + across * 4 / quarters, y + down * 4 / quarters, 0, 0, across, down, GLPFX_COLOR_BUFFER_BIT,
+                        quarters == 4 ? GLPFX_NEAREST : GLPFX_LINEAR );
 }
 
 /* The textures for a picture of width x height, and its depth in the first of
@@ -416,8 +441,9 @@ static void gl_ao_half( const struct gl_postfx_funcs *f, unsigned int framebuffe
 static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, int named, unsigned int framebuffer, int x, int y,
                        int width, int height, char *error, size_t size )
 {
-    const int across = width / 2, down = height / 2, other = ao->from != framebuffer;
-    const int fresh = other || ao->width != width || ao->height != height;
+    const int quarters = ao->quarters ? ao->quarters : 2, other = ao->from != framebuffer;
+    const int across = width * quarters / 4, down = height * quarters / 4;
+    const int fresh = other || ao->width != width || ao->height != height || ao->sized != quarters;
 
     if (other)
     {
@@ -448,8 +474,9 @@ static int gl_ao_take( const struct gl_postfx_funcs *f, struct gl_ao *ao, int na
                           GLPFX_COLOR_ATTACHMENT0, GLPFX_NEAREST, width, height );
         ao->width = width;
         ao->height = height;
+        ao->sized = quarters;
     }
-    gl_ao_half( f, framebuffer, ao->samples > 0 ? ao->whole_fb : 0, ao->picture_fb, x, y, width, height );
+    gl_ao_smaller( f, framebuffer, ao->samples > 0 ? ao->whole_fb : 0, ao->picture_fb, quarters, x, y, width, height );
     f->BindFramebuffer( GLPFX_READ_FRAMEBUFFER, framebuffer );
     if (ao->found && !fresh) f->BindFramebuffer( GLPFX_DRAW_FRAMEBUFFER, ao->depth_fb );
     for (;;)
@@ -629,24 +656,26 @@ static int gl_ao_draw( const struct gl_postfx_funcs *f, const struct gl_ao_funcs
                        int quick, int x, int y, int width, int height, const struct gl_ao_lens *given, char *error,
                        size_t error_size )
 {
-    const int across = width / 2, down = height / 2;
+    const int quarters = gl_ao_quarters( mode ), across = width * quarters / 4, down = height * quarters / 4;
     const struct gl_ao_lens lens = *given;
     struct gl_ao_saved saved;
+    float at[2], grid[4];
     int i, done = 0;
-    float at[2];
 
     if (error_size) error[0] = 0;
     if (ao->failed || mode <= GL_AO_OFF || mode >= GL_AO_COUNT || width < 128 || height < 128) return 0;
     gl_ao_begin( f, g, quick, &ao->array, &saved );
     gl_ao_cost_begin( g, &ao->cost );
+    ao->quarters = quarters;
+    gl_ao_grid( quarters, grid );
     if (gl_ao_programs( f, ao, mode, quick, error, error_size ) &&
         gl_ao_take( f, ao, quick, saved.draw_fb, x, y, width, height, error, error_size ))
     {
-        const float reach = lens.range * gl_ao_steps( gl_depth_formats[ao->format].internal == 0x81A5 /* DEPTH_COMPONENT16 */ ? 16 : 24 );
+        const float reach = lens.range * gl_ao_steps( gl_depth_formats[ao->format].internal == 0x81A5 /* DEPTH_COMPONENT16 */ ? 16 : 24, quarters );
 
-        /* What a texel of the half picture is of: the pixel after its first. */
-        at[0] = (lens.middle[0] - 1.0f + 3.0f / width) * lens.slope[0];
-        at[1] = (lens.middle[1] - 1.0f + 3.0f / height) * lens.slope[1];
+        /* Where what the first texel of the smaller picture is of is seen. */
+        at[0] = (lens.middle[0] - 1.0f + (2.0f * grid[1] + 1.0f) / width) * lens.slope[0];
+        at[1] = (lens.middle[1] - 1.0f + (2.0f * grid[1] + 1.0f) / height) * lens.slope[1];
         for (i = 0; i < GLAO_PASSES; i++)
         {
             const int *uniform = ao->uniforms[i];
@@ -655,9 +684,11 @@ static int gl_ao_draw( const struct gl_postfx_funcs *f, const struct gl_ao_funcs
             if (uniform[GLAO_PLACE] >= 0) g->Uniform4f( uniform[GLAO_PLACE], 0.0f, 0.0f, 1.0f, 1.0f );
             if (uniform[GLAO_DEPTHS] >= 0) g->Uniform4f( uniform[GLAO_DEPTHS], lens.scale, lens.base, lens.values, lens.far_plane );
             if (uniform[GLAO_VIEW] >= 0)
-                g->Uniform4f( uniform[GLAO_VIEW], 4.0f * lens.slope[0] / width, 4.0f * lens.slope[1] / height, at[0], at[1] );
+                g->Uniform4f( uniform[GLAO_VIEW], 2.0f * grid[0] * lens.slope[0] / width, 2.0f * grid[0] * lens.slope[1] / height,
+                              at[0], at[1] );
             if (uniform[GLAO_SIZE] >= 0) g->Uniform4f( uniform[GLAO_SIZE], across, down, 0.18f * down, reach );
             if (uniform[GLAO_HOW] >= 0) g->Uniform4f( uniform[GLAO_HOW], x, y, 1.0f, show );
+            if (uniform[GLAO_GRID] >= 0) g->Uniform4f( uniform[GLAO_GRID], grid[0], grid[1], grid[2], grid[3] );
         }
         f->Viewport( 0, 0, across, down );
         gl_ao_bind( f, 0, ao->depth );

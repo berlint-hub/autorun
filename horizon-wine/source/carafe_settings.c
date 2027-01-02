@@ -2086,7 +2086,8 @@ static bool followLive(const CarafeCatalog* catalog, const CarafeSetting* settin
         }
     } else if (strcasecmp(setting->key, "ambient-occlusion") == 0) {
         /* The game's next frame has it. */
-        int mode = strcasecmp(val, "low") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2 : 0;
+        int mode = strcasecmp(val, "low") == 0 ? 1 : strcasecmp(val, "medium") == 0 ? 2
+            : strcasecmp(val, "high") == 0 ? 3 : strcasecmp(val, "ultra") == 0 ? 4 : 0;
         if (&wine_nx_ambient_occlusion != NULL) {
             __atomic_store_n(&wine_nx_ambient_occlusion, mode, __ATOMIC_RELAXED);
         }

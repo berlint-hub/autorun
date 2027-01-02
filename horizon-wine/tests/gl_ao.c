@@ -466,7 +466,17 @@ static void check_room( const char *what, const int view[4], int coarse )
     assert( floor > 0.95 && wall > 0.95 && box > 0.93 && sky == 1.0 && hand > 0.99 );
     /* So far away 16 bits say too little: none, rather than wrong ones. */
     if (coarse) assert( corner > 0.99 && far_corner > 0.99 && foot > 0.99 );
-    else assert( corner < 0.86 && far_corner < 0.86 && foot < 0.93 && corner > 0.3 && far_corner > 0.3 && foot > 0.3 );
+    else assert( corner < 0.95 && far_corner < 0.86 && foot < 0.95 && corner > 0.3 && far_corner > 0.3 && foot > 0.3 );
+    /* And nothing is left on the floor of how the samples are spread, or of where a
+     * smaller picture's pixels lie in the whole one. */
+    for (int y = -4; y <= 4; y++)
+        for (int x = -4; x <= 4; x++)
+        {
+            const int column = view[0] + (int)((-70 / 110.0f + 1.0f) * 0.5f * view[2]) + x;
+            const int row = view[1] + (int)((-50 / 110.0f * 16.0f / 9.0f + 1.0f) * 0.5f * view[3]) + y;
+
+            assert( abs( shaded[row][column][1] - shaded[row - y][column - x][1] ) <= 2 );
+        }
     /* Nothing is made lighter, and what alpha says stays. */
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++)
@@ -474,6 +484,44 @@ static void check_room( const char *what, const int view[4], int coarse )
             for (int c = 0; c < 3; c++) assert( shaded[y][x][c] <= plain[y][x][c] + 1 );
             assert( shaded[y][x][3] == plain[y][x][3] );
         }
+}
+
+/* How dark the corner between the floor and the far wall is changes with where
+ * it comes to lie among the pixels, as it does while the player looks up and
+ * down: the less, the larger the picture is that it is worked out in. */
+static void corners( void )
+{
+    double apart[GL_AO_COUNT] = {0};
+
+    for (int m = GL_AO_MEDIUM; m < GL_AO_COUNT; m++)
+    {
+        double least = 1.0, most = 0.0, all = 0.0;
+
+        for (int i = 0; i < 20; i++)
+        {
+            const int view[4] = { 0, i, W, H - 24 - i % 5 };
+            double corner;
+
+            mode = 0;
+            draw_world( view[0], view[1], view[2], view[3] );
+            read_back( plain );
+            frame();
+            mode = m;
+            draw_world( view[0], view[1], view[2], view[3] );
+            shade( 1 );
+            read_back( shaded );
+            frame();
+            corner = kept( view, -200, -50, -500, 0, 0 );
+            least = fmin( least, corner );
+            most = fmax( most, corner );
+            all += corner / 20;
+        }
+        apart[m] = most - least;
+        printf( "gl_ao: %s: wherever it lies the corner keeps %.2f to %.2f, %.2f on average\n", gl_ao_mode_name( m ), least, most, all );
+        assert( all < 0.9 && all > 0.7 );
+    }
+    assert( apart[GL_AO_HIGH] < 0.8 * apart[GL_AO_MEDIUM] && apart[GL_AO_ULTRA] < 0.8 * apart[GL_AO_HIGH] );
+    mode = 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -631,6 +679,7 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
         framebuffers();
     }
     gl_scene_init( &followed );
+    if (depth == 24 && !samples) corners();
 
     for (int part_of = 0; part_of < 2; part_of++)
     {
@@ -642,7 +691,7 @@ static void run( EGLDisplay display, int depth, int stencil, int samples )
         draw_flat();
         read_back( bar );
         frame();
-        for (mode = GL_AO_LOW; mode <= GL_AO_MEDIUM; mode++)
+        for (mode = GL_AO_LOW; mode < GL_AO_COUNT; mode++)
         {
             /* The world as it is when the 2D begins, */
             draw_world( view[0], view[1], view[2], view[3] );

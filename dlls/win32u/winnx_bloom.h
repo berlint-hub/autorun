@@ -246,7 +246,7 @@ static VkResult nx_bloom_record( struct vulkan_device *device, struct swapchain 
     int i;
 
     if ((res = nx_over_record( device, &bloom->over, index ))) return res;
-    nx_over_half( device, per, bloom->picture.image, &extent );
+    nx_over_smaller( device, per, bloom->picture.image, 2, &extent );
     for (i = 0; i < GL_BLOOM_LEVELS; i++)
     {
         sizes[i] = nx_bloom_size( &extent, i );

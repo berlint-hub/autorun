@@ -237,7 +237,7 @@ static void gl_bloom_take( const struct gl_postfx_funcs *f, struct gl_bloom *blo
         bloom->width = width;
         bloom->height = height;
     }
-    gl_ao_half( f, framebuffer, bloom->samples > 0 ? bloom->whole_fb : 0, bloom->picture_fb, x, y, width, height );
+    gl_ao_smaller( f, framebuffer, bloom->samples > 0 ? bloom->whole_fb : 0, bloom->picture_fb, 2, x, y, width, height );
 }
 
 static void gl_bloom_pass( const struct gl_postfx_funcs *f, const struct gl_ao_funcs *g, const struct gl_bloom *bloom, int which,

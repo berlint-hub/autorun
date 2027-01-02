@@ -2652,6 +2652,9 @@ static void test_occlusion( void )
         { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 2, 0, 1, 0, 1, 0, 0, 0.05, "medium, then frame generation" },
         { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 2, 1, 1, 0, 1, 0, 0, 0.05, "medium, alone" },
         { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 1, 2, 0, 0, 0, 0, 0, 0.05, "how far away things are" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 3, 0, 1, 0, 0, 0, 0, 0.05, "high" },
+        { WIDTH, HEIGHT, 1, VK_FORMAT_R8G8B8A8_UNORM, 3, 1, 0, 0, 0, 0, 1, 0.05, "high, alone, red first, then FSR" },
+        { SCREEN_WIDTH, SCREEN_HEIGHT, 1, VK_FORMAT_B8G8R8A8_UNORM, 4, 0, 0, 0, 0, 0, 0, 0.05, "ultra" },
     };
     const unsigned int bytes = 4 * SCREEN_WIDTH * SCREEN_HEIGHT;
     unsigned char *picture = malloc( bytes ), *darker = malloc( bytes ), *shown = malloc( bytes ), *want = malloc( bytes );
@@ -2721,13 +2724,13 @@ static void test_occlusion( void )
     wine_nx_ambient_occlusion = GL_AO_MEDIUM;
     program_open( &p, WIDTH, HEIGHT, VK_FORMAT_B8G8R8A8_UNORM );
     program_swapchain( &p, 0 );
-    for (i = 0; i < 5; i++)
+    for (i = 0; i < 8; i++)
     {
         const struct wine_nx_framegen_depth none = {0};
         struct wine_nx_framegen_depth last;
         unsigned int before = p.frames;
 
-        wine_nx_ambient_occlusion = i == 1 ? GL_AO_OFF : i & 1 ? GL_AO_LOW : GL_AO_MEDIUM;
+        wine_nx_ambient_occlusion = i == 1 ? GL_AO_OFF : i > 4 ? (i & 1 ? GL_AO_HIGH : GL_AO_ULTRA) : i & 1 ? GL_AO_LOW : GL_AO_MEDIUM;
         if (i == 3) program_depth_close( &p );
         if (i == 4) program_depth_open( &p );
         while (p.frames < before + 8) program_frame( &p, 0.0 );

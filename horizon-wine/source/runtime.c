@@ -890,7 +890,7 @@ int wine_nx_gl_no_finish;
  * winnx_opengl.c). Its picture is always the stretched one. */
 int wine_nx_gl_widescreen;
 
-/* ambient-occlusion=low or medium in a program's settings, 1 or 2: shadows in
+/* ambient-occlusion=low, medium, high or ultra in a program's settings, 1 to 4: shadows in
  * corners out of its depth buffer (gl_ao.h; opengl32's unix_wgl.c, win32u's
  * winnx_opengl.c and winnx_ao.h), and what of them is shown. Read at every
  * frame, while what they need is made only for a program that began with them. */

@@ -95,14 +95,14 @@ shaders = (('aa_vert', 'vert', vertex), ('fxaa_frag', 'frag', fxaa),
 ao_source = (root / 'horizon-wine/source/gl_ao.h').read_text()
 macro = re.search(r'#define GL_AO_NEARNESS \\\n((?:.*\\\n)*.*\n)', (root / 'horizon-wine/source/ao_lens.h').read_text()).group(1).replace('\\\n', '\n')
 ao_source = ao_source.replace('    GL_AO_NEARNESS\n', macro)
-ao_block = ('layout(push_constant) uniform settings { vec4 place; vec4 depths; vec4 view; vec4 size; vec4 how; };\n')
+ao_block = ('layout(push_constant) uniform settings { vec4 place; vec4 depths; vec4 view; vec4 size; vec4 how; vec4 grid; };\n')
 
 
 def ambient(name, first=''):
     text = (glsl(first, ao_source) if first else '') + glsl(name, ao_source)
     text = changed(text, ('#version 130\n', '#version 450\n' + ao_block),
                    ('out vec4 result;\n', 'layout(location = 0) out vec4 result;\n'))
-    text = re.sub(r'uniform vec4 (place|depths|view|size|how);\n', '', text.replace('#extension GL_ARB_texture_gather : require\n', ''))
+    text = re.sub(r'uniform vec4 (place|depths|view|size|how|grid);\n', '', text.replace('#extension GL_ARB_texture_gather : require\n', ''))
     for binding, sampler in enumerate(('near', 'open', 'picture', 'depth')):
         text = text.replace(f'uniform sampler2D {sampler};\n', f'layout(binding = {binding}) uniform sampler2D {sampler};\n')
     return text
